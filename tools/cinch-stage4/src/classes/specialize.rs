@@ -22,9 +22,18 @@ impl CallIndex {
 
 fn template(classes: &ClassSlab, core: &CoreSlab, f: CoreFnMeta) -> Option<Template> {
     if let Some(callbacks) = classes.callback_params.get(&f.def_id) {
-        if callbacks.iter().all(|&(slot, _)| slot < f.arity as usize) {
-            return Some(Template { function: f, receivers: Vec::new(), callbacks: callbacks.clone() });
-        }
+        let callbacks: Vec<_> = callbacks.iter().copied().filter(|&(slot, arity)| {
+            if slot >= f.arity as usize { return false; }
+            if arity > 0 { return true; }
+            // A captured value supplies evidence immediately (arity zero).
+            (f.node_start as usize..(f.node_start + f.node_count) as usize).any(|n| {
+                core.tag[n] == CORE_CLOSURE && core.aux[n] != 0 &&
+                    core.extra[core.data_b[n] as usize..][..core.aux[n] as usize].iter().any(|&v| {
+                        core.tag[v as usize] == CORE_LOCAL && core.data_a[v as usize] as usize == slot
+                    })
+            })
+        }).collect();
+        if !callbacks.is_empty() { return Some(Template { function: f, receivers: Vec::new(), callbacks }); }
     }
     let start = f.node_start as usize;
     let end = start + f.node_count as usize;
@@ -182,10 +191,15 @@ fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
         let args = index.arguments(core, n);
         if args.len() != t.function.arity as usize { continue; }
         let params = classes.signatures.parameters(f.def_id);
-        let Some(keys) = t.receivers.iter().map(|&s| classes.argument_hash(core, params, index, args[s]))
-            .chain(t.callbacks.iter().map(|&(slot, arity)|
-                functions.callback(classes, core, f.def_id, args[slot], arity)))
+        let Some(mut keys) = t.receivers.iter().map(|&s| classes.argument_hash(core, params, index, args[s]))
             .collect::<Option<Vec<_>>>() else { continue };
+        for &(slot, arity) in &t.callbacks {
+            let key = if arity == 0 { classes.argument_hash(core, params, index, args[slot]) }
+                else { functions.callback(classes, core, f.def_id, args[slot], arity) };
+            let Some(key) = key else { break };
+            keys.push(key);
+        }
+        if keys.len() != t.receivers.len() + t.callbacks.len() { continue; }
         result.push(Request { node: n, template: id as usize, keys });
     }
     result

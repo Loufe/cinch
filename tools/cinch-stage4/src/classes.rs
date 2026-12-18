@@ -1760,7 +1760,8 @@ struct CallIndex {
     function: u32,
     module: usize,
     parents: HashMap<usize, Option<usize>>,
-    branches: HashMap<usize, Option<u64>>,
+    branches: HashMap<(usize, Vec<(u32, u16)>), Option<u64>>,
+    visiting: std::collections::HashSet<usize>,
     results: HashMap<usize, Option<u64>>,
     projected: HashMap<(usize, u16), Option<u64>>,
     locals: HashMap<usize, Option<usize>>,
@@ -1815,7 +1816,7 @@ impl CallIndex {
                 _ => {}
             }
         }
-        Self { start, reachable, function: f.def_id, module: f.mod_id as usize, parents, locals, branches: HashMap::new(), results: HashMap::new(), projected: HashMap::new() }
+        Self { start, reachable, function: f.def_id, module: f.mod_id as usize, parents, locals, visiting: Default::default(), branches: HashMap::new(), results: HashMap::new(), projected: HashMap::new() }
     }
 }
 
@@ -1935,9 +1936,13 @@ impl ClassSlab {
         self.signatures.arguments.get(&(ty, field)).copied()
     }
 
-    fn argument_hash(&self, core: &CoreSlab, params: &[u64], index: &mut CallIndex, mut arg: usize) -> Option<u64> {
+    fn argument_hash(&self, core: &CoreSlab, params: &[u64], index: &mut CallIndex, arg: usize) -> Option<u64> {
+        self.projected_hash(core, params, index, arg, Vec::new())
+    }
+
+    fn projected_hash(&self, core: &CoreSlab, params: &[u64], index: &mut CallIndex,
+                      mut arg: usize, mut projections: Vec<(u32, u16)>) -> Option<u64> {
         let mut applied = 0;
-        let mut projections = Vec::new();
         // Pattern extraction lets are emitted after their body. Following
         // their local references can move forward, unlike ordinary lets.
         let mut followed = 0;
@@ -1949,7 +1954,7 @@ impl ClassSlab {
             }
             let a = *core.data_a.get(arg)? as usize;
             break match *core.tag.get(arg)? {
-                CORE_LOCAL if applied > 0 && self.callback_results.contains_key(&(index.function, a)) => {
+                CORE_LOCAL if !self.callback_results.is_empty() && self.callback_results.contains_key(&(index.function, a)) => {
                     let &(arity, result) = self.callback_results.get(&(index.function, a))?;
                     if arity != applied { return None; }
                     result
@@ -2015,24 +2020,31 @@ impl ClassSlab {
                 CORE_LET if (core.data_b[arg] as usize) < arg => { arg = core.data_b[arg] as usize; continue; }
                 CORE_LIST => self.list_types[index.module]?,
                 CORE_PRIMOP if core.aux[arg] == PRIM_CONS => self.list_types[index.module]?,
+                CORE_TUPLE if !projections.is_empty() => {
+                    let (slot, _) = projections.pop()?;
+                    if slot >= core.data_b[arg] { return None; }
+                    arg = *core.extra.get(a + slot as usize)? as usize;
+                    continue;
+                }
                 CORE_IF | CORE_CASE => {
-                    if let Some(&known) = index.branches.get(&arg) { break known?; }
-                    // Mark the visit before following local aliases. Cycles
-                    // and disagreement both leave dispatch unresolved.
-                    index.branches.insert(arg, None);
+                    // A join can establish one field even if the remaining
+                    // fields are unknown. Cache each projection separately.
+                    let key = (arg, projections);
+                    if let Some(&known) = index.branches.get(&key) { return known; }
+                    if !index.visiting.insert(arg) { return None; }
                     let end = a + core.data_b[arg] as usize;
-                    let mut common = None;
-                    for &child in core.extra.get(a + 1..end)? {
+                    let result = core.extra.get(a + 1..end)?.iter().try_fold(0, |common, &child| {
                         let mut arm = child as usize;
                         if core.tag[arg] == CORE_CASE {
                             if !matches!(core.tag[arm], CORE_ALT | CORE_GUARDED_ALT) { return None; }
                             arm = core.data_b[arm] as usize;
                         }
-                        let ty = self.argument_hash(core, params, index, arm)?;
-                        common = Some(self.common_type(common.unwrap_or(0), ty)?);
-                    }
-                    index.branches.insert(arg, common);
-                    common?
+                        let ty = self.projected_hash(core, params, index, arm, key.1.clone())?;
+                        self.common_type(common, ty)
+                    }).filter(|&ty| ty != 0);
+                    index.visiting.remove(&arg);
+                    index.branches.insert(key, result);
+                    return result;
                 }
                 CORE_LIT_INT if core.rep[arg] == crate::type_slab::CT_BOOL => fnv1a(b"Bool"),
                 CORE_LIT_INT => fnv1a(b"Int"),
@@ -2227,6 +2239,10 @@ pub fn elaborate_classes_parallel(cslab: &mut ClassSlab, hdr: &HeaderIndex, core
                 // CORE_GLOBAL.aux is the zero-arity thunk flag, not a slot.
                 core.aux[site.node] = u16::from(hdr.defs[id as usize].arity == 0);
                 cslab.static_devirt_calls += 1;
+            } else if core.tag[site.end] == CORE_APP && matches!(core.aux[site.end], PRIM_EQ | PRIM_NEQ) {
+                let partial = core.data_a[site.end] as usize;
+                core.tag[site.end] = CORE_PRIMOP;
+                core.data_a[site.end] = core.data_b[partial];
             } else {
                 core.data_b[site.node] = site.method.slot_idx as u32;
                 cslab.dicts_elaborated += 1;

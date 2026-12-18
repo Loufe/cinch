@@ -1957,6 +1957,21 @@ impl<'a> BodyChecker<'a> {
                     } else { eq };
                     return (result, TID_BOOL);
                 }
+                // Do not assume that equality on an unknown generic
+                // operand is word equality. Retain the scalar operation
+                // as a fallback until the dictionary pass has run.
+                if equality {
+                    if let Some(id) = resolved.filter(|&id| {
+                        let def = &self.hdr.defs[id as usize];
+                        def.decl_tag == AST_DECL_SIGNATURE && def.arity == 2
+                    }) {
+                        let op = if oh == H_OP_EQ { PRIM_EQ } else { PRIM_NEQ };
+                        let method = self.chunk.push(CORE_GLOBAL, CT_PTR, 0, id, 0);
+                        let partial = self.chunk.push(CORE_APP, CT_PTR, 0, method, cl);
+                        let result = self.chunk.push(CORE_APP, CT_BOOL, op, partial, cr);
+                        return (result, TID_BOOL);
+                    }
+                }
                 let (prim_op, out_ty) = match oh {
                     H_OP_ADD => (PRIM_ADD, tl),
                     H_OP_SUB => (PRIM_SUB, tl),

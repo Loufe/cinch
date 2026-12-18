@@ -198,7 +198,7 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
                     ret = ast.data_b[ret] as usize;
                     arity += 1;
                 }
-                if arity > 0 && ast.tag.get(ret) == Some(&AST_TY_VAR)
+                if ast.tag.get(ret) == Some(&AST_TY_VAR)
                     && constrained(ast, tokens, sig.sig_node as usize, tokens.hash[ast.tok[ret] as usize]) {
                     batch.callbacks.push((id, batch.params.len() - start, arity));
                 }
