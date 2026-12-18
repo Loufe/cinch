@@ -460,59 +460,9 @@ pub fn merge_manifest(
     rows: &BTreeMap<String, Row>,
     stub_fnv: &str,
 ) -> Result<Json, String> {
-    let mut merged = base.clone();
-    let mut families = list(field(base, "method_families")?)?.clone();
-    for delta in deltas {
-        for name in ["units"] {
-            merged
-                .as_object_mut()
-                .unwrap()
-                .get_mut(name)
-                .ok_or("missing units")?
-                .as_array_mut()
-                .ok_or("invalid units")?
-                .extend(list(field(delta, name)?)?.iter().cloned());
-        }
-        for name in MAPS {
-            merged
-                .as_object_mut()
-                .unwrap()
-                .get_mut(name)
-                .ok_or("missing ABI map")?
-                .as_object_mut()
-                .ok_or("invalid ABI map")?
-                .extend(map(field(delta, name)?)?.clone());
-        }
-        let new = list(field(delta, "method_families")?)?;
-        families.retain(|old| !new.iter().any(|r| r.get("class") == old.get("class")));
-        families.splice(0..0, new.iter().cloned());
-        let module = text(field(delta, "module")?)?;
-        merged
-            .as_object_mut()
-            .unwrap()
-            .get_mut("interfaces")
-            .ok_or("missing interfaces")?
-            .as_array_mut()
-            .ok_or("invalid interfaces")?
-            .insert(
-                0,
-                json::obj([
-                    ("module", s(module)),
-                    ("iface_hash", field(delta, "iface_hash")?.clone()),
-                    (
-                        "interface",
-                        rows.get(module)
-                            .ok_or("missing interface row")?
-                            .2
-                            .clone(),
-                    ),
-                ]),
-            );
-    }
-    set(&mut merged, "method_families", array(families));
-    set(&mut merged, "self_describing", Json::Bool(true));
-    set(&mut merged, "object_content_hash", s(stub_fnv));
-    Ok(merged)
+    let layers: Vec<_> = deltas.iter().collect();
+    let refs = rows.iter().map(|(name, row)| (name.as_str(), row)).collect();
+    merge_manifest_refs(base, &layers, &refs, stub_fnv)
 }
 
 pub fn delta_of(
@@ -521,39 +471,7 @@ pub fn delta_of(
     produced: &Json,
     provider: &Json,
 ) -> Result<Json, String> {
-    let facts = field(produced, "facts")?;
-    let mut delta = json::obj([
-        ("module", s(module)),
-        ("iface_hash", s(identity)),
-        ("units", field(produced, "units")?.clone()),
-    ]);
-    for name in MAPS {
-        let previous = map(field(provider, name)?)?;
-        let added = facts
-            .get(name)
-            .and_then(Json::as_object)
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .filter(|(k, v)| previous.get(*k) != Some(*v))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        set(&mut delta, name, Json::Object(added));
-    }
-    let known = list(field(provider, "method_families")?)?;
-    set(
-        &mut delta,
-        "method_families",
-        array(
-            facts
-                .get("method_families")
-                .and_then(Json::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|v| !known.contains(v))
-                .cloned(),
-        ),
-    );
-    Ok(delta)
+    delta_of_from_layers(module, identity, produced, provider, &[])
 }
 
 /// Compute `delta` directly against `base_manifest` and upstream `dep_deltas`
@@ -590,27 +508,31 @@ fn delta_of_from_layers(
             .collect();
         set(&mut delta, name, Json::Object(added));
     }
-    let mut known = list(field(base_manifest, "method_families")?)?.clone();
-    for dep in dep_deltas {
-        let new = list(field(dep, "method_families")?)?;
-        if !new.is_empty() {
-            known.retain(|old| !new.iter().any(|r| r.get("class") == old.get("class")));
-            known.splice(0..0, new.iter().cloned());
+    // A layer replaces every family of each class it supplies. Borrow
+    // the rows and check only the newest layer defining a candidate's
+    // class, including all siblings from that layer.
+    let base = list(field(base_manifest, "method_families")?)?;
+    let mut overrides = Vec::new();
+    for dep in dep_deltas.iter().rev() {
+        let rows = list(field(dep, "method_families")?)?;
+        if !rows.is_empty() {
+            overrides.push(rows);
         }
     }
-    set(
-        &mut delta,
-        "method_families",
-        array(
-            facts
-                .get("method_families")
-                .and_then(Json::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|v| !known.contains(v))
-                .cloned(),
-        ),
-    );
+    let added = facts
+        .get("method_families")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|candidate| {
+            let class = candidate.get("class");
+            let active = overrides.iter().copied()
+                .find(|rows| rows.iter().any(|row| row.get("class") == class))
+                .unwrap_or(base);
+            !active.contains(candidate)
+        })
+        .cloned();
+    set(&mut delta, "method_families", array(added));
     Ok(delta)
 }
 
@@ -890,7 +812,11 @@ impl ServeObjectPool {
 
 fn layer(module: &str, file: &Path) -> Result<(Row, Json), String> {
     let bytes = io(fs::read(file))?;
-    let mut p = PackedInterfaces::parse(&bytes)?;
+    decode_layer(module, &bytes)
+}
+
+fn decode_layer(module: &str, bytes: &[u8]) -> Result<(Row, Json), String> {
+    let mut p = PackedInterfaces::parse(bytes)?;
     let mut docs = p.documents()?;
     if docs.len() != 1 || docs[0].0 != module {
         return Err(format!(
@@ -1541,7 +1467,7 @@ fn build_one(
         built,
     )?;
 
-    let (delta, usage, requested) = if let Some(code) = served {
+    let (previous, usage, code) = if let Some(code) = served {
         if code != 0 && code != ROOTS_REQUESTED {
             return Ok(Front::Refused(
                 fs::read_to_string(directory.join("unit.ll.diagnostics"))
@@ -1550,19 +1476,7 @@ fn build_one(
                     .unwrap_or_else(|| format!("serve-object exited with status {code}")),
             ));
         }
-        let (row, metadata) = layer(module, &packed)?;
-        let dep_deltas: Vec<&Json> = config.graph.closure[module]
-            .iter()
-            .map(|dep| &built[dep].delta)
-            .collect();
-        let delta = delta_of_from_layers(
-            module,
-            &row.1,
-            &metadata,
-            &config.base.manifest,
-            &dep_deltas,
-        )?;
-        (delta, sys::ProcUsage::default(), requested_diagnostics(&directory, code))
+        (None, sys::ProcUsage::default(), code)
     } else {
         let previous = provider(config, &directory, &config.graph.closure[module], built)?;
         let mut argv = vec![path_str(&config.compiler), "--emit-object".into()];
@@ -1591,15 +1505,30 @@ fn build_one(
                     .unwrap_or(log),
             ));
         }
-        let (row, metadata) = layer(module, &packed)?;
-        let delta = delta_of(module, &row.1, &metadata, &previous)?;
         if !config.keep {
             remove(&directory.join("provider.cpk"))?;
         }
-        (delta, usage, requested_diagnostics(&directory, code))
+        (Some(previous), usage, code)
     };
-    let (row, _) = layer(module, &packed)?;
-    if let Some(diagnostics) = requested {
+    let bytes = io(fs::read(&packed))?;
+    let (row, metadata) = decode_layer(module, &bytes)?;
+    let layer_sha256 = sha256::digest(&bytes);
+    let delta = if let Some(provider) = previous {
+        delta_of(module, &row.1, &metadata, &provider)?
+    } else {
+        let dep_deltas: Vec<&Json> = config.graph.closure[module]
+            .iter()
+            .map(|dep| &built[dep].delta)
+            .collect();
+        delta_of_from_layers(
+            module,
+            &row.1,
+            &metadata,
+            &config.base.manifest,
+            &dep_deltas,
+        )?
+    };
+    if let Some(diagnostics) = requested_diagnostics(&directory, code) {
         // Checked and published, but its code calls library variants the
         // library object lacks: dependents compile against its package
         // while the requests are gathered. Write `delta.json` so `--serve-object`
@@ -1607,7 +1536,6 @@ fn build_one(
         // `key` stamp, and shared-cache publication so the next build compiles
         // it again against the grown library.
         write_json_atomic(&saved, &delta)?;
-        let layer_sha256 = io(sha256::file_hash(&packed))?;
         return Ok(Front::Partial(
             Built {
                 key,
@@ -1628,7 +1556,6 @@ fn build_one(
         ));
     }
     let ir_sha256 = io(sha256::file_hash(&local_ir))?;
-    let layer_sha256 = io(sha256::file_hash(&packed))?;
     let (shards, objects) = slice_ir_for_backend(module, &local_ir, &directory, bk)?;
     write_json_atomic(&saved, &delta)?;
     io(fs::write(&ir_sha_file, format!("{ir_sha256}\n")))?;
@@ -3288,6 +3215,43 @@ mod tests {
         assert_eq!(
             diff_passes(&base, &diverged),
             vec!["beta (unit.ll differs)".to_string()]
+        );
+    }
+
+    #[test]
+    fn layered_delta_matches_merged_provider_with_class_replacements() {
+        let family = |class: &str, method: &str| {
+            json::obj([("class", s(class)), ("method", s(method))])
+        };
+        let manifest = |families: Vec<Json>| json::obj([
+            ("method_families", array(families)),
+            ("interfaces", array([])),
+            ("units", array([])),
+            ("constructors", json::obj([])),
+            ("dictionaries", json::obj([])),
+        ]);
+        let base = manifest(vec![family("A", "base"), family("B", "keep")]);
+        let mut rows = BTreeMap::new();
+        let mut layer = |name: &str, methods: &[&str]| {
+            rows.insert(name.to_string(), (name.to_string(), name.to_string(), json::obj([])));
+            let mut delta = manifest(methods.iter().map(|m| family("A", m)).collect());
+            set(&mut delta, "module", s(name));
+            set(&mut delta, "iface_hash", s(name));
+            delta
+        };
+        let layers = [layer("First", &["old"]), layer("Last", &["x", "y"]), layer("Empty", &[])];
+        let facts = manifest(vec![
+            family("A", "base"), family("A", "old"), family("A", "x"),
+            family("A", "y"), family("B", "keep"), family("C", "new"),
+        ]);
+        let produced = json::obj([("facts", facts), ("units", array([]))]);
+        let merged = merge_manifest(&base, &layers, &rows, "stub").unwrap();
+        let refs: Vec<_> = layers.iter().collect();
+        let direct = delta_of_from_layers("Test", "id", &produced, &base, &refs).unwrap();
+        assert_eq!(direct, delta_of("Test", "id", &produced, &merged).unwrap());
+        assert_eq!(
+            direct.get("method_families"),
+            Some(&array([family("A", "base"), family("A", "old"), family("C", "new")]))
         );
     }
 
