@@ -1007,14 +1007,9 @@ pub fn run_in_slot(
     let log = out.join(format!("{target}.log"));
     let mut e = target_environment(target, env_map);
     e.insert("TMPDIR".into(), fixtures.to_string_lossy().into_owned());
-    // A target outside the `interface_*` family that reads the interfaces
-    // its check wrote (`common::check_interfaces`) is named in
-    // `CINCH_STAGE_API_TARGETS`, a comma-separated list.
-    let listed = std::env::var("CINCH_STAGE_API_TARGETS")
-        .is_ok_and(|names| names.split(',').any(|name| name.trim() == target));
     e.insert(
         "CINCH_TEST_API_EMIT_INTERFACES".into(),
-        if listed || target.starts_with("interface_") {
+        if target.starts_with("interface_") {
             "1".into()
         } else {
             "0".into()
