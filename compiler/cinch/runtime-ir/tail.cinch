@@ -29,7 +29,7 @@ import cinch/runtime-ir/ownership (term-fields, borrowed-local-word, call-spine,
 import cinch/runtime-ir/array (TrmcStep, allocate-trmc-slots, allocate-typed-loop-args, args-have-frame-borrowed, call-fastcc, capture-roots, capture-types, capture-values, captured-bindings, cpr-agg-type, cpr-emit-insert, cpr-plan, def-isa-mask, definition-has-non-word, definition-result-llvm, definition-sret-result, ev-bound-pairs, ev-opening-rigid-pairs, ev-root-pairs, ev-subst-clauses, function-hints, function-is-multiversion, llvm-hint, load-typed-loop-args, niche-owner-ctor, parameter-roots, parameter-value, pattern-types, runtime-source-captures, runtime-source-result, self-binding, self-loop-call-args, self-tail-present, store-typed-loop-args, tail-group-singleton, take-types, trmc-step-parts, trmc-worker-eligible, typed-call-fastcc, unboxed-owner, value-field-types, value-param-llvms, value-signature, value-sret-info, value-types, worker-open-isa, worker-uses-arena, ww-bind-params, ww-param-llvms)
 import cinch/runtime-ir/value-loop (advance-value-loop, return-indirect, start-value-loop)
 import cinch/runtime-ir/foreign (cpr-emit-extract, CsrPlan, FoldCase, all-raw-flat, borrow-mask-any, csr-agg-type, csr-emit-extract-words, csr-emit-return, csr-match-arm, csr-plan, csr-plan-eq, drop-borrowed-params, find-param-index, flat-var-params, fold-alternatives, fold-field-locals, fold-field-roots, global-tail-call, load-unboxed-fields, move-case-scrut-locals, proof-stage-name, reset-discards, runtime-index-locals, source-tail-edge, splice-at-str, static-with-instance, tail-finish-ret, term-has-unboxed-self-tail, trmc-can-sink-reset-reuse, trmc-remaining-terms, trmc-step-ok, unboxed-loop-bindings, unboxed-self-call, worker-self-values)
-import cinch/runtime-ir/alloc (allocate-typed, bundled-let, closure-with, demand-worker, emit-memcmp-eq, fuse-scoped-arity, fuse-scoped-call, match-fields-for, request-demand, simple-word-let, specialize-local)
+import cinch/runtime-ir/alloc (register-site, allocate-typed, bundled-let, closure-with, demand-worker, emit-memcmp-eq, fuse-scoped-arity, fuse-scoped-call, match-fields-for, request-demand, simple-word-let, specialize-local)
 import cinch/runtime-ir/ev (ev-let-yielding, subst-given-term)
 import cinch/runtime-ir/prim (allocate-constructor-fields)
 import cinch/runtime-ir/match (reset-reuse-arm, FieldMove, branch, emit-reset-reuse, evaluate-move, late-case, match-alternative, match-alternative-with-tag, match-clause, match-clause-info, move-field, worker-result)
@@ -145,7 +145,7 @@ worker-named definitions classes override-name w d = case d of
                   None -> if trmc-ok then
                       trmc-loop-worker definitions d classes prefix roots types (list-length parameters) False scoped
                     else if offset == 0 && list-is-singleton (proof-stage-arities patterns offset)
-                      && (if uses-ev then is-trmc-override && not non-word && effect-loop-safe name (list-length parameters) d.clauses
+                      && (if uses-ev then is-trmc-override && not non-word && def-isa-mask (writer-program scoped) definitions d == 0 && effect-loop-safe name (list-length parameters) d.clauses
                           else self-tail-present name classes (list-length parameters) d.clauses) then
                       if not non-word then self-loop-worker definitions classes d prefix roots types (list-length parameters) scoped
                       else if value-signature (scoped.context) d types then
@@ -198,8 +198,38 @@ self-loop-worker definitions classes d prefix roots types arity w =
     (called, res) ->
       let wrapped = line (insn4 called "  ret " result " " res) "}"
           started = line (line wrapped (cat ["define private ", result, " ", symbol loop-name, "(", join (typed-arguments init-typed), ")", llvm-hint w (d.name), worker-open w])) "entry:"
-          looped = load-typed-loop-args typed (line (line (allocate-typed-loop-args typed started) "  br label %self.loop") "self.loop:")
-      in line (self-loop-clauses definitions (d.name) classes param-llvms result (LoopMarker : prefix) roots (d.clauses) looped) "}"
+          traced = definition-uses-ev d
+          entry = if traced then emit-lines started [
+              "  %tail.site = alloca ptr",
+              "  %tail.trips = alloca i64",
+              "  store ptr null, ptr %tail.site",
+              "  store i64 0, ptr %tail.trips"
+            ] else started
+          looped = load-typed-loop-args typed (line (line (allocate-typed-loop-args typed entry) "  br label %self.loop") "self.loop:")
+          scope = if traced then EvFunction result (ev-root-pairs roots) : prefix else prefix
+      in line (self-loop-clauses definitions (d.name) classes param-llvms result (LoopMarker : scope) roots (d.clauses) looped) "}"
+
+-- The site pointer and trip count belong to this activation. A nested
+-- handler or a different fiber cannot overwrite the outer loop's count.
+record-loop-trip: List Local -> CoreTerm -> Writer -> Writer
+record-loop-trip locals callee w = case locals of
+  LoopMarker : (EvFunction _ _) : _ -> case callee of
+    CUse sp _ _ _ _ -> case register-site sp w of
+      (ready, args) ->
+        let (one, ptr) = fresh ready "%tailsite"
+            (two, count) = fresh one "%trips"
+            (three, next) = fresh two "%nexttrip"
+        in emit-lines three [
+          cat ["  ", ptr, " = getelementptr { ptr, i32, i32 }, ", args],
+          cat ["  store ptr ", ptr, ", ptr %tail.site"],
+          cat ["  ", count, " = load i64, ptr %tail.trips"],
+          cat ["  ", next, " = add i64 ", count, ", 1"],
+          cat ["  store i64 ", next, ", ptr %tail.trips"]
+        ]
+    _ -> w
+  _ : rest -> record-loop-trip rest callee w
+  [] -> w
+
 self-loop-clauses: List CoreDefinition -> String -> List Nat -> List String -> String -> List Local -> List Local -> List CoreClause -> Writer -> Writer
 self-loop-clauses definitions self classes param-llvms result prefix roots clauses w = case clauses of
   [] -> line w "  unreachable"
@@ -208,7 +238,10 @@ self-loop-clauses definitions self classes param-llvms result prefix roots claus
     case match-clause patterns body prefix 0 failed one of
       (matched, bindings, rebuilt) ->
         let prepared = if term-uses-ev rebuilt then split-lets rebuilt else rebuilt
-            done = self-loop-result definitions self classes param-llvms result (bindings <> prefix) roots matched failed prepared in
+            locals = case prefix of
+              LoopMarker : (EvFunction ret owned) : rest -> LoopMarker : EvFunction ret owned : (bindings <> rest)
+              _ -> bindings <> prefix
+            done = self-loop-result definitions self classes param-llvms result locals roots matched failed prepared in
         self-loop-clauses definitions self classes param-llvms result prefix roots rest (line-label done failed)
 #[diverges]
 self-loop-result: List CoreDefinition -> String -> List Nat -> List String -> String -> List Local -> List Local -> Writer -> String -> CoreTerm -> Writer
@@ -261,7 +294,7 @@ self-loop-result definitions self classes param-llvms result locals roots w fail
     Some args -> case tail-operands definitions locals roots [] w args of
       (evaluated, values, remaining) ->
         let ready = release-loop-roots remaining evaluated in
-        line (store-typed-loop-args param-llvms values 0 ready) "  br label %self.loop"
+        line (store-typed-loop-args param-llvms values 0 (record-loop-trip locals (head term) ready)) "  br label %self.loop"
     None -> self-loop-return definitions result locals roots w failed term
 -- Bindings borrow the scrutinee. Keep it live across failed patterns,
 -- and release it with the other roots on return, suspension or transfer.

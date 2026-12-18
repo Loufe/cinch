@@ -258,3 +258,9 @@ fn catch_must_belong_to_an_equation() {
         &["try-result"],
     );
 }
+
+#[test]
+fn deep_effectful_tail_loop_keeps_a_bounded_trace() {
+    let source = common::cinch_corpus::source("try_catch", "deep_effectful_tail_loop_keeps_a_bounded_trace");
+    assert_eq!(run_program("trace-tail-loop", source), 7);
+}

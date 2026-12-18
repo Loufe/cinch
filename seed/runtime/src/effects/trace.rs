@@ -75,6 +75,17 @@ impl TraceState {
         self.dynamic.push(segment);
     }
 
+    // A tail loop owns its count in the worker frame. Append its two
+    // endpoints only when the entire activation leaves through an abort.
+    fn push_tail(&mut self, frame: Frame, trips: i64) {
+        if trips <= 0 { return; }
+        self.frames.push(frame);
+        if trips > 2 {
+            self.frames.push(Frame::Repeat { period: 1, omitted: trips - 2 });
+        }
+        if trips > 1 { self.frames.push(frame); }
+    }
+
     fn push_site(&mut self, frame: Frame) {
         self.frames.push(frame);
         let len = self.frames.len();
@@ -249,6 +260,23 @@ pub unsafe extern "C" fn cinch_ev_trace_index(table: *const CallSiteMeta, site: 
     0
 }
 
+/// # Safety
+/// For a nonempty loop, the table and last site satisfy the same
+/// lifetime and index bounds as `cinch_ev_trace_index`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_ev_trace_tail(table: *const CallSiteMeta, site: u32, trips: i64) -> i64 {
+    if trips > 0 && EFFECTS.get().yielding == YIELD_ABORT {
+        let meta = unsafe { &*table.add(site as usize) };
+        let frame = Frame::Site {
+            name: SiteName(meta.name as usize as i64),
+            line: i64::from(meta.line),
+            column: i64::from(meta.column),
+        };
+        TRACE.with_borrow_mut(|state| state.push_tail(frame, trips));
+    }
+    0
+}
+
 /// Only the unwind edge calls this, after the disposer has returned.
 /// Unlike a synthetic partial rethrow, an actual close is never skipped.
 ///
@@ -346,6 +374,19 @@ mod tests {
 
     fn site(line: i64) -> Frame {
         Frame::Site { name: SiteName(1), line, column: 1 }
+    }
+
+    #[test]
+    fn tail_trips_preserve_endpoints_and_stay_local_to_the_activation() {
+        let mut trace = TraceState::default();
+        trace.push_tail(site(1), 0);
+        trace.push_tail(site(2), 1);
+        trace.push_tail(site(3), 2);
+        trace.push_tail(site(4), 1_000_000);
+        assert_eq!(trace.frames, [
+            site(2), site(3), site(3), site(4),
+            Frame::Repeat { period: 1, omitted: 999_998 }, site(4),
+        ]);
     }
 
     #[test]

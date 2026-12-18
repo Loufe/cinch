@@ -3572,7 +3572,10 @@ fn finalize_fn(
     } else {
         None
     };
-    let body = lower(&body, cx);
+    let mut body = lower(&body, cx);
+    if has_ev {
+        expose_traced_self_calls(&mut body, &id, params.len());
+    }
     cx.finish()?;
     {
         let mut tu = std::collections::BTreeSet::new();
@@ -3622,6 +3625,65 @@ fn finalize_fn(
         capture.lower(&definition, &params, &map, std::mem::take(&mut cx.orig), cx.tparams).map_err(Error::plain)?;
     }
     Ok(definition)
+}
+
+/// Expose a saturated self call to ownership analysis and loop lowering.
+/// Only the bare propagation path is redundant. A handler, cleanup,
+/// attachment or other continuation must still run after the call.
+#[crate::grows_stack]
+fn expose_traced_self_calls(body: &mut crate::core::Core, unit: &GlobalId, arity: usize) {
+    use crate::core::{Core as C, EvOp};
+    fn tail_marker(result: LocalId, rest: &C) -> Option<(LocalId, C)> {
+        let C::Let(status, _, query, branch) = rest else { return None };
+        let C::App(head, _) = query.as_ref() else { return None };
+        if !matches!(head.as_ref(), C::Prim(PrimOp::Ev { op: EvOp::IsYielding, .. })) { return None; }
+        let C::If(cond, abort, ok) = branch.as_ref() else { return None };
+        let C::App(cmp, operands) = cond.as_ref() else { return None };
+        if !matches!(cmp.as_ref(), C::Prim(PrimOp::Cmp { op: crate::core::CmpOp::Ne, .. }))
+            || !matches!(operands.as_slice(), [C::Var(id), C::Int(0)] if id == status)
+            || !matches!(ok.body.as_ref(), C::Var(id) if *id == result)
+        {
+            return None;
+        }
+        let C::Let(marker, _, site, exit) = abort.body.as_ref() else { return None };
+        let C::App(push, location) = site.as_ref() else { return None };
+        if !matches!(exit.as_ref(), C::Bubble)
+            || !matches!(push.as_ref(), C::Prim(PrimOp::Ev { op: EvOp::TraceSite, .. }))
+        {
+            return None;
+        }
+        Some((*marker, ev_prim_call(EvOp::TraceTail, Class::Raw, location.clone())))
+    }
+
+    match body {
+        C::Let(result, _, call, rest) => {
+            let marker = match call.as_ref() {
+                C::App(head, args) if args.len() == arity && matches!(head.as_ref(), C::Global(g, _) if g == unit) =>
+                    tail_marker(*result, rest),
+                _ => None,
+            };
+            if let Some((marker, trip)) = marker {
+                let call = std::mem::replace(call, Box::new(C::Bubble));
+                *body = C::Let(marker, Class::Raw, Box::new(trip), call);
+            } else {
+                expose_traced_self_calls(rest, unit, arity);
+            }
+        }
+        C::If(_, yes, no) => {
+            expose_traced_self_calls(&mut yes.body, unit, arity);
+            expose_traced_self_calls(&mut no.body, unit, arity);
+        }
+        C::Case { alts, .. } => {
+            for alt in alts.iter_mut() {
+                expose_traced_self_calls(&mut alt.body, unit, arity);
+            }
+        }
+        C::Join { body, rest, .. } => {
+            expose_traced_self_calls(body, unit, arity);
+            expose_traced_self_calls(rest, unit, arity);
+        }
+        _ => {}
+    }
 }
 
 /// Lower an elaborated body to [`Core`], attaching the class of every

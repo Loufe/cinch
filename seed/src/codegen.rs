@@ -1063,6 +1063,7 @@ fn emit_module_cow(
         "declare i64 @cinch_ev_entry_slot_mode(ptr, i64)",
         "declare i64 @cinch_ev_abort(i64, i64, i64)",
         "declare i64 @cinch_ev_trace_index(ptr, i32)",
+        "declare i64 @cinch_ev_trace_tail(ptr, i32, i64)",
         "declare i64 @cinch_ev_cleanup_index(ptr, i32)",
         "declare i64 @cinch_ev_take_trace()",
         "declare i64 @cinch_ev_restore_trace(i64)",
@@ -3666,7 +3667,7 @@ pub(crate) fn prim_param_classes(op: PrimOp) -> Vec<Class> {
             crate::core::EvOp::Push => vec![Class::Raw, Class::Raw, Class::Obj, Class::Raw],
             crate::core::EvOp::PushEx => vec![Class::Raw, Class::Raw, Class::Obj, Class::Raw, Class::Raw],
             crate::core::EvOp::Abort | crate::core::EvOp::Capture => vec![Class::Raw, Class::Raw, class],
-            crate::core::EvOp::TraceSite | crate::core::EvOp::CleanupSite => vec![Class::Obj, Class::Raw, Class::Raw],
+            crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite => vec![Class::Obj, Class::Raw, Class::Raw],
             crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace | crate::core::EvOp::Attach | crate::core::EvOp::EnterCause => vec![Class::Obj],
             crate::core::EvOp::YieldRehandle | crate::core::EvOp::TakeYieldCont => {
                 vec![Class::Raw, Class::Obj, Class::Obj, Class::Raw, Class::Raw]
@@ -11713,7 +11714,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
-                TraceSite | CleanupSite => unreachable!("site literals are lowered in the containing unit"),
+                TraceSite | TraceTail | CleanupSite => unreachable!("site literals are lowered in the containing unit"),
                 Abort | Capture => {
                     let r = rt_call(
                         b,
@@ -14080,6 +14081,7 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         reg,
         unit: f.id.0.to_string(),
         call_sites: Vec::new(),
+        tail_trace: None,
         arity: f.arity(),
         width,
         ret: narrow.map_or(Cross::WORD, |s| s.ret),
@@ -14224,6 +14226,25 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         e.b.line(&format!("store ptr null, ptr {hole_slot}"));
         e.trmc = Some((root_slot, hole_slot));
     }
+    #[crate::grows_stack]
+    fn traces_tail(node: &Core) -> bool {
+        // each_child visits the arguments of a saturated application.
+        // Its primitive head belongs to the application itself.
+        if matches!(node, Core::App(head, _) if matches!(head.as_ref(),
+            Core::Prim(PrimOp::Ev { op: crate::core::EvOp::TraceTail, .. }))) {
+            return true;
+        }
+        let mut found = false;
+        crate::core::each_child(node, &mut |child| found = found || traces_tail(child));
+        found
+    }
+    if traces_tail(&f.body) {
+        let site = e.b.alloca_ty("i32");
+        let trips = e.b.alloca_i64();
+        e.b.line(&format!("store i32 0, ptr {site}"));
+        e.b.line(&format!("store i64 0, ptr {trips}"));
+        e.tail_trace = Some((site, trips));
+    }
     let loop_label = e.b.label();
     e.b.line(&format!("br label %{loop_label}"));
     e.b.start(&loop_label);
@@ -14306,7 +14327,7 @@ fn collect_prims(e: &Core, out: &mut BTreeSet<PrimOp>, has_view_proxies: &mut bo
             if matches!(op, PrimOp::ViewProxyNew { .. }) {
                 *has_view_proxies = true;
             } else if !matches!(op, PrimOp::Value(_) | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. }
-                | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::CleanupSite, .. }) {
+                | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite, .. }) {
                 out.insert(*op);
             }
         }
@@ -14488,6 +14509,8 @@ struct CoreEmitter<'a, 'b> {
     /// The unit's name, for unique private constant names.
     unit: String,
     call_sites: Vec<String>,
+    // Per loop activation, including when a fiber suspends in a nested handler.
+    tail_trace: Option<(String, String)>,
     /// The unit's declared arity (parameters are `LocalId(0..arity)`).
     arity: usize,
     /// The unit's parameter count (its arity, or the group width of a
@@ -15895,7 +15918,7 @@ impl CoreEmitter<'_, '_> {
                 PrimOp::ViewProxyNew { .. }
                 | PrimOp::ViewProxyIs
                 | PrimOp::ViewProxyCarrier { .. }
-                | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::CleanupSite, .. },
+                | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite, .. },
             ) => None,
             Core::Prim(op) => Some((op.symbol(), op.arity())),
             Core::Foreign(n) => self.reg.foreigns.get(n).map(|p| (n.clone(), p.arity())),
@@ -16224,6 +16247,14 @@ impl CoreEmitter<'_, '_> {
                 Ok("0".to_string())
             }
             Core::Bubble => {
+                if let Some((site, trips)) = &self.tail_trace {
+                    let id = self.b.reg();
+                    let n = self.b.reg();
+                    self.b.line(&format!("{id} = load i32, ptr {site}"));
+                    self.b.line(&format!("{n} = load i64, ptr {trips}"));
+                    let table = quote(&format!("{}.callsites", self.unit));
+                    rt_call(self.b, "cinch_ev_trace_tail", &[format!("ptr @{table}"), format!("i32 {id}"), format!("i64 {n}")]);
+                }
                 self.settle_tokens(0);
                 if let Some((sz, al)) = self.val_ret {
                     match ValueAbi::of_size_align(sz, al) {
@@ -17221,7 +17252,7 @@ impl CoreEmitter<'_, '_> {
         if let Some(result) = self.immediate_comparison(f, args)? {
             return Ok(result);
         }
-        if let Core::Prim(PrimOp::Ev { op: op @ (crate::core::EvOp::TraceSite | crate::core::EvOp::CleanupSite), .. }) = f {
+        if let Core::Prim(PrimOp::Ev { op: op @ (crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite), .. }) = f {
             let [Core::ConstString { ctor, bytes }, Core::Int(line), Core::Int(column)] = args else {
                 return err("trace site requires a constant name and source position");
             };
@@ -17231,6 +17262,18 @@ impl CoreEmitter<'_, '_> {
             self.call_sites.push(format!(
                 "{{ ptr, i32, i32 }} {{ ptr {address}, i32 {line}, i32 {column} }}"
             ));
+            if *op == crate::core::EvOp::TraceTail {
+                let Some((site, trips)) = &self.tail_trace else {
+                    return err("tail trace outside a loop worker");
+                };
+                let n = self.b.reg();
+                let next = self.b.reg();
+                self.b.line(&format!("store i32 {id}, ptr {site}"));
+                self.b.line(&format!("{n} = load i64, ptr {trips}"));
+                self.b.line(&format!("{next} = add i64 {n}, 1"));
+                self.b.line(&format!("store i64 {next}, ptr {trips}"));
+                return Ok("0".to_string());
+            }
             let table = quote(&format!("{}.callsites", self.unit));
             return Ok(rt_call(self.b, op.extern_name(), &[format!("ptr @{table}"), format!("i32 {id}")]));
         }
