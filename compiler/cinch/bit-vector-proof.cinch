@@ -18,7 +18,7 @@ export BvExpr, BvVariable, BvConstant, BvNot, BvBinary, BvShift
 export BvBinaryOp, BvAnd, BvOr, BvXor, BvAdd, BvSub, BvMul
 export BvShiftOp, BvShl, BvLshr, BvAshr, BvRol, BvRor
 export BvAmount, BvLiteral, BvLimited
-export BvCertificate, BvCertificateData, BvVariableBit, BvBit, BvDiagramNode, BvNode
+export BvCertificate, BvCertificateData, BvCertificateSeal, BvVariableBit, BvBit, BvDiagramNode, BvNode
 export prove-equality, check-equality, certificate-to-json, read-certificate, constant-value
 export BvCompare, BvEqual, BvUnsignedLess, BvSignedLess, BvComparison, BvResize, BvSelect, expression-width
 export expression-key, find-falsifying-assignment
@@ -70,20 +70,33 @@ data BvDiagramNode
   | BvNode: Nat -> Nat -> Nat -> Nat -> BvDiagramNode
 data BvCertificate
   | BvCertificateData: Nat -> List BvVariableBit -> List BvDiagramNode -> List Nat -> List Nat -> BvCertificate
+  -- The stored form: the diagram's node count in place of its nodes. A
+  -- certificate is only ever admitted by deriving the diagram again from
+  -- the goal and comparing, so the nodes themselves prove nothing a count
+  -- does not; writing them out made a proof megabytes of text to parse.
+  | BvCertificateSeal: Nat -> List BvVariableBit -> Nat -> List Nat -> List Nat -> BvCertificate
 
 -- Freshly generated state only; no certificate data is ever installed here.
 data Diagram
-  | DiagramState: Nat -> Nat -> Nat -> HashMap Nat BvDiagramNode -> HashMap String Nat -> HashMap String Nat -> HashMap String (List Nat) -> List BvDiagramNode -> Diagram
+  | DiagramState: Nat -> Nat -> Nat -> HashMap Nat BvDiagramNode -> HashMap Nat Nat -> HashMap Nat Nat -> HashMap String (List Nat) -> List BvDiagramNode -> Diagram
 diagram-fuel: Diagram -> Nat
 diagram-fuel (DiagramState fuel next count nodes unique memo compiled rows) = fuel
 spend: Diagram -> Option Diagram
 spend (DiagramState fuel next count nodes unique memo compiled rows) =
   if fuel == 0 then None else Some (DiagramState (saturating-sub fuel 1) next count nodes unique memo compiled rows)
-node-key: Nat -> Nat -> Nat -> String
-node-key rank low high = string-concat-all [nat-to-string rank, ":", nat-to-string low, ":", nat-to-string high]
+-- The unique and apply tables are keyed by one number: a tag (a variable
+-- rank or an operation) above two node IDs of `id-limit` each. `make-node`
+-- refuses an ID or a rank that would not fit, so distinct triples never
+-- share a key.
+id-limit: Nat
+id-limit = 2097152
+rank-limit: Nat
+rank-limit = 1048576
+node-key: Nat -> Nat -> Nat -> Nat
+node-key rank low high = (rank * id-limit + low) * id-limit + high
 bit-key: Nat -> String -> Nat -> String
 bit-key width key bit = string-concat-all [nat-to-string (string-length key), ":", key, ":", nat-to-string width, ":", nat-to-string bit]
-memo-key: Nat -> Nat -> Nat -> String
+memo-key: Nat -> Nat -> Nat -> Nat
 memo-key op left right = if left <= right then node-key op left right else node-key op right left
 size: forall a. List a -> Nat
 size values = case values of [] -> 0; first : rest -> 1 + size rest
@@ -305,30 +318,36 @@ variable-map rank variables acc = case variables of
   BvBit width key bit : rest -> variable-map (rank + 1) rest (hash-map-insert (bit-key width key bit) rank acc)
 
 top: Nat -> Diagram -> Option Nat
-top id (DiagramState fuel next count nodes unique memo compiled rows) = if id < 2 then Some count else
-  case hash-map-lookup id nodes of Some (BvNode actual rank low high) -> Some rank; None -> None
+top id (DiagramState fuel next count nodes unique memo compiled rows) = rank-in count nodes id
 children: Nat -> Nat -> Diagram -> Option (Nat, Nat)
 children id rank (DiagramState fuel next count nodes unique memo compiled rows) = if id < 2 then Some (id, id) else
   case hash-map-lookup id nodes of
     Some (BvNode actual variable low high) -> if variable == rank then Some (low, high) else if variable > rank then Some (id, id) else None
     None -> None
+-- A node's rank and both children in one read; a terminal is its own
+-- children below every variable.
+cofactors: Nat -> Diagram -> Option (Nat, Nat, Nat)
+cofactors id (DiagramState fuel next count nodes unique memo compiled rows) = if id < 2 then Some (count, id, id) else
+  case hash-map-lookup id nodes of Some (BvNode actual rank low high) -> Some (rank, low, high); None -> None
+rank-in: Nat -> HashMap Nat BvDiagramNode -> Nat -> Option Nat
+rank-in count nodes id = if id < 2 then Some count else
+  case hash-map-lookup id nodes of Some (BvNode actual rank low high) -> Some rank; None -> None
 make-node: Nat -> Nat -> Nat -> Diagram -> Option (Nat, Diagram)
-make-node rank low high state = case spend state of
-  None -> None
-  Some (DiagramState fuel next count nodes unique memo compiled rows) ->
-    if rank >= count then None else
-    case (top low state, top high state) of
-      (Some low-rank, Some high-rank) -> if low-rank <= rank || high-rank <= rank then None else
-        if low == high then Some (low, DiagramState fuel next count nodes unique memo compiled rows) else
-        let key = node-key rank low high in case hash-map-lookup key unique of
-          Some existing -> Some (existing, DiagramState fuel next count nodes unique memo compiled rows)
-          None -> let node = BvNode next rank low high in
-            Some (next, DiagramState fuel (next + 1) count (hash-map-insert next node nodes) (hash-map-insert key next unique) memo compiled (node : rows))
-      other -> None
-remember: String -> Nat -> Diagram -> Diagram
+make-node rank low high (DiagramState fuel next count nodes unique memo compiled rows) =
+  if fuel == 0 || rank >= count || rank >= rank-limit || next >= id-limit then None else
+  let left = saturating-sub fuel 1 in
+  case (rank-in count nodes low, rank-in count nodes high) of
+    (Some low-rank, Some high-rank) -> if low-rank <= rank || high-rank <= rank then None else
+      if low == high then Some (low, DiagramState left next count nodes unique memo compiled rows) else
+      let key = node-key rank low high in case hash-map-lookup key unique of
+        Some existing -> Some (existing, DiagramState left next count nodes unique memo compiled rows)
+        None -> let node = BvNode next rank low high in
+          Some (next, DiagramState left (next + 1) count (hash-map-insert next node nodes) (hash-map-insert key next unique) memo compiled (node : rows))
+    other -> None
+remember: Nat -> Nat -> Diagram -> Diagram
 remember key result (DiagramState fuel next count nodes unique memo compiled rows) =
   DiagramState fuel next count nodes unique (hash-map-insert key result memo) compiled rows
-memo-result: String -> Diagram -> Option Nat
+memo-result: Nat -> Diagram -> Option Nat
 memo-result key (DiagramState fuel next count nodes unique memo compiled rows) = hash-map-lookup key memo
 -- Each entry is produced in this fresh derivation with its one variable
 -- map and monotonically growing node table, never loaded from a certificate.
@@ -364,18 +383,20 @@ boolean-f fuel operation left right state =
       let key = memo-key operation left right in
       case memo-result key next of
         Some result -> Some (result, next)
-        None -> case (top left next, top right next) of
-          (Some first, Some second) ->
-            let rank = if first < second then first else second in
-            case (children left rank next, children right rank next) of
-              (Some (ll, lh), Some (rl, rh)) -> case boolean-f (fuel - 1) operation ll rl next of
-                Some (low, after-low) -> case boolean-f (fuel - 1) operation lh rh after-low of
-                  Some (high, after-high) -> case make-node rank low high after-high of
-                    Some (result, done) -> Some (result, remember key result done)
-                    None -> None
+        None -> case (cofactors left next, cofactors right next) of
+          (Some (first, ll, lh), Some (second, rl, rh)) ->
+            let rank = if first < second then first else second
+                low-left = if first == rank then ll else left
+                high-left = if first == rank then lh else left
+                low-right = if second == rank then rl else right
+                high-right = if second == rank then rh else right
+            in case boolean-f (fuel - 1) operation low-left low-right next of
+              Some (low, after-low) -> case boolean-f (fuel - 1) operation high-left high-right after-low of
+                Some (high, after-high) -> case make-node rank low high after-high of
+                  Some (result, done) -> Some (result, remember key result done)
                   None -> None
                 None -> None
-              other -> None
+              None -> None
           other -> None
 complement: List Nat -> Diagram -> Option (List Nat, Diagram)
 complement bits state = case bits of
@@ -605,8 +626,12 @@ diagram-node-eq pair = case pair of
 same-nodes: List BvDiagramNode -> List BvDiagramNode -> Bool
 same-nodes left right = list-length left == list-length right && all diagram-node-eq (zip left right)
 same-certificate: BvCertificate -> BvCertificate -> Bool
-same-certificate (BvCertificateData width variables nodes left right) (BvCertificateData actual mapping diagram first second) =
-  width == actual && same-variables variables mapping && same-nodes nodes diagram && left == first && right == second
+same-certificate claimed derived = case (claimed, derived) of
+  (BvCertificateData width variables nodes left right, BvCertificateData actual mapping diagram first second) ->
+    width == actual && same-variables variables mapping && same-nodes nodes diagram && left == first && right == second
+  (BvCertificateSeal width variables count left right, BvCertificateData actual mapping diagram first second) ->
+    width == actual && same-variables variables mapping && count == list-length diagram && left == first && right == second
+  other -> False
 
 derive-diagram: Nat -> BvExpr -> BvExpr -> Option BvCertificate
 derive-diagram fuel left right = derive-sized fuel fuel left right
@@ -651,10 +676,10 @@ child-ordered: Nat -> Nat -> HashMap Nat BvDiagramNode -> Bool
 child-ordered rank child nodes = if child < 2 then True else case hash-map-lookup child nodes of
   Some (BvNode id variable low high) -> variable > rank
   None -> False
-valid-nodes: Nat -> Nat -> Nat -> HashMap Nat BvDiagramNode -> HashMap String Nat -> List BvDiagramNode -> Option (Nat, Nat)
+valid-nodes: Nat -> Nat -> Nat -> HashMap Nat BvDiagramNode -> HashMap Nat Nat -> List BvDiagramNode -> Option (Nat, Nat)
 valid-nodes fuel expected count nodes unique rows = case rows of
   [] -> Some (expected, fuel)
-  BvNode id rank low high : rest -> if fuel == 0 || id /= expected || rank >= count || low >= id || high >= id || low == high then None else
+  BvNode id rank low high : rest -> if fuel == 0 || id /= expected || id >= id-limit || rank >= rank-limit || rank >= count || low >= id || high >= id || low == high then None else
     if not (child-ordered rank low nodes && child-ordered rank high nodes) then None else
     let key = node-key rank low high in case hash-map-lookup key unique of
       Some existing -> None
@@ -671,27 +696,38 @@ valid-roots fuel width next roots = case roots of
   [] -> if width == 0 then Some fuel else None
   first : rest -> if fuel == 0 || width == 0 || first >= next then None else valid-roots (saturating-sub fuel 1) (saturating-sub width 1) next rest
 valid-certificate: Nat -> BvCertificate -> Bool
-valid-certificate fuel (BvCertificateData width variables nodes left right) = if width == 0 then False else
-  case valid-mapping fuel 0 hash-map-empty variables of
-    Some (count, remaining) -> case valid-nodes remaining 2 count hash-map-empty hash-map-empty nodes of
-      Some (next, more) -> case valid-roots more width next left of
-        Some last -> case valid-roots last width next right of Some unused -> left == right; None -> False
+valid-certificate fuel certificate = case certificate of
+  BvCertificateData width variables nodes left right -> if width == 0 then False else
+    case valid-mapping fuel 0 hash-map-empty variables of
+      Some (count, remaining) -> case valid-nodes remaining 2 count hash-map-empty hash-map-empty nodes of
+        Some (next, more) -> valid-root-lists more width next left right
         None -> False
       None -> False
-    None -> False
+  BvCertificateSeal width variables nodes left right -> if width == 0 || nodes >= id-limit then False else
+    case valid-mapping fuel 0 hash-map-empty variables of
+      Some (count, remaining) -> valid-root-lists remaining width (nodes + 2) left right
+      None -> False
+valid-root-lists: Nat -> Nat -> Nat -> List Nat -> List Nat -> Bool
+valid-root-lists fuel width next left right = case valid-roots fuel width next left of
+  Some last -> case valid-roots last width next right of Some unused -> left == right; None -> False
+  None -> False
 
 prove-equality: Nat -> BvExpr -> BvExpr -> Option BvCertificate
 prove-equality fuel left right = case derive-diagram fuel left right of
-  Some certificate -> case certificate of BvCertificateData width variables nodes first second -> if first == second then Some certificate else None
+  Some certificate -> case certificate of
+    BvCertificateData width variables nodes first second -> if first == second then Some certificate else None
+    other -> None
   None -> None
 -- Replay is deliberately from fresh state and the actual derived expressions,
 -- not from certificate nodes or claimed roots. Exact deterministic comparison
--- binds every serialized node (even intermediate ones) and the full mapping.
+-- binds the full mapping, the roots and the number of nodes derived.
 -- Resource failure is rejection, never a proof or an assertion marker.
 -- A goal's proof and replay: its shared values are counted once.
 prove-goal: Nat -> BvExpr -> Option BvCertificate
 prove-goal fuel goal = case derive-sized shared-size-budget fuel goal (BvConstant 1 1) of
-  Some certificate -> case certificate of BvCertificateData width variables nodes first second -> if first == second then Some certificate else None
+  Some certificate -> case certificate of
+    BvCertificateData width variables nodes first second -> if first == second then Some certificate else None
+    other -> None
   None -> None
 check-goal: Nat -> BvExpr -> BvCertificate -> Bool
 check-goal fuel goal certificate = if not (valid-certificate fuel certificate) then False else
@@ -708,7 +744,7 @@ materialized-roots place roots = case roots of
 constant-value: Nat -> BvExpr -> Option Int
 constant-value fuel expression = case derive-diagram fuel expression (BvConstant (expression-width expression) 0) of
   Some (BvCertificateData width variables nodes roots ignored) -> materialized-roots 1 roots
-  None -> None
+  other -> None
 
 natural-json: Nat -> Json
 natural-json value = JNum (nat-to-int value)
@@ -718,13 +754,13 @@ variables-json: List BvVariableBit -> Json
 variables-json variables = case variables of
   [] -> JArrEnd
   BvBit width key bit : rest -> JArr (JArr (natural-json width) (JArr (JStr key) (JArr (natural-json bit) JArrEnd))) (variables-json rest)
-nodes-json: List BvDiagramNode -> Json
-nodes-json nodes = case nodes of
-  [] -> JArrEnd
-  BvNode id rank low high : rest -> JArr (JArr (natural-json id) (JArr (natural-json rank) (JArr (natural-json low) (JArr (natural-json high) JArrEnd)))) (nodes-json rest)
 certificate-to-json: BvCertificate -> Json
-certificate-to-json (BvCertificateData width variables nodes left right) =
-  JArr (JStr "cinch.bv.bdd.v1") (JArr (natural-json width) (JArr (variables-json variables) (JArr (nodes-json nodes) (JArr (roots-json left) (JArr (roots-json right) JArrEnd)))))
+certificate-to-json certificate = case certificate of
+  BvCertificateData width variables nodes left right -> seal-json width variables (list-length nodes) left right
+  BvCertificateSeal width variables nodes left right -> seal-json width variables nodes left right
+seal-json: Nat -> List BvVariableBit -> Nat -> List Nat -> List Nat -> Json
+seal-json width variables nodes left right =
+  JArr (JStr "cinch.bv.bdd.v2") (JArr (natural-json width) (JArr (variables-json variables) (JArr (natural-json nodes) (JArr (roots-json left) (JArr (roots-json right) JArrEnd)))))
 read-natural: Json -> Option Nat
 read-natural value = case value of JNum integer -> if integer < 0 then None else Some (nat-from-int integer); other -> None
 read-roots: Json -> Option (List Nat)
@@ -753,7 +789,10 @@ read-nodes value = case value of
 read-certificate: Json -> Option BvCertificate
 read-certificate value = case value of
   JArr (JStr tag) (JArr width (JArr variables (JArr nodes (JArr left (JArr right JArrEnd))))) ->
-    if tag /= "cinch.bv.bdd.v1" then None else
+    if tag == "cinch.bv.bdd.v2" then (case (read-natural width, read-variables variables, read-natural nodes, read-roots left, read-roots right) of
+      (Some actual, Some mapping, Some count, Some first, Some second) -> Some (BvCertificateSeal actual mapping count first second)
+      other -> None)
+    else if tag /= "cinch.bv.bdd.v1" then None else
     case (read-natural width, read-variables variables, read-nodes nodes, read-roots left, read-roots right) of
       (Some actual, Some mapping, Some diagram, Some first, Some second) -> Some (BvCertificateData actual mapping diagram first second)
       other -> None
@@ -1011,3 +1050,4 @@ find-falsifying-assignment fuel goal = case derive-sized shared-size-budget fuel
               Some [False] -> Some out-list
               _ -> None
     _ -> None
+  Some other -> None
