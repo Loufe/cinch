@@ -13,6 +13,7 @@ import cinch/ast (TypeExpr)
 import cinch/ast/codec (portable-law-syntax)
 import cinch/runtime-abi (runtime-abi)
 import cinch/total
+import cinch/soa/table (DenseBitSet, bitset-empty, bitset-singleton, bitset-test, bitset-union)
 import cinch/interface (iface-parse, iface-schema-version, iface-schema-supported, iface-hash, fnv-source-hash, contract-document)
 import cinch/package (PackageContract, PackedBodyTable, package-contract)
 import cinch/parse/type (parse-scheme)
@@ -20,7 +21,9 @@ import cinch/nominal (interface-global, raw-interface-global, resolved-entry-val
 import cinch/mutation-wire (native-module-valid, native-defining-identity)
 import data/bytes (bytes-compare, bytes-get, bytes-len)
 import data/list (elem, any)
+import data/array-list (ArrayList, arraylist-empty, arraylist-push, arraylist-foldl)
 import data/machine (max-bound-u64, wrapping-i64-to-u64)
+import prim/machine (wrapping-add-u64)
 import data/nat (checked-nat-to-i64)
 import cinch/document
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-is-empty)
@@ -72,6 +75,7 @@ data ExportEntries = {
   methods: HashMap String Json,
   instances: HashMap String Json,
   names: (HashMap String (List (String, String, String)), List String),
+  native-imports: ArrayList String,
 
 }
 -- `exports` and `private-methods` are the two row sets every consumer asks
@@ -402,12 +406,12 @@ intrinsic-row identity owner rows = case rows of
 
 name-entries: ExportEntries -> HashMap String (List (String, String, String))
 name-entries entries = case entries of
-  ExportEntries values types signatures constructors methods instances (table, ordered) -> table
+  ExportEntries values types signatures constructors methods instances (table, ordered) _ -> table
 -- Keep first-occurrence order as the name table is built. Scoping and
 -- overload declarations both need one binding per public spelling.
 loaded-names: LoadedInterface -> List String
 loaded-names i = case i of
-  LoadedInterface verified home hash doc source values fixes refs (ExportEntries vs ts ss cs ms instances (table, ordered)) exports private-methods bodies -> ordered
+  LoadedInterface verified home hash doc source values fixes refs (ExportEntries vs ts ss cs ms instances (table, ordered) _) exports private-methods bodies -> ordered
 -- The globals this interface exports, `interface-global` of every export
 -- identity and of every private method identity: the two lists the law
 -- closure compares a name against. Both are encoded once here instead of
@@ -422,8 +426,8 @@ entry-in table identity entries = hash-map-lookup identity (table entries)
 -- a repeated identity is the row that survives, as the scan's first match
 -- was. `constructors` skips codata rows: a codata type exports no
 -- constructor, and its own identity carries the row.
-export-entries: List (String, String, String) -> Json -> ExportEntries
-export-entries rows exports =
+export-entries: String -> List (String, String, String) -> Json -> ExportEntries
+export-entries home rows exports =
   ExportEntries
     (row-table "symbol" (field "values" exports))
     (row-table "identity" (field "types" exports))
@@ -432,6 +436,7 @@ export-entries rows exports =
     (method-table (field "signatures" exports))
     (row-table "id" (field "instances" exports))
     (name-rows-table rows)
+    (native-imports-of home (field "declarations" (field "native_module" exports)))
 
 nominal-local: String -> String
 nominal-local identity =
@@ -1031,7 +1036,7 @@ accepted-interface-with-bodies verified name hash doc source bodies =
   let text = if bytes-len source == 0 then "" else (case string-from-bytes source of Some s -> s; None -> "") in
   Ok (LoadedInterface verified name hash doc text (read-values (field "values" exports))
     (read-fixes (field "fixities" exports)) (read-refs (field "imports" doc))
-    (export-entries rows exports) rows private prepared)
+    (export-entries name rows exports) rows private prepared)
 
 read-interface-inputs: forall a. (String -> String -> a -> Result String LoadedInterface) -> List (String, String, a) -> Result String (List LoadedInterface)
 read-interface-inputs load inputs = case read-interface-rows load inputs hash-map-empty [] False of
@@ -1249,7 +1254,7 @@ load-interface-set inputs = case load-validated-interfaces inputs of
 data ValidatedInterfaces = {
   interfaces-members: List LoadedInterface,
   indexed: HashMap String LoadedInterface,
-  closures: HashMap String ModuleClosure,
+  closures: ClosureIndex,
   ordered: Bool,
 }
 load-validated-interfaces: List (String, String, Bytes) -> Result String ValidatedInterfaces
@@ -1453,74 +1458,41 @@ ownership-nominals usage rows tail = case rows of
   JArr row rest -> let more = ownership-nominals usage rest tail in
     if has-field "ownership" row then keep-nominal usage (field "ownership" row) more else more
   other -> tail
-data ModuleClosure = {
-  size: Nat,
-  members: HashMap String (),
-  names: List String,
+-- Slots are local to one validated graph. Extending the graph preserves
+-- the base slots. The only key crossing graph boundaries is the module name.
+data ClosureRow
+  | ClosureRow: U64 -> DenseBitSet -> ClosureRow
+data ClosureIndex
+  | ClosureIndex: U64 -> HashMap String ClosureRow -> ClosureIndex
+data ModuleClosure
+  | ModuleClosure: HashMap String ClosureRow -> DenseBitSet -> ModuleClosure
 
-}
 name-in: String -> ModuleClosure -> Bool
-name-in name reachable = case reachable of
-  ModuleClosure size members names -> case hash-map-lookup name members of Some present -> True; None -> False
+name-in name (ModuleClosure rows reachable) = case hash-map-lookup name rows of
+  Some (ClosureRow slot _) -> bitset-test reachable slot
+  None -> False
 
-closure-of: String -> HashMap String ModuleClosure -> ModuleClosure
-closure-of home closures = case hash-map-lookup home closures of
-  Some reachable -> reachable
-  None -> ModuleClosure 0 hash-map-empty []
+closure-of: String -> ClosureIndex -> ModuleClosure
+closure-of home (ClosureIndex _ rows) = case hash-map-lookup home rows of
+  Some (ClosureRow _ reachable) -> ModuleClosure rows reachable
+  None -> ModuleClosure rows bitset-empty
 
-closure-insert: String -> ModuleClosure -> ModuleClosure
-closure-insert name reachable = case reachable of
-  ModuleClosure size members names -> ModuleClosure (size + 1) (hash-map-insert name () members) (name : names)
+-- Each row contains its own slot. A covered direct dependency therefore
+-- needs no union, even if it has thousands of transitive imports.
+include-dependencies: List (String, String) -> HashMap String ClosureRow -> DenseBitSet -> Option DenseBitSet
+include-dependencies refs rows reachable = case refs of
+  [] -> Some reachable
+  (name, _) : rest -> case hash-map-lookup name rows of
+    None -> None
+    Some (ClosureRow slot bits) ->
+      include-dependencies rest rows (if bitset-test reachable slot then reachable else bitset-union reachable bits)
 
--- Dependencies precede importers in this pass. A single import shares
--- its closure's map with only one insertion. Start with the largest
--- dependency so a direct edge to an ancestor needs no merge.
-largest-dependency: List (String, String) -> HashMap String ModuleClosure -> ModuleClosure -> ModuleClosure
-largest-dependency refs closures largest = case refs of
-  [] -> largest
-  (name, hash) : rest -> case (closure-of name closures, largest) of
-    (ModuleClosure size members names, ModuleClosure bound prior prior-names) ->
-      if size > bound then largest-dependency rest closures (ModuleClosure size members names)
-      else largest-dependency rest closures largest
-
-include-dependencies: List (String, String) -> HashMap String ModuleClosure -> InterfaceIndex -> ModuleClosure -> ModuleClosure
-include-dependencies refs closures ix reachable = case refs of
-  [] -> reachable
-  (name, hash) : rest -> if name-in name reachable then include-dependencies rest closures ix reachable
-    else (case (interface-by-name ix name, closure-of name closures) of
-      (Some member, ModuleClosure size members names) ->
-        let merged = visit-imports (member.imports) [] ix names size (closure-insert name reachable) in
-        include-dependencies rest closures ix merged
-      other -> include-dependencies rest closures ix reachable)
-
--- A covered module also covers its imports. On dense graphs cap the
--- search by the candidate closure's size, then merge its known members.
-visit-imports: List (String, String) -> List (List (String, String)) -> InterfaceIndex -> List String -> Nat -> ModuleClosure -> ModuleClosure
-visit-imports refs pending ix names steps reachable = case refs of
-  [] -> (case pending of
-    [] -> reachable
-    next : rest -> visit-imports next rest ix names steps reachable)
-  (name, hash) : rest -> if steps == 0 then include-members names reachable
-    else if name-in name reachable then visit-imports rest pending ix names (steps - 1) reachable
-    else (case interface-by-name ix name of
-      None -> visit-imports rest pending ix names (steps - 1) reachable
-      Some member -> visit-imports (member.imports) (rest : pending) ix names (steps - 1) (closure-insert name reachable))
-
-include-members: List String -> ModuleClosure -> ModuleClosure
-include-members entries reachable = case entries of
-  [] -> reachable
-  name : rest ->
-    include-members rest (if name-in name reachable then reachable else closure-insert name reachable)
-
-index-closures: List LoadedInterface -> InterfaceIndex -> HashMap String ModuleClosure -> HashMap String ModuleClosure
-index-closures ordered ix closures = case ordered of
-  [] -> closures
-  i : rest ->
-    let home = i.name
-        refs = i.imports
-        largest = largest-dependency refs closures (ModuleClosure 0 hash-map-empty [])
-        reachable = closure-insert home (include-dependencies refs closures ix largest)
-    in index-closures rest ix (hash-map-insert home reachable closures)
+index-closures: List LoadedInterface -> ClosureIndex -> Option ClosureIndex
+index-closures ordered (ClosureIndex next rows) = case ordered of
+  [] -> Some (ClosureIndex next rows)
+  i : rest -> case include-dependencies (i.imports) rows (bitset-singleton next) of
+    None -> None
+    Some bits -> index-closures rest (ClosureIndex (wrapping-add-u64 next 1) (hash-map-insert (i.name) (ClosureRow next bits) rows))
 
 -- The ASCII separator is always a UTF-8 scalar boundary.
 final-dot: Bytes -> Nat -> Option Nat
@@ -1581,7 +1553,7 @@ class-law-references-owned rows reachable ix = case rows of
 -- so the projection comparison below cannot fail and both canonical forms
 -- are skipped: `canonical-bytes` is deterministic, so a value agrees with
 -- itself. An identity another interface owns is compared as before.
-verify-signature-contracts: String -> Json -> ModuleClosure -> InterfaceIndex -> HashMap String ModuleClosure -> Result String Unit
+verify-signature-contracts: String -> Json -> ModuleClosure -> InterfaceIndex -> ClosureIndex -> Result String Unit
 verify-signature-contracts home rows reachable ix closures = case rows of
   JArr row rest ->
     let identity = text (field "identity" row)
@@ -1597,11 +1569,11 @@ verify-signature-contracts home rows reachable ix closures = case rows of
           else Err (string-concat "conflicting defining signature contract: " identity)
   JArrEnd -> Ok ()
   other -> Err "invalid signature contract table"
-defining-laws-valid: Json -> String -> InterfaceIndex -> HashMap String ModuleClosure -> Bool
+defining-laws-valid: Json -> String -> InterfaceIndex -> ClosureIndex -> Bool
 defining-laws-valid definition owner ix closures = case field "laws" definition of
   JArr first more -> class-law-references-owned (JArr first more) (closure-of owner closures) ix
   other -> True
-signature-laws-valid: Json -> InterfaceIndex -> HashMap String ModuleClosure -> Bool
+signature-laws-valid: Json -> InterfaceIndex -> ClosureIndex -> Bool
 signature-laws-valid rows ix closures = case rows of
   JArr row rest ->
     let identity = text (field "identity" row)
@@ -1613,7 +1585,7 @@ signature-laws-valid rows ix closures = case rows of
       None -> False
   JArrEnd -> True
   other -> False
-interface-laws-valid: List LoadedInterface -> InterfaceIndex -> HashMap String ModuleClosure -> Bool
+interface-laws-valid: List LoadedInterface -> InterfaceIndex -> ClosureIndex -> Bool
 interface-laws-valid interfaces ix closures = case interfaces of
   [] -> True
   first : rest -> signature-laws-valid (field "signatures" (field "exports" (first.doc))) ix closures
@@ -1658,7 +1630,7 @@ verify-nominal-rows home rows reachable ix seen = case rows of
       None -> verify-nominal-rows home rest reachable ix (hash-map-insert identity (NominalAdmission owner-name row authority) seen)
       Some (NominalAdmission owner prior checked) -> if same-nominal-contract prior row then verify-nominal-rows home rest reachable ix seen
         else Err (string-concat "conflicting defining nominal contracts: " identity)
-verify-nominal-set: List LoadedInterface -> InterfaceIndex -> HashMap String ModuleClosure -> HashMap String NominalAdmission -> Result String Unit
+verify-nominal-set: List LoadedInterface -> InterfaceIndex -> ClosureIndex -> HashMap String NominalAdmission -> Result String Unit
 verify-nominal-set remaining ix closures seen = case remaining of
   [] -> Ok ()
   i : rest -> let home = i.name in
@@ -1819,7 +1791,7 @@ ordering-owners-valid rows reachable ix = case rows of
   JArr row rest -> (not (has-field "keyed_ordering" row) || ordering-owner-valid (text (field "symbol" row)) row reachable ix)
     && ordering-owners-valid rest reachable ix
   other -> True
-verify-body-set: List LoadedInterface -> InterfaceIndex -> HashMap String ModuleClosure -> BodyAdmissions -> Result String Unit
+verify-body-set: List LoadedInterface -> InterfaceIndex -> ClosureIndex -> BodyAdmissions -> Result String Unit
 verify-body-set remaining ix closures seen = case remaining of
   [] -> Ok ()
   i : rest ->
@@ -1852,8 +1824,9 @@ validate-indexed-interfaces loaded ix = case order-interfaces loaded ix of
 
 validate-ordered-interfaces: List LoadedInterface -> List LoadedInterface -> InterfaceIndex -> Bool -> Result String ValidatedInterfaces
 validate-ordered-interfaces loaded ordered ix unchanged = case ix of
-  InterfaceIndex entries by-name globals -> let closures = index-closures ordered ix hash-map-empty in
-    case verify-interface-contracts loaded ix closures of
+  InterfaceIndex entries by-name globals -> case index-closures ordered (ClosureIndex 0 hash-map-empty) of
+    None -> Err "interface dependency missing from ordered context"
+    Some closures -> case verify-interface-contracts loaded ix closures of
       Err message -> Err message
       Ok unit -> Ok (ValidatedInterfaces ordered by-name closures unchanged)
 
@@ -1882,43 +1855,48 @@ native-public-exporters members acc = case members of
   first : rest -> native-public-exporters rest (add-native-export-rows (first.exports) (first.name) acc)
 native-exporter-reachable: List String -> ModuleClosure -> Bool
 native-exporter-reachable mods reachable = any (\module-name -> name-in module-name reachable) mods
-native-reference-allowed: String -> String -> ModuleClosure -> HashMap String (List String) -> Bool
-native-reference-allowed home name reachable exporters = case raw-interface-global name of
-  None -> True
-  Some identity -> native-defining-identity home identity
-    || (case hash-map-lookup identity exporters of
-      Some mods -> native-exporter-reachable mods reachable
-      None -> False)
-native-references-valid-json: String -> ModuleClosure -> HashMap String (List String) -> Json -> HashMap String () -> Option (HashMap String ())
-native-references-valid-json home reachable exporters syntax seen = case syntax of
+-- The body belongs to the immutable layer. Collect its external names
+-- once while loading it, but check exporters against each request's graph.
+data NativeImports
+  | NativeImports: HashMap String () -> ArrayList String -> NativeImports
+
+collect-native-imports: String -> Json -> NativeImports -> NativeImports
+collect-native-imports home syntax acc = case syntax of
   JArr (JStr tag) tail ->
     if native-ref-tag tag then (case tail of
-      JArr (JStr name) rest ->
-        (case hash-map-lookup name seen of
-          Some _ -> native-references-valid-json home reachable exporters rest seen
-          None -> if native-reference-allowed home name reachable exporters then
-            native-references-valid-json home reachable exporters rest (hash-map-insert name () seen)
-            else None)
-      other -> native-references-valid-json home reachable exporters tail seen)
-    else native-references-valid-json home reachable exporters tail seen
-  JArr first rest -> case native-references-valid-json home reachable exporters first seen of
-    None -> None
-    Some seen1 -> native-references-valid-json home reachable exporters rest seen1
-  other -> Some seen
-verify-native-set-with: HashMap String (List String) -> List LoadedInterface -> HashMap String ModuleClosure -> Result String Unit
+      JArr (JStr name) rest -> case acc of
+        NativeImports seen names -> case hash-map-lookup name seen of
+          Some _ -> collect-native-imports home rest acc
+          None ->
+            let imports = case raw-interface-global name of
+                  Some identity -> if native-defining-identity home identity then names else arraylist-push names identity
+                  None -> names
+            in collect-native-imports home rest (NativeImports (hash-map-insert name () seen) imports)
+      other -> collect-native-imports home tail acc)
+    else collect-native-imports home tail acc
+  JArr first rest -> collect-native-imports home rest (collect-native-imports home first acc)
+  other -> acc
+
+native-imports-of: String -> Json -> ArrayList String
+native-imports-of home syntax = case collect-native-imports home syntax (NativeImports hash-map-empty arraylist-empty) of
+  NativeImports _ names -> names
+
+verify-native-set-with: HashMap String (List String) -> List LoadedInterface -> ClosureIndex -> Result String Unit
 verify-native-set-with exporters members closures = case members of
   [] -> Ok ()
   first : rest ->
-    let native = field "native_module" (field "exports" (first.doc)) in
-    case native-references-valid-json (first.name) (closure-of (first.name) closures) exporters (field "declarations" native) hash-map-empty of
-      Some _ -> verify-native-set-with exporters rest closures
-      None -> Err (first.name <> ": native body references an unexported or unadmitted imported identity")
-verify-native-set: List LoadedInterface -> InterfaceIndex -> HashMap String ModuleClosure -> Result String Unit
+    let reachable = closure-of (first.name) closures
+        valid = arraylist-foldl (\ok identity -> ok && (case hash-map-lookup identity exporters of
+          Some mods -> native-exporter-reachable mods reachable
+          None -> False)) True ((first.entries).native-imports)
+    in if valid then verify-native-set-with exporters rest closures
+       else Err (first.name <> ": native body references an unexported or unadmitted imported identity")
+verify-native-set: List LoadedInterface -> InterfaceIndex -> ClosureIndex -> Result String Unit
 verify-native-set members index closures =
   let exporters = case index of InterfaceIndex all _ _ -> native-public-exporters all hash-map-empty in
   verify-native-set-with exporters members closures
 
-verify-interface-contracts: List LoadedInterface -> InterfaceIndex -> HashMap String ModuleClosure -> Result String Unit
+verify-interface-contracts: List LoadedInterface -> InterfaceIndex -> ClosureIndex -> Result String Unit
 verify-interface-contracts members index closures = case verify-nominal-set members index closures hash-map-empty of
   Err message -> Err message
   Ok unit -> case verify-native-set members index closures of
@@ -1955,13 +1933,17 @@ extend-validated-interfaces base added = case added of
           ix1 = InterfaceIndex members1 indexed1 laws1
       in case verify-set added ix1 of
         Err m -> Err m
-        Ok _ -> let closures1 = index-closures added ix1 (bv.closures) in case verify-nominal-set added ix1 closures1 hash-map-empty of
-          Err m -> Err m
-          Ok _ -> case verify-native-set-with (native-public-exporters added (base.base-exporters)) added closures1 of
+        Ok _ -> case index-closures added (bv.closures) of
+          -- A batch can arrive out of dependency order. Use the same
+          -- topological validation (including cycle checks) as a fresh load.
+          None -> validate-indexed-interfaces members1 ix1
+          Some closures1 -> case verify-nominal-set added ix1 closures1 hash-map-empty of
             Err m -> Err m
-            Ok _ -> case verify-body-set added ix1 closures1 (BodyAdmissions hash-map-empty hash-map-empty) of
+            Ok _ -> case verify-native-set-with (native-public-exporters added (base.base-exporters)) added closures1 of
               Err m -> Err m
-              Ok _ -> Ok (ValidatedInterfaces members1 indexed1 closures1 True)
+              Ok _ -> case verify-body-set added ix1 closures1 (BodyAdmissions hash-map-empty hash-map-empty) of
+                Err m -> Err m
+                Ok _ -> Ok (ValidatedInterfaces members1 indexed1 closures1 True)
 
 unique-interface-table: List LoadedInterface -> HashMap String LoadedInterface -> Option (HashMap String LoadedInterface)
 unique-interface-table loaded seen = case loaded of
