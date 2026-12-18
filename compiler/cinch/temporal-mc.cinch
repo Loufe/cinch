@@ -706,33 +706,21 @@ check-machine-contract ctx explored-machine mc-contract = case (explored-machine
                     let trace = reconstruct-trace rfields entry states parents
                         loop-text = render-cycle-steps rfields cyc states
                     in Err (mc-diag sp (string-concat-all ["temporal liveness violation in contract `", cname, "` on machine `", mshort, "`: fair cycle violates `recur`:\n", trace, "\n  --- fair cycle ---", loop-text]))))
+          -- `stable (P)` is `<>[] P`: it fails when `!P` recurs, which is a
+          -- `!P` state with no step out, or a fair cycle inside a component
+          -- that holds a `!P` state.
           McStable q-pred ->
             (case eval-pred-all ctx q-pred 0 nstates states hash-map-empty of
               Err msg -> Err (mc-diag sp msg)
               Ok qmap ->
-                let q-in-env = and-bool-maps 0 nstates env-reach qmap hash-map-empty in
-                case find-stability-violation-in 0 nstates env-reach q-in-env qmap adj of
+                let falsified = filter (any (\node -> flag-false node qmap)) (tarjan-sccs env-nodes env-reach adj)
+                    stuck = find-deadlock-in (filter (\node -> flag-false node qmap) env-nodes) adj
+                in case (case stuck of Some node -> Some (node, Nil); None -> check-sccs-fair falsified adj wf sf wfe sfe) of
                   None -> Ok ok-row
-                  Some (src, lbl, dst) ->
-                    let trace = reconstruct-trace rfields src states parents in
-                    let dst-text = (case hash-map-lookup dst states of Some v -> render-mc-value-with rfields v; None -> "?") in
-                    Err (mc-diag sp (string-concat-all ["temporal stability violation in contract `", cname, "` on machine `", mshort, "`: predicate flipped from True to False on `--[", lbl, "]-->`:\n", trace, "\n  --[", lbl, "]-->\n  ", dst-text])))
-
-#[diverges]
-find-stability-violation-in: Nat -> Nat -> HashMap Nat Nat -> HashMap Nat Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat)) -> Option (Nat, String, Nat)
-find-stability-violation-in idx total env-reach q-in-env qmap adj =
-  if idx >= total then None
-  else if not (flag-true idx q-in-env) then find-stability-violation-in (idx + 1) total env-reach q-in-env qmap adj
-  else case hash-map-lookup idx adj of
-    None -> find-stability-violation-in (idx + 1) total env-reach q-in-env qmap adj
-    Some es -> case find-edge-to-false-in idx es env-reach qmap of
-      Some hit -> Some hit
-      None -> find-stability-violation-in (idx + 1) total env-reach q-in-env qmap adj
-
-find-edge-to-false-in: Nat -> List (String, String, Nat) -> HashMap Nat Nat -> HashMap Nat Nat -> Option (Nat, String, Nat)
-find-edge-to-false-in src es env-reach qmap =
-  map-option (\e -> case e of (_, lbl, dst) -> (src, lbl, dst))
-    (find (\e -> case e of (_, lbl, dst) -> flag-true dst env-reach && flag-false dst qmap) es)
+                  Some (entry, cyc) ->
+                    let trace = reconstruct-trace rfields entry states parents
+                        loop-text = render-cycle-steps rfields cyc states
+                    in Err (mc-diag sp (string-concat-all ["temporal stability violation in contract `", cname, "` on machine `", mshort, "`: `!P` recurs along a fair execution:\n", trace, (case cyc of Nil -> "\n  (deadlock / stuttering forever at this state)"; other -> "\n  --- fair cycle ---" <> loop-text)])))
 
 #[diverges]
 find-first-false: Nat -> Nat -> HashMap Nat Nat -> Option Nat

@@ -74,8 +74,9 @@ fn a_nullary_effect_returns_an_unboxed_record() {
     assert_eq!(code, 0, "the record's second field did not come back as written");
 }
 
-/// `#[stable(M)]` is model-checked like `#[invariant(M)]`: a latch that
-/// stays set is accepted, and one that drops is refused.
+/// `#[stable(M)]` is model-checked as `<>[] P`: a latch that stays set is
+/// accepted, one that ends dropped is refused, and one that drops once
+/// before holding for good is accepted.
 #[test]
 fn a_stable_machine_property_is_checked() {
     check_sources(case("a_stable_machine_property_is_checked"), "<test>")
@@ -83,6 +84,16 @@ fn a_stable_machine_property_is_checked() {
     let error = check_sources(case("a_stable_machine_property_is_checked_2"), "<test>")
         .expect_err("a latch that drops is not stable");
     assert!(error.contains("temporal stability violation"), "the refusal names the violation: {error}");
+    check_sources(case("a_stable_machine_property_is_checked_3"), "<test>")
+        .unwrap_or_else(|error| panic!("a flag that drops once and then holds is stable: {error}"));
+}
+
+/// `if d /= 0 then div-u64 a d` and its `==`, `>` and `U128` forms: the
+/// branch condition on a machine word is the divisor's evidence.
+#[test]
+fn a_branch_on_a_machine_word_gives_its_fact() {
+    check_sources(case("a_branch_on_a_machine_word_gives_its_fact"), "<test>")
+        .unwrap_or_else(|error| panic!("the branch does not establish the divisor: {error}"));
 }
 
 /// `#[recurrence(M, fair = [...])]` on a machine states that the predicate
@@ -98,4 +109,13 @@ fn a_machine_recurrence_property_is_checked() {
     let error = check_sources(case("a_machine_recurrence_property_is_checked_3"), "<test>")
         .expect_err("recurrence takes no `to` clause");
     assert!(error.contains("takes no `to` clause"), "the refusal names the clause: {error}");
+}
+
+/// `bv_decide` reads a prim whose body broadcasts one byte across the
+/// sixteen lanes of a `U128` (`insertelement`, then a zero-mask
+/// `shufflevector`), the form the bit-sliced AES proofs depend on.
+#[test]
+fn a_bit_vector_proof_reads_a_lane_splat() {
+    check_sources(case("a_bit_vector_proof_reads_a_lane_splat"), "<test>")
+        .unwrap_or_else(|error| panic!("the lane splat is not read: {error}"));
 }
