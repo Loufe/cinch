@@ -218,3 +218,10 @@ fn resolve_payload_codecs_from_object_without_source() {
     let app = common::cinch_corpus::source("resolve_instance", "resolve_payload_codecs_across_modules_2");
     assert_eq!(common::run_package_client("codecs", policy, app), 129);
 }
+
+#[test]
+fn extend_policy_from_package_without_source() {
+    let policy = common::cinch_corpus::source("resolve_instance", "resolve_payload_codecs_across_modules");
+    let app = common::cinch_corpus::source("resolve_instance", "extend_policy_from_package_without_source");
+    assert_eq!(common::run_package_client("codecs", policy, app), 40);
+}
