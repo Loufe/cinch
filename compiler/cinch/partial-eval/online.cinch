@@ -18,7 +18,7 @@ import data/string (string-utf8-first)
 import prim/machine (bit-and-u64, bit-or-u64, bit-not-u64, wrapping-shl-u64, wrapping-shr-u64, wrapping-sub-u64, wrapping-mul-u64, trailing-zeros-u64, eq-u64, lt-u64, le-u64, gt-u64, wrapping-i64-to-u64, lt-i64, gt-i64, u32-to-u64, eq-u32)
 import text/lex/token (Span)
 import algebra/semigroup
-import cinch/partial-eval/domain (PeDomain, pe-arg-list, pe-arg-spine, pe-base, pe-bool-term, pe-canon-gvn-global, pe-discardable)
+import cinch/partial-eval/domain (PeDomain, pe-alias-prefix, pe-arg-list, pe-arg-spine, pe-base, pe-bool-term, pe-canon-gvn-global, pe-discardable)
 import cinch/partial-eval/domain (pe-discardable-with, pe-dom-clamp, pe-dom-const, pe-dom-for-scalar, pe-dom-from-const, pe-dom-is-top)
 import cinch/partial-eval/domain (pe-dom-join, pe-dom-nonneg-i64, pe-dom-top, pe-extract-divrem-app, pe-format-word, pe-has-usage-arrow)
 import cinch/partial-eval/domain (pe-int-to-u64-word, pe-is-callable-pure-role, pe-is-closed-method, pe-is-false, pe-is-fixed-word-ty)
@@ -901,7 +901,7 @@ pe-term tables env fuel term =
               None -> r0)
             else r0) in
       let rty = core-type r in
-      let bind-val = is-mono && pe-is-pure-value-with (tables.ctors) (tables.arities) r in
+      let bind-val = is-mono && (pe-is-pure-value-with (tables.ctors) (tables.arities) r || pe-alias-prefix (tables.ctors) (tables.arities) name r) in
       let vals2 = if bind-val then hash-map-insert id r (env.vals) else env.vals in
       let max-id2 = if bind-val then pe-max-nat (env.max-val-id) (pe-max-nat (id + 1) (pe-term-max-id r)) else env.max-val-id in
       let gvn2 = (if is-mono && not (pe-has-usage-arrow rty) then
@@ -1076,6 +1076,12 @@ pe-resolve-partial-head tables env head = case head of
     (case pe-spine resolved [] of
       (CUse _ uty gname "value" gactuals, saved) | pe-type-closed uty && pe-types-closed gactuals && list-length saved > 0 ->
         (case hash-map-lookup gname (tables.arities) of
+          Some arity | list-length saved < arity -> Some resolved
+          other -> None)
+      -- A constructor prefix saturates the same way: the call builds the
+      -- record in place instead of applying a closure of the constructor.
+      (CUse _ uty cname "constructor" cactuals, saved) | pe-type-closed uty && pe-types-closed cactuals && list-length saved > 0 ->
+        (case hash-map-lookup cname (tables.ctors) of
           Some arity | list-length saved < arity -> Some resolved
           other -> None)
       other -> None)

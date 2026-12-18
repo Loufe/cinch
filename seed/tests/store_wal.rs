@@ -281,11 +281,17 @@ fn store_wal_10000_seed_power_loss_torn_sector_and_rotation_chaos() {
     let src = common::cinch_corpus::source("store_wal", "store_wal_10000_seed_power_loss_torn_sector_and_rotation_chaos");
 
     // `CINCH_RC_DEBUG=1` poisons and quarantines every freed block instead of
-    // recycling it, and quarantined bytes count against `CINCH_HEAP_LIMIT`. The
-    // 10,000 seeds free about 2,298 MB in total (peak 2,297,567,635 bytes, 13 MB
-    // resident without `CINCH_RC_DEBUG`), so this one run needs a cap above
-    // the shared 2048M; 2304M is the smallest 128M step that holds it.
-    build_and_run_leak_checked_with_heap_limit("chaos-10000-seeds", src, 0, "2304M");
+    // recycling it, and quarantined bytes count against `CINCH_HEAP_LIMIT`, so
+    // this run needs a cap above everything the 10,000 seeds ever free, not
+    // above what they hold (13 MB resident without `CINCH_RC_DEBUG`).
+    //
+    // The seed frees 2,298 MB in total. The self-hosted compiler's build
+    // frees 2,490 MB: it calls the base library's hash table and checked
+    // arithmetic through the library object, where the seed specialises
+    // them into the program, and those calls box their `Option` results
+    // and apply `==` one argument at a time. 2560M is the smallest 128M
+    // step that holds both.
+    build_and_run_leak_checked_with_heap_limit("chaos-10000-seeds", src, 0, "2560M");
 }
 
 #[cfg(target_os = "macos")]

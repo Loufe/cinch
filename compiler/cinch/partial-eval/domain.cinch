@@ -1,5 +1,5 @@
 
-import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgumentsEnd, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProved, CQualElim, CQualIntro, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CorePattern, CoreTerm, core-effects, core-type)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgumentsEnd, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProved, CQualElim, CQualIntro, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CorePattern, CoreTerm, core-effects, core-type)
 import cinch/type/syntax (KType, Quant, UApp, UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff, UMeta, UPi, UProofFun, UQual, URefine, URequire, URigid, URow, URowJoin, UTuple, UType, UUsageArrow, UVia)
 import cinch/type/subst (refinement-view)
 import cinch/type (arrow-shape)
@@ -18,7 +18,7 @@ import text/lex/token (Span)
 import algebra/semigroup
 
 export PeDomain (..), pe-all-pure-values-with, pe-arg-list, pe-arg-spine, pe-base, pe-bool-term, pe-bool-ty
-export pe-canon-gvn-global, pe-discardable, pe-discardable-with, pe-dom-clamp, pe-dom-const
+export pe-alias-prefix, pe-canon-gvn-global, pe-discardable, pe-discardable-with, pe-dom-clamp, pe-dom-const
 export pe-dom-for-scalar, pe-dom-from-const, pe-dom-is-top, pe-dom-join, pe-dom-meet, pe-dom-nonneg-i64
 export pe-dom-normalize, pe-dom-top, pe-dom-truncate-kb, pe-dom-width-bounds, pe-extract-divrem-app
 export pe-format-word, pe-has-usage-arrow, pe-i64-in-range, pe-i64-max, pe-i64-min, pe-int-abs
@@ -278,6 +278,31 @@ pe-discardable-with ctors arities term =
     CRequire _ _ inner -> pe-discardable-with ctors arities inner
     CDischarge _ _ _ _ inner -> pe-discardable-with ctors arities inner
     other -> False
+
+-- | The prefix an `#argument-function` alias captures, when copying it into
+-- the alias's one call is free: a partial call of a known function, or of a
+-- constructor, whose arguments are already values. The elaborator gives the
+-- alias exactly one use, the saturated call, so the copy runs once.
+pe-alias-prefix: HashMap String Nat -> HashMap String Nat -> String -> CoreTerm -> Bool
+pe-alias-prefix ctors arities name rhs =
+  (name == "#argument-function" || name == "#dependent-function")
+    && pe-is-pure-row (core-effects rhs)
+    && not (pe-has-usage-arrow (core-type rhs))
+    && (pe-is-pure-value-with ctors arities rhs || pe-constructor-prefix ctors arities rhs)
+
+pe-constructor-prefix: HashMap String Nat -> HashMap String Nat -> CoreTerm -> Bool
+pe-constructor-prefix ctors arities rhs = case pe-spine rhs [] of
+  (CUse _ _ cname "constructor" _, args) -> (case hash-map-lookup cname ctors of
+    Some arity -> list-length args < arity && all (\arg -> pe-is-pure-value-with ctors arities arg || pe-field-read arg) args
+    None -> False)
+  other -> False
+
+-- | `r.field` of a local record: a read that cannot fail, has no effect and
+-- gives the same word wherever it runs.
+pe-field-read: CoreTerm -> Bool
+pe-field-read term = case term of
+  CCase _ _ (CLocal _ _ _ _ []) (CAlternative _ (CPConstructor _ _ _ _ _ _) (CLocal _ _ _ _ []) (CAlternativesEnd _)) -> True
+  other -> False
 
 pe-all-discardable: HashMap String Nat -> List CoreTerm -> Bool
 pe-all-discardable ctors terms = pe-all-discardable-with ctors hash-map-empty terms

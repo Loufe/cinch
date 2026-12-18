@@ -142,3 +142,62 @@ fn a_measure_reads_the_requirements_of_its_function() {
         .expect_err("the measure has no lower bound");
     assert!(error.contains("decreases"), "the refusal names the measure: {error}");
 }
+
+/// A call whose middle argument applies a function to a field read is
+/// elaborated through an alias of the partial call. The alias is folded
+/// into the call, so the step allocates nothing.
+#[test]
+fn a_partial_call_alias_leaves_no_closure() {
+    let code = run_source(case("a_partial_call_alias_leaves_no_closure"))
+        .unwrap_or_else(|error| panic!("the step does not build: {error}"));
+    assert_eq!(code, 0, "1: the step returned a different word; 2: it allocated");
+}
+
+/// `#[no-alloc]` is published as a fact of the function's interface under
+/// its source name, whether the name has a hyphen or the module a slash.
+#[test]
+fn a_safety_fact_is_exported_under_its_source_name() {
+    let dir = common::project(
+        "selfhost-safety-fact-names",
+        &[
+            ("facts/lib.cinch", case("a_safety_fact_is_exported_under_its_source_name_2")),
+            ("Main.cinch", case("a_safety_fact_is_exported_under_its_source_name")),
+        ],
+    );
+    let interfaces = common::check_interfaces(&dir, "Main.cinch")
+        .unwrap_or_else(|error| panic!("the two modules do not check: {error}"));
+    for (module, function) in [("facts/lib", "sum-pair"), ("Main", "twice-the-sum")] {
+        let interface = interfaces
+            .iter()
+            .find(|interface| interface.module == module)
+            .unwrap_or_else(|| panic!("no interface for {module}"));
+        let facts: Vec<&String> = interface
+            .assertions
+            .iter()
+            .filter(|assertion| assertion.name == function)
+            .flat_map(|assertion| assertion.facts.iter())
+            .collect();
+        assert!(facts.iter().any(|fact| *fact == "no-alloc"), "{module}.{function} carries {facts:?}");
+    }
+}
+
+/// A primitive declared with a named parameter and a refined result,
+/// `(x: U32) -> { r: U64 | ... }`, is read in a proof statement as a
+/// function between words, and a false statement about it is refused.
+#[test]
+fn a_refined_primitive_is_read_in_a_proof_statement() {
+    check_sources(case("a_refined_primitive_is_read_in_a_proof_statement"), "<test>")
+        .unwrap_or_else(|error| panic!("the statement is not read: {error}"));
+    let error = check_sources(case("a_refined_primitive_is_read_in_a_proof_statement_2"), "<test>")
+        .expect_err("the two shifts differ");
+    assert!(error.contains("Disproved"), "the refusal carries a counterexample: {error}");
+}
+
+/// The same alias in front of a value record's constructor: the record is
+/// built by the one saturated call, with no closure of the constructor.
+#[test]
+fn a_constructor_alias_builds_the_record_once() {
+    let code = run_source(case("a_constructor_alias_builds_the_record_once"))
+        .unwrap_or_else(|error| panic!("the record does not build: {error}"));
+    assert_eq!(code, 0, "1 or 3: a field differs; 2: the constructor allocated");
+}

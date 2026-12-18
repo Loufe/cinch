@@ -751,7 +751,13 @@ fn drive_request_captured(frontend: &Frontend, mode: Mode, dir: &Path, entry: &s
     // The suite auditor keeps this receipt when the fixture removes its project.
     record_invocation(&invocation_id, receipt, output.status.code())?;
     if !output.status.success() {
-        let diagnostic = std::fs::read_to_string(ir.with_extension("ll.diagnostics")).unwrap_or_else(|_| String::from_utf8_lossy(&output.stderr).into_owned());
+        let mut diagnostics = ir.with_extension("ll.diagnostics");
+        if mode == Mode::Check && request.publish_interfaces {
+            diagnostics = published.clone();
+            diagnostics.as_mut_os_string().push(".diagnostics");
+        }
+        let diagnostic = std::fs::read_to_string(diagnostics).ok().filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).into_owned());
         return Err(format!("selected Cinch compiler exited {:?}: {diagnostic}\ninvocation: {}", output.status.code(), work.display()));
     }
     if let Some(options) = &request.link {
