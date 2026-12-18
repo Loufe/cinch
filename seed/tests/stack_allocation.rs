@@ -943,3 +943,20 @@ fn a_partial_escape_is_counted_as_one() {
     cinch::stack::allocate(&mut p, &cinch::core::TargetProfile::native(), &cinch::stack::Options::default());
     assert_eq!(p.stack.partial.count, 0, "{:?}", p.stack);
 }
+
+#[test]
+fn constant_fields_share_a_static_tail_without_freezing_the_dynamic_head() {
+    let source = common::cinch_corpus::source("stack_allocation", "constant_fields");
+    assert_eq!(common::source_frontend::run_source(source).unwrap(), 42);
+    // The Rust seed has a separate allocator. Inspect the self-hosted
+    // backend's constructor calls when exercising a bootstrapped compiler.
+    if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
+        let ir = common::source_frontend::emit_ir(source).unwrap();
+        let labels = ir.split("\ndefine ").find(|function| {
+            function.lines().next().is_some_and(|line| line.contains(".labels\"("))
+        }).expect("labels worker");
+        let body = labels.split("\n}").next().unwrap();
+        assert_eq!(body.matches("call ptr @cinch.typed.alloc.ctor.16(").count(), 1, "{body}");
+        assert!(body.contains("ptrtoint (ptr getelementptr"), "{body}");
+    }
+}

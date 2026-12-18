@@ -28,7 +28,7 @@ import cinch/ownership (frame-let-mode)
 import cinch/document
 import data/hash-map (hash-map-insert, hash-map-lookup)
 import cinch/runtime-ir/plan (GlobalOutput, RuntimeContext, WorkerQueue, Writer, active-niche-layout, arg-word-classes, arguments, arity, base, call, cat, char-word, constructor, continue-if, data-declaration, decision-word-type, definition-all-parameters, definition-parameters, demand-key, entry, erased-decision-fields, field-owner, fresh, fresh-serial, global-parts, head, immediate-literal, insn-parts, insn2, insn3, insn5, insn6, is-value-type, line, line-label, list-null, named, number, pattern-type, program-wasm32, raw-integer, refuse, runtime-source-set-trace, runtime-source-slots, scheme-supported, source-scheme-classes, symbol, term-can-yield, term-uses-ev, type-arg-list, type-value-size-align, value-llvm, wide-scalar, wide-type, word-class, word-type, worker-definition, worker-linkage, writer-program)
-import cinch/runtime-ir/llvm (StaticAddress, StaticBits, actual-pairs, check-niche-range, check-not-sentinels, class-vector, closure-word-classes, combine-scoped-count, constructor-tag-for, constructor-tag-inline, continue-if-cmp, count-op, description-escaped, descriptor-symbol, emit-gep-offset, emit-niche-unpack-field, erased-region-parameters, external-binding, field-slot-words, fields-are-dead, gep-i64-slot, is-single-ctor-data, load-word, local-function-value, local-in-recursive-functions, niche-ctor-lookup, niche-nullary-sentinels, niche-word-literal, ordinary-call-type, pattern-binds, pattern-is-dead, payload-words, program-foreign-binding, program-ptr-bytes, request-shape-for, rewrap-scoped-let-chain, runtime-number, runtime-source-bindings, runtime-source-closure, runtime-source-constant, scoped-argument-uses, scoped-call-saturated, scoped-callable-arity, scoped-function-alias, scoped-let-chain-tail, scoped-next-local, scoped-partial-alias-step, scoped-partial-name, scoped-prefix-lets, scoped-prefix-values, shape-description, static-block, static-constructor, static-header, static-prefix-words, store-fields, store-typed, string-bytes, term-uses, type-param-count, typed-payload, typed-words, unsupported, val-size-words, wide-literal, with-descriptor, word-codes)
+import cinch/runtime-ir/llvm (static-pointer-operand, static-operand, static-aggregate, StaticAddress, StaticBits, actual-pairs, check-niche-range, check-not-sentinels, class-vector, closure-word-classes, combine-scoped-count, constructor-tag-for, constructor-tag-inline, continue-if-cmp, count-op, description-escaped, descriptor-symbol, emit-gep-offset, emit-niche-unpack-field, erased-region-parameters, external-binding, field-slot-words, fields-are-dead, gep-i64-slot, is-single-ctor-data, load-word, local-function-value, local-in-recursive-functions, niche-ctor-lookup, niche-nullary-sentinels, niche-word-literal, ordinary-call-type, pattern-binds, pattern-is-dead, payload-words, program-foreign-binding, program-ptr-bytes, request-shape-for, rewrap-scoped-let-chain, runtime-number, runtime-source-bindings, runtime-source-closure, runtime-source-constant, scoped-argument-uses, scoped-call-saturated, scoped-callable-arity, scoped-function-alias, scoped-let-chain-tail, scoped-next-local, scoped-partial-alias-step, scoped-partial-name, scoped-prefix-lets, scoped-prefix-values, shape-description, static-block, static-constructor, static-header, static-prefix-words, store-fields, store-typed, string-bytes, term-uses, type-param-count, typed-payload, typed-words, unsupported, val-size-words, wide-literal, with-descriptor, word-codes)
 import cinch/runtime-ir/ownership (borrowed-local-word, deferred-let, foreign-marshal-one, foreign-null-message, inline-immediates-width-cond, inline-runtime, is-immortal-borrow-arg, program-imported-borrows)
 import cinch/runtime-ir/array (program-consumed-params, runtime-source-enter, runtime-source-reset)
 import cinch/runtime-ir/foreign (evidence-uses, evidences-use, given-in, patterns-bind, program-frame-borrows, runtime-source-string-constant, stack-cell-local, struct-field)
@@ -138,8 +138,7 @@ string-literal w sp ty text = case base ty of
           ", i64 ", nat-to-string (static-header 9 2), ", i64 ", size, ", ptr ", struct-field shape storage 5,
           ", ", contents, " }, align 8"] in
         let recorded = runtime-source-string-constant storage shape length text declared in
-        let (done, result) = fresh recorded "%imm" in
-        (insn5 done "  " result " = ptrtoint ptr " (struct-field shape storage 1) " to i64", result)
+        static-pointer-operand recorded (struct-field shape storage 1)
       None -> unsupported w sp "String literal has no checked defining wrapper layout")
     None -> unsupported w sp "String literal needs its checked library object layout"
   other -> unsupported w sp "String literal needs its checked library object layout"
@@ -711,11 +710,15 @@ allocate-typed-fields w descriptor tys values = case values of
   [] -> static-constructor w descriptor
   first : rest ->
     let words = payload-words (w.context) tys in
-    let (allocated, pointer) = fresh w "%ptr" in
-    let ready = shaped-allocation allocated pointer (nat-to-string (8 * words)) 1 descriptor in
-    let filled = store-typed-slots ready pointer 0 tys values in
-    let (done, result) = fresh filled "%v" in
-    (insn5 done "  " result " = ptrtoint ptr " pointer " to i64", result)
+    if static-operand first && all static-operand rest && words == list-length values then
+      let (declared, storage) = fresh-scoped w "constant" in
+      static-aggregate declared storage descriptor values
+    else
+      let (allocated, pointer) = fresh w "%ptr" in
+      let ready = shaped-allocation allocated pointer (nat-to-string (8 * words)) 1 descriptor in
+      let filled = store-typed-slots ready pointer 0 tys values in
+      let (done, result) = fresh filled "%v" in
+      (insn5 done "  " result " = ptrtoint ptr " pointer " to i64", result)
 store-typed-slots: Writer -> String -> Nat -> List UType -> List String -> Writer
 store-typed-slots w pointer index tys values = case (tys, values) of
   (ty : ts, value : vs) ->
