@@ -32,10 +32,15 @@ def materialize(stage, corpus):
     return len(names)
 
 
+PROBES = [
+    ("salsa_compiler/cinch_build_default_query_cache_end_to_end", 42),
+    ("arrays/array_test_interfaces", 0),
+]
+
+
 def smoke(work, compiler, archive):
     # Reuse the same input and output names to catch stale compilation.
-    for source, expected in [("salsa_compiler/cinch_build_default_query_cache_end_to_end", 42),
-                             ("arrays/array_test_interfaces", 0)]:
+    for source, expected in PROBES:
         shutil.copyfile(ROOT / "seed/tests/cinch" / (source + ".cinch"), work / "probe.cinch")
         (work / "probe.ll").unlink(missing_ok=True)
         subprocess.run([compiler, "--emit-ir-only", "probe.cinch", "probe.ll"],
@@ -101,16 +106,39 @@ def main():
             if normal != fast:
                 raise RuntimeError(f"worker refusal differs: {normal!r} vs {fast!r}")
             print(f"worker diagnostics match for {expected.decode()}")
+        # Exercise two distinct compilations in the same process, including
+        # recovery from invalid input and cleanup between phase arenas.
+        requests = ["invalid"]
+        outputs = []
+        for i, (source, _) in enumerate(PROBES):
+            path = f"input{i}.cinch"
+            shutil.copyfile(ROOT / "seed/tests/cinch" / (source + ".cinch"), work / path)
+            ir = work / f"client{i}.ll"
+            outputs.append(ir)
+            requests.append(json.dumps(dict(client="ir", name="Main", source=path,
+                                            ir=ir.name, layers=[])))
+        data = ("\n".join(requests) + "\nquit\n").encode()
+        reference = None
         for compiler in (stage / "cinch", image):
-            # Require both real package admission and an active request loop.
+            for ir in outputs:
+                ir.unlink(missing_ok=True)
+                ir.with_suffix(".ll.diagnostics").unlink(missing_ok=True)
             worker = subprocess.run(
                 [compiler, "--serve-object", "--interfaces", stage / "base.cpk",
                  "--objects", stage / "serve-base-objects.json"],
-                input=b"invalid\nquit\n", cwd=work, capture_output=True, timeout=15, check=True,
+                input=data, cwd=work, capture_output=True, timeout=20, check=False,
             )
-            if worker.stdout != b'ready\n{"status":1}\n' or worker.stderr:
+            expected = b'ready\n{"status":1}\n' + b'{"status":0}\n' * len(outputs)
+            if worker.returncode or worker.stdout != expected or worker.stderr:
                 raise RuntimeError(f"{compiler} failed the worker protocol probe: {worker!r}")
-            print(f"{compiler.name} admitted the package, rejected invalid input and quit")
+            emitted = [ir.read_bytes() for ir in outputs]
+            if not all(emitted) or len(set(emitted)) != len(outputs):
+                raise RuntimeError(f"{compiler} emitted empty or stale IR")
+            if reference is not None and emitted != reference:
+                raise RuntimeError("fast and normal worker IR differ")
+            reference = emitted
+            print(f"{compiler.name} recovered from invalid input and compiled both clients")
+        print("worker LLVM IR matches byte for byte")
 
 
 if __name__ == "__main__":
