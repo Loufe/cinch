@@ -7,10 +7,32 @@ import cinch/core/syntax (CApplyEff, CCase, CIf, CLet, CUse, CoreTerm)
 import cinch/runtime-ir/plan (arguments, head, term-uses-ev, term-can-yield)
 import data/list (all, list-length)
 
-export effect-loop-safe
+export effect-loop-safe, plain, split-lets
 
 plain: CoreTerm -> Bool
 plain term = not (term-uses-ev term || term-can-yield term)
+
+-- A strict let distributes over a branch. Only the plain successor
+-- is eligible for a jump. Keep the whole let on the suspending side
+-- so the evidence emitter captures the original continuation. Require
+-- one plain side to prevent exponential copying of the remaining body.
+can-split: CoreTerm -> Bool
+can-split rhs = case rhs of
+  CIf _ _ test yes no -> plain test && (plain yes /= plain no)
+  _ -> False
+
+split-lets: CoreTerm -> CoreTerm
+split-lets term = case term of
+  CIf sp ty test yes no -> CIf sp ty test (split-lets yes) (split-lets no)
+  CLet sp ty id name sc rhs body ->
+    if plain rhs then CLet sp ty id name sc rhs (split-lets body)
+    else case rhs of
+      CIf loc _ test yes no | can-split rhs ->
+        let next = split-lets body
+            arm = \x -> CLet sp ty id name sc x (if plain x then next else body)
+        in CIf loc ty test (arm yes) (arm no)
+      _ -> term
+  _ -> term
 
 -- Only count edges the self-loop emitter will actually reach. None
 -- rejects the worker, Some False denotes an exit with no back edge.
@@ -20,7 +42,8 @@ path self arity term = case term of
     if not (plain test) then None else case (path self arity yes, path self arity no) of
       (Some a, Some b) -> Some (a || b)
       _ -> None
-  CLet _ _ _ _ _ rhs body -> if plain rhs then path self arity body else None
+  CLet _ _ _ _ _ rhs body ->
+    if plain rhs || can-split rhs then path self arity body else None
   -- self-loop-result delegates a whole case to worker-result. In
   -- particular it never jumps across a potentially resumable scrutinee.
   CCase _ _ _ _ -> Some False

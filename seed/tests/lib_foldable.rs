@@ -233,3 +233,11 @@ fn foldable_segment_laws_by_structural_induction() {
         common::cinch_corpus::source("lib_foldable", "segment_laws"),
     );
 }
+
+#[test]
+fn worker_laws_by_structural_induction() {
+    expect_ok(
+        "foldable-worker-laws",
+        common::cinch_corpus::source("lib_foldable", "worker_laws"),
+    );
+}

@@ -849,9 +849,14 @@ fn transducers_and_pull_match_one_manual_loop() {
 #[test]
 fn structural_recursion_shapes() {
     let source = common::cinch_corpus::source("fold_loops", "structural");
-    let (exit, output, ir) = run_project_with_ir(source).unwrap();
+    let (exit, output, ir) = run_specialized(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
-    for driver in [".walk", ".build", ".increment"] {
+    let sum = if ir.contains("right$2dtotal") {
+        ".right$2dtotal"
+    } else {
+        ".right-total"
+    };
+    for driver in [".walk", ".build", ".increment", sum, ".multiply"] {
         let cycle = driver_cycle(&ir, driver);
         assert!(
             cycle_calls(&cycle).iter().all(|n| !n.contains(driver)),
@@ -924,7 +929,17 @@ fn paired_fold_timings() {
         .unwrap(),
         0
     );
-    let modes = ["manual", "pull", "push", "direct", "product"];
+    let modes = [
+        "manual",
+        "pull",
+        "push",
+        "direct",
+        "product",
+        "catch",
+        "throw",
+        "checked-direct",
+        "checked-product",
+    ];
     let mut order = modes;
     for round in 0..=20 {
         order.rotate_left(1);
@@ -954,4 +969,52 @@ fn product_inside_a_comparison() {
     assert_eq!((exit, output.as_str()), (0, ""));
     check_loops(&ir, "reduce", &[0], Some(3));
     require_direct_comparisons(&ir, &["reduce", ".manual"], &[("eq", 0, 1)]);
+}
+
+#[test]
+fn product_under_a_handler() {
+    let (exit, output, ir) = run_fixture("product_checked");
+    assert_eq!((exit, output.as_str()), (0, ""));
+    check_operation_cycles(&ir, &["$2ereduce"]);
+    if common::external_frontend::configured().unwrap().is_some() {
+        require_direct_comparisons(
+            &ir,
+            &["$2ereduce"],
+            &[("eq", 0, 1), ("eq", 1, 1), ("eq", 9999, 1)],
+        );
+    }
+}
+
+#[test]
+fn conditional_operation_preserves_multiple_resumptions() {
+    let (exit, output, ir) = run_fixture("operation_let");
+    assert_eq!((exit, output.as_str()), (0, ""));
+    check_operation_cycles(&ir, &[".walk"]);
+    if common::external_frontend::configured().unwrap().is_some() {
+        require_direct_comparisons(&ir, &[".walk"], &[("eq", 0, 1), ("eq", 2, 1)]);
+    }
+}
+
+// A per-callee specialization limit used to count unrelated definitions.
+// The last guarded loop in a large module still needs a bounded stack.
+#[test]
+fn guarded_loops_do_not_compete_for_stack_safety() {
+    use std::fmt::Write;
+    let mut source = String::from(
+        "import data/nat\nimport data/int\nimport data/result\nimport effect/throw\n\n",
+    );
+    let mut result = String::from("0");
+    for i in 1..=8 {
+        writeln!(
+            source,
+            "#[decreases(n)]\nwalk{i}: Nat -> [Throw Nat] Nat\n\
+             walk{i} n = if n == 0 then throw {i} else walk{i} (n - 1)\n\n\
+             check{i}: Nat -> Int\n\
+             check{i} n = case catch (walk{i} n) of\n  Err x -> if x == {i} then 0 else 1\n  Ok _ -> 1\n"
+        ).unwrap();
+        result = format!("{result} + check{i} 250000");
+    }
+    writeln!(source, "main: Int\nmain = {result}").unwrap();
+    let (exit, output) = run_project_source_io(&source, b"", &[]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
 }

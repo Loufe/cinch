@@ -1,3 +1,4 @@
+import cinch/runtime-ir/accumulator (accumulator-loop)
 
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
@@ -186,40 +187,43 @@ borrow-worker definitions name classes w = case worker-definition name w of
                     trmc-loop-worker-borrowed definitions d classes prefix roots types arity mask scoped
                   else if self-tail-present name classes arity (d.clauses) then
                     self-loop-worker-borrowed definitions classes d prefix roots types arity mask scoped
-                  else
-                    let bname = cat [specialized-name name classes, "#b"]
-                        result = definition-result-llvm (scoped.context) d
-                        call-args = typed-values (value-llvms (scoped.context) types) (value-parameters arity 0)
-                        params = typed-arguments call-args
-                        mv-mask = if function-is-multiversion (writer-program scoped) name then def-isa-mask (writer-program scoped) definitions d else 0
-                    in if mv-mask /= 0 then
-                      let hw-name = cat [bname, "$mv_hw_", nat-to-string mv-mask] in
-                      let base-name = cat [bname, "$mv_base"] in
-                      let ms = nat-to-string mv-mask in
-                      let disp-head = line (line scoped (cat ["define private fastcc ", result, " ", symbol bname, "(", join params, ")", worker-open scoped])) "entry:" in
-                      let checked = emit-lines disp-head [
-                        "  %isa.feat = call i64 @cinch_cpu_features()",
-                        cat ["  %isa.m = and i64 %isa.feat, ", ms],
-                        cat ["  %isa.ok = icmp eq i64 %isa.m, ", ms],
-                        "  br i1 %isa.ok, label %isa.hw, label %isa.base",
-                        "isa.hw:"
-                      ] in
-                      case typed-call-fastcc checked result (symbol hw-name) call-args of
-                        (w-hw, res-hw) ->
-                          let w-mid = emit-lines w-hw [cat ["  ret ", result, " ", res-hw], "isa.base:"] in
-                          case typed-call-fastcc w-mid result (symbol base-name) call-args of
-                            (w-base, res-base) ->
-                              let disp-done = emit-lines w-base [cat ["  ret ", result, " ", res-base], "}"]
-                                  hw-start = line (line disp-done (cat ["define private fastcc ", result, " ", symbol hw-name, "(", join params, ") inlinehint", worker-open-isa disp-done mv-mask])) "entry:"
-                                  hw-done = line (worker-clauses definitions ((IsaScope mv-mask True) : prefix) roots 0 (d.clauses) hw-start) "}"
-                                  base-start = line (line hw-done (cat ["define private fastcc ", result, " ", symbol base-name, "(", join params, ")", llvm-hint hw-done name, worker-open hw-done])) "entry:"
-                              in line (worker-clauses definitions ((IsaScope 0 False) : prefix) roots 0 (d.clauses) base-start) "}"
-                    else
-                    let started = line (line scoped (cat ["define private fastcc ", result, " ", symbol bname, "(", join params, ")", llvm-hint scoped name, worker-open scoped])) "entry:" in
-                    if worker-uses-arena name started then
-                      let entered = line started "  %arena.phase = call i64 @cinch_arena_enter_phase(i64 4096)" in
-                      line (worker-clauses-arena definitions prefix roots 0 (Some "%arena.phase") (d.clauses) entered) "}"
-                    else line (worker-clauses definitions prefix roots 0 (d.clauses) started) "}"
+                  else case (if list-length classes == 0 && arity == 1 && not (worker-uses-arena name scoped) then accumulator-loop definitions d True scoped else None) of
+                    Some (ready, pat, clauses) ->
+                      line (self-loop-clauses-borrowed definitions name [] ["i64", "i64"] "i64" (LoopMarker : prefix) (roots <> parameter-roots [pat] 1) (mask <> [False]) clauses ready) "}"
+                    None ->
+                      let bname = cat [specialized-name name classes, "#b"]
+                          result = definition-result-llvm (scoped.context) d
+                          call-args = typed-values (value-llvms (scoped.context) types) (value-parameters arity 0)
+                          params = typed-arguments call-args
+                          mv-mask = if function-is-multiversion (writer-program scoped) name then def-isa-mask (writer-program scoped) definitions d else 0
+                      in if mv-mask /= 0 then
+                        let hw-name = cat [bname, "$mv_hw_", nat-to-string mv-mask] in
+                        let base-name = cat [bname, "$mv_base"] in
+                        let ms = nat-to-string mv-mask in
+                        let disp-head = line (line scoped (cat ["define private fastcc ", result, " ", symbol bname, "(", join params, ")", worker-open scoped])) "entry:" in
+                        let checked = emit-lines disp-head [
+                          "  %isa.feat = call i64 @cinch_cpu_features()",
+                          cat ["  %isa.m = and i64 %isa.feat, ", ms],
+                          cat ["  %isa.ok = icmp eq i64 %isa.m, ", ms],
+                          "  br i1 %isa.ok, label %isa.hw, label %isa.base",
+                          "isa.hw:"
+                        ] in
+                        case typed-call-fastcc checked result (symbol hw-name) call-args of
+                          (w-hw, res-hw) ->
+                            let w-mid = emit-lines w-hw [cat ["  ret ", result, " ", res-hw], "isa.base:"] in
+                            case typed-call-fastcc w-mid result (symbol base-name) call-args of
+                              (w-base, res-base) ->
+                                let disp-done = emit-lines w-base [cat ["  ret ", result, " ", res-base], "}"]
+                                    hw-start = line (line disp-done (cat ["define private fastcc ", result, " ", symbol hw-name, "(", join params, ") inlinehint", worker-open-isa disp-done mv-mask])) "entry:"
+                                    hw-done = line (worker-clauses definitions ((IsaScope mv-mask True) : prefix) roots 0 (d.clauses) hw-start) "}"
+                                    base-start = line (line hw-done (cat ["define private fastcc ", result, " ", symbol base-name, "(", join params, ")", llvm-hint hw-done name, worker-open hw-done])) "entry:"
+                                in line (worker-clauses definitions ((IsaScope 0 False) : prefix) roots 0 (d.clauses) base-start) "}"
+                      else
+                      let started = line (line scoped (cat ["define private fastcc ", result, " ", symbol bname, "(", join params, ")", llvm-hint scoped name, worker-open scoped])) "entry:" in
+                      if worker-uses-arena name started then
+                        let entered = line started "  %arena.phase = call i64 @cinch_arena_enter_phase(i64 4096)" in
+                        line (worker-clauses-arena definitions prefix roots 0 (Some "%arena.phase") (d.clauses) entered) "}"
+                      else line (worker-clauses definitions prefix roots 0 (d.clauses) started) "}"
             [] -> refuse scoped (Span 0 0 1 1) "borrow worker has no clauses"
     None -> refuse w (Span 0 0 1 1) "borrow worker definition or mask is absent"
   None -> refuse w (Span 0 0 1 1) "borrow worker definition or mask is absent"

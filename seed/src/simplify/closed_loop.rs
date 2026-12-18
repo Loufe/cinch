@@ -371,9 +371,8 @@ pub(super) fn guard_tails(program: &mut Program, fresh: &mut Fresh) {
     let mut copies = vec![];
     let mut symbols: HashSet<_> = program.fns.iter().map(|f| f.id).collect();
     for f in &mut program.fns {
-        if copies.len() >= SPEC_PER_CALLEE {
-            break;
-        }
+        // At most one bounded worker per definition. A global clone count
+        // would make stack safety depend on unrelated definitions and order.
         if !f.meta.ev_noinline
             || f.repr.tparams != 0
             || !f.meta.linear.is_empty()

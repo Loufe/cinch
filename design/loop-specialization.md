@@ -318,16 +318,40 @@ destination and its eventual initialization. See the [mechanized OCaml
 proof](https://arxiv.org/abs/2411.19397) for a model of those obligations.
 It does not certify Cinch's reference counting or reuse decisions.
 
-Both compilers still emit a recursive call for the small right-associated
-sum. A pending addition is a computation, not a constructor field. The
-invariant for the accumulator alternative is
-`walk xs acc = acc + right-total xs`. The base uses the identity law.
-The [accumulate-sum lemma](../seed/tests/cinch/fold_loops/simulation.cinch)
-checks the associativity step for Nat. Generalizing this rewrite requires
-evidence for the operation and its identity, plus proof that moving the
-operation earlier preserves effects and termination. Subtraction already
-breaks the equation. For arbitrary pending work, an explicit stack of
-continuations can bound native stack use at the cost of storage.
+For pending arithmetic, use a worker with invariant
+`worker xs acc = acc <> original xs`. A nullary constructor returns the
+identity, so the worker returns its accumulator. For a strict field
+`x` and recursive child `rest`, associativity turns
+`acc <> (x <> original rest)` into `(acc <> x) <> original rest`.
+The worker can jump with the child and updated accumulator. The entry
+uses the left identity. No commutativity is required.
+
+The [Cinch laws](../packages/stdlib/data/nat.cinch) establish both
+identities and associativity for mathematical Nat addition and
+multiplication. The [simulation checks](../seed/tests/cinch/fold_loops/simulation.cinch)
+exercise the induction steps. The seed checks the full [worker
+laws](../seed/tests/cinch/lib_foldable/worker_laws.cinch) by induction on
+the spine for an arbitrary accumulator. Each step applies the induction
+hypothesis at the updated accumulator and closes the arithmetic with
+`ring`. The two entry proofs instantiate the invariant at the identity.
+Run `cargo test --manifest-path seed/Cargo.toml --test lib_foldable worker_laws`
+for these proofs. The staged checker currently covers only the local
+simulation lemmas. The compiler's recognition of those
+premises and its handling of ownership remain trusted. The staged
+[lowering](../compiler/cinch/runtime-ir/accumulator.cinch) checks the
+imported method's total body for a single primitive on its original two
+arguments. The [seed](../seed/src/simplify/accumulator.rs) requires the
+actual primitive in Core, including a strict binding of the recursive
+result. An opaque method call carries insufficient evidence.
+
+Both paths restrict the rewrite to a pure unary traversal, a literal
+identity and a constructor with two strict fields. The recursive child
+and arithmetic operand must be locals. The step cannot skip, repeat or
+reorder an effect. Neither the algebra nor the proof promises equal
+space usage for intermediate bignums. The regression checks a deep sum,
+a product on a second datatype with the fields reversed, boxed values,
+a different base and nonassociative subtraction. General pending work
+still requires either more laws or storage for continuations.
 
 ## From a guarded recursive call to a loop
 
@@ -350,6 +374,12 @@ Idempotence reduces this to the same worker call. The other exits of
 the stack. This argument relies on the return sentinel ABI and on the
 status read being independent of reference-count cleanup.
 
+The seed budgets one guarded worker per eligible definition. A shared
+six-worker limit used to let unrelated definitions exhaust the budget.
+That left a handwritten ten-million-step loop growing the stack until
+the runtime exited with status 73. The regression runs eight independent
+throwing loops for 250,000 steps each.
+
 A callback branch that produces a constructor without suspending can
 continue directly. Its sibling still needs the old check, including the
 capture path. A return from a copied callback must produce the sentinel
@@ -357,6 +387,43 @@ capture path. A return from a copied callback must produce the sentinel
 returning from the caller here would lose that continuation. The seed
 declines this split for nested returns it cannot localize, handler frame
 allocations and lexical jumps.
+
+## Preserving the continuation of an uncommon operation
+
+A handler can receive its computation through a delayed lambda. A closed
+constructor packet can be opened there when every field is inert and
+substitution removes every reference to the original pattern binders.
+The worker still has to pass the same one-step simulation. Neither the
+thunk nor the handler moves. In particular no callback runs when the
+thunk is created.
+
+For a strict binding in tail position, the staged emitter uses
+
+```
+let x = if p then a else b in k x
+  = if p then (let x = a in k x) else (let x = b in k x)
+```
+
+The test runs once. Only one copy of the continuation is entered.
+The [loop analysis](../compiler/cinch/runtime-ir/effect-loop.cinch)
+requires a plain condition and exactly one plain branch to split. It
+keeps the original continuation on the suspending side, which still
+uses the ordinary evidence emitter. Only the ordinary side is split
+further. This avoids building an exponential decision tree. A resumed
+handler can call the continuation zero, one or several times.
+
+The [continuation law](../seed/tests/cinch/lib_foldable/worker_laws.cinch)
+proves the choice equation by cases on the Boolean, representing
+computations as data. It establishes which continuation to select.
+The emitter still has to preserve evaluation order, capture and ownership.
+
+The [multishot test](../seed/tests/cinch/fold_loops/operation_let.cinch)
+resumes twice in the middle of a traversal. The two resumed paths
+produce 13 and 14. The [checked product](../seed/tests/cinch/fold_loops/product_checked.cinch)
+would fail in both consumers on the last input. The first failure must
+win. The staged regression checks both predicates, the producer bound
+and the absence of handler calls, allocation and indirect dispatch
+on the cycle.
 
 ## Reproducing the cost checks
 
@@ -371,22 +438,31 @@ cargo test --manifest-path seed/Cargo.toml --test fold_loops -- paired_fold_timi
 Each variant reads its mode at runtime and checks a ten-million-input
 checksum. The test discards a warm-up round, rotates the starting position
 and reverses alternate rounds. Divide each time by the reference time in
-the same row before taking a median. Compare product with direct, and
-both pull and push with manual. Timings include process startup. This
-benchmark isolates pure reduction costs. The separate effectful examples
-check operations and generated code without timing terminal writes.
+the same row before taking a median. Timings include process startup.
+Both effectful pairs catch a throw on the last input and check its
+payload. The checked product tests two consumers in order. Both would
+throw on that input, so the first consumer's accumulated sum must win.
+Each reference performs the corresponding checks in a handwritten loop.
 
 On a local arm64 macOS run of the Stage 3 compiler, 20 measured rounds
 gave the following ratios to the handwritten loops. The ranges are the
 first and third quartiles of paired times.
 
-| Variant | Reference | Median | Middle half |
-| --- | --- | ---: | ---: |
-| Product | Two accumulators | 0.998 | 0.969–1.008 |
-| Pull | Map, filter, stop | 0.984 | 0.926–1.022 |
-| Transducer | Map, filter, stop | 0.989 | 0.933–1.024 |
+| Variant | Reference | Stage 3 median | Stage 3 middle half | Rust seed median |
+| --- | --- | ---: | ---: | ---: |
+| Throwing fold | Checked loop | 0.877 | 0.849–0.938 | 2.134 |
+| Checked product | Two checked accumulators | 0.987 | 0.966–1.021 | 4.876 |
+| Product | Two accumulators | 0.994 | 0.982–1.005 | 0.976 |
+| Pull | Map, filter, stop | 0.992 | 0.964–1.012 | 1.004 |
+| Transducer | Map, filter, stop | 0.998 | 0.962–1.012 | 1.000 |
 
-The intervals include parity. Before specialization looked inside the
+Each frontend uses its own compiled references. The Rust seed still
+pays substantial overhead for both effectful cases. Four Stage 3
+intervals include parity. The throwing fold ran faster in this sample.
+These timings cover a long ordinary path followed by one throw.
+They say little about frequent suspensions or multiple resumptions.
+
+Before specialization looked inside the
 comparison in the product arm, that variant ran at 41.1 times its
 reference in the development compiler. The [smaller regression
 case](../seed/tests/cinch/fold_loops/result_context.cinch) enforces the

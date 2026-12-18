@@ -1,0 +1,68 @@
+-- Tail recursion modulo a checked monoid. The additional parameter is
+-- private to the loop header. The public entry and its borrow ABI stay put.
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CCase, CInt, CLocal, CPConstructor, CPDone, CPField, CPVar, CUse, CorePattern, CoreTerm)
+import cinch/partial-eval/domain (pe-term-max-id, pe-max-nat)
+import cinch/runtime-ir/expr (checked-binary, expression)
+import cinch/runtime-ir/plan (Writer, cat, line, specialized-name, symbol, worker-linkage, worker-open, writer-program)
+import cinch/runtime-ir/array (allocate-typed-loop-args, def-isa-mask, load-typed-loop-args, llvm-hint)
+import cinch/type (scheme-body)
+import cinch/type/syntax (UCon, UFun)
+import algebra/semigroup
+
+export accumulator-loop
+
+-- A strict local and a recursive child incur no deferred evaluation.
+-- W(a, Leaf) = a, W(a, Node x t) = W(a <> x, t).
+-- Match the operator by its checked total body, never its spelling.
+fields-match: CorePattern -> CorePattern -> Nat -> Nat -> Bool
+fields-match base step field child = case (base, step) of
+  (CPConstructor _ _ _ _ _ (CPDone _), CPConstructor _ _ _ _ _ (CPField _ (CPVar _ _ x _) (CPField _ (CPVar _ _ y _) (CPDone _)))) ->
+    (field == x && child == y) || (field == y && child == x)
+  _ -> False
+
+identity: String -> String -> Bool
+identity operation literal =
+  (operation == "NatAdd" && literal == "0") || (operation == "NatMul" && literal == "1")
+
+plan: Writer -> CoreDefinition -> Option (CorePattern, List CoreClause, CoreTerm)
+plan w d = case (d.clauses, scheme-body d.scheme) of
+  ([CoreClause _ [CPVar _ input arg _] (CCase sp nat (CLocal _ _ id _ []) arms)], UFun _ (UCon "Nat" _)) | id == arg ->
+    case arms of
+      CAlternative a first (CInt z _ literal) (CAlternative b second
+          (CApply ap _ (CApply lhs middle op (CLocal left lt field name []))
+            (CApply rec _ (CUse fn _ self "value" []) (CLocal right child next n []))) (CAlternativesEnd _))
+          | self == d.name && fields-match first second field next ->
+        case checked-binary w op of
+          Some operation | identity operation literal ->
+            let fresh = pe-max-nat (pe-term-max-id arms) (arg + 1)
+                acc = CLocal sp nat fresh "#acc" []
+                pat = CPVar sp nat fresh "#acc"
+                step = CApply ap nat (CApply lhs middle op acc) (CLocal left lt field name [])
+                loop = CUse fn (UFun input (UFun nat nat)) self "value" []
+                call = CApply rec nat (CApply rec (UFun nat nat) loop (CLocal right child next n [])) step
+                clauses = [CoreClause a [first, pat] acc, CoreClause b [second, pat] call]
+            in Some (pat, clauses, CInt z nat literal)
+          _ -> None
+      _ -> None
+  _ -> None
+
+accumulator-loop: List CoreDefinition -> CoreDefinition -> Bool -> Writer -> Option (Writer, CorePattern, List CoreClause)
+accumulator-loop defs d borrowed w = case w.globals.source-trace of
+  Some _ -> None
+  None -> start-loop defs d borrowed w
+
+start-loop: List CoreDefinition -> CoreDefinition -> Bool -> Writer -> Option (Writer, CorePattern, List CoreClause)
+start-loop defs d borrowed w = case plan w d of
+  Some (pat, clauses, initial) | def-isa-mask (writer-program w) defs d == 0 ->
+    let base = specialized-name d.name []
+        name = if borrowed then base <> "#b" else base
+        linkage = if borrowed then "private fastcc " else worker-linkage w name
+        entry = line (line w (cat ["define ", linkage, "i64 ", symbol name, "(i64 %arg0.initial)", llvm-hint w d.name, worker-open w])) "entry:"
+        typed = [("i64", "%arg0"), ("i64", "%arg1")]
+    in case expression defs [] entry initial of
+      (ready, value) ->
+        let seeded = line ready (cat ["  %arg1.initial = add i64 0, ", value])
+            header = line (line (allocate-typed-loop-args typed seeded) "  br label %self.loop") "self.loop:"
+        in Some (load-typed-loop-args typed header, pat, clauses)
+  _ -> None

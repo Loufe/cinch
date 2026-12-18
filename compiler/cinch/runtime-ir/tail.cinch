@@ -1,5 +1,6 @@
+import cinch/runtime-ir/accumulator (accumulator-loop)
 import cinch/runtime-ir/loop-release (release-loop-roots)
-import cinch/runtime-ir/effect-loop (effect-loop-safe)
+import cinch/runtime-ir/effect-loop (effect-loop-safe, plain, split-lets)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/partial-eval/closed-loop (remove-tail-alias)
@@ -135,7 +136,10 @@ worker-named definitions classes override-name w d = case d of
                         (case start-value-loop d base-name classes types scoped of
                           (looped, ctx) -> line (global-tail-clauses definitions (LoopMarker : prefix) roots 0 ctx (d.clauses) looped) "}")
                       else proof-worker-stages-named definitions classes base-name d prefix roots offset types (proof-stage-arities patterns offset) 0 scoped
-                    else proof-worker-stages-named definitions classes base-name d prefix roots offset types (proof-stage-arities patterns offset) 0 scoped
+                    else case (if is-trmc-override && not non-word && not uses-ev && offset == 0 && list-length classes == 0 && not (worker-uses-arena name scoped) then accumulator-loop definitions d False scoped else None) of
+                      Some (ready, pat, clauses) ->
+                        line (self-loop-clauses definitions name [] ["i64", "i64"] "i64" (LoopMarker : prefix) (roots <> parameter-roots [pat] 1) clauses ready) "}"
+                      None -> proof-worker-stages-named definitions classes base-name d prefix roots offset types (proof-stage-arities patterns offset) 0 scoped
           [] -> refuse scoped sp "runtime definition has no checked equations"
 -- | Check whether any clause contains a direct saturated self-tail call with the same class vector.
 self-loop-worker: List CoreDefinition -> List Nat -> CoreDefinition -> List Local -> List Local -> List UType -> Nat -> Writer -> Writer
@@ -187,7 +191,8 @@ self-loop-clauses definitions self classes param-llvms result prefix roots claus
     let (one, failed) = fresh w "nexttaileq" in
     case match-clause patterns body prefix 0 failed one of
       (matched, bindings, rebuilt) ->
-        let done = self-loop-result definitions self classes param-llvms result (bindings <> prefix) roots matched failed rebuilt in
+        let prepared = if term-uses-ev rebuilt then split-lets rebuilt else rebuilt
+            done = self-loop-result definitions self classes param-llvms result (bindings <> prefix) roots matched failed prepared in
         self-loop-clauses definitions self classes param-llvms result prefix roots rest (line-label done failed)
 self-loop-result: List CoreDefinition -> String -> List Nat -> List String -> String -> List Local -> List Local -> Writer -> String -> CoreTerm -> Writer
 self-loop-result definitions self classes param-llvms result locals roots w failed term = case term of
@@ -201,6 +206,7 @@ self-loop-result definitions self classes param-llvms result locals roots w fail
     self-loop-result definitions self classes param-llvms result locals roots w failed body
     else (case expression definitions locals w condition of
       (ready, value) -> self-loop-result definitions self classes param-llvms result locals roots (continue-if ready value failed) failed body)
+  CLet _ _ _ _ _ rhs _ | not (plain rhs) -> self-loop-return definitions result locals roots w failed term
   CLet sp ty id name sc rhs body -> case scheme-params sc of
     [] -> if scheme-supported (w.context) sc && word-type (w.context) (scheme-body sc) then
       (case expression definitions locals w rhs of

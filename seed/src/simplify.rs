@@ -4799,6 +4799,7 @@ fn body_ends_in_known_ctor(mut e: &Core, tables: &Tables) -> bool {
 }
 
 mod closed_loop;
+mod accumulator;
 mod simulation;
 pub(crate) mod pipeline;
 
@@ -7751,6 +7752,7 @@ pub(crate) fn simplify_with_foreign_and_projection(
     }
     if opts.inline && opts.specialise_arguments {
         closed_loop::guard_tails(program, &mut fresh);
+        accumulator::lower(program, &mut fresh);
     }
     if let Some(projection) = fresh.projection.as_deref_mut() { projection.retain_program(program); }
     report.ticks = ticks.ticks;
