@@ -2076,6 +2076,33 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         assert_eq!(overrun.signal(), Some(5)); // BRK raises SIGTRAP on Darwin
     }
 
+    #[test]
+    fn prelude_and_qualified_reexports_retain_definition_identity() {
+        let home = stage4_fixture("home");
+        let facade = stage4_fixture("facade");
+        let prelude = stage4_fixture("prelude");
+        let consumer = stage4_fixture("consumer");
+        let local = stage4_fixture("local");
+        let s = slab::ingest_memory_modules(&[
+            ("Main", &consumer), ("prelude", &prelude), ("facade", &facade),
+            ("data/home", &home), ("shadow", &local),
+        ]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        assert_eq!(a.error_count, 0);
+        let h = check::build_header_index(&s, &t, &a);
+        let chosen = parser::fnv1a(b"chosen");
+        let pick = parser::fnv1a(b"pick");
+        let expected = h.mod_tables[3].get(pick).unwrap();
+        assert_eq!(h.resolve_global(0, chosen), Some(expected));
+        assert_eq!(h.scopes[0].qualified(parser::fnv1a(b"F"), chosen),
+                   Some(check::GlobalId { module: 3, member: pick }));
+        assert_eq!(h.resolve_global(0, pick), None);
+        assert_eq!(h.resolve_global(4, parser::fnv1a(b"secret")), None);
+        assert!(h.resolve_global(4, parser::fnv1a(b"First")).is_some());
+        assert_eq!(h.resolve_global(4, chosen), Some(h.mod_tables[4].get(chosen).unwrap()));
+    }
+
     fn dict_fixture(name: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../seed/tests/cinch/tabled_dict").join(format!("{name}.cinch"));

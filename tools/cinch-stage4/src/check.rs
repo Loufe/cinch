@@ -137,11 +137,145 @@ pub(crate) struct GlobalId {
     pub member: u64,
 }
 
-// A qualified name sees the same selection and renames as a bare use.
-// An unrestricted import only needs its defining module.
+// Sorted by spelling. Keep conflicts until lookup so a diamond reaching
+// one definition succeeds while distinct definitions remain ambiguous.
+type Surface = std::sync::Arc<[(u64, GlobalId)]>;
+
+fn surface(mut names: Vec<(u64, GlobalId)>) -> Surface {
+    names.sort_unstable_by_key(|&(name, id)| (name, id.module, id.member));
+    names.dedup();
+    names.into()
+}
+
+fn lookup(names: &[(u64, GlobalId)], name: u64) -> Option<GlobalId> {
+    let i = names.partition_point(|&(h, _)| h < name);
+    let &(h, id) = names.get(i)?;
+    (h == name && names.get(i + 1).map(|p| p.0) != Some(h)).then_some(id)
+}
+
 struct ImportView {
-    module: u32,
-    selected: Option<Vec<(u64, u64)>>,
+    module: usize,
+    alias: u64,
+    bare: bool,
+    selection: Option<(bool, Vec<(u64, u64)>)>,
+}
+
+impl ImportView {
+    fn parse(module: usize, tokens: &CpuTokenSlab, mut pos: usize, end: usize) -> Self {
+        use crate::parser::{H_AS, H_HIDING};
+        use crate::slab::{TOK_QUAL_SLASH, TOK_PROJ_DOT};
+        while pos + 1 < end && matches!(tokens.kind[pos], TOK_QUAL_SLASH | TOK_PROJ_DOT) {
+            pos += 2;
+        }
+        let renamed = pos + 1 < end && tokens.hash[pos] == H_AS;
+        if renamed { pos += 2; }
+        let alias = tokens.hash[pos - 1];
+        let hiding = pos < end && tokens.hash[pos] == H_HIDING;
+        let selection = (pos < end).then(|| {
+            let mut items = Vec::new();
+            while pos < end {
+                let name = tokens.hash[pos];
+                let rename = pos + 2 < end && tokens.hash[pos + 1] == H_AS;
+                if rename { pos += 2; }
+                items.push((name, tokens.hash[pos]));
+                pos += 1;
+            }
+            (hiding, items)
+        });
+        Self { module, alias, bare: !renamed || (selection.is_some() && !hiding), selection }
+    }
+
+    fn select(&self, names: &Surface) -> Surface {
+        let Some((hiding, items)) = &self.selection else { return names.clone() };
+        surface(names.iter().filter_map(|&(name, id)| {
+            let selected = items.iter().find(|p| p.0 == name);
+            (selected.is_some() != *hiding).then(|| (selected.map_or(name, |p| p.1), id))
+        }).collect())
+    }
+}
+
+#[derive(Default)]
+struct Exports {
+    explicit: bool,
+    members: std::collections::HashSet<u64>,
+    constructors: Vec<u64>,
+    modules: Vec<usize>,
+    qualified: Vec<(u64, u64)>,
+}
+
+impl Exports {
+    fn add(&mut self, tokens: &CpuTokenSlab, start: usize, end: usize, modules: &FlatHashMap) {
+        use crate::parser::{H_MODULE, H_COMMA, H_LPAREN, H_RPAREN, H_DOTDOT};
+        use crate::slab::{TOK_QUAL_SLASH, TOK_PROJ_DOT};
+        self.explicit = true;
+        let mut i = start;
+        while i < end {
+            let name = tokens.hash[i];
+            i += 1;
+            if name == H_MODULE {
+                let mut path = 14695981039346656037u64;
+                while i < end && tokens.hash[i] != H_COMMA {
+                    path = (path ^ tokens.hash[i]).wrapping_mul(1099511628211);
+                    i += 1;
+                    if i < end && matches!(tokens.kind[i], TOK_QUAL_SLASH | TOK_PROJ_DOT) { i += 1; }
+                }
+                if let Some(mid) = modules.get(path) { self.modules.push(mid as usize); }
+            } else if i + 1 < end && matches!(tokens.kind[i], TOK_QUAL_SLASH | TOK_PROJ_DOT) {
+                self.qualified.push((name, tokens.hash[i + 1]));
+                i += 2;
+            } else if !matches!(name, H_COMMA | H_LPAREN | H_RPAREN | H_DOTDOT) {
+                self.members.insert(name);
+                if i + 2 < end && tokens.hash[i..i+3] == [H_LPAREN, H_DOTDOT, H_RPAREN] {
+                    self.constructors.push(name);
+                    i += 3;
+                }
+            }
+        }
+    }
+}
+
+// Propagate only changed surfaces to their direct consumers. Each edge
+// can only add definition identities, including in cyclic module graphs.
+fn export_surfaces(names: &[Vec<u64>], imports: &[Vec<ImportView>], exports: &[Exports]) -> Vec<Surface> {
+    let mut users = vec![Vec::new(); names.len()];
+    let mut pending = std::collections::VecDeque::new();
+    let mut queued = vec![false; names.len()];
+    let mut out: Vec<_> = names.iter().enumerate().map(|(m, local)| {
+        let e = &exports[m];
+        let own = surface(local.iter().filter(|h| !e.explicit || e.members.contains(h))
+            .map(|&member| (member, GlobalId { module: m as u32, member })).collect());
+        if !e.modules.is_empty() || !e.qualified.is_empty() || e.members.len() > own.len() {
+            for view in &imports[m] { users[view.module].push(m); }
+            pending.push_back(m);
+            queued[m] = true;
+        }
+        own
+    }).collect();
+    while let Some(m) = pending.pop_front() {
+        queued[m] = false;
+        let e = &exports[m];
+        let mut next = out[m].to_vec();
+        for view in &imports[m] {
+            let all = e.modules.contains(&view.module);
+            for &(h, id) in view.select(&out[view.module]).iter() {
+                if (all || (view.bare && e.members.contains(&h)) || e.qualified.contains(&(view.alias, h)))
+                    && names[m].binary_search(&h).is_err() {
+                    next.push((h, id));
+                }
+            }
+        }
+        if next.len() == out[m].len() { continue; }
+        let updated = surface(next);
+        if updated.len() == out[m].len() { continue; }
+        out[m] = updated;
+        for &user in &users[m] {
+            if !queued[user] {
+                queued[user] = true;
+                pending.push_back(user);
+            }
+        }
+    }
+    out
 }
 
 pub(crate) struct ModuleScope {
@@ -150,7 +284,8 @@ pub(crate) struct ModuleScope {
     visible: FlatHashMap,
     targets: Vec<GlobalId>,
     aliases: FlatHashMap,
-    views: Vec<ImportView>,
+    views: Vec<Surface>,
+    prelude: Surface,
 }
 
 impl ModuleScope {
@@ -168,47 +303,14 @@ impl ModuleScope {
     }
 
     pub fn resolve(&self, spelling: u64) -> Option<GlobalId> {
-        self.visible.get(spelling).and_then(|id| self.targets.get(id as usize).copied())
+        match self.visible.get(spelling) {
+            Some(id) => self.targets.get(id as usize).copied(),
+            None => lookup(&self.prelude, spelling),
+        }
     }
 
     pub fn qualified(&self, alias: u64, member: u64) -> Option<GlobalId> {
-        let view = self.views.get(self.aliases.get(alias)? as usize)?;
-        let member = match &view.selected {
-            None => member,
-            Some(names) => names.iter().find(|(spelling, _)| *spelling == member)?.1,
-        };
-        Some(GlobalId { module: view.module, member })
-    }
-
-    fn import(&mut self, module: u32, names: &[u64], tokens: &CpuTokenSlab, mut pos: usize, end: usize) {
-        use crate::parser::{H_AS, H_HIDING};
-        use crate::slab::{TOK_QUAL_SLASH, TOK_PROJ_DOT};
-        while pos + 1 < end && matches!(tokens.kind[pos], TOK_QUAL_SLASH | TOK_PROJ_DOT) {
-            pos += 2;
-        }
-        let renamed = pos + 1 < end && tokens.hash[pos] == H_AS;
-        if renamed { pos += 2; }
-        let Some(&alias) = tokens.hash.get(pos.wrapping_sub(1)) else { return };
-        let index = self.views.len() as u32;
-        self.views.push(ImportView { module, selected: (pos < end).then(Vec::new) });
-        self.aliases.insert(alias, index);
-        if renamed && pos == end { return; }
-        let hiding = pos < end && tokens.hash[pos] == H_HIDING;
-        for &member in names {
-            let selected = (pos..end).find(|&i| tokens.hash[i] == member
-                && (i == pos || tokens.hash[i - 1] != H_AS));
-            if pos < end && selected.is_some() == hiding { continue; }
-            let spelling = match selected {
-                Some(i) if i + 2 < end && tokens.hash[i + 1] == H_AS => tokens.hash[i + 2],
-                _ => member,
-            };
-            if let Some(selected) = &mut self.views[index as usize].selected {
-                selected.push((spelling, member));
-            }
-            if !renamed || !hiding {
-                self.bind(spelling, GlobalId { module, member });
-            }
-        }
+        lookup(self.views.get(self.aliases.get(alias)? as usize)?, member)
     }
 }
 
@@ -219,7 +321,6 @@ pub struct HeaderIndex {
     pub global_types: TypeSlab,
     pub defs: Vec<GlobalDefInfo>,
     pub mod_tables: Vec<FlatHashMap>,
-    prelude_mod_id: Option<u32>,
     /// Global fallback symbol index for cross-module prelude/re-export resolution.
     pub(crate) global_syms: FlatHashMap,
     /// Record declaration and field spelling -> zero-based slot.
@@ -241,11 +342,8 @@ impl HeaderIndex {
             return Some(id);
         }
         let scope = &self.scopes[module];
-        if scope.visible.get(h).is_some() {
+        if scope.visible.get(h).is_some() || !scope.prelude.is_empty() {
             return self.definition(scope.resolve(h)?);
-        }
-        if let Some(id) = self.prelude_mod_id.and_then(|m| self.mod_tables[m as usize].get(h)) {
-            return Some(id);
         }
         // Import-free sources can form a single implicit package. Never
         // choose a definition by file order or bypass an import filter.
@@ -433,8 +531,16 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         mod_name_map.insert(seg_hash, f.mod_id);
     }
 
+    let constructor_names = |root: u32| {
+        let r = root as usize;
+        let start = ast.data_a[r] as usize;
+        ast.extra[start..start + ast.data_b[r] as usize].iter().filter_map(|&ctor| {
+            let &tok = ast.tok.get(ctor as usize)?;
+            tokens.hash.get(tok as usize).copied()
+        })
+    };
     // Parallel per-module pass: collect local defs, sigs, imports, constructors, record fields!
-    let names: Vec<Vec<u64>> = ast.mod_decl_ranges.iter().map(|&(start, end)| {
+    let names: Vec<Vec<u64>> = ast.mod_decl_ranges.par_iter().map(|&(start, end)| {
         let mut names = Vec::with_capacity((end - start) as usize);
         for m in &ast.decl_metas[start as usize..end as usize] {
             if matches!(m.decl_tag, AST_DECL_DATA | AST_DECL_RECORD | AST_DECL_CODATA | AST_DECL_SIGNATURE
@@ -442,17 +548,43 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                 names.push(m.name_hash);
             }
             if matches!(m.decl_tag, AST_DECL_DATA | AST_DECL_CODATA) && (m.root_node as usize) < ast.tag.len() {
-                let r = m.root_node as usize;
-                let start = ast.data_a[r] as usize;
-                for &ctor in &ast.extra[start..start + ast.data_b[r] as usize] {
-                    if let Some(h) = ast.tok.get(ctor as usize).and_then(|&t| tokens.hash.get(t as usize)) {
-                        names.push(*h);
-                    }
+                names.extend(constructor_names(m.root_node));
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
+    }).collect();
+    let mut exports = Vec::with_capacity(num_mods);
+    let mut imports = Vec::with_capacity(num_mods);
+    for (mid, &(start, end)) in ast.mod_decl_ranges.iter().enumerate() {
+        let mut export = Exports::default();
+        let mut views = Vec::new();
+        for m in &ast.decl_metas[start as usize..end as usize] {
+            if !matches!(m.decl_tag, AST_DECL_IMPORT | AST_DECL_EXPORT) || m.name_tok == NO_NODE { continue; }
+            let span = tokens.decls[m.decl_idx as usize];
+            let end = (span.tok_start + span.tok_len) as usize;
+            if m.decl_tag == AST_DECL_EXPORT {
+                export.add(tokens, m.name_tok as usize, end, &mod_name_map);
+            } else if let Some(id) = mod_name_map.get(m.name_hash) {
+                if id as usize != mid {
+                    views.push(ImportView::parse(id as usize, tokens, m.name_tok as usize + 1, end));
                 }
             }
         }
-        names
-    }).collect();
+        if !export.constructors.is_empty() {
+            for m in &ast.decl_metas[start as usize..end as usize] {
+                if matches!(m.decl_tag, AST_DECL_DATA | AST_DECL_CODATA)
+                    && export.constructors.contains(&m.name_hash) && m.root_node != NO_NODE {
+                    export.members.extend(constructor_names(m.root_node));
+                }
+            }
+        }
+        imports.push(views);
+        exports.push(export);
+    }
+    let surfaces = export_surfaces(&names, &imports, &exports);
+    let prelude = prelude_mod_id.map(|id| surfaces[id as usize].clone()).unwrap_or_default();
     let types: Vec<_> = ast.mod_decl_ranges.iter().map(|&(start, end)| {
         let mut table = FlatHashMap::with_expected((end - start) as usize);
         for id in start..end {
@@ -478,30 +610,27 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             let count = (d1 - d0) as usize;
             let mut table = FlatHashMap::with_expected(count + names[m_idx].len() + 8);
             let mut sig_map = FlatHashMap::with_expected(count / 2 + 8);
-            let imported_count: usize = ast.decl_metas[d0 as usize..d1 as usize].iter()
-                .filter(|m| m.decl_tag == AST_DECL_IMPORT)
-                .filter_map(|m| mod_name_map.get(m.name_hash))
-                .map(|mid| names[mid as usize].len()).sum();
+            let views: Vec<_> = imports[m_idx].iter().map(|v| v.select(&surfaces[v.module])).collect();
+            let capacity = names[m_idx].len() + views.iter().map(|s| s.len()).sum::<usize>();
             let mut scope = ModuleScope {
                 owner: m_idx as u32,
-                has_imports: false,
-                visible: FlatHashMap::with_expected(names[m_idx].len() + imported_count),
-                targets: Vec::with_capacity(names[m_idx].len() + imported_count),
-                aliases: FlatHashMap::with_expected(count),
+                has_imports: ast.decl_metas[d0 as usize..d1 as usize].iter().any(|m| m.decl_tag == AST_DECL_IMPORT),
+                visible: FlatHashMap::with_expected(capacity),
+                targets: Vec::with_capacity(capacity),
+                aliases: FlatHashMap::with_expected(imports[m_idx].len()),
                 views: Vec::new(),
+                prelude: prelude.clone(),
             };
             for &name in &names[m_idx] {
                 scope.bind(name, GlobalId { module: m_idx as u32, member: name });
             }
-            for m in &ast.decl_metas[d0 as usize..d1 as usize] {
-                if m.decl_tag != AST_DECL_IMPORT { continue; }
-                scope.has_imports = true;
-                let Some(imported) = mod_name_map.get(m.name_hash) else { continue };
-                if imported == m_idx as u32 { continue; }
-                let span = tokens.decls[m.decl_idx as usize];
-                let end = (span.tok_start + span.tok_len) as usize;
-                scope.import(imported, &names[imported as usize], tokens, m.name_tok as usize + 1, end);
+            for (i, view) in imports[m_idx].iter().enumerate() {
+                scope.aliases.insert(view.alias, i as u32);
+                if view.bare {
+                    for &(h, id) in views[i].iter() { scope.bind(h, id); }
+                }
             }
+            scope.views = views;
             let type_names = TypeNames { scope: &scope, declarations: &types };
             let mut defs = Vec::with_capacity(count);
             let mut fields = Vec::with_capacity(16);
@@ -817,7 +946,8 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             if d.scheme_ty >= 8 && d.scheme_ty != NO_TYPE {
                 d.scheme_ty += ty_base;
             }
-            if d.decl_tag != AST_DECL_INSTANCE {
+            if d.decl_tag != AST_DECL_INSTANCE && (!exports[d.mod_id as usize].explicit
+                || exports[d.mod_id as usize].members.contains(&d.name_hash)) {
                 let id = match global_syms.get(d.name_hash) {
                     None => d.def_id,
                     Some(_) => u32::MAX,
@@ -852,7 +982,6 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         global_types,
         defs,
         mod_tables,
-        prelude_mod_id,
         global_syms,
         record_fields,
         field_indices,
