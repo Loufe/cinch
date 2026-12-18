@@ -2446,6 +2446,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn callback_results_specialize_chained_and_return_only_methods() {
+        let exe = build_fixture("constructor_callback");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn captured_generic_equality_uses_the_selected_instance() {
         let exe = build_fixture("captured_equality");
         let status = std::process::Command::new(&exe).status().unwrap();

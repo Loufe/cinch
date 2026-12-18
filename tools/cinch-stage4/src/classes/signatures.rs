@@ -21,6 +21,7 @@ pub(super) struct Source {
 }
 
 pub(super) struct Signatures {
+    pub returned_callbacks: HashMap<u32, usize>,
     pub applied_receivers: HashMap<u32, Vec<usize>>,
     pub origins: HashMap<u32, u32>,
     pub receivers: HashMap<(u32, usize), Vec<Source>>,
@@ -37,6 +38,7 @@ pub(super) struct Signatures {
 impl Signatures {
     pub(super) fn new(count: usize) -> Self {
         Self {
+            returned_callbacks: HashMap::new(),
             applied_receivers: HashMap::new(),
             origins: HashMap::new(),
             receivers: HashMap::new(),
@@ -66,6 +68,10 @@ impl Signatures {
         let i = id as usize;
         let result = *self.results.get(i)?;
         (result != 0 && self.lengths[i] as usize == applied).then_some(result)
+    }
+
+    pub(super) fn set_result(&mut self, id: u32, ty: u64) {
+        self.results[id as usize] = ty;
     }
 
     pub(super) fn allocate(&mut self, id: u32, count: usize, result: u64) -> &mut [u64] {
@@ -117,6 +123,7 @@ struct Batch {
     outputs: Vec<((u32, u16), Source)>,
     inputs: Vec<(u32, CallbackInput)>,
     result_args: Vec<((u32, u16), u64)>,
+    returned_callbacks: Vec<(u32, usize)>,
     applied_receivers: Vec<(u32, usize)>,
     callbacks: Vec<(u32, usize, usize)>,
     rows: Vec<(u32, u32, u32, u64)>,
@@ -199,6 +206,14 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
             let scope = &hdr.scopes[module];
             let mut node = ast.value_type(sig.sig_node as usize);
             let signature = node;
+            let mut output = signature;
+            while ast.tag.get(output) == Some(&AST_TY_ARROW) {
+                output = ast.data_b[output] as usize;
+            }
+            let mut result_head = output;
+            while ast.tag.get(result_head) == Some(&AST_TY_APP) {
+                result_head = ast.data_a[result_head] as usize;
+            }
             let start = batch.params.len();
             while ast.tag.get(node) == Some(&AST_TY_ARROW) {
                 let arg = ast.data_a[node] as usize;
@@ -241,6 +256,22 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
                     && constrained(ast, tokens, sig.sig_node as usize, tokens.hash[ast.tok[ret] as usize]) {
                     batch.callbacks.push((id, batch.params.len() - start, arity));
                 }
+                // A callback returning m b supplies the constructor of a
+                // result m a, even when b and a are different.
+                if arity > 0 && result_head != output && ast.tag.get(result_head) == Some(&AST_TY_VAR)
+                    && ast.tag.get(ret) == Some(&AST_TY_APP) {
+                    let mut head = ret;
+                    while ast.tag.get(head) == Some(&AST_TY_APP) {
+                        head = ast.data_a[head] as usize;
+                    }
+                    let binder = tokens.hash[ast.tok[result_head] as usize];
+                    if ast.tag.get(head) == Some(&AST_TY_VAR) && tokens.hash[ast.tok[head] as usize] == binder
+                        && constrained(ast, tokens, sig.sig_node as usize, binder) {
+                        let slot = batch.params.len() - start;
+                        batch.callbacks.push((id, slot, arity));
+                        batch.returned_callbacks.push((id, slot));
+                    }
+                }
                 let key = slab.signature_type(scope, ast, tokens, arg, &mut batch.facts);
                 batch.params.push(key.unwrap_or(0));
                 node = ast.data_b[node] as usize;
@@ -272,6 +303,7 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
     }).collect();
     slab.signatures.params.reserve(batches.iter().map(|b| b.params.len()).sum());
     for mut batch in batches {
+        slab.signatures.returned_callbacks.extend(batch.returned_callbacks.drain(..));
         for (id, slot) in batch.applied_receivers.drain(..) {
             slab.signatures.applied_receivers.entry(id).or_default().push(slot);
         }

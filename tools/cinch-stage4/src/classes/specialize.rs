@@ -361,6 +361,13 @@ pub(super) fn specialize(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &
                 for (&slot, &key) in t.receivers.iter().zip(keys) { types[slot] = key; }
                 for (&(slot, arity), &key) in t.callbacks.iter().zip(&keys[t.receivers.len()..]) {
                     classes.callback_results.insert((id, slot), (arity, key));
+                    if classes.signatures.returned_callbacks.get(&target) == Some(&slot) {
+                        if let Some(&(head, count)) = classes.applications.get(&key) {
+                            let generic = generic_head(head, count);
+                            classes.applications.insert(generic, (head, count));
+                            classes.signatures.set_result(id, generic);
+                        }
+                    }
                 }
                 copy_function(core, t.function, id);
                 if !t.callbacks.is_empty() {

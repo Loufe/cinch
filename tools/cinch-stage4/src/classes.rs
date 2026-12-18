@@ -63,7 +63,7 @@ pub struct MethodInfo {
     pub name_hash: u64,
     pub slot_idx: u16,
     // Saturation arity and bare class parameter returned by this method.
-    result_param: Option<(usize, usize)>,
+    result_param: Option<(usize, usize, usize)>,
     /// Range of (method argument, class parameter) pairs in ClassSlab.
     pub slot_start: u32,
     pub slot_count: u32,
@@ -1766,6 +1766,19 @@ pub fn build_and_check_classes(
             }
         }
     }
+    // A polymorphic constructor still identifies the outer application
+    // of its result. Leave its open type arguments unspecified.
+    for def in &hdr.defs {
+        if def.decl_tag != AST_DATA_CTOR { continue; }
+        let ctor = def.root_node as usize;
+        if ast.data_b[ctor] != 1 { continue; }
+        let mut ty = ast.extra[ast.data_a[ctor] as usize] as usize;
+        while ast.tag.get(ty) == Some(&AST_TY_ARROW) { ty = ast.data_b[ty] as usize; }
+        if ast.tag.get(ty) != Some(&AST_TY_APP) { continue; }
+        if let Some(key) = slab.signature_type(&hdr.scopes[def.mod_id as usize], ast, tokens, ty, &mut records) {
+            slab.signatures.allocate(def.def_id, def.arity as usize, key);
+        }
+    }
     slab.signatures.arguments.extend(records.arguments);
     slab.applications.extend(records.applications);
     slab.field_types.extend(records.fields);
@@ -1775,7 +1788,7 @@ pub fn build_and_check_classes(
 }
 
 fn method_arguments(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: usize, params: &[u64],
-                    slots: &mut Vec<MethodArgument>) -> Option<(usize, usize)> {
+                    slots: &mut Vec<MethodArgument>) -> Option<(usize, usize, usize)> {
     node = ast.value_type(node);
     let mut slot = 0;
     while ast.tag.get(node) == Some(&AST_TY_ARROW) {
@@ -1794,9 +1807,31 @@ fn method_arguments(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: usize, param
         slot += 1;
         node = ast.data_b[node] as usize;
     }
+    let mut applied = 0;
+    while ast.tag.get(node) == Some(&AST_TY_APP) {
+        applied += 1;
+        node = ast.data_a[node] as usize;
+    }
     if ast.tag.get(node) != Some(&AST_TY_VAR) { return None; }
     let hash = tokens.hash[ast.tok[node] as usize];
-    params.iter().take(4).position(|&p| p == hash && p != 0).map(|param| (slot, param))
+    params.iter().take(4).position(|&p| p == hash && p != 0).map(|param| (slot, param, applied))
+}
+
+// A method without a receiver can take its constructor from a known
+// return type only in a tail position, never from an unrelated call.
+fn returns_node(core: &CoreSlab, mut node: usize, target: usize) -> bool {
+    while node > target {
+        match core.tag[node] {
+            CORE_LET | CORE_ALT | CORE_GUARDED_ALT => node = core.data_b[node] as usize,
+            CORE_CASE | CORE_IF => {
+                let start = core.data_a[node] as usize;
+                return core.extra[start + 1..start + core.data_b[node] as usize].iter()
+                    .any(|&child| returns_node(core, child as usize, target));
+            }
+            _ => return false,
+        }
+    }
+    node == target
 }
 
 struct Site {
@@ -2037,7 +2072,7 @@ impl ClassSlab {
                         }
                     }
                     if let Some(&method) = self.method(id) {
-                        let (arity, _) = method.result_param?;
+                        let (arity, _, 0) = method.result_param? else { return None };
                         if applied != arity { return None; }
                         if let Some(&known) = index.results.get(&arg) { break known?; }
                         // Specialization can ask for a method result before
@@ -2090,8 +2125,14 @@ impl ClassSlab {
                 _ => return None,
             };
         };
-        for (field, _) in projections.into_iter().rev() {
-            ty = *self.field_types.get(&(ty, field))?;
+        for (field, param) in projections.into_iter().rev() {
+            // A matched variant identifies the type argument even when
+            // another variant stores a different argument at this offset.
+            ty = if param != 0 {
+                *self.signatures.arguments.get(&(ty, u32::from(param - 1)))?
+            } else {
+                *self.field_types.get(&(ty, field))?
+            };
         }
         (ty != 0).then_some(ty)
     }
@@ -2106,25 +2147,41 @@ impl ClassSlab {
             let h = if applied == 0 {
                 self.reduce_type_family(h, &[]).unwrap_or(h)
             } else {
-                let &(head, arity) = self.applications.get(&h)?;
-                if applied != arity { return None; }
-                head
+                self.constructor_key(h, applied)?
             };
             query.arg_hashes[i] = self.common_type(query.arg_hashes[i], h)?;
         }
         // Preserve the actual result before dictionary lookup erases
         // element types for instances polymorphic in their arguments.
-        if let Some((arity, param)) = method.result_param {
+        if let Some((arity, param, 0)) = method.result_param {
             let ty = query.arg_hashes[param];
             if args.len() == arity && ty != 0 { index.results.insert(node, Some(ty)); }
         }
         Some(query)
     }
 
+    // Strip only the arguments supplied by the method, preserving any
+    // parameters already bound by the instance (e.g. Result e).
+    fn constructor_key(&self, ty: u64, supplied: usize) -> Option<u64> {
+        let &(head, arity) = self.applications.get(&ty)?;
+        let remaining = arity.checked_sub(supplied)?;
+        Some(if remaining == 0 { head } else { generic_head(head, remaining) })
+    }
+
     fn concrete_query(&self, core: &CoreSlab, f: &CoreFnMeta, node: usize, method: MethodInfo, args: &[usize], index: &mut CallIndex) -> Option<DictGoalQuery> {
         let class = self.classes[method.class_id as usize];
         let params = self.signatures.parameters(f.def_id);
         let mut query = self.infer_method_arguments(core, params, node, method, args, index)?;
+        if let Some((arity, param, applied)) = method.result_param {
+            if applied > 0 && args.len() == arity && query.arg_hashes[param] == 0 {
+                let mut end = node;
+                while let Some(&Some(next)) = index.parents.get(&end) { end = next; }
+                if returns_node(core, f.root_core as usize, end) {
+                    let ty = self.signatures.result(f.def_id, f.arity as usize)?;
+                    query.arg_hashes[param] = self.constructor_key(ty, applied)?;
+                }
+            }
+        }
         if query.arg_hashes[..class.arity as usize].contains(&0) { return None; }
         if class.arity == 1 {
             let cid = method.class_id as usize;
