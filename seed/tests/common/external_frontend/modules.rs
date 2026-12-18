@@ -97,6 +97,7 @@ pub(super) fn drive(
             clang_flags: vec![],
             output_bin: None,
             extra_roots: vec![],
+            prebuilt_stage: None,
             compare_modules: None,
             compare_main_ir: None,
             target_triple: None,
