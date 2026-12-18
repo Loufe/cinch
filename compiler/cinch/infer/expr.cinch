@@ -532,6 +532,16 @@ quote-splice-walk-list classes kinds families env locals xs found st = case xs o
     Err msg -> Err msg
     Ok (f1, s1) -> quote-splice-walk-list classes kinds families env locals rest f1 s1
 
+-- Distribute a finite choice of literal handlers over an application
+-- spine of atoms. The condition runs exactly once, outside either
+-- prompt. Restrict duplication to spines containing no nested handles.
+handler-call-spine: Expr -> Bool
+handler-call-spine e = case e of
+  EVar _ _ -> True
+  EApp _ f (EVar _ _) -> handler-call-spine f
+  EApp _ f (ELitInt _ _) -> handler-call-spine f
+  _ -> False
+
 infer: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Expr -> Store -> (CoreTerm, Store)
 infer classes kinds families env locals expr st = case infer-raw classes kinds families env locals expr st of
   (term, checked) -> case poly-elim-all (expr-span expr) env term checked of
@@ -831,6 +841,11 @@ infer-raw classes kinds families env locals expr st = case expr of
   ESupplied sp head fields -> infer-supplied classes kinds families env locals sp head fields st
   EWith s bindings body -> infer-with classes kinds families env locals bindings body None st
   EWithRepr s ty inst body -> infer-with-repr classes kinds families env locals s ty inst body None st
+  EHandle sp body (EIf at test (EHandler a (TName ta left) ls) (EHandler b (TName tb right) rs))
+    | left == right && handler-call-spine body ->
+    infer classes kinds families env locals (EIf at test
+      (EHandle sp body (EHandler a (TName ta left) ls))
+      (EHandle sp body (EHandler b (TName tb right) rs))) st
   EHandle sp body handled-by -> infer-handle classes kinds families env locals sp body handled-by st
   EHandler sp label clauses -> case fresh-meta KType st of
     (input, next) -> case fresh-meta KType next of

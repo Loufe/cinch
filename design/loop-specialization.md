@@ -371,6 +371,135 @@ a product on a second datatype with the fields reversed, boxed values,
 non-identity bases in both operand orders and nonassociative subtraction. General pending work
 still requires either more laws or storage for continuations.
 
+### Branching recursion and explicit frames
+
+[Issue 44](https://github.com/iand675/cinch/issues/44) asks what to do
+when both arguments to a strict operation are recursive calls. The
+[tree experiment](../seed/tests/cinch/fold_loops/branching_tree.cinch)
+writes the prospective lowering directly in Cinch. The compilers
+already turn the resulting tail calls into jumps. They do not yet
+derive the machine from `original`.
+
+Start with `combine (original l) (original r)`. Following
+[Danvy and Nielsen](https://tidsskrift.dk/brics/article/view/21684),
+replace the two continuations with first-order frames. During the left
+call, `AwaitLeft` holds the right subtree. During the right call,
+`AwaitRight` holds the completed left result. Both point to the
+remaining context. A completed result becomes a tip. The machine needs
+one live frame per pending fork, including on a right spine. Neither
+commutativity nor associativity is assumed.
+
+The [transition proofs](../seed/tests/cinch/lib_foldable/branching_tree_laws.cinch)
+use the very same tree and frame definitions as the executable. At any
+state the answer is `plug k (original focus)`. Each transition preserves
+this expression and removes one successor from
+`cost focus (pending k)`. Each fork contributes three transitions,
+one to descend, one to switch children and one to combine. The terminal
+state returns the value of its tip. The seed checks the local equations.
+The correspondence between those equations and the branches of the
+executable is still by inspection. The source machine retains
+`#[diverges]` because the termination checker does not infer that measure.
+
+#### Space and time
+
+The reference is an independent postorder traversal with a task stack
+and a value stack. The runtime test checks reachable LLVM back edges,
+the order-sensitive result, a 256 KiB stack limit, leak checks and
+total allocation against the reference. The recursive source also
+runs on the balanced tree. In a separate control run on Stage 3 the
+recursive source exhausted the stack on the left spine (exit 73).
+
+Local arm64 macOS results below use 100,000 forks in each skewed tree
+and a full balanced tree of height 17. Peak pending frames are therefore
+100,000 and 17 respectively. The byte counts are whole-process Cinch
+heap counters, including input construction. Peak bytes include live
+tree nodes, so they cannot be read as frame-only costs. Each cell gives
+the machine then the reference. Time is the median paired ratio over
+20 rounds after warm-up, alternating order. Timing includes startup and
+input construction with allocation instrumentation off. Other builds
+were running on this machine, so treat timings as exploratory.
+
+| Frontend | Shape | Allocated MB | Peak live MB | Time ratio |
+| --- | --- | ---: | ---: | ---: |
+| Seed | Left | 4.00 / 8.00 | 4.00 / 5.60 | 0.806 |
+| Seed | Right | 4.00 / 8.00 | 4.00 / 4.00 | 0.826 |
+| Seed | Balanced | 5.25 / 10.49 | 5.25 / 5.25 | 0.797 |
+| Stage 3 | Left | 10.40 / 15.20 | 6.40 / 8.00 | 0.863 |
+| Stage 3 | Right | 10.40 / 15.20 | 6.40 / 8.00 | 0.854 |
+| Stage 3 | Balanced | 13.63 / 19.93 | 5.25 / 5.25 | 0.829 |
+
+Run with the selected frontend from the repository root.
+
+```sh
+cargo test --manifest-path seed/Cargo.toml --test fold_loops branching_tree -- --nocapture
+cargo test --manifest-path seed/Cargo.toml --test fold_loops branching_tree_timings -- --ignored --nocapture
+cargo test --manifest-path seed/Cargo.toml --test lib_foldable branching_tree
+```
+
+The last command checks the proofs with the seed. The current staged
+checker cannot discharge all the constructor reductions (see
+[#43](https://github.com/iand675/cinch/issues/43)).
+
+A compiler pass should first restrict this to pure, strict, fully
+applied binary folds with one use of each child in order. Keep the
+existing linear cases on their cheaper paths. In particular, do not
+make a balanced tree pay for frames unconditionally. The staged
+recursive baseline allocated only 5.25 MB on that input.
+
+#### Captured branches
+
+The [effect test](../seed/tests/cinch/fold_loops/branching_tree_effects.cinch)
+suspends at a combine with both frame kinds still live. The continuation
+owns the remaining chain, including the unvisited sibling. Dropping it
+must release that chain without visiting the sibling. The abort handler
+returns the first request (1), which differs from the sibling request
+(4) and normal completion (0).
+
+For a multi-shot operation, each resumption needs the original chain.
+Immutable frames may share tails under reference counting. Destructive
+pop or reuse requires exclusive ownership, including any references
+from the suspended continuation. The two resumed values 1 and 2 each
+visit the sibling, which resumes with 5. The saved left value 3 gives
+45 and 55, encoded in order as 4555. The recursive source and the frame
+machine must both produce that result. This checks a concrete suspension
+point. The pure transition equations alone do not license a compiler
+rewrite across handlers.
+
+The deep cases build 100,000 pending frames on a 256 KiB native stack.
+One discards the unvisited siblings. The other resumes with 7 and 8,
+adding 10 for each saved left result on each replay, yielding 2,000,015
+in total. Both pass with RC and leak checks on the seed and Stage 3.
+
+#### Repeated requests
+
+Both compilers used to exhaust 256 KiB when each of 100,000 forks
+requested a decision. Even with a tail-resuming handler, each normal
+reply entered an outlined continuation that called the worker again.
+The caller still had cleanup and a yield check waiting on its stack.
+
+For a yielding bind followed by a saturated self call, the direct
+continuation receives exactly the captured locals and the reply.
+Substituting those values into its body exposes the tail edge. The
+seed keeps that body on the ordinary branch for guarded tail lowering.
+The staged emitter evaluates a plain case scrutinee once, keeps it
+live through pattern matching, and computes all next arguments before
+releasing the current roots. Fixed-size result and dispatch scratch
+slots must be in the entry block. An `alloca` inside the loop can
+grow the native stack even with no recursive calls.
+
+The [resume-edge lemma](../seed/tests/cinch/fold_loops/simulation.cinch)
+checks the local observation given equal callees and transferred
+arguments. Abort returns through the existing cleanup. Capture retains
+the original continuation, so each replay can reenter with its own
+reply. The proof assumes those transfer premises. It does not verify
+the LLVM emitter or the ownership implementation.
+
+The regression uses an ordinary handler that returns `x` and resumes
+as `k (a + 1)`. Starting at 7, the tree and a scalar countdown must
+each return 100,007. The tree frames are still explicit in the source.
+Automatic extraction from branching recursion and bounded stack for
+arbitrarily nested non-tail resumptions remain open.
+
 ## From a guarded recursive call to a loop
 
 The seed's evidence lowering can leave a test after every recursive call.

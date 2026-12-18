@@ -623,7 +623,10 @@ insert-after-entry ls fslots = case ls of
 
 hoist-frame-slots: List String -> List String
 hoist-frame-slots fn-lines =
-  let value-loop = any (\l -> l == "value.loop:") fn-lines in
+  -- Direct resumption passes owned words across the back edge. Its
+  -- evidence result and apply argument buffers are iteration-local.
+  let value-loop = any (\l -> l == "value.loop:") fn-lines ||
+        (any (\l -> l == "self.loop:") fn-lines && any (string-starts-with "  %evvs") fn-lines) in
   case partition (is-frame-alloca value-loop) fn-lines of
     ([], _) -> fn-lines
     (fslots, kept) -> insert-after-entry kept fslots
@@ -679,7 +682,7 @@ finalize-unit-ir: String -> String
 finalize-unit-ir ir =
   if ir == "" then ir
   else
-    let do-hoist = string-contains "%fslot" ir || string-contains "%value.loop" ir
+    let do-hoist = string-contains "%fslot" ir || string-contains "%value.loop" ir || string-contains "%evvs" ir
         has-def = string-contains "define " ir
     in if not do-hoist && not has-def then ir
     else
@@ -1151,7 +1154,9 @@ view-force-helper wasm32 reclaim debug = cat [
 apply-entry: String
 apply-entry = apply-entry-with-linkage False ""
 apply-entry-with-linkage: Bool -> String -> String
-apply-entry-with-linkage wasm32 linkage = cat ["define ", linkage, "i64 @__apply(i64 %closure, i64 %argc, ptr %argv)", function-open wasm32, "\nentry:\n",
+apply-entry-with-linkage wasm32 linkage = cat [
+  "declare ptr @llvm.stacksave.p0()\ndeclare void @llvm.stackrestore.p0(ptr)\n",
+  "define ", linkage, "i64 @__apply(i64 %closure, i64 %argc, ptr %argv)", function-open wasm32, "\nentry:\n",
   "  %self = inttoptr i64 %closure to ptr\n  %code = load i64, ptr %self\n  %function = inttoptr i64 %code to ptr\n",
   "  %result = call i64 %function(ptr %self, i64 %argc, ptr %argv)\n  ret i64 %result\n}\n"]
 rt-parse-nat-chars: List Char -> Nat -> Option Nat

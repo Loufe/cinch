@@ -1,3 +1,4 @@
+import cinch/runtime-ir/resume (prepare-resumptions)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDecision, CDischarge, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith, CoreEvidence, CoreTerm, UniformData, core-constructor-fields, core-data-layout, core-type, handler-abort-mask, handler-capture-mask, handler-closure-classify, handler-parts, map-recursive-functions)
@@ -27,7 +28,7 @@ import cinch/runtime-ir/array (capture-pairs, capture-types, capture-values, def
 import cinch/runtime-ir/foreign (drop-typed-fields-rev, ev-lookup-op-slot, ev-op-sig, ev-row-first-label, frame-rhs-shape, lambda-parameters, program-frame-borrows, subst-given-ev, subst-given-evs)
 import cinch/runtime-ir/alloc (ExprHooks, allocate-typed, captures-from-patterns, closure, closure-with, concrete-ctor-descriptor, demand-worker, fresh-scoped, materialize-value-ptr, request-demand, store-typed-slots)
 
-export arena-helper-worker, emit-let, ev-catch-dispatch-worker, ev-dispatch-worker, ev-external-allocator, ev-external-arena-abort, ev-external-arena-run, ev-external-catch, ev-external-reader, ev-external-run-mut, ev-external-try-throw, ev-handle, ev-perform, eval-let-body, handler-fields, subst-given-term, try-sink-partial-escape
+export ev-let-yielding, arena-helper-worker, emit-let, ev-catch-dispatch-worker, ev-dispatch-worker, ev-external-allocator, ev-external-arena-abort, ev-external-arena-run, ev-external-catch, ev-external-reader, ev-external-run-mut, ev-external-try-throw, ev-handle, ev-perform, eval-let-body, handler-fields, subst-given-term, try-sink-partial-escape
 
 #[diverges]
 subst-given-term: String -> CoreEvidence -> CoreTerm -> CoreTerm -> CoreTerm
@@ -359,7 +360,7 @@ try-let-lambda hooks definitions locals w sp id ty rhs body = case rhs of
 emit-let: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 emit-let hooks definitions locals w sp id ty rhs body =
   if ev-in-ev-function locals && term-can-yield rhs then
-    (ev-let-yielding hooks) definitions locals w sp id ty rhs body
+    (ev-let-yielding False hooks) definitions locals w sp id ty rhs body
   else if not (term-uses-id id body) then
     (case hooks.hook-expr definitions locals w rhs of
       (bound, value) -> hooks.hook-expr definitions locals (count-op False ty value bound) body)
@@ -395,8 +396,11 @@ ev-clause-arg-types closure = case closure of
     UUsageArrow u arrow -> ev-clause-arg-types (CLambda sp arrow pat body)
     other -> []
   other -> []
-ev-let-yielding: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
-ev-let-yielding hooks definitions locals w sp id rhs-ty rhs body = case body of
+-- For a tail edge the caller emits the normal successor in the current
+-- loop. Capture still installs the original continuation, with its own
+-- references. The fast edge transfers just the owned RHS to the caller.
+ev-let-yielding: Bool -> ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
+ev-let-yielding inline-fast hooks definitions locals w sp id rhs-ty rhs body = case body of
   CLocal _ _ key _ [] | key == id -> hooks.hook-expr definitions locals w rhs
   other ->
     let out-ty = core-type body in
@@ -435,7 +439,7 @@ ev-let-yielding hooks definitions locals w sp id rhs-ty rhs body = case body of
                       let w18 = line-label (emit-bubble-walk locals w17) fast-l in
                       let (w19, loaded-val) = fresh w18 "%evlv" in
                       let w20 = insn6 w19 "  " loaded-val " = load " rhs-llvm ", ptr " val-slot in
-                      case capture-values saved w20 of
+                      if inline-fast then (w20, loaded-val) else case capture-values saved w20 of
                         (w21, fcap-vals) ->
                           let call-args = typed-values (value-param-llvms (w21.context) (cap-tys <> [rhs-ty])) (fcap-vals <> [loaded-val]) in
                           case value-sret-info (w21.context) out-ty of
@@ -555,9 +559,9 @@ ev-handle: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> U
 ev-handle hooks definitions locals w sp ty label residual body handled-by = case handled-by of
   CHandler hsp hty returned operations -> case handler-parts hty of
     Some (hlabel, hinput, houtput, hrow) ->
-      let stripped = handler-strip-evidence handled-by in
+      let original = handler-strip-evidence handled-by in
       let abort-mask = handler-abort-mask handled-by in
-      let capture-mask = handler-capture-mask handled-by in
+      let (stripped, capture-mask) = prepare-resumptions label (handler-capture-mask handled-by) original in
       let has-dispatch = abort-mask + capture-mask > 0 in
       let hash-str = ev-label-hash label in
       let body-llvm = value-llvm (w.context) (core-type body) in

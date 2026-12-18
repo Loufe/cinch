@@ -681,7 +681,13 @@ pub unsafe extern "C" fn cinch_alloc_shaped(size: i64, kind: i64, field: i64) ->
     if size < 0 {
         panic_exit(b"compiler bug: cinch_alloc_shaped called with negative size");
     }
-    unsafe { crate::block::allocate_shaped(size as usize, shaped_kind(kind), field as u32, false) }
+    let kind = shaped_kind(kind);
+    if kind == crate::block::KIND_CLOSURE {
+        if let Some(p) = crate::effects::take_replay_storage(size as usize, field as u32) {
+            return p;
+        }
+    }
+    unsafe { crate::block::allocate_shaped(size as usize, kind, field as u32, false) }
 }
 
 /// [`cinch_alloc_shaped`] of an escaped closure or dictionary, described by
