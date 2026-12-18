@@ -1014,23 +1014,8 @@ fn conditional_operation_preserves_multiple_resumptions() {
 // The last guarded loop in a large module still needs a bounded stack.
 #[test]
 fn guarded_loops_do_not_compete_for_stack_safety() {
-    use std::fmt::Write;
-    let mut source = String::from(
-        "import data/nat\nimport data/int\nimport data/result\nimport effect/throw\n\n",
-    );
-    let mut result = String::from("0");
-    for i in 1..=8 {
-        writeln!(
-            source,
-            "#[decreases(n)]\nwalk{i}: Nat -> [Throw Nat] Nat\n\
-             walk{i} n = if n == 0 then throw {i} else walk{i} (n - 1)\n\n\
-             check{i}: Nat -> Int\n\
-             check{i} n = case catch (walk{i} n) of\n  Err x -> if x == {i} then 0 else 1\n  Ok _ -> 1\n"
-        ).unwrap();
-        result = format!("{result} + check{i} 250000");
-    }
-    writeln!(source, "main: Int\nmain = {result}").unwrap();
-    let (exit, output) = run_project_source_io(&source, b"", &[]).unwrap();
+    let source = common::cinch_corpus::source("fold_loops", "guarded_loops_do_not_compete_for_stack_safety");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
 }
 
