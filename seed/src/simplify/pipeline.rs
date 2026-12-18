@@ -258,6 +258,28 @@ impl Driver<'_, '_> {
         }
     }
 
+    // A strict product may sequence several effectful field initializers.
+    // Follow only guarded direct continuation edges ending in construction.
+    // This is a candidate filter. Relation::validates independently follows
+    // the actual arguments and requires every guarded call to be non-yielding.
+    fn constructs_result(&self, body: &Core, remaining: usize) -> bool {
+        match body {
+            Core::App(h, _) => matches!(&**h, Core::Ctor(..)),
+            Core::Let(v, _, _, rest) if remaining > 0 => {
+                let Some(Core::App(h, _)) = closed_loop::fallthrough(*v, rest) else {
+                    return false;
+                };
+                let Core::Global(id, _) = &**h else {
+                    return false;
+                };
+                self.defs.get(id.0.as_str()).is_some_and(|cont| {
+                    cont.meta.ev_continuation && self.constructs_result(&cont.body, remaining - 1)
+                })
+            }
+            _ => false,
+        }
+    }
+
     // lower_ev sequences potentially suspending constructor fields before
     // building the constructor. An outer guard around that sequence is
     // redundant if the inner call is closed and the outlined continuation
@@ -274,9 +296,7 @@ impl Driver<'_, '_> {
             let Some(cont) = self.defs.get(id.0.as_str()) else {
                 return false;
             };
-            if !cont.meta.ev_continuation
-                || !matches!(&cont.body, Core::App(h, _) if matches!(&**h, Core::Ctor(..)))
-            {
+            if !cont.meta.ev_continuation || !self.constructs_result(&cont.body, 16) {
                 return false;
             }
             callee = value;
@@ -411,6 +431,139 @@ fn has_static_call(e: &Core) -> bool {
     found
 }
 
+// Evaluate only the value-producing fragment: closed data, partial
+// applications, and projections of known constructors. A saturated call
+// must itself reduce in that fragment. In particular a strict field that
+// reads, throws, diverges, or needs a dictionary prevents elimination.
+struct StaticValues<'a> {
+    defs: &'a HashMap<String, &'a FnDef>,
+    fuel: usize,
+}
+
+impl StaticValues<'_> {
+    fn fields<'a>(
+        &self,
+        value: &Core,
+        v: LocalId,
+        body: &'a Core,
+    ) -> Option<(&'a Core, Vec<(LocalId, Core)>)> {
+        let Core::Case { scrut, alts } = body else {
+            return None;
+        };
+        if !matches!(logical_scrutinee(scrut), Core::Var(x) if *x == v) {
+            return None;
+        }
+        let (id, _, args) = state(value)?;
+        let (tag, arity) = self.defs.get(id.0.as_str())?.ctor?;
+        let [alt] = alts.as_slice() else { return None };
+        let CPat::Con {
+            tag: pat, fields, ..
+        } = &alt.pat
+        else {
+            return None;
+        };
+        if tag != *pat || fields.len() != arity || args.len() != arity || alt.weight.is_some() {
+            return None;
+        }
+        Some((
+            &alt.body,
+            fields.iter().copied().zip(args.iter().cloned()).collect(),
+        ))
+    }
+
+    #[crate::grows_stack]
+    fn eval(&mut self, e: &Core, env: &HashMap<LocalId, Core>) -> Option<Core> {
+        self.fuel = self.fuel.checked_sub(1)?;
+        match e {
+            Core::Var(v) => env.get(v).cloned(),
+            Core::Int(_) | Core::ConstBig { .. } | Core::Unit | Core::Bool(_) => Some(e.clone()),
+            Core::Global(id, _) if !self.defs.get(id.0.as_str())?.params.is_empty() => {
+                Some(e.clone())
+            }
+            Core::Let(v, _, rhs, body) => {
+                let value = self.eval(rhs, env)?;
+                let (tail, bindings) = self.fields(&value, *v, body)?;
+                let mut scope = env.clone();
+                scope.insert(*v, value);
+                scope.extend(bindings);
+                self.eval(tail, &scope)
+            }
+            Core::App(h, args) => {
+                if args.len() > 16 {
+                    return None;
+                }
+                let values = args
+                    .iter()
+                    .map(|x| self.eval(x, env))
+                    .collect::<Option<Vec<_>>>()?;
+                match &**h {
+                    Core::Ctor(id, _)
+                        if state(e).is_some()
+                            && self.defs.get(id.0.as_str())?.ctor?.1 == args.len() =>
+                    {
+                        Some(Core::App(h.clone(), values))
+                    }
+                    Core::Global(id, ts) => {
+                        let f = *self.defs.get(id.0.as_str())?;
+                        if !f.meta.linear.is_empty() || f.hints.required_isa != 0 {
+                            return None;
+                        }
+                        if args.len() < f.params.len() {
+                            return Some(Core::App(h.clone(), values));
+                        }
+                        if args.len() != f.params.len()
+                            || !f.meta.pure
+                            || f.prim.is_some()
+                            || f.meta.prim_body
+                            || f.ctor.is_some()
+                            || f.hints.inline == Some(crate::core::InlineHint::Never)
+                            || nodes(&f.body) > 96
+                            || ts.iter().any(|c| c.is_param())
+                        {
+                            return None;
+                        }
+                        let mut body = f.body.clone();
+                        crate::core::subst_classes(&mut body, ts);
+                        let scope = values
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, x)| (LocalId(i), x))
+                            .collect();
+                        self.eval(&body, &scope)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+        .filter(|term| nodes(term) <= 64)
+    }
+
+    fn expose(&mut self, e: &Core) -> Option<Core> {
+        let Core::Let(v, _, rhs, body) = e else {
+            return None;
+        };
+        if !matches!(&**body, Core::Case { .. })
+            || !matches!(&**rhs, Core::App(h, _) if matches!(&**h, Core::Global(..)))
+        {
+            return None;
+        }
+        let value = self.eval(rhs, &HashMap::new())?;
+        let (tail, bindings) = self.fields(&value, *v, body)?;
+        if uses_of(tail, *v) != 0 || nodes(tail) > 128 {
+            return None;
+        }
+        let mut call = tail.clone();
+        for (field, arg) in bindings {
+            if uses_of(tail, field) > 1 {
+                return None;
+            }
+            subst(&mut call, field, &arg);
+        }
+        Some(call)
+    }
+}
+
 // Specialize all static arguments together. Dropping the callback and
 // evidence parameters leaves exactly the accumulator and source state,
 // with each field of a known state constructor in a separate parameter.
@@ -422,6 +575,21 @@ fn worker(
     index: usize,
 ) -> Option<FnDef> {
     if !candidate(node) {
+        let mut exposed = StaticValues { defs, fuel: 128 }.expose(node)?;
+        // Preserve the strict context (e.g. comparing a fold's result).
+        // Commit the projection only after a worker validates in place.
+        let mut pending = vec![&mut exposed];
+        while let Some(inner) = pending.pop() {
+            if candidate(inner) {
+                if let Some(copy) = worker(inner, defs, tables, fresh, index) {
+                    *node = exposed;
+                    return Some(copy);
+                }
+            }
+            if matches!(inner, Core::App(..) | Core::Let(..)) {
+                pending.extend(child_slots(inner));
+            }
+        }
         return None;
     }
     let Core::App(h, args) = node else {

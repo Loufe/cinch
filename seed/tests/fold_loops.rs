@@ -32,6 +32,10 @@ fn calls(body: &str) -> impl Iterator<Item = &str> {
 // the producer has already evaluated its strict next state and must drop
 // it. Neither this exit nor unreachable cleanup blocks are loop costs.
 fn cycle_lines(body: &str) -> Option<Vec<&str>> {
+    cycle_paths(body, false)
+}
+
+fn cycle_paths(body: &str, before_operation: bool) -> Option<Vec<&str>> {
     let mut blocks = BTreeMap::<_, Vec<_>>::new();
     let mut block = "";
     for line in body.lines().map(str::trim) {
@@ -45,6 +49,27 @@ fn cycle_lines(body: &str) -> Option<Vec<&str>> {
         .get("entry")?
         .iter()
         .find_map(|line| line.strip_prefix("br label %"))?;
+    if before_operation {
+        // A resumable handler can itself return More. Inspect all normal
+        // paths to the back edge, stopping at the first operation lookup.
+        let mut pending = vec![header];
+        let mut seen = BTreeSet::new();
+        while let Some(label) = pending.pop() {
+            if !seen.insert(label) {
+                continue;
+            }
+            let lines = blocks.get_mut(label)?;
+            if lines
+                .iter()
+                .any(|line| symbol(line) == Some("cinch.runtime.evLookup"))
+            {
+                lines.clear();
+            } else {
+                pending.extend(lines.iter().flat_map(|line| targets(line)));
+            }
+        }
+        blocks.retain(|label, _| seen.contains(label));
+    }
     let mut live = BTreeSet::from([header]);
     loop {
         let before = live.len();
@@ -128,7 +153,23 @@ fn entry_calls<'a>(definitions: &BTreeMap<&'a str, &'a str>) -> BTreeSet<&'a str
         .collect()
 }
 
+// Native typed IR wraps the allocator in a size-specific helper. Count
+// calls to that helper even when they occur only on the finish path.
+fn allocation(name: &str) -> bool {
+    name.starts_with("cinch_alloc") || name.starts_with("cinch.typed.alloc.")
+}
+
 fn check_loops(ir: &str, driver: &str, expected_writes: &[usize], worker_arity: Option<usize>) {
+    check_against_manual(ir, driver, expected_writes, worker_arity, 1)
+}
+
+fn check_against_manual(
+    ir: &str,
+    driver: &str,
+    expected_writes: &[usize],
+    worker_arity: Option<usize>,
+    variants: usize,
+) {
     let plain = format!(".{driver}");
     let encoded = plain.replace('-', "$2d");
     let imported = encoded.replace('.', "$2e");
@@ -190,15 +231,20 @@ fn check_loops(ir: &str, driver: &str, expected_writes: &[usize], worker_arity: 
         if seen.insert(name) {
             let body = definitions[name];
             manual.extend(loop_work(body));
-            manual_allocations.extend(calls(body).filter(|n| n.contains("cinch_alloc")));
+            manual_allocations.extend(calls(body).filter(|n| allocation(n)));
             pending.extend(calls(body).filter(|n| n.contains(".manual")));
         }
     }
     assert_eq!(
-        manual.len(),
+        manual.len() * variants,
         expected_writes.len(),
         "missing hand-written reference loops"
     );
+    if variants > 1 {
+        assert_eq!(manual.len(), 1);
+        assert!(manual_allocations.is_empty());
+        manual.resize(variants, manual[0].clone());
+    }
     let mut folded = Vec::new();
     let mut effects = Vec::new();
     for root in roots {
@@ -220,9 +266,10 @@ fn check_loops(ir: &str, driver: &str, expected_writes: &[usize], worker_arity: 
                 if callee.contains("ioWrite") || callee.contains("cinch_io_write") {
                     writes += 1;
                 }
-                if callee.contains("cinch_alloc") {
+                if allocation(callee) {
                     assert!(
-                        callee.starts_with("cinch_alloc_ctor_"),
+                        callee.starts_with("cinch_alloc_ctor_")
+                            || callee.starts_with("cinch.typed.alloc.ctor."),
                         "unexpected {callee}"
                     );
                     worker_allocations.push(callee);
@@ -285,7 +332,30 @@ fn check_loops(ir: &str, driver: &str, expected_writes: &[usize], worker_arity: 
 // callee back to a vtable load. An ordinary callback is still forbidden.
 fn direct_callbacks(body: &str) -> bool {
     let mut handler_values = BTreeSet::new();
-    for line in body.lines().map(str::trim).filter(|l| l.contains("call ")) {
+    let mut slots = BTreeSet::new();
+    for line in body.lines().map(str::trim) {
+        // The seed spills the vtable entry to a local slot. Trace only
+        // straight-line reloads and invalidate a slot on every overwrite.
+        if line.ends_with(':') {
+            slots.clear();
+        }
+        if let Some((value, slot)) = line
+            .strip_prefix("store i64 ")
+            .and_then(|l| l.split_once(", ptr "))
+        {
+            slots.remove(slot);
+            if handler_values.contains(value) {
+                slots.insert(slot);
+            }
+        }
+        if let Some((result, slot)) = line.split_once(" = load i64, ptr ") {
+            if slots.contains(slot) {
+                handler_values.insert(result);
+            }
+        }
+        if !line.contains("call ") {
+            continue;
+        }
         let Some(name) = symbol(line) else {
             return false;
         };
@@ -297,7 +367,7 @@ fn direct_callbacks(body: &str) -> bool {
             if !callee.is_some_and(|v| handler_values.contains(v)) {
                 return false;
             }
-        } else if name != "cinch_ev_vtable_slot" {
+        } else if !matches!(name, "cinch_ev_vtable_slot" | "cinch.runtime.evVtableSlot") {
             continue;
         }
         if let Some((result, _)) = line.split_once(" = ") {
@@ -313,6 +383,12 @@ fn handler_dispatch_does_not_mask_indirect_callbacks() {
                     %partial = call i64 @__apply(i64 %h, i64 1, ptr %a)\n\
                     %r = call i64 @__apply(i64 %partial, i64 1, ptr %b)";
     assert!(direct_callbacks(dispatch));
+    let spill = "%h = call i64 @cinch_ev_vtable_slot(ptr %e, i64 1)\nstore i64 %h, ptr %s";
+    let reload = "%f = load i64, ptr %s\n%r = call i64 @__apply(i64 %f, i64 2, ptr %a)";
+    assert!(direct_callbacks(&format!("{spill}\n{reload}")));
+    assert!(!direct_callbacks(&format!(
+        "{spill}\nstore i64 %other, ptr %s\n{reload}"
+    )));
     assert!(!direct_callbacks(&format!(
         "{dispatch}\n%v = call i64 @__apply(i64 %arg0, i64 1, ptr %a)"
     )));
@@ -368,37 +444,58 @@ fn one_consumer_runs_on_producers_lists_and_effectful_pulls() {
 }
 
 fn driver_cycle<'a>(ir: &'a str, driver: &str) -> Vec<&'a str> {
+    cycle_lines(driver_body(ir, driver)).unwrap()
+}
+
+fn driver_body<'a>(ir: &'a str, driver: &str) -> &'a str {
     let defs = definitions(ir);
-    let entry = entry_calls(&defs);
-    entry
-        .iter()
+    let mut pending: Vec<_> = entry_calls(&defs)
+        .into_iter()
         .filter(|n| n.contains(driver))
-        .find_map(|name| {
-            let body = defs.get(name)?;
-            cycle_lines(body).or_else(|| {
-                calls(body)
-                    .filter(|n| n.contains(driver))
-                    .find_map(|n| cycle_lines(defs.get(n)?))
-            })
-        })
-        .unwrap_or_else(|| panic!("no reachable back edge for {driver}"))
+        .collect();
+    let mut seen = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        let Some(body) = defs.get(name) else { continue };
+        if cycle_lines(body).is_some() {
+            return body;
+        }
+        pending.extend(calls(body).filter(|n| n.contains(driver)));
+    }
+    panic!("no reachable back edge for {driver}")
+}
+
+// Keep the default opaque-module execution and compare it with the
+// separately compiled build whose dependency keys include checked bodies.
+// The staged frontend already produces the latter under --release.
+fn run_specialized(source: &str) -> Result<(i32, String, String), String> {
+    let result = run_project_with_ir(source)?;
+    if common::external_frontend::configured()?.is_some() {
+        return Ok(result);
+    }
+    let specialized =
+        common::source_frontend::run_project_ir_at_scope(&[("Main.cinch", source)], true)?;
+    assert_eq!((result.0, result.1), (specialized.0, specialized.1.clone()));
+    Ok(specialized)
 }
 
 #[test]
 fn boxed_accumulator_survives_loop_releases() {
     let source = common::cinch_corpus::source("fold_loops", "boxed");
-    let (exit, output, ir) = run_project_with_ir(source).unwrap();
+    let (exit, output, ir) = run_specialized(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
-    check_direct_comparisons(&ir, &["fold$2dpull"], &[("ugt", 9223372036854775805, 1)]);
+    require_direct_comparisons(&ir, &["fold$2dpull"], &[("ugt", 9223372036854775805, 1)]);
 }
 
 #[test]
 fn pipeline() {
     let source = common::cinch_corpus::source("fold_loops", "pipeline");
-    let (exit, output, ir) = run_project_with_ir(source).unwrap();
+    let (exit, output, ir) = run_specialized(source).unwrap();
     assert_eq!(exit, 0, "{output}");
     check_loops(&ir, "fold-pull", &[0], Some(3));
-    check_direct_comparisons(
+    require_direct_comparisons(
         &ir,
         &["fold$2dpull", ".manual"],
         &[("eq", 0, 2), ("ne", 6, 1)],
@@ -407,32 +504,41 @@ fn pipeline() {
 
 // Parity alone would let both loops regress to dictionary calls.
 // An immediate Nat literal is distinguishable even from a boxed operand.
-fn check_direct_comparisons(ir: &str, drivers: &[&str], expected: &[(&str, u64, usize)]) {
-    if std::env::var_os("CINCH_TEST_STANDALONE").is_none()
-        || common::external_frontend::configured().unwrap().is_none()
-    {
-        return;
-    }
-    require_direct_comparisons(ir, drivers, expected);
-}
-
 fn require_direct_comparisons(ir: &str, drivers: &[&str], expected: &[(&str, u64, usize)]) {
     for &driver in drivers {
-        let cycle = driver_cycle(ir, driver);
-        for &(predicate, literal, count) in expected {
-            let pattern = format!(" = icmp {predicate} i64 ");
-            let tagged = (literal * 2 + 1).to_string();
-            let matches = cycle
-                .iter()
-                .filter_map(|line| line.split_once(&pattern))
-                .filter(|(_, operands)| operands.split(", ").any(|v| v == tagged))
-                .count();
-            assert_eq!(matches, count, "{driver}: {cycle:?}");
-        }
-        for line in cycle_calls(&cycle) {
-            for forbidden in ["instance-method", "cinch_nat_cmp", "cinch_int_cmp", "apply"] {
-                assert!(!line.contains(forbidden), "{driver}: {line}");
-            }
+        let plain = driver.replace("$2d", "-");
+        let cycle = driver_cycle(ir, if ir.contains(driver) { driver } else { &plain });
+        require_cycle_comparisons(driver, &cycle, expected);
+    }
+}
+
+fn require_cycle_comparisons(driver: &str, cycle: &[&str], expected: &[(&str, u64, usize)]) {
+    for &(predicate, literal, count) in expected {
+        let pattern = format!(" = icmp {predicate} i64 ");
+        let tagged = literal * 2 + 1;
+        let matches = cycle
+            .iter()
+            .filter_map(|line| line.split_once(&pattern))
+            .filter(|(_, operands)| {
+                operands.split(", ").any(|v| {
+                    // LLVM accepts either decimal spelling of the same i64.
+                    v.parse::<u64>().ok() == Some(tagged)
+                        || v.parse::<i64>().ok().map(|n| n as u64) == Some(tagged)
+                })
+            })
+            .count();
+        assert_eq!(matches, count, "{driver}: {cycle:?}");
+    }
+    for line in cycle_calls(cycle) {
+        for forbidden in [
+            "instance-method",
+            "cinch_nat_cmp",
+            "cinch_int_cmp",
+            "runtime.natCmp",
+            "runtime.intCmp",
+            "apply",
+        ] {
+            assert!(!line.contains(forbidden), "{driver}: {line}");
         }
     }
 }
@@ -440,11 +546,11 @@ fn require_direct_comparisons(ir: &str, drivers: &[&str], expected: &[(&str, u64
 #[test]
 fn pipeline_io() {
     let source = common::cinch_corpus::source("fold_loops", "pipeline_io");
-    let (exit, output, ir) = run_project_with_ir(source).unwrap();
+    let (exit, output, ir) = run_specialized(source).unwrap();
     assert_eq!(exit, 0, "{output}");
     assert_eq!(output, "rmfcrmfcrmfrmfc".repeat(2));
     check_loops(&ir, "fold-pull", &[4], Some(3));
-    check_direct_comparisons(
+    require_direct_comparisons(
         &ir,
         &["fold$2dpull", ".manual"],
         &[("eq", 0, 2), ("ne", 6, 1)],
@@ -580,10 +686,24 @@ fn check_operation_cycles(ir: &str, drivers: &[&str]) {
 #[test]
 fn operation_exit_leaves_the_success_cycle_free_of_handler_work() {
     let source = common::cinch_corpus::source("fold_loops", "operation_exit");
-    let (exit, output, ir) = run_project_with_ir(source).unwrap();
+    let (exit, output, ir) = run_specialized(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
+    if common::external_frontend::configured().unwrap().is_none() {
+        for driver in ["fold-pull", ".manual"] {
+            let body = driver_body(&ir, driver);
+            assert!(direct_callbacks(body), "unresolved callback in {driver}");
+            let cycle = cycle_paths(body, true).expect("no ordinary path back to the header");
+            require_cycle_comparisons(driver, &cycle, &[("eq", 0, 1), ("eq", 3, 1)]);
+            for call in cycle_calls(&cycle) {
+                for forbidden in ["runtime.ev", ".checked", "alloc", driver] {
+                    assert!(!call.contains(forbidden), "{driver}: {call}");
+                }
+            }
+        }
+        return;
+    }
     check_operation_cycles(&ir, &["fold$2dpull", ".manual"]);
-    check_direct_comparisons(
+    require_direct_comparisons(
         &ir,
         &["fold$2dpull", ".manual"],
         &[("eq", 0, 1), ("eq", 3, 1)],
@@ -622,24 +742,216 @@ fn foldable_stops_at_the_decisive_element_across_storage_boundaries() {
     assert_eq!(output, "x".repeat(2 + 1 + 2 + 2 + 66 + 1 + 97 + 2));
 }
 
+fn run_fixture(name: &str) -> (i32, String, String) {
+    let source = common::cinch_corpus::source("fold_loops", name);
+    let files = common::cinch_corpus::project_files("fold_loops", source);
+    common::source_frontend::run_project_ir_at_scope(&files, true).unwrap()
+}
+
 #[test]
 fn foldable_method_matches_the_handwritten_list_loop() {
-    let (exit, output, ir) = common::source_frontend::run_project_ir_at_scope(&[
-        ("Main.cinch", common::cinch_corpus::source("fold_loops", "listcost")),
-        ("fixture/numbers.cinch", common::cinch_corpus::source("fold_loops", "numbers")),
-    ], true).unwrap();
+    let (exit, output, ir) = run_fixture("listcost");
     assert_eq!((exit, output.as_str()), (0, "xxxx"));
     check_loops(&ir, "list-until", &[1], Some(2));
-    let driver = if ir.contains("list$2duntil") { "list$2duntil" } else { "list-until" };
+    let driver = if ir.contains("list$2duntil") {
+        "list$2duntil"
+    } else {
+        "list-until"
+    };
     require_direct_comparisons(&ir, &[driver, ".manual"], &[("eq", 2, 1)]);
 }
 
 #[test]
 fn method_delegates_preserve_parameter_identity_and_order() {
-    let source = common::cinch_corpus::source("fold_loops", "delegates");
-    let (exit, output, _) = common::source_frontend::run_project_ir_at_scope(&[
-        ("Main.cinch", source),
-        ("fixture/choose.cinch", common::cinch_corpus::source("fold_loops", "choose")),
-    ], true).unwrap();
+    let (exit, output, _) = run_fixture("delegates");
     assert_eq!((exit, output.as_str()), (0, "aba"));
+}
+
+#[test]
+fn product_of_effectful_consumers() {
+    let (exit, output, ir) = run_fixture("product");
+    assert_eq!((exit, output), (0, "rscrscrscr".repeat(2)));
+    check_loops(&ir, "reduce", &[3], Some(3));
+    require_direct_comparisons(&ir, &["reduce", ".manual"], &[("eq", 0, 1)]);
+}
+
+#[test]
+fn combined_folds() {
+    let (exit, output, ir) = run_fixture("combined");
+    assert_eq!((exit, output), (0, "rscrscrscr".repeat(2)));
+    check_loops(&ir, "reduce", &[3], Some(3));
+    require_direct_comparisons(&ir, &["reduce", ".manual"], &[("eq", 0, 1)]);
+    // The IO action's generic partial-application entry can allocate.
+    // In the actual caller the very first call must enter the worker.
+    let defs = definitions(&ir);
+    let mut callers = defs.iter().filter(|(name, body)| {
+        name.contains(".main")
+            && calls(body).any(|n| n.contains(".reduce") || n.contains("$2ereduce"))
+    });
+    let (_, body) = callers.next().expect("missing product caller");
+    assert!(callers.next().is_none());
+    let first = calls(body).next().unwrap();
+    assert!(
+        first.contains(".reduce") || first.contains("$2ereduce"),
+        "setup call {first}"
+    );
+}
+
+#[test]
+fn nested_products_skip_and_initialize_strictly() {
+    let (exit, output, _) = run_fixture("composed");
+    assert_eq!((exit, output.as_str()), (0, "lr"));
+}
+
+#[test]
+fn product_aborts_before_the_second_consumer() {
+    let (exit, output, _) = run_fixture("product_throw");
+    assert_eq!((exit, output.as_str()), (0, ""));
+}
+
+#[test]
+fn incremental_cancellation_skips_flush() {
+    let (exit, output, _) = run_fixture("cancel");
+    assert_eq!((exit, output.as_str()), (0, "rfwrfwrfre"));
+}
+
+#[test]
+fn incremental_pairs() {
+    let (exit, output, ir) = run_fixture("pairs");
+    assert_eq!((exit, output), (0, "rfrfwrrfrfwrfrew".repeat(2)));
+    check_loops(&ir, "fold-pull", &[5], Some(3));
+    let driver = if ir.contains("fold$2dpull") {
+        "fold$2dpull"
+    } else {
+        "fold-pull"
+    };
+    require_direct_comparisons(
+        &ir,
+        &[driver, ".manual"],
+        &[("eq", 0, 2), ("eq", 4, 1), ("eq", 65, 1), ("eq", 1, 1)],
+    );
+}
+
+#[test]
+fn transducers_and_pull_match_one_manual_loop() {
+    let (exit, output, ir) = run_fixture("directions");
+    assert_eq!((exit, output), (0, "rmfcrmfcrmfrmfc".repeat(3)));
+    check_against_manual(&ir, "fold-pull", &[4, 4], Some(2), 2);
+    let defs = definitions(&ir);
+    let roots: Vec<_> = entry_calls(&defs)
+        .into_iter()
+        .filter(|n| n.contains("fold-pull") || n.contains("fold$2dpull") || n.contains(".manual"))
+        .collect();
+    assert_eq!(roots.len(), 3);
+    require_direct_comparisons(&ir, &roots, &[("eq", 0, 1), ("ne", 6, 1), ("eq", 5, 1)]);
+}
+
+#[test]
+fn structural_recursion_shapes() {
+    let source = common::cinch_corpus::source("fold_loops", "structural");
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+    for driver in [".walk", ".build", ".increment"] {
+        let cycle = driver_cycle(&ir, driver);
+        assert!(
+            cycle_calls(&cycle).iter().all(|n| !n.contains(driver)),
+            "recursive call in {driver}"
+        );
+    }
+}
+
+#[test]
+fn learning_example_cps_and_object_algebra() {
+    let lesson = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../learn/05-recursion-and-collections.md"),
+    )
+    .unwrap();
+    let source = lesson
+        .split_once("# Choose what happens next")
+        .unwrap()
+        .1
+        .split_once("```cinch\n")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+    let defs = definitions(&ir);
+    let main = defs
+        .iter()
+        .find(|(name, _)| name.ends_with(".main"))
+        .unwrap()
+        .1;
+    for callee in calls(main) {
+        assert!(
+            !allocation(callee)
+                && !callee.contains("apply")
+                && !callee.contains(".invoice")
+                && !callee.contains(".with-fee")
+                && !callee.contains(".with$2dfee"),
+            "residual callback work {callee}"
+        );
+    }
+}
+
+#[test]
+fn callback_values_preserve_strict_arguments_and_captures() {
+    let source = common::cinch_corpus::source("fold_loops", "callback_values");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, "abcde"));
+}
+
+// Run paired_fold_timings with --ignored on the selected frontend. Timing
+// is diagnostic. The non-timing tests above enforce code shape in CI.
+#[test]
+#[ignore = "paired native timing experiment"]
+fn paired_fold_timings() {
+    use std::{process::Command, time::Instant};
+    let source = common::cinch_corpus::source("fold_loops", "timing");
+    let files = common::cinch_corpus::project_files("fold_loops", source);
+    let dir = common::project("fold-timing", &files);
+    let exe = dir.join("program");
+    assert_eq!(
+        common::build_executable_with_profile(
+            &dir,
+            "Main.cinch",
+            &exe,
+            &cinch::core::TargetProfile::native()
+        )
+        .unwrap(),
+        0
+    );
+    let modes = ["manual", "pull", "push", "direct", "product"];
+    let mut order = modes;
+    for round in 0..=20 {
+        order.rotate_left(1);
+        let mut row = BTreeMap::new();
+        for index in 0..order.len() {
+            let mode = order[if round % 2 == 0 {
+                index
+            } else {
+                order.len() - index - 1
+            }];
+            let start = Instant::now();
+            let status = Command::new(&exe).arg(mode).status().unwrap();
+            let micros = start.elapsed().as_micros();
+            assert!(status.success(), "{mode}: {status}");
+            row.insert(mode, micros);
+        }
+        if round != 0 {
+            println!("microseconds {row:?}");
+        }
+    }
+    common::cleanup(&dir);
+}
+
+#[test]
+fn product_inside_a_comparison() {
+    let (exit, output, ir) = run_fixture("result_context");
+    assert_eq!((exit, output.as_str()), (0, ""));
+    check_loops(&ir, "reduce", &[0], Some(3));
+    require_direct_comparisons(&ir, &["reduce", ".manual"], &[("eq", 0, 1)]);
 }

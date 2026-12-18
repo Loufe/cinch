@@ -9,6 +9,7 @@ import cinch/partial-eval/online (pe-static-view)
 import cinch/partial-eval/env (pe-term-simple-for-inline, pe-mentions-global)
 import cinch/partial-eval/closed-loop (same-actuals, select-arm, propagate-aliases)
 import cinch/type (mono, scheme-body)
+import cinch/type/subst (same-shape, substitute)
 import cinch/type/syntax (UFun, UFunEff, UType)
 import cinch/ownership (term-uses-id)
 import data/hash-map (HashMap, hash-map-lookup, hash-map-insert, hash-map-empty)
@@ -16,7 +17,7 @@ import data/list (all, any, list-length, reverse)
 import text/lex/token (Span)
 import algebra/semigroup
 
-export fuse-pipeline, adapter-candidate
+export fuse-pipeline, adapter-candidate, open-packet
 
 adapter-candidate: CoreDefinition -> Bool
 adapter-candidate d = case (d.givens, d.private-types, d.clauses) of
@@ -146,6 +147,86 @@ data Specialization = {
 matches-state: Option String -> String -> Bool
 matches-state split name = case split of Some tag -> tag == name; None -> False
 
+exit-view: CoreDefinition -> Bool
+exit-view d = case d.clauses of
+  [CoreClause _ _ rhs] -> adapter-candidate d && not (pe-mentions-global d.name rhs)
+  _ -> False
+
+-- An imported factory may refer to another module's callback through
+-- the external ABI. Use its local body only when checked instantiation
+-- supplied the same symbol at the exact requested type.
+reference-args: List (Nat, UType) -> List UType -> Option (List (Nat, UType))
+reference-args openings actuals = case (openings, actuals) of
+  ([], []) -> Some []
+  ((key, _) : rest, ty : more) -> case reference-args rest more of
+    Some pairs -> Some ((key, ty) : pairs)
+    None -> None
+  _ -> None
+
+resolve-fields: HashMap String CoreDefinition -> CoreTerm -> CoreTerm
+resolve-fields defs term = case term of
+  CApply sp t f x -> CApply sp t (resolve-fields defs f) (resolve-fields defs x)
+  CUse sp ty name "external" ts -> case lookup-step defs name of
+    Some d -> case reference-args d.openings ts of
+      Some pairs | same-shape (substitute pairs (scheme-body d.scheme)) ty -> CUse sp ty name "value" ts
+      _ -> term
+    None -> term
+  _ -> term
+
+-- Eliminate a case on the result of a small, closed product factory.
+-- Every value substituted here must be inert. In particular a saturated
+-- function in an unused strict field cannot be silently discarded.
+#[diverges]
+packet-value: HashMap String CoreDefinition -> CoreTerm -> Bool
+packet-value defs value = case pe-spine value [] of
+  (CUse _ _ name "constructor" actuals, fields) ->
+    pe-types-closed actuals && all (packet-value defs) fields
+  _ -> literal value || static-step defs value
+
+packet-body: HashMap String CoreDefinition -> Nat -> CoreTerm -> Option CoreTerm
+packet-body defs fuel term =
+  if fuel == 0 || pe-term-nodes term > 192 then None else
+  case term of
+    CLet _ _ id _ _ rhs body | packet-value defs rhs ->
+      packet-body defs (fuel - 1) (propagate-aliases (hash-map-insert id rhs hash-map-empty) body)
+    CCase _ _ value arms -> case pe-spine value [] of
+      (CUse _ _ name "constructor" _, fields) | all (packet-value defs) fields ->
+        (case select-arm name fields arms of
+          Some selected -> packet-body defs (fuel - 1) selected
+          None -> None)
+      _ -> None
+    _ -> let resolved = resolve-fields defs term in case pe-spine resolved [] of
+      (CUse _ _ _ "constructor" _, fields) | any (static-step defs) fields && all (packet-value defs) fields -> Some resolved
+      _ -> None
+
+-- Remove exactly the bindings introduced by pattern selection.
+packet-fields: Nat -> CoreTerm -> Option CoreTerm
+packet-fields count body = if count == 0 then Some body else case body of
+  CLet _ _ id _ _ rhs rest ->
+    packet-fields (count - 1) (propagate-aliases (hash-map-insert id rhs hash-map-empty) rest)
+  _ -> None
+
+open-packet: HashMap String CoreDefinition -> Nat -> CoreTerm -> CoreTerm -> Option CoreTerm
+open-packet defs nid value arms = case pe-spine value [] of
+  (CUse sp _ name "value" actuals, args) | any (static-step defs) args && all (packet-value defs) args ->
+    (case lookup-step defs name of
+      Some d | exit-view d -> case pe-static-view sp nid d actuals [] args of
+        Some view -> case packet-body defs 32 view of
+          Some packet -> case pe-spine packet [] of
+            (CUse _ _ tag "constructor" _, fields) -> case select-arm tag fields arms of
+              Some selected -> packet-fields (list-length fields) selected
+              None -> None
+            _ -> None
+          None -> None
+        None -> None
+      _ -> None)
+  _ -> None
+
+consumes-state: Option String -> CoreTerm -> Bool
+consumes-state split arg = case pe-spine arg [] of
+  (CUse _ _ name "constructor" _, _ : _) -> matches-state split name
+  _ -> False
+
 -- The case stack lets a constructor return directly into its consumer.
 -- Failure at any edge abandons the entire transformation.
 #[diverges]
@@ -171,6 +252,18 @@ drive defs plan unrolled fuel nid stack term =
                 if term-uses-id id copy then None else
                   drive defs plan unrolled (fuel - 1) (nid + list-length fields) stack (bind-fields loc nid fields copy)
               None -> None)
+        -- Normalize a closed transition in the strict binding that
+        -- receives its result. Only continue if the same state constructor
+        -- reappears. The field bindings above retain evaluation order.
+        (CUse loc _ update "value" tys, xs) | any (consumes-state plan.split) xs ->
+          (case lookup-step defs update of
+            Some d | exit-view d -> case pe-static-view loc nid d tys [] xs of
+              Some view -> case drive defs plan unrolled (fuel - 1) (pe-term-max-id view + 1) [] view of
+                Some result | consumes-state plan.split result ->
+                  go stack (CLet sp (core-type body) id name sc result body)
+                _ -> None
+              None -> None
+            _ -> None)
         _ ->
           let safe = case pe-spine value [] of
                 (CUse _ _ tag "constructor" _, fields) -> matches-state plan.split tag || list-length fields == 0
@@ -207,6 +300,18 @@ drive defs plan unrolled fuel nid stack term =
           Some view -> drive defs plan unrolled (fuel - 1) (pe-term-max-id view + 1) stack view
           None -> None
         None -> None
+      -- A result projection can immediately destructure the state too.
+      -- Expose its case before rebuilding a heap object at the exit.
+      -- Keep the original application if the view cannot be reduced.
+      ((CUse sp _ name "value" tys, args), []) | any (consumes-state plan.split) args ->
+        (case lookup-step defs name of
+          Some d | exit-view d ->
+            (case pe-static-view sp nid d tys [] args of
+              Some view -> case drive defs plan unrolled (fuel - 1) (pe-term-max-id view + 1) [] view of
+                Some result -> Some result
+                None -> Some term
+              None -> Some term)
+          _ -> Some term)
       (_, []) -> Some term
       _ -> None
 

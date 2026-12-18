@@ -232,3 +232,165 @@ A buffer still has to build the list its client observes. Extra protocol
 allocations and indirect calls are the avoidable costs. Equality of
 traces alone says nothing about either cost, and matching instructions
 in one target configuration does not establish a throughput bound.
+
+## Composing consumers in a single traversal
+
+The [prototype](../seed/tests/cinch/fold_loops/combinators.cinch) stores
+an initial state, a transition with its full effect row and a pure
+finalizer. State is explicit in the type. The interface borrows the
+constant, result map and product operations from
+[Control.Foldl](https://raw.githubusercontent.com/Gabriella439/foldl/master/src/Control/Foldl.hs).
+A product runs two total transitions on the same input. It deliberately
+leaves open what to do if just one consumer wants to halt.
+
+Consider [sum and count](../seed/tests/cinch/fold_loops/combined.cinch).
+Relate a source state and a pair of accumulators to three worker arguments.
+On Skip, change only the source state. On Yield, run the left transition
+and then the right one, each exactly once. If either aborts, propagate
+that exit immediately. Otherwise the new pair reconstructs the state at
+the recursive call. On Done, apply both finalizers and combine the answers.
+Induction on the number of pulls gives agreement for finite runs, assuming
+the one-step obligations hold. For effectful consumers, two separate
+traversals would generally have a different trace.
+
+The compiler can expose a case on a closed factory by evaluating a
+bounded fragment of constructor applications, literals, known functions
+and pattern bindings. It must account for *every* strict field, including
+ones absent from the result. For example, the
+[empty-input test](../seed/tests/cinch/fold_loops/composed.cinch)
+still writes both initializer labels. A transitive external function
+reference can use a checked local definition only at the matching
+instantiation. The compiler commits the speculative case reduction only
+when it can validate the resulting loop. At loop exit a known finalizer
+can consume the separate fields directly.
+
+The [product-yield lemma](../seed/tests/cinch/fold_loops/simulation.cinch)
+checks the reconstruction implication under ordered events. It assumes
+the field equation. The compiler separately checks the worker against
+the exposed call. Factory evaluation and the later LLVM lowering remain
+trusted compiler code. The comparison with a handwritten loop covers the
+two-consumer example. Nested products, constants and result maps currently
+have behavioral coverage only.
+
+## Incremental output and cancellation
+
+[Through](../seed/tests/cinch/fold_loops/incremental.cinch) accepts one
+input at a time. A transition returns Done to cancel, Skip to retain
+state without output, or Yield for a single output. Normal source
+exhaustion calls the finalizer exactly once. It may produce one last
+output. Its successor is Finished, so the next demand cannot reread EOF.
+A consumer Halt bypasses both the source and finalizer. Source Skip
+changes the cursor without feeding the transformer.
+
+The [pair example](../seed/tests/cinch/fold_loops/pairs.cinch) reads
+6, 5, a skip, 3, 2, 1 and EOF. It emits 65, 32 and 1. Its zero sentinel
+is valid because the source emits only positive numbers. Compare the
+[separate cancellation cases](../seed/tests/cinch/fold_loops/cancel.cinch)
+for consumer Halt, feed Done and empty input. Multiple outputs per input
+would need a draining state or a continuation.
+
+## Which side should own the adapters?
+
+The [comparison](../seed/tests/cinch/fold_loops/directions.cinch) runs
+one source with two arrangements of the same operations. A pull adapter
+changes the source. A [transducer](../seed/tests/cinch/fold_loops/transducers.cinch)
+changes the reducer. In either arrangement each yield first maps the
+input. A rejected item leaves the accumulator unchanged. An accepted
+item runs the same consumer, including its decision to halt.
+
+The test compares each generated cycle with the same direct loop,
+including the three tagged comparisons and four IO sites. It checks
+the trace separately to distinguish permutations with identical costs.
+For this workload neither direction buys a cheaper loop. Keep both as
+ways to express composition while evaluating richer protocols. This
+experiment does not cover arbitrary nested streams or prove the complete
+fusion property studied by [Kiselyov et al.](https://arxiv.org/abs/2412.15768).
+
+## How much stack does a structural traversal need?
+
+The [structural probe](../seed/tests/cinch/fold_loops/structural.cinch)
+tests an accumulator walk, a list builder and an incrementing map on
+100,000 elements. All three have reachable back edges. The map uses the
+existing tail recursion modulo constructor lowering. A worker retains
+the destination for the pending tail and fills it when the next result
+becomes available. A proof must account for exclusive access to that
+destination and its eventual initialization. See the [mechanized OCaml
+proof](https://arxiv.org/abs/2411.19397) for a model of those obligations.
+It does not certify Cinch's reference counting or reuse decisions.
+
+Both compilers still emit a recursive call for the small right-associated
+sum. A pending addition is a computation, not a constructor field. The
+invariant for the accumulator alternative is
+`walk xs acc = acc + right-total xs`. The base uses the identity law.
+The [accumulate-sum lemma](../seed/tests/cinch/fold_loops/simulation.cinch)
+checks the associativity step for Nat. Generalizing this rewrite requires
+evidence for the operation and its identity, plus proof that moving the
+operation earlier preserves effects and termination. Subtraction already
+breaks the equation. For arbitrary pending work, an explicit stack of
+continuations can bound native stack use at the cost of storage.
+
+## From a guarded recursive call to a loop
+
+The seed's evidence lowering can leave a test after every recursive call.
+Write `G(v)` for the operation that reads the current yield status and
+returns either the ordinary result or the zero sentinel. For a fixed
+status, `G(G(v)) = G(v)`. The [guard-pass and guard-stop
+lemmas](../seed/tests/cinch/fold_loops/simulation.cinch) check the two
+implications, assuming the outcome of the first test and that zero
+remains zero. The compiler must establish that both reads are the same
+status operation with no intervening effect. A continuation installation
+or a user handler between those reads invalidates that argument.
+
+For a function `f`, specialize a worker `w = G ∘ f`. Keep the original
+entry so an ordinary return on the first step stays unchanged. In a tail
+position of `f`, replace `G(f(next))` by `w(next)`. In the corresponding
+position of `w`, the pending outer guard would form `G(G(f(next)))`.
+Idempotence reduces this to the same worker call. The other exits of
+`w` retain the pending guard. No recursive call has to save that test on
+the stack. This argument relies on the return sentinel ABI and on the
+status read being independent of reference-count cleanup.
+
+A callback branch that produces a constructor without suspending can
+continue directly. Its sibling still needs the old check, including the
+capture path. A return from a copied callback must produce the sentinel
+*locally* so the caller can install its continuation. Unconditionally
+returning from the caller here would lose that continuation. The seed
+declines this split for nested returns it cannot localize, handler frame
+allocations and lexical jumps.
+
+## Reproducing the cost checks
+
+Run the `fold_loops` target with the selected frontend. The optional
+`paired_fold_timings` test uses one separately compiled native executable.
+With the same frontend environment, run
+
+```sh
+cargo test --manifest-path seed/Cargo.toml --test fold_loops -- paired_fold_timings --ignored --nocapture
+```
+
+Each variant reads its mode at runtime and checks a ten-million-input
+checksum. The test discards a warm-up round, rotates the starting position
+and reverses alternate rounds. Divide each time by the reference time in
+the same row before taking a median. Compare product with direct, and
+both pull and push with manual. Timings include process startup. This
+benchmark isolates pure reduction costs. The separate effectful examples
+check operations and generated code without timing terminal writes.
+
+On a local arm64 macOS run of the Stage 3 compiler, 20 measured rounds
+gave the following ratios to the handwritten loops. The ranges are the
+first and third quartiles of paired times.
+
+| Variant | Reference | Median | Middle half |
+| --- | --- | ---: | ---: |
+| Product | Two accumulators | 0.998 | 0.969–1.008 |
+| Pull | Map, filter, stop | 0.984 | 0.926–1.022 |
+| Transducer | Map, filter, stop | 0.989 | 0.933–1.024 |
+
+The intervals include parity. Before specialization looked inside the
+comparison in the product arm, that variant ran at 41.1 times its
+reference in the development compiler. The [smaller regression
+case](../seed/tests/cinch/fold_loops/result_context.cinch) enforces the
+three-argument worker even when the fold result is immediately compared.
+The seed also runs the opaque module configuration for the original
+comparison examples. Direct comparison checks across imports use the
+whole-program dependency key, which permits reading checked bodies.

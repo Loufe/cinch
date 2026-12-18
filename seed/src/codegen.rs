@@ -17082,8 +17082,8 @@ impl CoreEmitter<'_, '_> {
         use crate::core::{IntOp, NatOp};
         use crate::simplify::{prim_machine_global_op, swap_cmp};
         let (inner, reverse) = match args {
-            [Core::App(_, _), Core::Int(0)] => (&args[0], false),
-            [Core::Int(0), Core::App(_, _)] => (&args[1], true),
+            [inner, Core::Int(0)] => (inner, false),
+            [Core::Int(0), inner] => (inner, true),
             _ => return Ok(None),
         };
         let outer = match f {
@@ -17093,23 +17093,45 @@ impl CoreEmitter<'_, '_> {
         };
         let Some(PrimOp::Cmp { ty: Scalar::I64, mut op }) = outer else { return Ok(None) };
         if reverse { op = swap_cmp(op); }
-        let Core::App(head, operands) = inner else { unreachable!() };
+        // A strict argument can be named before the primitive. Retain
+        // its binding for any other uses in the dynamic operand.
+        let (comparison, binding) = match inner {
+            Core::Let(id, Class::TObj, rhs, body) if matches!(rhs.as_ref(), Core::ConstBig { .. }) =>
+                (body.as_ref(), Some((*id, rhs.as_ref()))),
+            _ => (inner, None),
+        };
+        let Core::App(head, operands) = comparison else { return Ok(None) };
         let Core::Prim(prim) = head.as_ref() else { return Ok(None) };
         let nat = match prim {
             PrimOp::Nat(NatOp::Cmp) => true,
             PrimOp::Int(IntOp::Cmp) if matches!(op, CmpOp::Eq | CmpOp::Ne) => false,
             _ => return Ok(None),
         };
-        let (value, digits) = match operands.as_slice() {
-            [x, Core::ConstBig { nat: n, digits }] if *n == nat => (x, digits),
-            [Core::ConstBig { nat: n, digits }, x] if *n == nat => {
-                op = swap_cmp(op);
-                (x, digits)
+        let [left, right] = operands.as_slice() else { return Ok(None) };
+        let literal = |term: &Core| {
+            let term = match (binding, term) {
+                (Some((id, rhs)), Core::Var(v)) if *v == id => rhs,
+                _ => term,
+            };
+            match term {
+                Core::ConstBig { nat: n, digits } if *n == nat =>
+                    immediate_word(self.b.pointer_bytes, nat, digits),
+                _ => None,
             }
-            _ => return Ok(None),
         };
-        let Some(word) = immediate_word(self.b.pointer_bytes, nat, digits) else { return Ok(None) };
+        let (value, word) = if let Some(word) = literal(right) {
+            (left, word)
+        } else if let Some(word) = literal(left) {
+            op = swap_cmp(op);
+            (right, word)
+        } else {
+            return Ok(None);
+        };
         if self.reg.lends_counted(&prim.symbol()) { return Ok(None); }
+        if let Some((id, rhs)) = binding {
+            let Some(tag) = literal(rhs) else { return Ok(None) };
+            self.store_local(id, rhs, &tag.to_string())?;
+        }
         let x = self.emit_expr(value)?;
         let pred = match op {
             CmpOp::Eq => "eq", CmpOp::Ne => "ne",

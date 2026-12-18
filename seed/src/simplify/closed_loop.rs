@@ -1,7 +1,17 @@
 //! Specialization of callbacks in evidence-lowered workers.
 use super::*;
+use crate::core::CBranch;
+
+// carries_join also rejects Bubble. Here we can model a return sentinel
+// explicitly, but still must not move jumps across their lexical target.
+#[crate::grows_stack]
+fn has_jump(e: &Core) -> bool {
+    matches!(e, Core::Join { .. } | Core::Jump { .. })
+        || child_slots_imm(e).into_iter().any(has_jump)
+}
 
 struct Callback {
+    guarded: bool,
     isa: u64,
     arity: usize,
     body: Core,
@@ -28,17 +38,22 @@ pub(super) fn consume_callbacks(
                 && f.prim.is_none()
                 && f.ctor.is_none()
                 && !f.meta.prim_body
-                && f.hints.inline != Some(crate::core::InlineHint::Never)
+                && (f.meta.ev_noinline || f.hints.inline != Some(crate::core::InlineHint::Never))
                 && matches!(f.body, Core::Let(..) | Core::If(..))
                 && nodes(&f.body) <= 128
                 && !carries_quote(&f.body)
                 && !carries_count_ops(&f.body)
-                && !carries_join(&f.body)
+                && if f.meta.ev_noinline {
+                    !has_jump(&f.body)
+                } else {
+                    !carries_join(&f.body)
+                }
         })
         .map(|f| {
             (
                 f.id.0,
                 Callback {
+                    guarded: f.meta.ev_noinline,
                     isa: f.hints.required_isa,
                     arity: f.params.len(),
                     body: f.body.clone(),
@@ -88,6 +103,30 @@ fn local_arguments(args: &[Core]) -> Option<HashMap<LocalId, LocalId>> {
         .collect()
 }
 
+// A callback's Bubble returns zero to its caller. Inside a copied branch
+// it must produce that sentinel locally so the original guard can install
+// the continuation. Reject nested returns and stack-allocated handlers.
+#[crate::grows_stack]
+fn localize_returns(term: &mut Core, class: Class) -> bool {
+    #[crate::grows_stack]
+    fn safe(e: &Core) -> bool {
+        !matches!(e, Core::Bubble | Core::EvAllocEntry) && child_slots_imm(e).into_iter().all(safe)
+    }
+    match term {
+        Core::Bubble => {
+            *term = Core::Zero(class);
+            true
+        }
+        Core::Let(_, _, value, body) => safe(value) && localize_returns(body, class),
+        Core::If(test, yes, no) => {
+            safe(test)
+                && localize_returns(&mut yes.body, class)
+                && localize_returns(&mut no.body, class)
+        }
+        _ => safe(term),
+    }
+}
+
 fn fuse(
     term: &Core,
     callbacks: &HashMap<crate::core::InternedStr, Callback>,
@@ -96,7 +135,7 @@ fn fuse(
     classes: &HashMap<LocalId, Class>,
     fresh: &mut Fresh,
 ) -> Option<Core> {
-    let Core::Let(id, _, rhs, rest) = term else {
+    let Core::Let(id, class, rhs, rest) = term else {
         return None;
     };
     let Core::App(head, args) = rhs.as_ref() else {
@@ -107,6 +146,63 @@ fn fuse(
     };
     let cb = callbacks.get(&name.0)?;
     if args.len() != cb.arity || isa & cb.isa != cb.isa {
+        return None;
+    }
+    // Distribute a guarded binding over a callback's conditional.
+    // The test executes once. A branch that constructs a result without
+    // yielding can enter the normal continuation directly. The other
+    // branch retains its original status check, capture and abort arms.
+    if let Some(success) = fallthrough(*id, rest) {
+        if !matches!(success, Core::Case { scrut, .. } if matches!(scrut.as_ref(), Core::Var(v) if v == id))
+            || carries_quote(rest)
+            || carries_count_ops(rest)
+            || has_jump(rest)
+            || nodes(rest) > 160
+        {
+            return None;
+        }
+        let mut names = local_arguments(args)?;
+        let mut copy = cb.body.clone();
+        rename_binders(&mut copy, &mut names, fresh);
+        let Core::If(test, yes, no) = &mut copy else {
+            return None;
+        };
+        let empty = HashSet::new();
+        let mut primitives = HashSet::new();
+        if let Core::App(h, _) = test.as_ref() {
+            if let Core::Global(g, _) = h.as_ref() {
+                if matches!(prim_machine_global_op(&g.0), Some(PrimOp::Cmp { .. })) {
+                    primitives.insert(g.0.to_string());
+                }
+            }
+        }
+        if carries_join(test) || expr_may_yield(test, &empty, &primitives) {
+            return None;
+        }
+        let direct = |arm: &Core| {
+            matches!(arm, Core::App(h, _) if matches!(h.as_ref(), Core::Ctor(..)))
+                && !carries_join(arm)
+                && !expr_may_yield(arm, &empty, &empty)
+        };
+        let (fast, slow) = match (direct(&yes.body), direct(&no.body)) {
+            (true, false) => (yes, no),
+            (false, true) => (no, yes),
+            _ => return None,
+        };
+        if !matches!(class, Class::Obj | Class::TObj) || !localize_returns(&mut slow.body, *class) {
+            return None;
+        }
+        let mut fused = Core::Let(*id, *class, fast.body.clone(), Box::new(success.clone()));
+        let mut locals = HashMap::new();
+        rename_binders(&mut fused, &mut locals, fresh);
+        fresh.copied_here(&locals);
+        fast.body = Box::new(fused);
+        slow.body = Box::new(Core::Let(*id, *class, slow.body.clone(), rest.clone()));
+        names.retain(|local, _| local.0 >= cb.arity);
+        fresh.copied(name, &names);
+        return Some(copy);
+    }
+    if cb.guarded {
         return None;
     }
     let Core::Case { scrut, alts } = rest.as_ref() else {
@@ -262,5 +358,149 @@ pub(super) fn fallthrough(result: LocalId, body: &Core) -> Option<&Core> {
             bubble(&abort.body).then_some(&yes.body)
         }
         _ => None,
+    }
+}
+
+// Let G(v) = if yielding then Bubble else v. The read has no effects
+// and Bubble returns the zero sentinel, so G(G(v)) = G(v). For each
+// tail edge G(f(args)) introduce a worker with invariant w = G . f.
+// In w's body push G through the result positions only. The same edge
+// becomes G(G(f(args))) = w(args), with no test on the back edge.
+// Keep the original entry since an unguarded call need not equal G . f.
+pub(super) fn guard_tails(program: &mut Program, fresh: &mut Fresh) {
+    let mut copies = vec![];
+    let mut symbols: HashSet<_> = program.fns.iter().map(|f| f.id).collect();
+    for f in &mut program.fns {
+        if copies.len() >= SPEC_PER_CALLEE {
+            break;
+        }
+        if !f.meta.ev_noinline
+            || f.repr.tparams != 0
+            || !f.meta.linear.is_empty()
+            || !matches!(f.repr.result, Some(Class::TObj | Class::Obj | Class::Raw))
+            || carries_quote(&f.body)
+            || has_jump(&f.body)
+            || carries_count_ops(&f.body)
+            || nodes(&f.body) > 512
+        {
+            continue;
+        }
+        let target = GlobalId::new(format!("{}#guarded", f.id.0));
+        if !symbols.insert(target) {
+            continue;
+        }
+        let mut worker = f.clone();
+        let mut changed = false;
+        rewrite_returns(&mut worker.body, &mut |term| {
+            if let Some(call) = guarded_edge(term, f, target) {
+                *term = call;
+                changed = true;
+            }
+        });
+        if !changed {
+            continue;
+        }
+        f.body = worker.body.clone();
+        worker.id = target;
+        rewrite_returns(&mut worker.body, &mut |term| {
+            if matches!(term, Core::Let(..) | Core::If(..) | Core::Case { .. }) {
+                return;
+            }
+            if matches!(term, Core::App(h, _) if matches!(h.as_ref(), Core::Global(id, _) if *id == target))
+                || matches!(term, Core::Bubble | Core::Zero(_) | Core::Fault)
+            {
+                return;
+            }
+            let v = fresh.local();
+            let status = fresh.local();
+            let read = Core::App(
+                Box::new(Core::Prim(PrimOp::Ev {
+                    op: crate::core::EvOp::IsYielding,
+                    class: Class::Raw,
+                })),
+                vec![Core::Int(0)],
+            );
+            let test = Core::App(
+                Box::new(Core::Prim(PrimOp::Cmp {
+                    ty: Scalar::I64,
+                    op: CmpOp::Ne,
+                })),
+                vec![Core::Var(status), Core::Int(0)],
+            );
+            let result = Core::If(
+                Box::new(test),
+                CBranch::new(Core::Bubble),
+                CBranch::new(Core::Var(v)),
+            );
+            let guard = Core::Let(status, Class::Raw, Box::new(read), Box::new(result));
+            *term = Core::Let(
+                v,
+                f.repr.result.unwrap(),
+                Box::new(std::mem::replace(term, Core::Unit)),
+                Box::new(guard),
+            );
+        });
+        if let Some(p) = fresh.projection.as_deref_mut() {
+            p.copy_unit(&f.id, &worker);
+        }
+        copies.push(worker);
+    }
+    program.fns.extend(copies);
+}
+
+fn guarded_edge(term: &Core, f: &FnDef, target: GlobalId) -> Option<Core> {
+    let Core::Let(v, class, rhs, rest) = term else {
+        return None;
+    };
+    let Core::App(head, args) = rhs.as_ref() else {
+        return None;
+    };
+    // A monomorphic copy can retain its original concrete instantiation
+    // vector on the call. Preserve it together with the parameter layout.
+    let Core::Global(id, ts) = head.as_ref() else {
+        return None;
+    };
+    if Some(*class) != f.repr.result
+        || args.len() != f.params.len()
+        || *id != f.id
+        || ts.iter().any(|c| c.is_param())
+        || !matches!(fallthrough(*v, rest), Some(Core::Var(x)) if x == v)
+    {
+        return None;
+    }
+    let Core::Let(_, _, read, check) = rest.as_ref() else {
+        return None;
+    };
+    if !matches!(read.as_ref(), Core::App(_, xs) if matches!(xs.as_slice(), [Core::Int(0)]))
+        || !matches!(check.as_ref(), Core::If(_, yes, no)
+            if matches!(yes.body.as_ref(), Core::Bubble) && matches!(no.body.as_ref(), Core::Var(x) if x == v))
+    {
+        return None;
+    }
+    Some(Core::App(
+        Box::new(Core::Global(target, ts.clone())),
+        args.clone(),
+    ))
+}
+
+#[crate::grows_stack]
+fn rewrite_returns(e: &mut Core, visit: &mut impl FnMut(&mut Core)) {
+    let was_leaf = !matches!(e, Core::Let(..) | Core::If(..) | Core::Case { .. });
+    visit(e);
+    if was_leaf {
+        return;
+    }
+    match e {
+        Core::Let(_, _, _, body) => rewrite_returns(body, visit),
+        Core::If(_, yes, no) => {
+            rewrite_returns(&mut yes.body, visit);
+            rewrite_returns(&mut no.body, visit);
+        }
+        Core::Case { alts, .. } => {
+            for alt in alts {
+                rewrite_returns(&mut alt.body, visit);
+            }
+        }
+        _ => {}
     }
 }

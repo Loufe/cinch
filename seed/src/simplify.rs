@@ -7749,6 +7749,9 @@ pub(crate) fn simplify_with_foreign_and_projection(
     if opts.late_known_constructor && !opts.known_constructor_computed {
         late_known_constructor(program, &tables, &mut fresh, &mut ticks);
     }
+    if opts.inline && opts.specialise_arguments {
+        closed_loop::guard_tails(program, &mut fresh);
+    }
     if let Some(projection) = fresh.projection.as_deref_mut() { projection.retain_program(program); }
     report.ticks = ticks.ticks;
     report.case_merge = ticks.case_merge;
