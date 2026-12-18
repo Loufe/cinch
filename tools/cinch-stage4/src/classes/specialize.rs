@@ -88,42 +88,59 @@ fn copy_function(core: &mut CoreSlab, f: CoreFnMeta, id: u32) {
     });
 }
 
+struct Request {
+    node: usize,
+    template: usize,
+    keys: Vec<u64>,
+}
+
+fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
+            by_def: &[u32], templates: &[Template]) -> Vec<Request> {
+    let mut result = Vec::new();
+    let mut calls = None;
+    for n in f.node_start as usize..(f.node_start + f.node_count) as usize {
+        if core.tag[n] != CORE_GLOBAL { continue; }
+        let Some(&id) = by_def.get(core.data_a[n] as usize) else { continue };
+        let Some(t) = templates.get(id as usize) else { continue };
+        let index = calls.get_or_insert_with(|| CallIndex::new(core, f));
+        let args = index.arguments(core, n);
+        if args.len() != t.function.arity as usize { continue; }
+        let params = classes.parameter_types.get(&f.def_id).map_or(&[][..], Vec::as_slice);
+        let Some(keys) = t.receivers.iter().map(|&s| classes.argument_hash(core, params, index, args[s]))
+            .collect::<Option<Vec<_>>>() else { continue };
+        result.push(Request { node: n, template: id as usize, keys });
+    }
+    result
+}
+
 pub(super) fn specialize(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &mut CoreSlab) {
-    let mut templates: Vec<Option<Template>> = (0..hdr.defs.len()).map(|_| None).collect();
-    let found: Vec<_> = core.fns.par_iter().filter(|f| f.arity > 0
+    let templates: Vec<_> = core.fns.par_iter().filter(|f| f.arity > 0
         && hdr.defs[f.def_id as usize].decl_tag == AST_DECL_VAL_DEF)
         .filter_map(|&f| template(classes, core, f)).collect();
-    if found.is_empty() { return; }
-    for t in found {
-        let id = t.function.def_id;
-        templates[id as usize] = Some(t);
+    if templates.is_empty() { return; }
+    let mut by_def = vec![u32::MAX; hdr.defs.len()];
+    for (i, t) in templates.iter().enumerate() {
+        by_def[t.function.def_id as usize] = i as u32;
     }
 
-    // Appended specializations are themselves callers. Intern before
-    // visiting the copy, so recursive calls reuse the same definition.
+    // Gather the immutable call sites in parallel. Scatter in function
+    // order for deterministic IDs. Only the newly emitted functions need
+    // another pass, and a recursive call reuses its interned definition.
     let mut instances = HashMap::new();
     let mut next = 0;
     while next < core.fns.len() {
-        let f = core.fns[next];
-        next += 1;
-        let start = f.node_start as usize;
-        let end = start + f.node_count as usize;
-        let mut calls = None;
-        for n in start..end {
-            if core.tag[n] != CORE_GLOBAL { continue; }
-            let target = core.data_a[n];
-            let Some(Some(t)) = templates.get(target as usize) else { continue };
-            let index = calls.get_or_insert_with(|| CallIndex::new(core, &f));
-            let args = index.arguments(core, n);
-            if args.len() != t.function.arity as usize { continue; }
-            let params = classes.parameter_types.get(&f.def_id).map_or(&[][..], Vec::as_slice);
-            let Some(keys) = t.receivers.iter().map(|&s| classes.argument_hash(core, params, index, args[s]))
-                .collect::<Option<Vec<_>>>() else { continue };
-            let entry = instances.entry((target, keys));
+        let pending: Vec<_> = core.fns[next..].par_iter()
+            .flat_map_iter(|f| requests(classes, core, f, &by_def, &templates)).collect();
+        next = core.fns.len();
+        for request in pending {
+            let t = &templates[request.template];
+            let target = t.function.def_id;
+            if core.data_a[request.node] != target { continue; }
+            let entry = instances.entry((target, request.keys));
             let id = *entry.or_insert_with_key(|(_, keys)| {
                 let id = hdr.defs.len() as u32;
                 let mut types = classes.parameter_types.get(&target).cloned().unwrap_or_default();
-                types.resize(args.len(), 0);
+                types.resize(t.function.arity as usize, 0);
                 for (&slot, &key) in t.receivers.iter().zip(keys) { types[slot] = key; }
                 classes.parameter_types.insert(id, types);
                 let mut def = hdr.defs[target as usize];
@@ -133,7 +150,7 @@ pub(super) fn specialize(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &
                 copy_function(core, t.function, id);
                 id
             });
-            core.data_a[n] = id;
+            core.data_a[request.node] = id;
         }
     }
 }
