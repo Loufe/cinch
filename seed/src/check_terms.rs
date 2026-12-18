@@ -19087,6 +19087,14 @@ impl Checker {
                                     }
                                 }
                             }
+                            // With no constructor in the column's signature, Maranget's
+                            // default matrix suffices. No index trials can make a
+                            // constructor appear in the signature.
+                            // https://cambium.inria.fr/~maranget/papers/warn/warn004.html
+                            if seen_ctors.is_empty() {
+                                let defs = Self::default_pattern_rows(rows);
+                                return self.is_pattern_useful(&defs, q_tail, ty_tail);
+                            }
                             let mut active: Vec<(String, Vec<bool>, Vec<Ty>)> = Vec::new();
                             let mut all_possible_ok = true;
                             for (cname, _) in &info.ctors {
