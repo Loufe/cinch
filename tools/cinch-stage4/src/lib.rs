@@ -2044,6 +2044,38 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         );
     }
 
+    fn stage4_fixture(name: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../seed/tests/cinch/cinch_stage4").join(format!("{name}.cinch"));
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn runtime_imports_use_link_symbols_and_check_the_entire_access() {
+        use std::os::unix::process::ExitStatusExt;
+        let src = stage4_fixture("runtime");
+        let s = slab::ingest_memory_modules(&[("Main", &src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        assert_eq!(a.error_count, 0);
+        let (h, c) = classes::check_for_codegen(&s, &t, &a);
+        let ir = ir_slab::lower_and_analyze_ir_with_src(&c, s.bytes.as_slice());
+        let code = aarch64::compile_aarch64_parallel(&ir, h.defs.len());
+        let main = code.fns.iter().find(|f| f.name_hash == parser::fnv1a(b"main")).unwrap();
+        let (img, st) = macho_link::build_standalone_macho_arm64(
+            &code, &ir.rodata, main.word_offset, "cinch.runtime.test",
+        );
+        let exe = std::env::temp_dir().join(format!("cinch-runtime-{}", std::process::id()));
+        macho_link::write_macho_image(&img, st, &exe).unwrap();
+        let run = |arg| std::process::Command::new(&exe).arg(arg).status().unwrap();
+        let valid = run("a");
+        let overrun = run("ab");
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(valid.code(), Some(232));
+        assert_eq!(overrun.signal(), Some(5)); // BRK raises SIGTRAP on Darwin
+    }
+
     fn dict_fixture(name: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../seed/tests/cinch/tabled_dict").join(format!("{name}.cinch"));

@@ -213,7 +213,55 @@ pub const RT_PAR_FOR: u16 = 38;        // (n_threads, fn_ptr, ctx_ptr) -> i64
 pub const RT_SYS_EXIT: u16 = 39;       // (code) -> noreturn
 pub const RT_BUF_SET_LEN: u16 = 40;    // (buf, new_len) -> buf
 pub const RT_BUF_RESIZE_ZERO: u16 = 41;// (buf, new_len) -> buf
-pub const RT_COUNT: usize = 42;
+pub const RT_TRAP: u16 = 42; // emitted inline on both targets
+pub const RT_COUNT: usize = 43;
+
+/// The source ABI and the fast runtime ABI need not have identical
+/// arguments. For instance processArgCount takes Unit, not an empty tuple
+/// of machine arguments.
+#[derive(Clone, Copy)]
+pub(crate) enum ImportBody {
+    Runtime(u16),
+    NonnegativeWord,
+    Load { op: u16, width: u32 },
+    Store { op: u16, width: u32 },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RuntimeImport {
+    pub body: ImportBody,
+    pub params: &'static [u8],
+    pub result: u8,
+}
+
+pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
+    use crate::type_slab::{CT_BOOL, CT_I64, CT_PTR, CT_UNIT};
+    use ImportBody::*;
+    let (body, params, result): (_, &[_], _) = match symbol.strip_prefix(b"cinch.runtime.")? {
+        b"processArgCount" => (Runtime(RT_CLI_ARGC), &[CT_UNIT], CT_I64),
+        b"processArg" => (Runtime(RT_CLI_ARGV), &[CT_I64], CT_PTR),
+        b"bytesNew" => (Runtime(RT_BUF_NEW), &[CT_I64], CT_PTR),
+        b"bytesLen" | b"bytesLenI64" => (Runtime(RT_BUF_LEN), &[CT_PTR], CT_I64),
+        b"bytesData" => (Runtime(RT_BUF_DATA), &[CT_PTR], CT_I64),
+        b"bytesEq" => (Runtime(RT_BUF_EQ), &[CT_PTR, CT_PTR], CT_BOOL),
+        b"natFromI64" | b"natToI64" | b"intFromNat" | b"intToNat" =>
+            (NonnegativeWord, &[CT_I64], CT_I64),
+        b"bytesGet" | b"bytesGetU8" | b"bytesGetU8At" =>
+            (Load { op: RT_BUF_GET_U8, width: 1 }, &[CT_PTR, CT_I64], CT_I64),
+        b"bytesLoadLe32" | b"bytesLoadLe32At" =>
+            (Load { op: RT_BUF_GET_U32, width: 4 }, &[CT_PTR, CT_I64], CT_I64),
+        b"bytesLoadLe64" | b"bytesLoadLe64At" =>
+            (Load { op: RT_BUF_GET_U64, width: 8 }, &[CT_PTR, CT_I64], CT_I64),
+        b"bytesSet" | b"bytesSetU8" | b"bytesSetU8At" =>
+            (Store { op: RT_BUF_SET_U8, width: 1 }, &[CT_PTR, CT_I64, CT_I64], CT_UNIT),
+        b"bytesStoreLe32" | b"bytesStoreLe32At" =>
+            (Store { op: RT_BUF_SET_U32, width: 4 }, &[CT_PTR, CT_I64, CT_I64], CT_UNIT),
+        b"bytesStoreLe64" | b"bytesStoreLe64At" =>
+            (Store { op: RT_BUF_SET_U64, width: 8 }, &[CT_PTR, CT_I64, CT_I64], CT_UNIT),
+        _ => return None,
+    };
+    Some(RuntimeImport { body, params, result })
+}
 
 /// Look up a built-in low-level Stage 4 runtime intrinsic by its FNV-1a name hash.
 /// Returns `(rt_id, arity)`.

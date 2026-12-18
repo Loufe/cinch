@@ -813,7 +813,19 @@ impl<'a> DeclParser<'a> {
 
     fn parse_foreign_decl(&mut self, mod_id: u32, decl_idx: u32) -> ParsedDeclMeta {
         let kw = self.bump();
-        let _ = self.eat_word(H_IMPORT) || self.eat_word(H_EXPORT);
+        let imported = self.eat_word(H_IMPORT);
+        if !imported {
+            self.eat_word(H_EXPORT);
+        }
+        // Keep the link name separate from the local binding. Token indices
+        // are already global, so only the signature is rebased (LAY_NODE_B).
+        let symbol = if imported && self.peek_kind() == TOK_VAR && self.peek_hash() == fnv1a(b"ccall")
+            && self.peek_kind_at(1) == TOK_STR
+        {
+            self.pos as u32 + 1
+        } else {
+            NO_NODE
+        };
         // Optional ABI/calling convention / symbol string
         while !self.at_end() && (self.peek_kind() == TOK_STR || self.peek_kind() == TOK_VAR) {
             if self.peek_kind() == TOK_VAR && self.peek_kind_at(1) == TOK_COLON {
@@ -830,7 +842,7 @@ impl<'a> DeclParser<'a> {
             NO_NODE
         };
         self.pos = self.end;
-        let root = self.chunk.push_node(AST_DECL_FOREIGN, 0, NO_NODE, ty, kw);
+        let root = self.chunk.push_node(AST_DECL_FOREIGN, 0, symbol, ty, kw);
         ParsedDeclMeta {
             mod_id,
             decl_idx,

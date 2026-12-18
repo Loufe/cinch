@@ -213,6 +213,8 @@ impl ModuleScope {
 }
 
 pub struct HeaderIndex {
+    // Indexed by resolved definition, never by a source-level alias.
+    runtime_imports: std::collections::HashMap<u32, crate::runtime_abi::RuntimeImport>,
     pub(crate) scopes: Vec<ModuleScope>,
     pub global_types: TypeSlab,
     pub defs: Vec<GlobalDefInfo>,
@@ -757,6 +759,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     let mut record_fields = std::collections::HashMap::with_capacity(total_fields);
     let mut field_indices = FlatHashMap::with_expected(total_fields + 32);
     let mut fn_def_ids = Vec::with_capacity(total_defs);
+    let mut runtime_imports = std::collections::HashMap::new();
 
     for mut mh in per_mod {
         let def_base = defs.len() as u32;
@@ -823,12 +826,28 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             }
             if matches!(d.decl_tag, AST_DECL_VAL_DEF | AST_DECL_COREC | AST_DECL_PRIM | AST_DECL_INSTANCE) {
                 fn_def_ids.push(d.def_id);
+            } else if d.decl_tag == AST_DECL_FOREIGN {
+                let symbol = ast.data_a[d.root_node as usize];
+                if symbol != NO_NODE {
+                    let start = tokens.off[symbol as usize] as usize;
+                    let end = start + tokens.len[symbol as usize] as usize;
+                    let raw = &slab.bytes.as_slice()[start..end];
+                    if let Some(import) = raw.strip_prefix(b"\"")
+                        .and_then(|s| s.strip_suffix(b"\""))
+                        .and_then(crate::runtime_abi::runtime_import)
+                    {
+                        d.arity = import.params.len() as u16;
+                        runtime_imports.insert(d.def_id, import);
+                        fn_def_ids.push(d.def_id);
+                    }
+                }
             }
             defs.push(d);
         }
     }
 
     HeaderIndex {
+        runtime_imports,
         scopes,
         global_types,
         defs,
@@ -1803,6 +1822,64 @@ impl<'a> BodyChecker<'a> {
     }
 }
 
+// Give supported imports ordinary definition slots. Calls, aliases and
+// function values then use the same relocations as source definitions.
+fn lower_runtime_import(chunk: &mut LocalCoreChunk, import: crate::runtime_abi::RuntimeImport) -> u32 {
+    use crate::runtime_abi::{ImportBody::*, RT_BUF_LEN, RT_BUF_NEW, RT_BUF_RESIZE_ZERO, RT_CLI_ARGC, RT_TRAP};
+    let base = chunk.extra.len() as u32;
+    for (i, &rep) in import.params.iter().enumerate() {
+        let arg = chunk.push(CORE_LOCAL, rep, 0, i as u32, 0);
+        chunk.extra.push(arg);
+    }
+    let argc = import.params.len() as u32;
+    let first = chunk.extra[base as usize];
+    let (valid, value) = match import.body {
+        Runtime(RT_CLI_ARGC) => return chunk.push(CORE_INTRINSIC, CT_I64, RT_CLI_ARGC, 0, 0),
+        Runtime(RT_BUF_NEW) => {
+            // bytesNew promises zero-filled length, whereas buf-new only reserves capacity.
+            let buf = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_NEW, base, 1);
+            let (start, count) = chunk.push_extra(&[buf, first]);
+            return chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_RESIZE_ZERO, start, count);
+        }
+        Runtime(op) => return chunk.push(CORE_INTRINSIC, import.result, op, base, argc),
+        NonnegativeWord => {
+            let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
+            (chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_GE, first, zero), first)
+        }
+        Load { op, width } | Store { op, width } => {
+            let index = chunk.extra[base as usize + 1];
+            let len = chunk.push(CORE_INTRINSIC, CT_I64, RT_BUF_LEN, base, 1);
+            // Subtract only after checking the length to avoid wrapping index + width.
+            let mut valid = if width == 1 {
+                chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULT, index, len)
+            } else {
+                let size = chunk.push(CORE_LIT_INT, CT_I64, 0, width, 0);
+                let fits = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, size, len);
+                let limit = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SUB, len, size);
+                let inside = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, index, limit);
+                chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, fits, inside)
+            };
+            let call = chunk.push(CORE_INTRINSIC, import.result, op, base, argc);
+            let value = if matches!(import.body, Store { .. }) {
+                if width == 1 {
+                    let byte = chunk.extra[base as usize + 2];
+                    let max = chunk.push(CORE_LIT_INT, CT_I64, 0, 255, 0);
+                    let fits = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, byte, max);
+                    valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, valid, fits);
+                }
+                let unit = chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
+                chunk.push(CORE_LET, CT_UNIT, argc as u16, call, unit)
+            } else {
+                call
+            };
+            (valid, value)
+        }
+    };
+    let trap = chunk.push(CORE_INTRINSIC, import.result, RT_TRAP, 0, 0);
+    let (start, count) = chunk.push_extra(&[valid, value, trap]);
+    chunk.push(CORE_IF, import.result, 0, start, count)
+}
+
 /// Execute Phase 3 end-to-end across all 524 stdlib modules:
 /// Wave 0 (global header index + `TypeSlab`) + Wave 1 (18-core parallel body check & `CoreSlab`).
 pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSlab) -> (HeaderIndex, CoreSlab) {
@@ -1837,6 +1914,27 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                 locals.clear();
                 scratch.clear();
                 let node_start = chunk.tag.len() as u32;
+
+                if info.decl_tag == AST_DECL_FOREIGN {
+                    let import = hdr.runtime_imports[&def_id];
+                    let root_core = lower_runtime_import(&mut chunk, import);
+                    chunk.fns.push(CoreFnMeta {
+                        def_id,
+                        mod_id: info.mod_id,
+                        name_tok: info.name_tok,
+                        name_hash: info.name_hash,
+                        root_core,
+                        node_start,
+                        node_count: chunk.tag.len() as u32 - node_start,
+                        arity: info.arity,
+                        local_count: info.arity + u16::from(matches!(import.body, crate::runtime_abi::ImportBody::Store { .. })),
+                        ret_rep: import.result,
+                        effect_mask: EFF_PURE,
+                        is_leaf: 0,
+                        ownership_ok: 1,
+                    });
+                    continue;
+                }
 
                 let mut checker = BodyChecker {
                     src: src_bytes,

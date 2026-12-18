@@ -794,6 +794,7 @@ fn emit_fn_aarch64(
                 let dst_dead = matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead));
                 let rd = dst_reg(dst, locs);
                 match rt_id {
+                    crate::runtime_abi::RT_TRAP => out.push(0xd420_0000), // brk #0
                     RT_BUF_LEN => {
                         if !dst_dead {
                             out.push(enc_ldr_uoff(rd, X0, 8));

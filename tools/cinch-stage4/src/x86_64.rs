@@ -1002,6 +1002,7 @@ fn emit_fn_x86_64(
                 let pushed = flush_pending_args(pending_args, out);
                 let rd = dst_reg(dst, locs);
                 match rt_id {
+                    crate::runtime_abi::RT_TRAP => out.extend_from_slice(&[0x0f, 0x0b]), // ud2
                     RT_BUF_LEN => {
                         emit_load_mem(out, rd, RDI, 8);
                     }
