@@ -1538,7 +1538,7 @@ impl<'a> BodyChecker<'a> {
                     H_OP_GE => (PRIM_GE, TID_BOOL),
                     H_OP_AND => (PRIM_AND, TID_BOOL),
                     H_OP_OR => (PRIM_OR, TID_BOOL),
-                    H_OP_CONS => (PRIM_CONS, tr),
+                    crate::parser::H_LIST_CONS | H_OP_CONS => (PRIM_CONS, tr),
                     H_OP_APPEND => (PRIM_APPEND, tl),
                     _ => (PRIM_CALL_OP, self.cells.fresh_var()),
                 };
@@ -1756,13 +1756,16 @@ impl<'a> BodyChecker<'a> {
                                     };
                                     (ALT_KIND_INT, val)
                                 }
+                                AST_PAT_LIST if self.ast.data_b[pat as usize] == 0 => (ALT_KIND_CTOR, LIST_NIL_TAG),
                                 AST_PAT_CON => {
                                     let ph = if (ptok as usize) < self.tokens.hash.len() {
                                         self.tokens.hash[ptok as usize]
                                     } else {
                                         0
                                     };
-                                    if ph == H_TRUE {
+                                    if matches!(ph, crate::parser::H_LIST_CONS | H_OP_CONS) {
+                                        (ALT_KIND_CTOR, LIST_CONS_TAG)
+                                    } else if ph == H_TRUE {
                                         (ALT_KIND_INT, 1u32)
                                     } else if ph == H_FALSE {
                                         (ALT_KIND_INT, 0u32)

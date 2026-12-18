@@ -223,6 +223,15 @@ impl<'a> FnLowerer<'a> {
         l
     }
 
+    fn cons_cell(&mut self, head: u32, tail: u32) -> u32 {
+        self.is_leaf = false;
+        let cell = self.alloc_vreg();
+        self.chunk.emit(IR_ALLOC_OBJ, CT_PTR, cell, LIST_CONS_TAG, 2);
+        self.chunk.emit(IR_STORE_FIELD, CT_UNIT, cell, head, 0);
+        self.chunk.emit(IR_STORE_FIELD, CT_UNIT, cell, tail, 1);
+        cell
+    }
+
     fn lower_node(&mut self, node: u32, depth: u32, in_tail: bool) -> u32 {
         if node == NO_CORE || (node as usize) >= self.core.tag.len() {
             let v = self.alloc_vreg();
@@ -344,12 +353,7 @@ impl<'a> FnLowerer<'a> {
                 let vl = self.lower_node(a, depth + 1, false);
                 let vr = self.lower_node(b, depth + 1, false);
                 if aux == PRIM_CONS {
-                    self.is_leaf = false;
-                    let obj = self.alloc_vreg();
-                    self.chunk.emit(IR_ALLOC_OBJ, CT_PTR, obj, 1, 2);
-                    self.chunk.emit(IR_STORE_FIELD, CT_UNIT, obj, vl, 0);
-                    self.chunk.emit(IR_STORE_FIELD, CT_UNIT, obj, vr, 1);
-                    return obj;
+                    return self.cons_cell(vl, vr);
                 }
                 let v = self.alloc_vreg();
                 let irop = match aux {
@@ -631,18 +635,12 @@ impl<'a> FnLowerer<'a> {
             }
             CORE_TUPLE | CORE_LIST | CORE_RECORD => {
                 if tag == CORE_LIST {
-                    // Build right-nested Cons/Nil list (`Nil = 0`, `Cons = 1`)!
                     let mut acc = self.alloc_vreg();
-                    self.chunk.emit(IR_CONST_I64, CT_I64, acc, 0, 0);
+                    self.chunk.emit(IR_CONST_I64, CT_I64, acc, LIST_NIL_TAG, 0);
                     for k in (0..(b as usize)).rev() {
                         let elem = self.core.extra[a as usize + k];
                         let ve = self.lower_node(elem, depth + 1, false);
-                        self.is_leaf = false;
-                        let cell = self.alloc_vreg();
-                        self.chunk.emit(IR_ALLOC_OBJ, CT_PTR, cell, 1, 2);
-                        self.chunk.emit(IR_STORE_FIELD, CT_UNIT, cell, ve, 0);
-                        self.chunk.emit(IR_STORE_FIELD, CT_UNIT, cell, acc, 1);
-                        acc = cell;
+                        acc = self.cons_cell(ve, acc);
                     }
                     return acc;
                 }

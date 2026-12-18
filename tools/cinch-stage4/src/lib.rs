@@ -2072,6 +2072,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn list_cons_and_tight_type_annotations_are_distinct() {
+        let exe = build_fixture("cons");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn inline_integer_fragments_observe_operand_width_and_signedness() {
         let exe = build_fixture("integers");
         let status = std::process::Command::new(&exe).status().unwrap();

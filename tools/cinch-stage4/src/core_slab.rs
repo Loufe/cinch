@@ -54,6 +54,9 @@ pub const PRIM_GT: u16 = 10;
 pub const PRIM_GE: u16 = 11;
 pub const PRIM_AND: u16 = 12;
 pub const PRIM_OR: u16 = 13;
+// Shared by case discrimination, list literals and infix list construction.
+pub const LIST_NIL_TAG: u32 = 0;
+pub const LIST_CONS_TAG: u32 = 1;
 pub const PRIM_CONS: u16 = 14;
 pub const PRIM_APPEND: u16 = 15;
 pub const PRIM_CALL_OP: u16 = 16; // generic operator call

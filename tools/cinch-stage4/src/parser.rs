@@ -98,6 +98,7 @@ pub const H_DOLLAR: u64 = fnv1a(b"$");
 pub const H_DOTDOT: u64 = fnv1a(b"..");
 pub const H_UNDERSCORE: u64 = fnv1a(b"_");
 pub const H_COLON_EQ: u64 = fnv1a(b":=");
+pub const H_LIST_CONS: u64 = fnv1a(b":");
 pub const H_DOUBLE_COLON: u64 = fnv1a(b"::");
 
 // ── Node child layout table (for 100% airtight parallel chunk rebasing) ─────
@@ -208,7 +209,7 @@ fn op_prec(h: u64) -> (u8, bool) {
         H_OR => (3, true),
         H_AND => (4, true),
         H_EQEQ | H_NEQ | H_LT | H_LE | H_GT | H_GE => (5, false),
-        H_CONS | H_APPEND | H_SEMI_OP => (6, true),
+        H_LIST_CONS | H_CONS | H_APPEND | H_SEMI_OP => (6, true),
         H_FMAP | H_AP => (6, false),
         H_PLUS | H_MINUS => (7, false),
         H_STAR | H_SLASH | H_MOD => (8, false),
@@ -221,6 +222,8 @@ struct DeclParser<'a> {
     kind: &'a [u8],
     flags: &'a [u8],
     col: &'a [u16],
+    off: &'a [u32],
+    len: &'a [u16],
     hash: &'a [u64],
     pos: usize,
     end: usize,
@@ -1158,6 +1161,13 @@ impl<'a> DeclParser<'a> {
         lhs
     }
 
+    // A type annotation touches the preceding token. The same colon after
+    // whitespace is right-associative list construction in terms and patterns.
+    fn list_cons(&self) -> bool {
+        self.peek_kind() == TOK_COLON && self.pos > 0
+            && self.off[self.pos - 1] + u32::from(self.len[self.pos - 1]) < self.off[self.pos]
+    }
+
     fn parse_expr(&mut self, min_prec: u8) -> u32 {
         let mut lhs = self.parse_app_expr();
         if lhs == NO_NODE {
@@ -1167,14 +1177,14 @@ impl<'a> DeclParser<'a> {
             if self.at_end() {
                 break;
             }
-            // Type annotation `e : T`
-            if self.peek_kind() == TOK_COLON && min_prec == 0 {
+            // Type annotation `e: T`
+            if self.peek_kind() == TOK_COLON && !self.list_cons() && min_prec == 0 {
                 let ctok = self.bump();
                 let ty = self.parse_type_full();
                 lhs = self.chunk.push_node(AST_EXPR_ANN, 0, lhs, ty, ctok);
                 continue;
             }
-            if self.peek_kind() != TOK_OP && self.peek_kind() != TOK_QUAL_SLASH {
+            if self.peek_kind() != TOK_OP && self.peek_kind() != TOK_QUAL_SLASH && !self.list_cons() {
                 break;
             }
             let h = self.peek_hash();
@@ -1944,7 +1954,7 @@ impl<'a> DeclParser<'a> {
             p = self.chunk.push_node(AST_PAT_CON, 0, es, el, ctok);
         }
         // Infix cons pattern `x :: xs`
-        if self.is_op(H_DOUBLE_COLON) {
+        if self.is_op(H_DOUBLE_COLON) || self.list_cons() {
             let ctok = self.bump();
             let rhs = self.parse_pat_full();
             let (es, el) = self.chunk.push_extra_slice(&[p, rhs]);
@@ -2096,6 +2106,8 @@ pub fn parse_all_decls_parallel(tokens: &CpuTokenSlab) -> AstSlab {
                     kind: &tokens.kind,
                     flags: &tokens.flags,
                     col: &tokens.col,
+                    off: &tokens.off,
+                    len: &tokens.len,
                     hash: &tokens.hash,
                     pos: d.tok_start as usize,
                     end: (d.tok_start + d.tok_len) as usize,
