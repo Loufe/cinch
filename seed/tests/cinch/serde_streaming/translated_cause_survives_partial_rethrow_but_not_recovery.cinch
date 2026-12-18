@@ -1,0 +1,69 @@
+-- expect: run 7
+import data/serde
+import data/serde/binary
+import data/serde/json
+import data/core (List, Nil, Cons, Result, Ok, Err, Option, Some, None)
+import effect/throw
+
+data Inner
+  | Refused: I64 -> Inner
+
+data Outer
+  | Failed: Int -> Outer
+
+extend AttachmentValue | OriginalError Inner
+
+instance Serialize_Inner: Serialize Inner
+  serialize-into sink inner = case inner of Refused n -> sink.ser-i64 n
+
+instance Deserialize_Inner: Deserialize Inner
+  deserialize-from src = do
+    n <- src.de-i64 ()
+    pure (Refused n)
+
+instance Throwable_Inner: Throwable Inner
+  throwable-attachment inner = attachment "Main.Inner" OriginalError inner
+
+translated: Bool -> [Throw Outer] Int
+translated recover = try
+    throw (Refused 41)
+  catch
+    Refused n -> if recover then 5 else throw (Failed 9)
+
+partial: Bool -> [Throw Outer] Int
+partial recover = try
+    translated recover
+  catch
+    Failed 0 -> 6
+
+capture: Bool -> Caught Bool
+capture recover = try (do
+    n <- partial recover
+    throw (Failed n))
+  catch
+    Failed n with trace -> MkCaught (n == 9) trace
+
+has-cause: List TraceSegment -> Bool
+has-cause segments = case segments of
+  Cons (Cause entry (MkTrace (Cons (MkTraceSegment _ _ _) Nil))) Nil -> case attachment-value entry of
+    Some (OriginalError (Refused 41)) -> True
+    _ -> False
+  Cons (MkTraceSegment _ _ _) rest -> has-cause rest
+  _ -> False
+
+valid: Result String (Caught Bool) -> Bool
+valid result = case result of
+  Ok (MkCaught True (MkTrace segments)) -> has-cause segments
+  _ -> False
+
+registry: TypeRegistry
+registry = register-type "Main.Inner" OriginalError empty-registry
+
+main: Int
+main = case capture True of
+  MkCaught False (MkTrace (Cons (MkTraceSegment _ _ _) Nil)) -> case try-result (translated False) of
+    Err (Failed 9) -> case (encode-binary (capture False), encode-json (capture False)) of
+      (Ok bytes, Ok json) -> if valid (decode-binary-with registry bytes) && valid (decode-json-with registry json) then 7 else 1
+      _ -> 2
+    _ -> 3
+  _ -> 4

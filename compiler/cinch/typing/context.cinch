@@ -673,7 +673,7 @@ copyable-type: TypingContext -> List UType -> Nat -> UType -> Bool
 copyable-type context seen fuel ty = if fuel == 0 then False else let remaining = fuel - 1 in case task-base ty of
   UTuple fields -> copyable-tuple context seen remaining fields
   USigma id name domain body -> copyable-type context seen remaining domain && copyable-type context seen remaining body
-  UApp (UCon name (KFun KType KType)) element -> if cell-type-name name || has name ["RawPtr", "Borrowed", "MaybeNull"] then True else if array-type-name name then copyable-type context seen remaining element
+  UApp (UCon name (KFun KType KType)) element -> if cell-type-name name || has name ["RawPtr", "Borrowed", "MaybeNull"] then True else if name == "Managed" || name == "LocalManaged" || name == "Owned" then False else if array-type-name name then copyable-type context seen remaining element
     else copyable-data context seen remaining ty
   UApp (UApp (UCon name kind) region) carrier -> if name == "Ref" then
     (case borrowed-carrier (task-base ty) of Some payload -> True; None -> False)
@@ -789,6 +789,8 @@ task-shareable-walk context seen fuel ty = if fuel == 0 then None else if scoped
       (case task-shareable-walk context seen (fuel - 1) element of
         Some seen1 -> Some seen1
         None -> if context-type-is-unique context element && task-transfer-safe context [] (fuel - 1) element then Some seen else None)
+    else if name == "Managed" && kind-equal kind (KFun KType KType) then task-shareable-walk context seen (fuel - 1) element
+    else if name == "LocalManaged" || name == "Owned" then None
     else if (array-type-name name || cell-type-name name || shareable-stdlib-unary name) && kind-equal kind (KFun KType KType) then task-shareable-walk context seen (fuel - 1) element
     else task-data-walk context True seen fuel ty
   UApp (UApp (UCon name kind) owner) region -> if name == "b.Scope" then Some seen
@@ -942,6 +944,8 @@ share-summary-walk datas usage seen fuel ty = if fuel == 0 then None else case t
     None -> None
     Some seen1 -> share-summary-walk datas usage seen1 fuel body
   UApp (UCon name kind) element -> if name == "b.Io" then Some seen
+    else if name == "Managed" && kind-equal kind (KFun KType KType) then share-summary-walk datas usage seen (fuel - 1) element
+    else if name == "LocalManaged" || name == "Owned" then None
     else if (array-type-name name || cell-type-name name || shareable-stdlib-unary name) && kind-equal kind (KFun KType KType) then share-summary-walk datas usage seen (fuel - 1) element
     else share-summary-data-walk datas usage seen fuel ty
   UApp (UApp (UCon name kind) owner) region -> if name == "b.Scope" then Some seen
@@ -1190,14 +1194,24 @@ use-count interrupted id term = case interrupted of
     Some actual -> if place-prefix actual path then Some (1, 1) else Some (0, 0)
     None -> use-count-term interrupted id term)
   other -> use-count-term interrupted id term
+-- An interruption inside the protected prefix consumes the guarded
+-- resource by running its disposer. Only continuing paths reach the next
+-- use. Other live bindings still need the ordinary interruption check.
+use-count-after-prefix: UseInterruptions -> Nat -> CoreTerm -> Option (Nat, Nat) -> Option (Nat, Nat)
+use-count-after-prefix policy id first next =
+  let before = use-count policy id first in case first of
+    CPrimitive _ _ "using-unwind" (CArgument _ _ (CArgument _ (CLocal _ _ resource _ _) _)) | resource == id ->
+      use-count-sequence before next
+    _ -> use-count-after policy first before next
+
 #[diverges]
 use-count-term: UseInterruptions -> Nat -> CoreTerm -> Option (Nat, Nat)
 use-count-term interrupted id term = case term of
   CLocal sp ty key name actuals -> if id == key then Some (1, 1) else Some (0, 0)
   CLambda sp ty p body -> if task-id-present id (task-pattern-ids p) then Some (0, 0) else (case use-count interrupted id body of Some (0, 0) -> Some (0, 0); other -> None)
-  CLet sp ty key name sc rhs body -> use-count-after interrupted rhs (use-count interrupted id rhs) (if id == key then Some (0, 0) else use-count interrupted id body)
-  CIf sp ty condition yes no -> use-count-after interrupted condition (use-count interrupted id condition) (use-count-choice (use-count interrupted id yes) (use-count interrupted id no))
-  CCase sp ty value alts -> use-count-after interrupted value (use-count interrupted id value) (use-count-alternatives interrupted id alts)
+  CLet sp ty key name sc rhs body -> use-count-after-prefix interrupted id rhs (if id == key then Some (0, 0) else use-count interrupted id body)
+  CIf sp ty condition yes no -> use-count-after-prefix interrupted id condition (use-count-choice (use-count interrupted id yes) (use-count interrupted id no))
+  CCase sp ty value alts -> use-count-after-prefix interrupted id value (use-count-alternatives interrupted id alts)
   CScope sp ty region evidence callback -> use-count-once interrupted id callback
   CPrimitive sp ty op (CArgument at cell (CArgument bt callback (CArgumentsEnd end))) | (op == "memo-init") ->
     use-count-sequence (use-count interrupted id cell) (use-count-choice (Some (0, 0)) (use-count-once interrupted id callback))
@@ -1207,6 +1221,11 @@ use-count-term interrupted id term = case term of
     use-count interrupted id place
   CPrimitive sp ty op (CArgument at callback (CArgumentsEnd end)) | op == "thunk-delay" ->
     use-count-choice (Some (0, 0)) (use-count-once interrupted id callback)
+  -- An unwind reference borrows the resource until the guarded call returns.
+  CPrimitive _ _ "using-unwind" (CArgument _ body (CArgument _ _ (CArgument _ _ (CArgumentsEnd _)))) ->
+    use-count interrupted id body
+  CPrimitive sp ty op (CArgument _ body (CArgument _ res (CArgument _ close (CArgumentsEnd _)))) | op == "using-cleanup" ->
+    use-count-sequence (use-count-sequence (use-count interrupted id close) (use-count interrupted id res)) (use-count interrupted id body)
   CSpawn sp ty token callback ->
     use-count-after interrupted token (use-count interrupted id token) (use-count-once interrupted id callback)
   CPrimitive sp ty op (CArgument _ r (CArgument _ body (CArgumentsEnd _))) | op == "conc-run-blocking" ->
@@ -1484,6 +1503,11 @@ task-transfer-safe context seen fuel ty = if fuel == 0 then False else
                 (case args of
                   [elem-ty] -> task-shareable context [] remaining elem-ty || (context-type-is-unique context elem-ty && task-transfer-safe context seen remaining elem-ty)
                   _ -> False)
+              else if name == "LocalManaged" then False
+              else if name == "Managed" then
+                (case args of [elem-ty] -> task-shareable context [] remaining elem-ty; _ -> False)
+              else if name == "Owned" then
+                (case args of [elem-ty] -> task-transfer-safe context seen remaining elem-ty; _ -> False)
               else if cell-type-name name then task-types-property context True [] remaining args
               else if array-type-name name then task-transfer-types context seen remaining [] args else
               (case hash-map-lookup name (context.data-map) of

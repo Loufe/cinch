@@ -1954,6 +1954,7 @@ fn lower_stmt_list(
     for stmt in stmts {
         let stmt_span = match stmt {
             DoStmt::Bind { span, .. } | DoStmt::Let { span, .. } | DoStmt::Expr { span, .. } => *span,
+            DoStmt::Using { span, .. } => *span,
             DoStmt::Splice { span, .. } => *span,
         };
         if outermost {
@@ -1964,6 +1965,12 @@ fn lower_stmt_list(
                 Some(stmts) => lower_stmt_list(cx, &stmts, false, plan, marks, tstmts)?,
                 None => lower_bind_stmt(cx, pat, term, *span, plan, tstmts)?,
             },
+            DoStmt::Using { pat, term, span, .. } => {
+                match matching_bind(cx, pat, term, *span) {
+                    Some(stmts) => lower_stmt_list(cx, &stmts, false, plan, marks, tstmts)?,
+                    None => lower_bind_stmt(cx, pat, term, *span, plan, tstmts)?,
+                }
+            }
             DoStmt::Let { decls, .. } => {
                 for d in decls {
                     let (pat, body) = match d {

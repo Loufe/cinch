@@ -221,6 +221,14 @@ pub(crate) enum ECore {
     /// Potentially-yielding effectful call expression (lowered with cooperative
     /// `cinch_ev_is_yielding()` bubble check).
     EffCheck(Box<ECore>, Ty),
+    /// A potentially-yielding expression paired with the cleanup calls to
+    /// run before propagating a cooperative abort. Each pair is a resource
+    /// local and its close-function local, in LIFO order.
+    AbortCleanup {
+        cleanups: Vec<(LocalId, LocalId, ast::Span)>,
+        body: Box<ECore>,
+        ret_ty: Ty,
+    },
 }
 
 #[derive(crate::StackClone, Debug)]
@@ -632,7 +640,8 @@ fn push_ecore_children<'a>(node: &'a mut ECore, pending: &mut Vec<&'a mut ECore>
         | ECore::BoxGet(body, _)
         | ECore::BoxClear(body, _)
         | ECore::RefSet(_, body, _)
-        | ECore::EffCheck(body, _) => pending.push(body),
+        | ECore::EffCheck(body, _)
+        | ECore::AbortCleanup { body, .. } => pending.push(body),
         ECore::HandleEvidence { handler, body, .. } => {
             pending.push(body);
             pending.push(handler);
@@ -732,6 +741,13 @@ fn free_locals(e: &ECore, bound: &mut Vec<LocalId>, out: &mut Vec<LocalId>) {
     match e {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             free_locals(body, bound, out)
+        }
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            for (resource, close, _) in cleanups {
+                if !bound.contains(resource) && !out.contains(resource) { out.push(*resource); }
+                if !bound.contains(close) && !out.contains(close) { out.push(*close); }
+            }
+            free_locals(body, bound, out);
         }
         ECore::Var(l) => {
             if !bound.contains(l) && !out.contains(l) {
@@ -928,6 +944,9 @@ fn hoist_lambdas_in(e: &mut ECore, hint: &str, counter: &mut usize, fns: &mut Ve
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             hoist_lambdas_in(body, hint, counter, fns, tparams, scope)
         }
+        ECore::AbortCleanup { body, .. } => {
+            hoist_lambdas_in(body, hint, counter, fns, tparams, scope)
+        }
         ECore::Int(_) | ECore::Wide(_)
         | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_)
         | ECore::Lit(_)
@@ -1112,6 +1131,13 @@ fn assign_locals(e: &ECore, map: &mut HashMap<LocalId, LocalId>, next: &mut usiz
     match e {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             assign_locals(body, map, next)
+        }
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            for (resource, close, _) in cleanups {
+                note_local(*resource, map, next);
+                note_local(*close, map, next);
+            }
+            assign_locals(body, map, next);
         }
         ECore::Var(l) => note_local(*l, map, next),
         ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_) | ECore::Lit(_) | ECore::Bool(_) | ECore::Unit | ECore::Global(..)
@@ -1325,6 +1351,11 @@ fn remap_ecore(e: &ECore, r: &Remap) -> ECore {
             result_ty: result_ty.clone(),
         },
         ECore::At(sp, body) => ECore::At(*sp, Box::new(remap_ecore(body, r))),
+        ECore::AbortCleanup { cleanups, body, ret_ty } => ECore::AbortCleanup {
+            cleanups: cleanups.iter().map(|(resource, close, span)| (m(resource), m(close), *span)).collect(),
+            body: Box::new(remap_ecore(body, r)),
+            ret_ty: r.ty(ret_ty),
+        },
         ECore::Var(l) => ECore::Var(m(l)),
         ECore::Int(v) => ECore::Int(*v),
         ECore::Wide(v) => ECore::Wide(*v),
@@ -1524,6 +1555,7 @@ fn def_parts(e: &ECore, parts: &mut CopyParts) {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             def_parts(body, parts)
         }
+        ECore::AbortCleanup { body, .. } => def_parts(body, parts),
         ECore::Quote { holes, body, .. } => {
             for h in holes {
                 def_parts(h, parts);
@@ -1609,6 +1641,7 @@ fn resolve_lit_words(e: &mut ECore, lits: &[ECore]) {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             resolve_lit_words(body, lits)
         }
+        ECore::AbortCleanup { body, .. } => resolve_lit_words(body, lits),
         ECore::Lit(i) => *e = lits[*i].clone(),
         ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_) | ECore::Bool(_) | ECore::Unit | ECore::Var(_)
         | ECore::Global(..)
@@ -1687,6 +1720,7 @@ fn resolve_idx_words(e: &mut ECore, vals: &[ECore]) {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             resolve_idx_words(body, vals)
         }
+        ECore::AbortCleanup { body, .. } => resolve_idx_words(body, vals),
         ECore::IdxPending(i) => *e = vals[*i].clone(),
         ECore::Int(_) | ECore::Wide(_)
         | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_)
@@ -1850,7 +1884,8 @@ fn fold_blocked(e: &ECore) -> bool {
         | ECore::DeclsQuote { .. }
         | ECore::HandleEvidence { .. }
         | ECore::Perform { .. }
-        | ECore::EffCheck(..) => true,
+        | ECore::EffCheck(..)
+        | ECore::AbortCleanup { .. } => true,
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             fold_blocked(body)
         }
@@ -2258,6 +2293,7 @@ fn ecore_has_ev(e: &ECore) -> bool {
         ECore::Case { scrut, alts } => ecore_has_ev(scrut) || alts.iter().any(|a| ecore_has_ev(&a.body)),
         ECore::Quote { holes, body, .. } => holes.iter().any(ecore_has_ev) || ecore_has_ev(body),
         ECore::DeclsQuote { holes, .. } => holes.iter().any(ecore_has_ev),
+        ECore::AbortCleanup { body, .. } => ecore_has_ev(body),
         _ => false,
     }
 }
@@ -2283,6 +2319,7 @@ fn ecore_uses_poly_ev(e: &ECore, tparams: &[String], poly_defs: &HashMap<GlobalI
                 && tys.iter().any(|t| tparams.iter().any(|p| uni.zonk(t).mentions_param(p)))
         }
         ECore::EffCheck(inner, _)
+        | ECore::AbortCleanup { body: inner, .. }
         | ECore::LitFold { body: inner, .. }
         | ECore::WithRepr { body: inner, .. }
         | ECore::At(_, inner) => {
@@ -3303,6 +3340,7 @@ fn materialize_source_calls(captures: &HashMap<GlobalId, SourceCapture>,
             }
             E::LitFold { body, .. } | E::WithRepr { body, .. } | E::At(_, body) | E::Lam { body, .. } | E::PolyIntro { body, .. }
             | E::DictProj(body, ..) | E::Proj(body, ..) | E::EffCheck(body, _)
+            | E::AbortCleanup { body, .. }
             | E::Demand(body, _) | E::LazyInit(_, body) | E::BoxInit(_, body, _)
             | E::RefSet(_, body, _) | E::BoxGet(body, _) | E::BoxClear(body, _) => visit(body, calls),
             E::Join { body, rest, .. } | E::HandleEvidence { handler: body, body: rest, .. } => {
@@ -3586,6 +3624,65 @@ fn finalize_fn(
     Ok(definition)
 }
 
+/// Expose a saturated self call to ownership analysis and loop lowering.
+/// Only the bare propagation path is redundant. A handler, cleanup,
+/// attachment or other continuation must still run after the call.
+#[crate::grows_stack]
+pub(crate) fn expose_traced_self_calls(body: &mut crate::core::Core, unit: &GlobalId, arity: usize) {
+    use crate::core::{Core as C, EvOp};
+    fn tail_marker(result: LocalId, rest: &C) -> Option<(LocalId, C)> {
+        let C::Let(status, _, query, branch) = rest else { return None };
+        let C::App(head, _) = query.as_ref() else { return None };
+        if !matches!(head.as_ref(), C::Prim(PrimOp::Ev { op: EvOp::IsYielding, .. })) { return None; }
+        let C::If(cond, abort, ok) = branch.as_ref() else { return None };
+        let C::App(cmp, operands) = cond.as_ref() else { return None };
+        if !matches!(cmp.as_ref(), C::Prim(PrimOp::Cmp { op: crate::core::CmpOp::Ne, .. }))
+            || !matches!(operands.as_slice(), [C::Var(id), C::Int(0)] if id == status)
+            || !matches!(ok.body.as_ref(), C::Var(id) if *id == result)
+        {
+            return None;
+        }
+        let C::Let(marker, _, site, exit) = abort.body.as_ref() else { return None };
+        let C::App(push, location) = site.as_ref() else { return None };
+        if !matches!(exit.as_ref(), C::Bubble)
+            || !matches!(push.as_ref(), C::Prim(PrimOp::Ev { op: EvOp::TraceSite, .. }))
+        {
+            return None;
+        }
+        Some((*marker, ev_prim_call(EvOp::TraceTail, Class::Raw, location.clone())))
+    }
+
+    match body {
+        C::Let(result, _, call, rest) => {
+            let marker = match call.as_ref() {
+                C::App(head, args) if args.len() == arity && matches!(head.as_ref(), C::Global(g, _) if g == unit) =>
+                    tail_marker(*result, rest),
+                _ => None,
+            };
+            if let Some((marker, trip)) = marker {
+                let call = std::mem::replace(call, Box::new(C::Bubble));
+                *body = C::Let(marker, Class::Raw, Box::new(trip), call);
+            } else {
+                expose_traced_self_calls(rest, unit, arity);
+            }
+        }
+        C::If(_, yes, no) => {
+            expose_traced_self_calls(&mut yes.body, unit, arity);
+            expose_traced_self_calls(&mut no.body, unit, arity);
+        }
+        C::Case { alts, .. } => {
+            for alt in alts.iter_mut() {
+                expose_traced_self_calls(&mut alt.body, unit, arity);
+            }
+        }
+        C::Join { body, rest, .. } => {
+            expose_traced_self_calls(body, unit, arity);
+            expose_traced_self_calls(rest, unit, arity);
+        }
+        _ => {}
+    }
+}
+
 /// Lower an elaborated body to [`Core`], attaching the class of every
 /// binder and the class vector of every instantiation.
 fn lower(e: &ECore, cx: &LowerCx) -> crate::core::Core {
@@ -3602,6 +3699,7 @@ fn ev_prim_call(op: crate::core::EvOp, class: crate::repr::Class, args: Vec<crat
 }
 
 fn ev_yield_guard(
+    next_id: &mut usize,
     bubble: &crate::core::Core,
     rest: crate::core::Core,
 ) -> crate::core::Core {
@@ -3611,7 +3709,7 @@ fn ev_yield_guard(
             ev_prim_call(crate::core::EvOp::IsYielding, crate::repr::Class::Raw, vec![crate::core::Core::Int(0)]),
             crate::core::Core::Int(0),
         )),
-        CBranch::new(bubble.clone()),
+        CBranch::new(copy_exit(bubble, next_id)),
         CBranch::new(rest),
     )
 }
@@ -3756,6 +3854,20 @@ fn free_locals_core(e: &crate::core::Core, bound: &mut HashSet<LocalId>, out: &m
 /// Renumber a `Core` tree into fresh dense `LocalId`s starting with
 /// `params[0..params.len()]` mapped to `LocalId(0)..LocalId(params.len())`.
 fn renumber_core(e: &crate::core::Core, params: &[LocalId]) -> crate::core::Core {
+    let mut next = params.len();
+    copy_core(e, params, &mut next)
+}
+
+// An abort continuation can appear at several exits. Give its local
+// binders distinct ids at each use, leaving captured variables intact.
+fn copy_exit(exit: &crate::core::Core, next: &mut usize) -> crate::core::Core {
+    match exit {
+        crate::core::Core::Bubble | crate::core::Core::Zero(_) => exit.clone(),
+        _ => copy_core(exit, &[], next),
+    }
+}
+
+fn copy_core(e: &crate::core::Core, params: &[LocalId], next: &mut usize) -> crate::core::Core {
     use crate::core::Core as C;
     #[crate::grows_stack]
     fn go(e: &C, env: &mut HashMap<LocalId, LocalId>, next: &mut usize) -> C {
@@ -3904,8 +4016,7 @@ fn renumber_core(e: &crate::core::Core, params: &[LocalId]) -> crate::core::Core
     for (i, p) in params.iter().enumerate() {
         env.insert(*p, LocalId(i));
     }
-    let mut next = params.len();
-    go(e, &mut env, &mut next)
+    go(e, &mut env, next)
 }
 
 /// Look up the representation class of a lowered local in `LowerCx`.
@@ -3977,6 +4088,7 @@ fn ev_bind_yielding(
     lb: crate::core::Core,
     ret_class: Option<Class>,
     bubble: &crate::core::Core,
+    abort_site: Option<crate::core::Core>,
 ) -> crate::core::Core {
     use crate::core::{CmpOp, Core as C, EvOp};
     let fresh = |n: &mut usize| -> LocalId {
@@ -3991,11 +4103,20 @@ fn ev_bind_yielding(
     // tail lowering, including its original status check. Capture still
     // uses the outlined copy. Only open a single call, never a sequence
     // of further yielding binds (which would duplicate their suffixes).
+    // A trace site on the abort edge still propagates immediately. Keep
+    // the whole guard in lb so later tail lowering can count these calls.
+    let propagates = |exit: &C| match exit {
+        C::Bubble => true,
+        C::Let(_, Class::Raw, site, rest) if matches!(rest.as_ref(), C::Bubble) =>
+            matches!(site.as_ref(), C::App(head, _)
+                if matches!(head.as_ref(), C::Prim(PrimOp::Ev { op: EvOp::TraceSite, .. }))),
+        _ => false,
+    };
     let call = match &lb {
         C::Let(result, _, rhs, guard)
             if matches!(guard.as_ref(), C::Let(_, Class::Raw, _, branch)
                 if matches!(branch.as_ref(), C::If(_, yes, no)
-                    if matches!(yes.body.as_ref(), C::Bubble)
+                    if propagates(&yes.body)
                         && matches!(no.body.as_ref(), C::Var(v) if v == result))) =>
         {
             rhs.as_ref()
@@ -4027,12 +4148,16 @@ fn ev_bind_yielding(
             ext_l,
             Class::Raw,
             Box::new(ev_prim_call(EvOp::YieldExtend, Class::Raw, vec![C::Var(k_clo_l)])),
-            Box::new(bubble.clone()),
+            Box::new(copy_exit(bubble, next_id)),
         )),
     );
+    let mut abort = copy_exit(bubble, next_id);
+    if let Some(site) = abort_site {
+        abort = C::Let(fresh(next_id), Class::Raw, Box::new(site), Box::new(abort));
+    }
     let yield_branch = C::If(
         Box::new(ev_cmp_i64(CmpOp::Eq, C::Var(st_l), C::Int(1))),
-        CBranch::new(bubble.clone()),
+        CBranch::new(abort),
         CBranch::new(capture_branch),
     );
     let check_yield = C::Let(
@@ -4174,7 +4299,65 @@ fn lower_ev(
     if !ecore_has_ev(e) {
         return lower_plain(e, cx);
     }
+    let site_call = |op, span: &ast::Span| {
+        // Minimal programs without the prelude have no String representation
+        // or Trace consumer. They still need cooperative effect bubbling.
+        let (module, name) = crate::known::split(crate::known::STRING_BUFFER);
+        if !cx.ck.qualified.contains_key(&(module.into(), name.into())) {
+            return C::Int(0);
+        }
+        let frame = C::ConstString {
+            ctor: cx.ck.string_ctor_id(),
+            bytes: cx.unit_name().into_bytes(),
+        };
+        ev_prim_call(op, Class::Raw, vec![
+            frame, C::Int(i64::from(span.line())), C::Int(i64::from(span.col())),
+        ])
+    };
+    // ev_bind_yielding checks the status itself. Transfer the source
+    // site to that guard instead of checking twice around a single call.
+    // Keep cleanup scopes and other continuations inside the argument.
+    let lower_input = |arg: &ECore, class, next: &mut usize| {
+        let (inner, site) = match arg {
+            ECore::At(span, checked) => match checked.as_ref() {
+                ECore::EffCheck(inner, _) => (inner.as_ref(), Some(site_call(EvOp::TraceSite, span))),
+                _ => (arg, None),
+            },
+            ECore::EffCheck(inner, _) => (inner.as_ref(), None),
+            _ => (arg, None),
+        };
+        (lower_ev(inner, cx, next, &C::Zero(class)), site)
+    };
     match e {
+        ECore::AbortCleanup { cleanups, body, ret_ty } => {
+            let mut cleanup_bubble = bubble.clone();
+            for (resource, close, span) in cleanups.iter().rev() {
+                let unit_l = fresh(next_id);
+                cx.inferred.borrow_mut().insert(unit_l, Class::Raw);
+                let close_call = C::App(
+                    Box::new(C::Var(*close)),
+                    vec![C::Var(*resource)],
+                );
+                let receipt = site_call(EvOp::CleanupSite, span);
+                // A captured continuation still owns its resources. Only an
+                // abort exits this scope. Hide it while Direct code executes,
+                // or an internal yield check can short-circuit the disposer.
+                let begin = ev_prim_call(EvOp::BeginAttachment, Class::Raw, vec![C::Int(0)]);
+                let finish = ev_prim_call(EvOp::EndCleanup, Class::Raw, vec![C::Int(0)]);
+                let completed = C::Let(fresh(next_id), Class::Raw, Box::new(finish), Box::new(receipt));
+                let cleanup = C::Let(unit_l, Class::Raw, Box::new(close_call), Box::new(completed));
+                let guarded = C::If(
+                    Box::new(ev_cmp_i64(CmpOp::Eq, begin, C::Int(1))),
+                    CBranch::new(cleanup),
+                    CBranch::new(C::Int(0)),
+                );
+                cleanup_bubble = C::Let(
+                    fresh(next_id), Class::Raw, Box::new(guarded), Box::new(cleanup_bubble),
+                );
+            }
+            let _ = ret_ty;
+            lower_ev(body, cx, next_id, &cleanup_bubble)
+        }
         ECore::EffCheck(inner, ret_ty) => {
             // In tail position of the current continuation: run `inner` directly.
             // If `inner` yields, it already set `yielding` and returned zero;
@@ -4194,7 +4377,7 @@ fn lower_ev(
                     Box::new(ev_prim_call(EvOp::IsYielding, Class::Raw, vec![C::Int(0)])),
                     Box::new(C::If(
                         Box::new(ev_cmp_i64(CmpOp::Ne, C::Var(st_l), C::Int(0))),
-                        CBranch::new(bubble.clone()),
+                        CBranch::new(copy_exit(bubble, next_id)),
                         CBranch::new(C::Var(res_l)),
                     )),
                 )),
@@ -4274,13 +4457,13 @@ fn lower_ev(
                                 C::Int(*capture_mask as i64),
                             ],
                         )),
-                        Box::new(bubble.clone()),
+                        Box::new(copy_exit(bubble, next_id)),
                     )),
                 );
                 C::If(
                     Box::new(ev_cmp_i64(CmpOp::Eq, C::Var(st_local), C::Int(2))),
                     CBranch::new(rehandle_branch),
-                    CBranch::new(bubble.clone()),
+                    CBranch::new(copy_exit(bubble, next_id)),
                 )
             };
 
@@ -4413,7 +4596,7 @@ fn lower_ev(
             );
             if ecore_has_ev(handler) {
                 let h_val = lower_ev(handler, cx, next_id, &C::Zero(Class::Obj));
-                ev_bind_yielding(cx, next_id, h_local, Class::Obj, h_val, push_and_run, Some(out_class), bubble)
+                ev_bind_yielding(cx, next_id, h_local, Class::Obj, h_val, push_and_run, Some(out_class), bubble, None)
             } else {
                 let h_val = lower_plain(handler, cx);
                 C::Let(h_local, Class::Obj, Box::new(h_val), Box::new(push_and_run))
@@ -4460,7 +4643,7 @@ fn lower_ev(
                         payload_class,
                         vec![C::Var(marker_local), C::Int(*slot as i64), payload_word],
                     )),
-                    Box::new(bubble.clone()),
+                    Box::new(copy_exit(bubble, next_id)),
                 );
                 if let Some((tl, tapp)) = pack_bind {
                     body = C::Let(tl, Class::Obj, Box::new(tapp), Box::new(body));
@@ -4529,7 +4712,7 @@ fn lower_ev(
                 let ac = cx.class(&arg_tys[i]);
                 if ecore_has_ev(&args[i]) {
                     let av = lower_ev(&args[i], cx, next_id, &C::Zero(ac));
-                    core = ev_bind_yielding(cx, next_id, al, ac, av, core, Some(ret_class), bubble);
+                    core = ev_bind_yielding(cx, next_id, al, ac, av, core, Some(ret_class), bubble, None);
                 } else {
                     let av = lower_plain(&args[i], cx);
                     core = C::Let(al, ac, Box::new(av), Box::new(core));
@@ -4538,18 +4721,42 @@ fn lower_ev(
             core
         }
         ECore::Let(l, v, body) => {
+            // Prompt markers are cold-only. The ordinary return from an
+            // entered arm leaves explicitly; an abort bypasses that let.
+            let mut scoped = None;
+            if let ECore::App(head, _) = v.as_ref() {
+                if let ECore::Prim(PrimOp::Ev { op, .. }) = head.as_ref() {
+                    let on_exit = |op, id| C::Let(id, Class::Raw,
+                        Box::new(ev_prim_call(op, Class::Raw, vec![C::Int(0)])), Box::new(bubble.clone()));
+                    match op {
+                        EvOp::TracePrompt => {
+                            let marked = on_exit(EvOp::TracePrompt, fresh(next_id));
+                            return lower_ev(body, cx, next_id, &marked);
+                        }
+                        EvOp::Attach => {
+                            let begin = ev_prim_call(EvOp::BeginAttachment, Class::Raw, vec![C::Int(0)]);
+                            let attach = C::If(
+                                Box::new(ev_cmp_i64(CmpOp::Eq, begin, C::Int(1))),
+                                CBranch::new(lower_ev(v, cx, next_id, &C::Zero(Class::Raw))),
+                                CBranch::new(C::Int(0)),
+                            );
+                            let marked = C::Let(*l, Class::Raw, Box::new(attach), Box::new(bubble.clone()));
+                            return lower_ev(body, cx, next_id, &marked);
+                        }
+                        EvOp::EnterCause => scoped = Some(on_exit(EvOp::LeaveCause, fresh(next_id))),
+                        _ => {}
+                    }
+                }
+            }
+            let bubble = scoped.as_ref().unwrap_or(bubble);
             let c = cx.let_class(*l, v);
             cx.inferred.borrow_mut().insert(*l, c);
             let lb = lower_ev(body, cx, next_id, bubble);
             if ecore_has_ev(v) {
-                let v_unwrapped = match v.as_ref() {
-                    ECore::EffCheck(inner, _) => inner.as_ref(),
-                    other => other,
-                };
-                let lv = lower_ev(v_unwrapped, cx, next_id, &C::Zero(c));
+                let (lv, trace) = lower_input(v.as_ref(), c, next_id);
                 cx.record_source_binding(*l, &lv);
                 let ret_c = cx.expr_class(body);
-                ev_bind_yielding(cx, next_id, *l, c, lv, lb, ret_c, bubble)
+                ev_bind_yielding(cx, next_id, *l, c, lv, lb, ret_c, bubble, trace)
             } else {
                 let lv = lower_plain(v, cx);
                 cx.record_source_binding(*l, &lv);
@@ -4578,7 +4785,7 @@ fn lower_ev(
             }
             let mut jump = C::Jump { id: *id, args: values.iter().map(|(local, ..)| C::Var(*local)).collect() };
             for (local, class, value, yielding) in values.into_iter().rev() {
-                let rest = if yielding { ev_yield_guard(bubble, jump) } else { jump };
+                let rest = if yielding { ev_yield_guard(next_id, bubble, jump) } else { jump };
                 jump = C::Let(local, class, Box::new(value), Box::new(rest));
             }
             jump
@@ -4589,18 +4796,14 @@ fn lower_ev(
             if ecore_has_ev(c) {
                 let cl = fresh(next_id);
                 cx.inferred.borrow_mut().insert(cl, Class::Raw);
-                let c_unwrapped = match c.as_ref() {
-                    ECore::EffCheck(inner, _) => inner.as_ref(),
-                    other => other,
-                };
-                let cv = lower_ev(c_unwrapped, cx, next_id, &C::Zero(Class::Raw));
+                let (cv, trace) = lower_input(c.as_ref(), Class::Raw, next_id);
                 let br = C::If(
                     Box::new(C::Var(cl)),
                     CBranch(Box::new(crate::core::CBranchInner { weight: t.weight, body: Box::new(tb) })),
                     CBranch(Box::new(crate::core::CBranchInner { weight: f.weight, body: Box::new(fb) })),
                 );
                 let ret_c = cx.expr_class(&t.body).or_else(|| cx.expr_class(&f.body));
-                ev_bind_yielding(cx, next_id, cl, Class::Raw, cv, br, ret_c, bubble)
+                ev_bind_yielding(cx, next_id, cl, Class::Raw, cv, br, ret_c, bubble, trace)
             } else {
                 let cv = lower_plain(c, cx);
                 C::If(
@@ -4648,14 +4851,10 @@ fn lower_ev(
                 let sl = fresh(next_id);
                 let sc = cx.expr_class(scrut).unwrap_or(Class::Obj);
                 cx.inferred.borrow_mut().insert(sl, sc);
-                let s_unwrapped = match scrut.as_ref() {
-                    ECore::EffCheck(inner, _) => inner.as_ref(),
-                    other => other,
-                };
-                let sv = lower_ev(s_unwrapped, cx, next_id, &C::Zero(sc));
+                let (sv, trace) = lower_input(scrut.as_ref(), sc, next_id);
                 let case_node = C::Case { scrut: Box::new(C::Var(sl)), alts: lowered_alts };
                 let ret_c = alts.iter().find_map(|a| cx.expr_class(&a.body));
-                ev_bind_yielding(cx, next_id, sl, sc, sv, case_node, ret_c, bubble)
+                ev_bind_yielding(cx, next_id, sl, sc, sv, case_node, ret_c, bubble, trace)
             } else {
                 let sv = lower_plain(scrut, cx);
                 C::Case { scrut: Box::new(sv), alts: lowered_alts }
@@ -4689,14 +4888,17 @@ fn lower_ev(
             let mut core = C::App(Box::new(f_core), arg_cores);
             let ret_c = cx.expr_class(e);
             for (l, c, expr) in lifts.into_iter().rev() {
-                let unwrapped = match expr {
-                    ECore::EffCheck(inner, _) => inner.as_ref(),
-                    other => other,
-                };
-                let lv = lower_ev(unwrapped, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, ret_c, bubble);
+                let (lv, trace) = lower_input(expr, c, next_id);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, ret_c, bubble, trace);
             }
             core
+        }
+        ECore::At(span, body) if matches!(body.as_ref(), ECore::Perform { .. } | ECore::EffCheck(..)) => {
+            // No trace operation on the normal edge. A capture follows the
+            // same edge as an abort; only the latter records a frame.
+            let site = site_call(EvOp::TraceSite, span);
+            let traced = C::Let(fresh(next_id), Class::Raw, Box::new(site), Box::new(bubble.clone()));
+            lower_ev(body, cx, next_id, &traced)
         }
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             lower_ev(body, cx, next_id, bubble)
@@ -4705,11 +4907,7 @@ fn lower_ev(
             let dc = cx.expr_class(d).unwrap_or(Class::Obj);
             let dl = fresh(next_id);
             cx.inferred.borrow_mut().insert(dl, dc);
-            let d_unwrapped = match d.as_ref() {
-                ECore::EffCheck(inner, _) => inner.as_ref(),
-                other => other,
-            };
-            let dv = lower_ev(d_unwrapped, cx, next_id, &C::Zero(dc));
+            let (dv, trace) = lower_input(d.as_ref(), dc, next_id);
             let res_c = cx.class(ty);
             let proj = C::DictProj(
                 Box::new(C::Var(dl)),
@@ -4719,17 +4917,13 @@ fn lower_ev(
                 }),
                 res_c,
             );
-            ev_bind_yielding(cx, next_id, dl, dc, dv, proj, Some(res_c), bubble)
+            ev_bind_yielding(cx, next_id, dl, dc, dv, proj, Some(res_c), bubble, trace)
         }
         ECore::Proj(d, f, ty, before) => {
             let dc = cx.expr_class(d).unwrap_or(Class::Obj);
             let dl = fresh(next_id);
             cx.inferred.borrow_mut().insert(dl, dc);
-            let d_unwrapped = match d.as_ref() {
-                ECore::EffCheck(inner, _) => inner.as_ref(),
-                other => other,
-            };
-            let dv = lower_ev(d_unwrapped, cx, next_id, &C::Zero(dc));
+            let (dv, trace) = lower_input(d.as_ref(), dc, next_id);
             let res_c = cx.class(ty);
             let proj = C::Proj(
                 Box::new(C::Var(dl)),
@@ -4739,48 +4933,48 @@ fn lower_ev(
                     ..f.clone()
                 }),
             );
-            ev_bind_yielding(cx, next_id, dl, dc, dv, proj, Some(res_c), bubble)
+            ev_bind_yielding(cx, next_id, dl, dc, dv, proj, Some(res_c), bubble, trace)
         }
         ECore::Demand(d, ty) => {
             let dl = fresh(next_id);
             cx.inferred.borrow_mut().insert(dl, Class::Obj);
             let dv = lower_ev(d, cx, next_id, &C::Zero(Class::Obj));
             let res_c = cx.class(ty);
-            ev_bind_yielding(cx, next_id, dl, Class::Obj, dv, C::Demand(Box::new(C::Var(dl)), res_c), Some(res_c), bubble)
+            ev_bind_yielding(cx, next_id, dl, Class::Obj, dv, C::Demand(Box::new(C::Var(dl)), res_c), Some(res_c), bubble, None)
         }
         ECore::LazyInit(l, t) => {
             let tl = fresh(next_id);
             cx.inferred.borrow_mut().insert(tl, Class::Obj);
             let tv = lower_ev(t, cx, next_id, &C::Zero(Class::Obj));
-            ev_bind_yielding(cx, next_id, tl, Class::Obj, tv, C::LazyInit(*l, Box::new(C::Var(tl))), Some(Class::Raw), bubble)
+            ev_bind_yielding(cx, next_id, tl, Class::Obj, tv, C::LazyInit(*l, Box::new(C::Var(tl))), Some(Class::Raw), bubble, None)
         }
         ECore::BoxInit(l, v, ty) => {
             let vc = cx.class(ty);
             let vl = fresh(next_id);
             cx.inferred.borrow_mut().insert(vl, vc);
             let vv = lower_ev(v, cx, next_id, &C::Zero(vc));
-            ev_bind_yielding(cx, next_id, vl, vc, vv, C::BoxInit(*l, Box::new(C::Var(vl)), vc), Some(vc), bubble)
+            ev_bind_yielding(cx, next_id, vl, vc, vv, C::BoxInit(*l, Box::new(C::Var(vl)), vc), Some(vc), bubble, None)
         }
         ECore::RefSet(l, v, ty) => {
             let vc = cx.class(ty);
             let vl = fresh(next_id);
             cx.inferred.borrow_mut().insert(vl, vc);
             let vv = lower_ev(v, cx, next_id, &C::Zero(vc));
-            ev_bind_yielding(cx, next_id, vl, vc, vv, C::RefSet(*l, Box::new(C::Var(vl)), vc), Some(Class::Raw), bubble)
+            ev_bind_yielding(cx, next_id, vl, vc, vv, C::RefSet(*l, Box::new(C::Var(vl)), vc), Some(Class::Raw), bubble, None)
         }
         ECore::BoxGet(v, ty) => {
             let vl = fresh(next_id);
             cx.inferred.borrow_mut().insert(vl, Class::Obj);
             let vv = lower_ev(v, cx, next_id, &C::Zero(Class::Obj));
             let res_c = cx.class(ty);
-            ev_bind_yielding(cx, next_id, vl, Class::Obj, vv, C::BoxGet(Box::new(C::Var(vl)), res_c), Some(res_c), bubble)
+            ev_bind_yielding(cx, next_id, vl, Class::Obj, vv, C::BoxGet(Box::new(C::Var(vl)), res_c), Some(res_c), bubble, None)
         }
         ECore::BoxClear(v, ty) => {
             let vl = fresh(next_id);
             cx.inferred.borrow_mut().insert(vl, Class::Obj);
             let vv = lower_ev(v, cx, next_id, &C::Zero(Class::Obj));
             let vc = cx.class(ty);
-            ev_bind_yielding(cx, next_id, vl, Class::Obj, vv, C::BoxClear(Box::new(C::Var(vl)), vc), Some(Class::Raw), bubble)
+            ev_bind_yielding(cx, next_id, vl, Class::Obj, vv, C::BoxClear(Box::new(C::Var(vl)), vc), Some(Class::Raw), bubble, None)
         }
         ECore::MkClos { fn_id, env } => {
             let mut lifts = Vec::new();
@@ -4803,7 +4997,7 @@ fn lower_ev(
             };
             for (l, c, expr) in lifts.into_iter().rev() {
                 let lv = lower_ev(expr, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble, None);
             }
             core
         }
@@ -4831,7 +5025,7 @@ fn lower_ev(
             let mut core = C::InstDict(symbol, arg_cores.into(), cx.classes(tys).into());
             for (l, c, expr) in lifts.into_iter().rev() {
                 let lv = lower_ev(expr, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble, None);
             }
             core
         }
@@ -4865,7 +5059,7 @@ fn lower_ev(
             };
             for (l, c, expr) in lifts.into_iter().rev() {
                 let lv = lower_ev(expr, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble, None);
             }
             core
         }
@@ -4890,7 +5084,7 @@ fn lower_ev(
             };
             for (l, c, expr) in lifts.into_iter().rev() {
                 let lv = lower_ev(expr, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble, None);
             }
             core
         }
@@ -4918,6 +5112,7 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             low(body)
         }
+        ECore::AbortCleanup { body, .. } => low(body),
         ECore::Lit(_) => {
             unreachable!("deferred literals are resolved before lowering")
         }
@@ -4940,6 +5135,7 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
                         PrimOp::RwLock { .. } => Some("an `RwLock` cell"),
                         PrimOp::Channel { .. } => Some("a `Channel` cell"),
                         PrimOp::Slots { .. } => Some("a uniform slot table"),
+                        PrimOp::Managed { .. } => Some("a finalized resource"),
                         PrimOp::Par { .. } => Some("a parallel task payload"),
                         PrimOp::Array { packed: None, .. } => Some("a uniform `Array` element slot"),
                         _ => None,
@@ -5970,6 +6166,9 @@ struct InstanceInfo {
     method_obligs: Vec<(usize, String, Vec<PTerm>)>,
     /// Checked per-method signatures retained for interface proof contracts.
     method_contracts: Vec<(usize, String, Scheme)>,
+    /// Ordered `resolve instance` ladder membership and clause rank.
+    resolve_ladder: Option<String>,
+    resolve_rank: usize,
 }
 
 struct ResolvedInstanceHeader {
@@ -6656,6 +6855,14 @@ impl UseNode {
 }
 
 /// A binder's usage obligation (ownership and usage design, section 2).
+#[derive(Clone, Debug)]
+pub(crate) struct UsingGuard {
+    pub span: ast::Span,
+    pub resource: LocalId,
+    pub close: LocalId,
+    pub lam: usize,
+}
+
 pub(crate) struct Obligation {
     name: String,
     /// The declared multiplicity; `None` means the type-directed default
@@ -8014,6 +8221,7 @@ struct Checker {
     /// heads convert once every module is collected (the pass before
     /// `finish_module_params` and again after staging).
     pending_instance_heads: Vec<(String, ast::InstDecl)>,
+    resolve_ladders: HashMap<String, ast::ResolveDecl>,
     /// The embedded prelude family's collected modules: their instance
     /// heads drop (with their bodies) when a shadowing source module
     /// replaced the class's home without declaring the class, because
@@ -8340,6 +8548,11 @@ struct Checker {
     app_expected: Option<Ty>,
     /// Usage obligations of the definition's binders.
     obligations: HashMap<LocalId, Obligation>,
+    /// Active `using` guards in acquisition order.
+    using_guards: Vec<UsingGuard>,
+    /// Locals introduced by `using` binders; their cleanup consumes them on
+    /// exits where the body leaves them live.
+    using_resources: HashSet<LocalId>,
     /// Lazy-position nesting: lambda and thunk bodies.
     lam_depth: usize,
     /// Lazy-position nesting: memo cell bodies.
@@ -9331,7 +9544,7 @@ fn subst_row_exprs(
             ty_arg: l.ty_arg.as_ref().map(|t| Box::new(Checker::subst_namespaces_rows(t, types, rows, row_exprs, regions, evidence))),
         })
         .collect();
-    let tail = match &r.tail {
+    let tail = RowTail::join(r.tail.parts().iter().map(|part| match part {
         RowTail::Rigid(t) => {
             if let Some(rep) = row_exprs.get(t.as_str()) {
                 for l in &rep.labels {
@@ -9345,7 +9558,7 @@ fn subst_row_exprs(
             }
         }
         other => other.clone(),
-    };
+    }));
     EffRow { labels, tail }
 }
 
@@ -9442,6 +9655,7 @@ impl Checker {
             instance_defs_pending: HashMap::new(),
             world_methods: HashMap::new(),
             pending_instance_heads: Vec::new(),
+            resolve_ladders: HashMap::new(),
             embedded_modules: std::collections::HashSet::new(),
             imported_modules: std::collections::HashSet::new(),
             shadowed_modules: std::collections::HashSet::new(),
@@ -9557,6 +9771,8 @@ impl Checker {
             active_exact_labels: Vec::new(),
             app_expected: None,
             obligations: HashMap::new(),
+            using_guards: Vec::new(),
+            using_resources: HashSet::new(),
             lam_depth: 0,
             memo_depth: 0,
             active_regions: Vec::new(),
@@ -10559,6 +10775,8 @@ impl Checker {
         self.active_exact_labels.clear();
         self.app_expected = None;
         self.obligations.clear();
+        self.using_guards.clear();
+        self.using_resources.clear();
         self.ev_writes.clear();
         self.ev_derivs.clear();
         self.ev_footprints.clear();
@@ -14144,6 +14362,33 @@ impl Checker {
                     _ => default_mult(&t).join_runtime(intrinsic),
                 }
             };
+            if self.using_resources.contains(l) {
+                if c.max > 1 {
+                    return Err(Error::at(
+                        ob.span,
+                        format!(
+                            "using resource {} must be used at most once, but is {}",
+                            ob.name,
+                            c.describe()
+                        ),
+                    ));
+                }
+                if c.min == 0 && c.max > 0 {
+                    return Err(Error::at(
+                        ob.span,
+                        format!(
+                            "using resource {} is consumed on some continuing paths but not others; consume it on every continuing path or none",
+                            ob.name
+                        ),
+                    ));
+                }
+                if c.min == 1 && c.max == 1 {
+                    if let Some(node) = self.uses.get(l) {
+                        self.check_record_linear_fields(node, &t, &ob.name, ob.span)?;
+                    }
+                }
+                continue;
+            }
             match mult {
                 Mult::Many | Mult::Flex => {}
                 Mult::Zero => {
@@ -14750,6 +14995,12 @@ impl Checker {
                 if name == "Task" {
                     return Mult::One;
                 }
+                if matches!(name.as_str(), "Managed" | "LocalManaged") {
+                    return Mult::Many;
+                }
+                if name == "Owned" {
+                    return Mult::Aff;
+                }
                 if matches!(
                     name.as_str(),
                     "String"
@@ -14961,24 +15212,48 @@ impl Checker {
     /// just type arguments: a monomorphic wrapper can hold a function too.
     #[crate::grows_stack]
     fn value_may_hide_scope(&self, ty: &Ty, seen: &mut Vec<Ty>, fuel: usize) -> bool {
+        self.value_may_hide_scope_with(ty, seen, fuel, true)
+    }
+
+    /// Variant of `value_may_hide_scope` for a type in the scope of a freshly
+    /// instantiated higher-rank region parameter. A rigid outer type parameter
+    /// cannot be instantiated with a type mentioning that fresh region, so it
+    /// does not by itself force a borrow to be retained.
+    #[crate::grows_stack]
+    fn value_may_hide_scope_with(
+        &self,
+        ty: &Ty,
+        seen: &mut Vec<Ty>,
+        fuel: usize,
+        rigid_param_hides: bool,
+    ) -> bool {
         if fuel == 0 { return true; }
         let ty = self.uni.zonk(ty);
         if seen.contains(&ty) { return false; }
         match &ty {
+            Ty::Param(_) => rigid_param_hides,
             Ty::Fun(..) | Ty::Pi { .. } | Ty::Handler { .. }
             | Ty::Thunk { .. } | Ty::Later { .. } | Ty::Lazy { .. }
-            | Ty::Meta(_) | Ty::Param(_) | Ty::App(..) | Ty::Former(_) => true,
+            | Ty::Meta(_) | Ty::App(..) | Ty::Former(_) => true,
             // A polymorphic or qualified value is a closure/dictionary block.
             Ty::Forall(_) | Ty::Qual(_, _) => true,
-            Ty::Ref(_, inner) | Ty::Mut(_, inner) | Ty::Via(inner, _) => self.value_may_hide_scope(inner, seen, fuel - 1),
-            Ty::Tuple(items) => items.iter().any(|item| self.value_may_hide_scope(item, seen, fuel - 1)),
-            Ty::Sigma { dom, cod, .. } => self.value_may_hide_scope(dom, seen, fuel - 1)
-                || self.value_may_hide_scope(cod, seen, fuel - 1),
+            Ty::Ref(_, inner) | Ty::Mut(_, inner) | Ty::Via(inner, _) => {
+                self.value_may_hide_scope_with(inner, seen, fuel - 1, rigid_param_hides)
+            }
+            Ty::Tuple(items) => items.iter().any(|item| {
+                self.value_may_hide_scope_with(item, seen, fuel - 1, rigid_param_hides)
+            }),
+            Ty::Sigma { dom, cod, .. } => {
+                self.value_may_hide_scope_with(dom, seen, fuel - 1, rigid_param_hides)
+                    || self.value_may_hide_scope_with(cod, seen, fuel - 1, rigid_param_hides)
+            }
             Ty::Adt(name, args) => {
                 if is_capability_class(name) || name == "Scope" || name == "Copy" || name == "AtomicCell" || name == "SelectCell" || name == "Kernel" || name == "Boxed" { return false; }
                 if name == "Task" { return true; }
                 if matches!(name.as_str(), "Array" | "FixedArray" | "Tensor" | "Columnar" | "TVar" | "MVarCell" | "RwLockCell" | "ChannelCell") {
-                    return args.iter().any(|arg| self.value_may_hide_scope(arg, seen, fuel - 1));
+                    return args.iter().any(|arg| {
+                        self.value_may_hide_scope_with(arg, seen, fuel - 1, rigid_param_hides)
+                    });
                 }
                 seen.push(ty.clone());
                 // The nominal already carries its defining identity. Surface lookup
@@ -14990,7 +15265,15 @@ impl Checker {
                 for (name, _) in &info.ctors {
                     let ctor = match self.ctor_of_type(&info, name) { Ok(ctor) => ctor, Err(_) => return true };
                     let parts = match self.ctor_parts(&ctor, args) { Ok(parts) => parts, Err(_) => return true };
-                    if parts.fields.iter().any(|(_, field, erased)| !erased && self.value_may_hide_scope(field, seen, fuel - 1)) {
+                    if parts.fields.iter().any(|(_, field, erased)| {
+                        !erased
+                            && self.value_may_hide_scope_with(
+                                field,
+                                seen,
+                                fuel - 1,
+                                rigid_param_hides,
+                            )
+                    }) {
                         return true;
                     }
                 }
@@ -15106,6 +15389,23 @@ impl Checker {
                 .iter()
                 .all(|i| self.structural_usage(i, scope, seen, usage)),
             Ty::Adt(name, args) => {
+                if name == "Managed" {
+                    return usage == StructuralUsage::Share
+                        && args.iter().all(|a| {
+                            self.structural_usage(
+                                a,
+                                scope,
+                                &mut Vec::new(),
+                                StructuralUsage::Share,
+                            )
+                        });
+                }
+                if name == "LocalManaged" {
+                    return false;
+                }
+                if name == "Owned" {
+                    return transferring;
+                }
                 if matches!(name.as_str(), "Array" | "FixedArray" | "Tensor" | "Columnar") {
                     return args.iter().all(|a| self.structural_usage(a, scope, seen, usage));
                 }
@@ -15786,6 +16086,9 @@ impl Checker {
                 }
             }
             ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+                self.fold_pass(body, unit, fold);
+            }
+            ECore::AbortCleanup { body, .. } => {
                 self.fold_pass(body, unit, fold);
             }
             ECore::Int(_) | ECore::Wide(_)
@@ -17961,6 +18264,8 @@ impl Checker {
             }
         }
         match &row.tail {
+            RowTail::Join(parts) => parts.iter().try_for_each(|part|
+                self.direct_row_structural(&Ty::Row(EffRow { labels: vec![], tail: part.clone() }), scope)),
             RowTail::Closed => Ok(()),
             RowTail::Meta(_) => Err(format!("unresolved effect row `{row}` for `Direct`")),
             RowTail::Rigid(tail_name) => {
@@ -18018,6 +18323,8 @@ impl Checker {
             }
         }
         match &row.tail {
+            RowTail::Join(parts) => parts.iter().try_for_each(|part|
+                self.concurrent_row_structural(&Ty::Row(EffRow { labels: vec![], tail: part.clone() }), scope)),
             RowTail::Closed => Ok(()),
             RowTail::Meta(_) => Err(format!("unresolved effect row `{row}` for `Concurrent`")),
             RowTail::Rigid(tail_name) => {
@@ -18067,6 +18374,8 @@ impl Checker {
             }
         }
         match &row.tail {
+            RowTail::Join(parts) => parts.iter().try_for_each(|part|
+                self.par_safe_row_structural(&Ty::Row(EffRow { labels: vec![], tail: part.clone() }), scope)),
             RowTail::Closed => Ok(()),
             RowTail::Meta(_) => Err(format!("unresolved effect row `{row}` for `ParSafe`")),
             RowTail::Rigid(tail_name) => {
@@ -23005,18 +23314,14 @@ impl Checker {
                 });
             }
         }
-        let tail = match &e.tail {
-            None => RowTail::Closed,
-            Some(n) => {
-                if !vars.contains(&n.text) {
-                    return Err(Error::at(
-                        n.span,
-                        format!("unknown row variable {}", n.text),
-                    ));
-                }
-                RowTail::Rigid(n.text.clone().into())
+        let mut tails = Vec::new();
+        for n in &e.tails {
+            if !vars.contains(&n.text) {
+                return Err(Error::at(n.span, format!("unknown row variable {}", n.text)));
             }
-        };
+            tails.push(RowTail::Rigid(n.text.clone().into()));
+        }
+        let tail = RowTail::join(tails);
         Ok(EffRow { labels, tail })
     }
 
@@ -23295,6 +23600,18 @@ impl Checker {
                 (["Runtime"], _) => {
                     return Err(Error::at(head_span, "Runtime must be fully applied as `Runtime r`"));
                 }
+                (["Managed"], [Arg::Ty(a)]) => {
+                    return Ok(Ty::Adt("Managed".into(), vec![self.conv_type(a, vars)?]));
+                }
+                (["LocalManaged"], [Arg::Ty(a)]) => {
+                    return Ok(Ty::Adt("LocalManaged".into(), vec![self.conv_type(a, vars)?]));
+                }
+                (["Managed"] | ["LocalManaged"], _) => {
+                    return Err(Error::at(
+                        head_span,
+                        "Managed and LocalManaged must be fully applied to one type (`Managed a`, `LocalManaged a`)",
+                    ));
+                }
                 (["Scope"], [Arg::Ty(r), Arg::Ty(s)]) => {
                     // `Scope r s`: a structured scope of runtime identity
                     // `r`, bounding the tasks of scope region `s`
@@ -23361,6 +23678,9 @@ impl Checker {
                         role: PtrRole::Out,
                         pointee: Box::new(self.conv_type(a, vars)?),
                     });
+                }
+                (["Owned"], [Arg::Ty(a)]) => {
+                    return Ok(Ty::Adt("Owned".into(), vec![self.conv_type(a, vars)?]));
                 }
                 (["Owned"], [Arg::Ty(tok), Arg::Ty(a)]) => {
                     let alloc = match tok {
@@ -25053,7 +25373,7 @@ impl Checker {
                     }
                 }
             }
-            if let Some(tail) = &row.tail {
+            for tail in &row.tails {
                 if tail.text == target {
                     count += 1;
                 }
@@ -25159,7 +25479,7 @@ impl Checker {
                 }
             }
         }
-        if let Some(tail) = &row.tail {
+        for tail in &row.tails {
             if tail.text.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
                 && tail.text != "_"
                 && !bound.contains(&tail.text)
@@ -28364,6 +28684,8 @@ mod index_substitution_tests {
                 region_params: vec![],
                 ctx: vec![],
                 target: ClassApp { class: "Library.PairClass".into(), args: vec![carrier, other] },
+                resolve_ladder: None,
+                resolve_rank: 0,
                 base_id: fn_id("Library", name),
                 implicit: true,
                 base: false,
@@ -28385,6 +28707,7 @@ mod index_substitution_tests {
             val_params: vec![], prop_params: vec![], row_params: vec![], region_params: vec![],
             ctx: vec![], target: class.clone(),
             base_id: GlobalId("Library.MeasureInt".into()), implicit: true, base: false,
+            resolve_ladder: None, resolve_rank: 0,
             method_obligs: vec![], method_contracts: vec![],
         });
         fn request<'a>(checker: &'a Checker, class: &ClassApp) -> (IndexInference<'a>, ITerm) {
@@ -28842,7 +29165,7 @@ mod owned_effect_scope_tests {
         assert_eq!(checker.effect_head(&path, false).unwrap(), "Main.Event");
         let annotation = ast::Type::Fun { arg: Box::new(ast::Type::Unit(span)), mult: None,
             res: Box::new(ast::Type::Comp(
-                ast::EffectRow { labels: vec![(path.clone(), vec![])], label_tys: vec![], tail: None, span },
+                ast::EffectRow { labels: vec![(path.clone(), vec![])], label_tys: vec![], tails: vec![], span },
                 Box::new(ast::Type::Unit(span)),
                 span,
             )),
@@ -28876,7 +29199,7 @@ mod owned_effect_qualified_scope_tests {
         assert!(checker.effect_head(&path, false).is_err());
         let annotation = ast::Type::Fun { arg: Box::new(ast::Type::Unit(span)), mult: None,
             res: Box::new(ast::Type::Comp(
-                ast::EffectRow { labels: vec![(path, vec![])], label_tys: vec![], tail: None, span },
+                ast::EffectRow { labels: vec![(path, vec![])], label_tys: vec![], tails: vec![], span },
                 Box::new(ast::Type::Unit(span)),
                 span,
             )),

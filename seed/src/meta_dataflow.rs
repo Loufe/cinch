@@ -253,6 +253,12 @@ fn rewrite_term_for_instantiation(
                         fallible: *fallible,
                         span: *span,
                     },
+                    ast::DoStmt::Using { pat, term, close, span } => ast::DoStmt::Using {
+                        pat: pat.clone(),
+                        term: r(term),
+                        close: close.as_ref().map(&r),
+                        span: *span,
+                    },
                     ast::DoStmt::Let { decls, span } => ast::DoStmt::Let {
                         decls: decls
                             .iter()
@@ -879,6 +885,10 @@ fn collect_term_hints(term: &ast::Term, hints: &mut ConfigHints, role: &str) {
                 match st {
                     ast::DoStmt::Bind { term: rhs, .. } | ast::DoStmt::Expr { term: rhs, .. } => {
                         collect_term_hints(rhs, hints, role);
+                    }
+                    ast::DoStmt::Using { term: rhs, close, .. } => {
+                        collect_term_hints(rhs, hints, role);
+                        if let Some(close) = close { collect_term_hints(close, hints, role); }
                     }
                     ast::DoStmt::Let { decls, .. } => {
                         for d in decls {

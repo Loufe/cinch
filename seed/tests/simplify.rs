@@ -290,6 +290,7 @@ fn direct_dict_call_needs_the_method_arity() {
         class: "Add".to_string(),
         tparams: 0,
         own: vec![0],
+        own_formers: Vec::new(),
     };
     let add = unit("Main.Add_Int.add", vec![Class::Raw, Class::Raw], Core::Var(LocalId(0)));
     let site = |args: Vec<Core>| {

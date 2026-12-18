@@ -294,7 +294,7 @@ impl<'a> Cx<'a> {
 
     fn generic(&self, id: &str) -> Option<&'a FnDef> {
         let f = *self.fns.get(id)?;
-        let body = (f.prim.is_none() || matches!(f.prim, Some(crate::core::PrimOp::Ad { .. } | crate::core::PrimOp::Array { .. } | crate::core::PrimOp::ArrayCompute { .. } | crate::core::PrimOp::Stm { .. } | crate::core::PrimOp::MVar { .. } | crate::core::PrimOp::RwLock { .. } | crate::core::PrimOp::Channel { .. } | crate::core::PrimOp::Slots { .. } | crate::core::PrimOp::Alloc { .. }))) && f.ctor.is_none() && !f.meta.prim_body;
+        let body = (f.prim.is_none() || matches!(f.prim, Some(crate::core::PrimOp::Ad { .. } | crate::core::PrimOp::Array { .. } | crate::core::PrimOp::ArrayCompute { .. } | crate::core::PrimOp::Stm { .. } | crate::core::PrimOp::MVar { .. } | crate::core::PrimOp::RwLock { .. } | crate::core::PrimOp::Channel { .. } | crate::core::PrimOp::Slots { .. } | crate::core::PrimOp::Managed { .. } | crate::core::PrimOp::Alloc { .. }))) && f.ctor.is_none() && !f.meta.prim_body;
         (body && f.repr.tparams > 0 && !self.pinned.contains(id)).then_some(f)
     }
 
@@ -1014,7 +1014,7 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
                 copy.repr.params = crate::repr::subst_all(&copy.repr.params, &v);
                 copy.repr.result = copy.repr.result.map(|c| c.subst(&v));
                 copy.repr.tparams = 0;
-                if let Some(crate::core::PrimOp::Ad { classes, .. } | crate::core::PrimOp::Array { classes, .. } | crate::core::PrimOp::ArrayCompute { classes, .. } | crate::core::PrimOp::Stm { classes, .. } | crate::core::PrimOp::MVar { classes, .. } | crate::core::PrimOp::RwLock { classes, .. } | crate::core::PrimOp::Channel { classes, .. } | crate::core::PrimOp::Slots { classes, .. } | crate::core::PrimOp::Alloc { classes, .. }) = &mut copy.prim {
+                if let Some(crate::core::PrimOp::Ad { classes, .. } | crate::core::PrimOp::Array { classes, .. } | crate::core::PrimOp::ArrayCompute { classes, .. } | crate::core::PrimOp::Stm { classes, .. } | crate::core::PrimOp::MVar { classes, .. } | crate::core::PrimOp::RwLock { classes, .. } | crate::core::PrimOp::Channel { classes, .. } | crate::core::PrimOp::Slots { classes, .. } | crate::core::PrimOp::Managed { classes, .. } | crate::core::PrimOp::Alloc { classes, .. }) = &mut copy.prim {
                     *classes = [v.first().copied().unwrap_or(Class::Raw), v.get(1).copied().unwrap_or(Class::Raw)];
                 }
                 report.versions.push(copy.id.0.to_string());
@@ -1191,6 +1191,42 @@ pub(crate) fn optimize_object_with_foreign_and_origins(
     Ok((program, report, families, origins))
 }
 
+// A library cannot infer its dictionary ABI from local projections. Seed every
+// word representation before collecting bodies so each newly reached instance
+// gets the same slots. Explicit demands (including aggregate layouts) still
+// participate, and an imported family retains its provider's physical offsets.
+fn library_method_roots(program: &Program, roots: &[ObjectRoot]) -> crate::Result<Vec<ObjectRoot>> {
+    let mut result = roots.to_vec();
+    let mut seen = HashSet::new();
+    for inst in &program.instances {
+        let class = &inst.class;
+        if class.starts_with("#poly.") || program.imported_families.contains_key(class)
+            || !seen.insert(class) {
+            continue;
+        }
+        let mut slots = 0;
+        for (slot, &arity) in inst.own.iter().enumerate() {
+            let variable: Vec<_> = (0..arity)
+                .filter(|&index| !inst.own_formers.contains(&(slot, index)))
+                .collect();
+            let count = 3usize.saturating_pow(variable.len() as u32);
+            slots = count.saturating_add(slots);
+            if slots >= u16::MAX as usize {
+                return Err(crate::Error::plain(format!("too many dictionary slots for {class}")));
+            }
+            for mut index in 0..count {
+                let mut own = vec![Class::Obj; arity];
+                for &position in variable.iter().rev() {
+                    own[position] = [Class::Raw, Class::Obj, Class::TObj][index % 3];
+                    index /= 3;
+                }
+                result.push(ObjectRoot::Method { class: class.clone(), slot, own });
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn optimize_object_with_foreign_impl(
     program: &Program,
     profile: &crate::core::TargetProfile,
@@ -1203,7 +1239,8 @@ fn optimize_object_with_foreign_impl(
     let (residual, mut report) = crate::core::optimize_with_projection(program, profile, origins.as_deref_mut().map(|o| &mut o.projection))?;
     validate_object_roots(&residual, roots)?;
     let mut families = Vec::new();
-    let mut out = specialize_with_roots(&residual, &mut report, roots, Some(&mut families), origins.as_deref_mut());
+    let roots = library_method_roots(&residual, roots)?;
+    let mut out = specialize_with_roots(&residual, &mut report, &roots, Some(&mut families), origins.as_deref_mut());
     crate::multiversion::apply_with_projection(&mut out, profile, origins.as_deref_mut().map(|o| &mut o.projection));
     crate::simplify::simplify_with_foreign_and_projection(&mut out, foreign, simplifier, &mut report.simplify, origins.as_deref_mut().map(|o| &mut o.projection));
     if report.unrecorded != 0 {
@@ -1355,6 +1392,7 @@ fn specialize_with_roots_owned(mut program: Program, report: &mut OptReport) -> 
                     | crate::core::PrimOp::RwLock { classes, .. }
                     | crate::core::PrimOp::Channel { classes, .. }
                     | crate::core::PrimOp::Slots { classes, .. }
+                    | crate::core::PrimOp::Managed { classes, .. }
                     | crate::core::PrimOp::Alloc { classes, .. },
                 ) = &mut copy.prim
                 {

@@ -362,6 +362,7 @@ impl Checker {
                         class: crate::check::poly_family_of(k),
                         tparams: unit_tparams.len() - k,
                         own: vec![k],
+                        own_formers: Vec::new(),
                     });
                 }
                 let result = h.result.as_ref().map(|ty| {

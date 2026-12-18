@@ -735,6 +735,10 @@ fn collect_in_term(t: &Term, out: &mut Vec<ExtractedIsland>) {
                     DoStmt::Bind { term, .. } | DoStmt::Expr { term, .. } => {
                         collect_in_term(term, out);
                     }
+                    DoStmt::Using { term, close, .. } => {
+                        collect_in_term(term, out);
+                        if let Some(close) = close { collect_in_term(close, out); }
+                    }
                     DoStmt::Let { decls, .. } => {
                         for d in decls {
                             collect_in_local(d, out);
@@ -747,6 +751,15 @@ fn collect_in_term(t: &Term, out: &mut Vec<ExtractedIsland>) {
         Term::Handle(a, b, _) | Term::With { value: a, body: b, .. } => {
             collect_in_term(a, out);
             collect_in_term(b, out);
+        }
+        Term::TryCatch { body, arms, .. } => {
+            collect_in_term(body, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_in_term(guard, out);
+                }
+                collect_in_term(&arm.body, out);
+            }
         }
         Term::Handler(h) => {
             if let Some((_, rb)) = &h.ret_clause {

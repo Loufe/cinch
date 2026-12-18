@@ -426,7 +426,18 @@ pub(super) fn fallthrough(result: LocalId, body: &Core) -> Option<&Core> {
     else {
         return None;
     };
-    let bubble = |e: &Core| matches!(e, Core::Bubble | Core::Zero(_));
+    // Tracing only observes an abort. A proven non-yielding call never
+    // reaches the site. Keep the original arm on every suspending path.
+    let bubble = |mut e: &Core| {
+        while let Core::Let(_, Class::Raw, site, rest) = e {
+            if !matches!(site.as_ref(), Core::App(h, _) if matches!(h.as_ref(),
+                Core::Prim(PrimOp::Ev { op: crate::core::EvOp::TraceSite, .. }))) {
+                return false;
+            }
+            e = rest;
+        }
+        matches!(e, Core::Bubble | Core::Zero(_))
+    };
     match op {
         CmpOp::Ne
             if bubble(&yes.body) && matches!(no.body.as_ref(), Core::Var(v) if *v == result) =>

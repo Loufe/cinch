@@ -1,7 +1,7 @@
 
 import cinch/ast
 import cinch/report
-import text/lex (span-start, span-line, span-col, Token, TVar, TCon, TColon, TInt, TWord, TPunct, TAttr, TEOF, LToken, lt-virtual, lt-token)
+import text/lex (span-start, span-line, span-col, Token, TVar, TCon, TColon, TInt, TWord, TPunct, TAttr, TEOF, TOp, LToken, lt-virtual, lt-token)
 import text/lex/token (Span)
 import text/scan (string-index-of, string-take, string-drop, string-strip, string-split-on, string-starts-with, string-ends-with)
 import data/array
@@ -18,7 +18,7 @@ import algebra/semigroup
 import function/combinators (fst)
 import cinch/parse/type (is-colon-t, is-qual-slash-t, PBad, POk, Ps, is-punct-t, op-name-of)
 import cinch/parse/type (effect-row-items-f, parse-bounds, parse-params, parse-path, parse-type, parens-followed-by-darrow)
-import cinch/parse/type (parse-type-infix, sp-of)
+import cinch/parse/type (parse-type-infix, sp-of, parse-type-app, parse-type-atom, starts-type-atom)
 import cinch/parse/token (Fix, PTBench, PTBenchOnly, PTErr, PTOGroup, PTOIgnore, PTOMeasurement, PTORetries, PTOSamples)
 import cinch/parse/token (PTOSerial, PTOShouldFail, PTOTag, PTOThroughputBytes, PTOThroughputElements, PTOTimeout, PTOWarmup)
 import cinch/parse/token (PTOpt, PTTest, PTTestOnly, ParsedTestItem, ParsedTestOpt, compile-fail-attribute, drop-toks)
@@ -760,7 +760,7 @@ parse-decl fuel toks src fix =
           TCon name | s == "shape" && is-punct-t (lt-token open) "{" -> case parse-field-list (open : more) src [] of
             POk fields tail -> POk (DRecord (sp-of t) (string-concat "$shape$" name) [] fields) tail
             PBad -> PBad
-          TCon name | s == "effects" && is-punct-t (lt-token open) "[" -> case effect-row-items-f more src [] None (fuel - 1) of
+          TCon name | s == "effects" && is-punct-t (lt-token open) "[" -> case effect-row-items-f more src [] [] (fuel - 1) of
             POk row (close : tail) | is-punct-t (lt-token close) "]" -> POk (DSig (sp-of t) (string-concat "$effects$" name) row) tail
             _ -> PBad
           _ -> parse-sig-or-eq toks src fix
@@ -811,8 +811,15 @@ parse-decl fuel toks src fix =
           PBad -> parse-sig-or-eq toks src fix)
         else if s == "unsafe" then
         (case rest of keyword : more -> if is-word-t (lt-token keyword) "prim" then parse-prim True rest src fix else parse-sig-or-eq toks src fix; [] -> PBad)
+        else if s == "resolve" then parse-resolve-instance (fuel - 1) toks src fix False
         else if s == "named" then
-        (case rest of keyword : _ -> if is-word-t (lt-token keyword) "instance" then parse-instance (fuel - 1) rest src fix False else parse-sig-or-eq toks src fix; [] -> parse-sig-or-eq toks src fix)
+        (case rest of
+          keyword : next : _ ->
+            if is-word-t (lt-token keyword) "instance" then parse-instance (fuel - 1) rest src fix False
+            else if resolve-keyword-t (lt-token keyword) "resolve" && is-word-t (lt-token next) "instance" then parse-resolve-instance (fuel - 1) rest src fix True
+            else parse-sig-or-eq toks src fix
+          keyword : _ -> if is-word-t (lt-token keyword) "instance" then parse-instance (fuel - 1) rest src fix False else parse-sig-or-eq toks src fix
+          [] -> parse-sig-or-eq toks src fix)
         else if s == "prop" then
         (case parse-prop-decl (sp-of t) rest src of
           POk decl tail -> POk decl tail
@@ -885,6 +892,7 @@ decl-by-word fuel w toks src fix =
   else if w == "foreign" then parse-foreign toks src
   else if w == "prim" then parse-prim False toks src fix
   else if w == "instance" then parse-instance (fuel - 1) toks src fix True
+  else if w == "resolve" then parse-resolve-instance (fuel - 1) toks src fix False
   else if w == "stage" then parse-compile-time-declaration (fuel - 1) True toks src fix
   else if w == "macro" then parse-compile-time-declaration (fuel - 1) False toks src fix
   else if w == "proof" then parse-marked-decl DProof toks src fix
@@ -1287,6 +1295,225 @@ law-arrow fuel toks src fix =
       PBad -> POk (LawProposition domain) rest
     PBad -> PBad
 
+resolve-eof-token: Token -> Bool
+resolve-eof-token k = case k of
+  TEOF -> True
+  _ -> False
+
+resolve-keyword-t: Token -> String -> Bool
+resolve-keyword-t t s = case t of
+  TWord x -> x == s
+  TVar x -> x == s
+  _ -> False
+
+resolve-is-tilde: Token -> Bool
+resolve-is-tilde t = case t of
+  TOp "~" -> True
+  TPunct "~" -> True
+  _ -> False
+
+resolve-app-type: TypeExpr -> List TypeExpr -> TypeExpr
+resolve-app-type head args = case args of
+  [] -> head
+  _ -> TApp (type-expr-span head) head (type-arg-spine (type-expr-span head) args)
+
+#[diverges]
+resolve-target-atom: List LToken -> Bytes -> Ps TypeExpr
+resolve-target-atom toks src = case parse-type-atom toks src of
+  PBad -> PBad
+  POk head rest -> resolve-target-more head [] rest src
+
+#[diverges]
+resolve-target-more: TypeExpr -> List TypeExpr -> List LToken -> Bytes -> Ps TypeExpr
+resolve-target-more head args toks src = case toks of
+  t : rest ->
+    if resolve-keyword-t (lt-token t) "extending" then POk (resolve-app-type head args) toks
+    else if starts-type-atom (lt-token t) then
+      (case parse-type-atom toks src of
+        PBad -> PBad
+        POk arg more -> resolve-target-more head (args <> [arg]) more src)
+    else POk (resolve-app-type head args) toks
+  [] -> POk (resolve-app-type head args) []
+
+#[diverges]
+resolve-clause-orders-f: List LToken -> List (String, String) -> Ps (List (String, String))
+resolve-clause-orders-f toks acc = case toks of
+  t : rest ->
+    if is-punct-t (lt-token t) ")" then POk (reverse acc) rest
+    else if is-punct-t (lt-token t) "," then resolve-clause-orders-f rest acc
+    else case parse-value-name toks of
+      POk rel more -> case parse-value-name more of
+        POk target rest2 -> if rel == "before" || rel == "after" then resolve-clause-orders-f rest2 ((rel, target) : acc) else PBad
+        PBad -> PBad
+      PBad -> PBad
+  [] -> PBad
+
+resolve-clause-orders: List LToken -> Ps (List (String, String))
+resolve-clause-orders toks = case expect-punct-t toks "(" of
+  PBad -> PBad
+  POk _ rest -> resolve-clause-orders-f rest []
+
+resolve-name-token: Token -> Bool
+resolve-name-token tok = case tok of
+  TVar _ -> True
+  TCon _ -> True
+  _ -> False
+
+resolve-clause-label: List LToken -> Ps (Option String, List (String, String))
+resolve-clause-label toks = case toks of
+  t : rest ->
+    if resolve-name-token (lt-token t) then (case parse-value-name toks of
+      PBad -> PBad
+      POk name after -> case after of
+        open : _ | is-punct-t (lt-token open) "(" ->
+          (case resolve-clause-orders after of
+            PBad -> PBad
+            POk orders rest2 -> case rest2 of
+              colon : more | is-colon-t (lt-token colon) -> POk (Some name, orders) more
+              other -> POk (None, []) toks)
+        colon : more | is-colon-t (lt-token colon) -> POk (Some name, []) more
+        other -> POk (None, []) toks)
+    else POk (None, []) toks
+  [] -> POk (None, []) []
+
+resolve-clause-guard: List LToken -> Bytes -> Ps TypeExpr
+resolve-clause-guard toks src = case parse-type-app toks src of
+  PBad -> PBad
+  POk left rest -> case rest of
+    t : more | resolve-is-tilde (lt-token t) -> (case parse-type-app more src of
+      PBad -> PBad
+      POk right tail -> POk (TInfix (type-expr-span left) "~" left right) tail)
+    other -> POk left rest
+
+#[decreases(fuel)]
+resolve-clause-members: Nat -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
+resolve-clause-members fuel toks src fix acc =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest ->
+      let k = lt-token t in
+      if is-punct-t k "|" || is-punct-t k "}" || resolve-eof-token k then POk (reverse acc) toks
+      else if is-punct-t k ";" then resolve-clause-members (fuel - 1) rest src fix acc
+      else case parse-decl-recover-f (fuel - 1) toks src fix of
+        PBad -> PBad
+        POk member more -> resolve-clause-members (fuel - 1) more src fix (member : acc)
+    [] -> POk (reverse acc) []
+
+#[decreases(fuel)]
+resolve-clause-parse: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
+resolve-clause-parse fuel toks src fix =
+  if fuel == 0 then PBad
+  else case expect-punct-t toks "|" of
+  PBad -> PBad
+  POk pipe-sp after-pipe -> case resolve-clause-label after-pipe of
+    PBad -> PBad
+    POk (name, orders) after-label -> case resolve-clause-guard after-label src of
+      PBad -> PBad
+      POk guard after-guard -> case expect-punct-t after-guard "=>" of
+        PBad -> PBad
+        POk _ body-toks -> case body-toks of
+          open : _ | is-punct-t (lt-token open) "{" ->
+            (case parse-block-f (fuel - 1) body-toks src fix of
+              PBad -> PBad
+              POk members rest2 -> POk (DResolveClause pipe-sp name orders guard (decl-spine pipe-sp members)) rest2)
+          _ -> case resolve-clause-members (fuel - 1) body-toks src fix [] of
+            PBad -> PBad
+            POk members rest2 -> POk (DResolveClause pipe-sp name orders guard (decl-spine pipe-sp members)) rest2
+
+#[decreases(fuel)]
+resolve-clause-list: Nat -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
+resolve-clause-list fuel toks src fix acc =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest ->
+      let k = lt-token t in
+      if is-punct-t k "}" then POk (reverse acc) toks
+      else if resolve-eof-token k then POk (reverse acc) toks
+      else if is-punct-t k ";" then resolve-clause-list (fuel - 1) rest src fix acc
+      else case resolve-clause-parse (fuel - 1) toks src fix of
+        PBad -> PBad
+        POk draft more -> resolve-clause-list (fuel - 1) more src fix (draft : acc)
+    [] -> POk (reverse acc) []
+
+#[decreases(fuel)]
+parse-resolve-instance: Nat -> List LToken -> Bytes -> List (String, Fix) -> Bool -> Ps Decl
+parse-resolve-instance fuel toks src fix named =
+  if fuel == 0 then PBad
+  else case toks of
+    r : rest -> case lt-token r of
+      TVar w ->
+        if w == "resolve" then parse-resolve-instance-after (fuel - 1) (sp-of r) named rest src fix
+        else PBad
+      TWord w ->
+        if w == "resolve" then parse-resolve-instance-after (fuel - 1) (sp-of r) named rest src fix
+        else PBad
+      _ -> PBad
+    [] -> PBad
+
+#[decreases(fuel)]
+parse-resolve-instance-after: Nat -> Span -> Bool -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
+parse-resolve-instance-after fuel sp named toks src fix =
+  if fuel == 0 then PBad
+  else case expect-word-t toks "instance" of
+    PBad -> PBad
+    POk _ after -> parse-resolve-instance-head (fuel - 1) sp named after src fix
+
+parse-resolve-name-part: List LToken -> Bytes -> (Option String, List TypeParam, List LToken)
+parse-resolve-name-part toks src =
+  if has-explicit-instance-colon 0 toks then
+    case parse-ctor-name toks of
+      POk nm r1 -> case parse-params r1 src [] of
+        POk ps r2 -> case r2 of
+          c : r3 | is-colon-t (lt-token c) -> (Some nm, ps, r3)
+          other -> (None, [], toks)
+        PBad -> (None, [], toks)
+      PBad -> (None, [], toks)
+  else (None, [], toks)
+
+resolve-parent: List LToken -> Bytes -> Ps (Option TypeExpr)
+resolve-parent toks src = case toks of
+  t : more | resolve-keyword-t (lt-token t) "extending" ->
+    case parse-type-app more src of
+      POk parent after -> POk (Some parent) after
+      PBad -> PBad
+  other -> POk None toks
+
+resolve-after-clause-toks: List LToken -> List LToken
+resolve-after-clause-toks toks = case toks of
+  close : more | is-punct-t (lt-token close) "}" -> more
+  other -> toks
+
+#[decreases(fuel)]
+parse-resolve-instance-head: Nat -> Span -> Bool -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
+parse-resolve-instance-head fuel sp named toks src fix =
+  if fuel == 0 then PBad
+  else case parse-resolve-name-part toks src of
+    (None, _, _) | named -> PBad
+    (name, explicit, after-name) -> case resolve-target-atom after-name src of
+      PBad -> PBad
+      POk target after-target -> case resolve-parent after-target src of
+        POk parent (open : rest) | is-punct-t (lt-token open) "{" ->
+          case resolve-clause-list (fuel - 1) rest src fix [] of
+            POk (first : more) after-clauses ->
+              let ladder = case name of
+                    Some n -> n
+                    None -> string-concat-all ["r", nat-to-string (parse-decl-u64-to-nat (span-line sp)), "_", nat-to-string (parse-decl-u64-to-nat (span-col sp))]
+                  free = reverse (collect-free-inst-vars target (inst-param-names explicit) [])
+                  params = explicit <> map (\v -> TypeParam sp v None False) free
+                  declaration = DResolve sp (not named) ladder params target parent (decl-spine sp (first : more))
+              in POk (if named then named-selection sp ladder declaration else declaration) (resolve-after-clause-toks after-clauses)
+            _ -> PBad
+        _ -> PBad
+
+-- `with (choice = Alternate)` supplies the private constraint shared by
+-- Alternate's clauses. Importing the factory does not enable its ladder.
+named-selection: Span -> String -> Decl -> Decl
+named-selection sp name declaration =
+  let marker = "ResolveChoice#" <> name
+      target = TApp sp (TName sp marker) (type-arg-spine sp [TName sp "Unit"])
+  in decl-spine sp [DClass sp marker [TypeParam sp "policy" None False] (DDeclsEnd sp),
+    DInstance sp False name [] target (DDeclsEnd sp), declaration]
+
 -- `instance Class Type` (unnamed by default) or `named instance name:
 -- Class Type`, with the body by indentation or in `{ ... }`. The
 -- instance's name is empty for the unnamed form; the checker derives one.
@@ -1420,9 +1647,7 @@ collect-free-inst-vars ty bound acc = case ty of
   TUsageArrow _ _ arrow -> collect-free-inst-vars arrow bound acc
   TRow _ labels tail ->
     let acc1 = collect-free-inst-vars labels bound acc in
-    case tail of
-      Some t -> add-free-inst-var t bound acc1
-      None -> acc1
+    foldl (\names t -> add-free-inst-var t bound names) acc1 tail
   TTuple _ xs -> collect-free-inst-vars xs bound acc
   TList _ x -> collect-free-inst-vars x bound acc
   TStrLit _ _ -> acc

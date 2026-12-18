@@ -1,0 +1,157 @@
+-- Scoped cleanup, causal context and typed catch dispatch.
+import cinch/ast
+import cinch/nominal (interface-global)
+import cinch/type/syntax (KType, UCon, Kind, Store, UType, UMeta, KRow, add-error, URow, URowJoin, UEnd)
+import cinch/type/pretty (fresh-id)
+import cinch/type/subst (normalize, unify)
+import cinch/type (mono)
+import cinch/core/syntax (CoreTerm, CLocal, CArgument, CArgumentsEnd, CPrimitive, CLet, CIf, CCase, CAlternative, CAlternativesEnd, core-type, core-effects, runtime-term-children)
+import cinch/core/ops (normalize-term-types)
+import cinch/elaboration (CheckedBinding, ConstructorFamilies, MkLocalBinding, primitive-type)
+import cinch/infer/context (TypeContext)
+import cinch/dictionary (check-row-property-tree, resolve-inventory-term)
+import cinch/infer/imports (arrow-parts, env-givens, env-inventory, term-error, check-borrow-binding)
+import cinch/infer/singleton (proof-let-env)
+import cinch/infer/decision (DecisionHooks)
+import text/lex/token (Span)
+import text/show (nat-to-string)
+import data/list (elem)
+import data/string (string-concat)
+import cinch/infer/try-catch (active-try-groups, build-try-dispatch, build-try-nest, catch-arm-list, group-catch-arms, throw-binding-symbol)
+
+export check-using-bind, infer-cause-scope, infer-forward-trace, infer-take-trace, infer-try-catch
+
+#[diverges]
+using-body-consumes: Nat -> CoreTerm -> Bool
+using-body-consumes needle term = case term of
+  CLocal _ _ id _ _ -> id == needle
+  CArgument _ first rest -> using-body-consumes needle first || using-body-consumes needle rest
+  CArgumentsEnd _ -> False
+  CPrimitive _ _ op args ->
+    if elem op ["auto-borrow-ref", "auto-borrow-mut", "auto-borrow-mut-esc", "mut-reborrow-ref", "val-place-subborrow"] then False
+    else using-children-consume needle (runtime-term-children term)
+  other -> using-children-consume needle (runtime-term-children term)
+#[diverges]
+using-children-consume: Nat -> List CoreTerm -> Bool
+using-children-consume needle terms = case terms of
+  [] -> False
+  first : rest -> using-body-consumes needle first || using-children-consume needle rest
+-- Only the prefix before a consuming call needs an unwind action. Putting
+-- the marker around the entire body would roll back a failed commit twice.
+#[diverges]
+protect-live-prefix: Span -> Nat -> CoreTerm -> CoreTerm -> CoreTerm -> CoreTerm
+protect-live-prefix site id resource close term =
+  let protect = protect-live-prefix site id resource close
+  in case term of
+    CAlternative sp pat body rest -> CAlternative sp pat (protect body) (protect rest)
+    CAlternativesEnd _ -> term
+    _ | not (using-body-consumes id term) -> (case core-effects term of
+      URow UEnd -> term
+      _ -> CPrimitive site (core-type term) "using-unwind"
+        (CArgument site term (CArgument site resource (CArgument site close (CArgumentsEnd site)))))
+    CLet sp ty key name sc rhs body ->
+      CLet sp ty key name sc (protect rhs) (if using-body-consumes id rhs then body else protect body)
+    CIf sp ty test yes no ->
+      if using-body-consumes id test then CIf sp ty (protect test) yes no
+      else CIf sp ty (protect test) (protect yes) (protect no)
+    CCase sp ty value arms ->
+      CCase sp ty (protect value) (if using-body-consumes id value then arms else protect arms)
+    _ -> term
+
+-- A handler in the cleanup can leave an unconstrained residual row.
+-- Close only inference variables, preserving explicit labels and rigid
+-- row parameters for the Direct check.
+close-cleanup-row: Span -> UType -> Store -> Store
+close-cleanup-row sp row st = case row of
+  UMeta _ KRow -> unify sp row (URow UEnd) st
+  URowJoin a b -> close-cleanup-row sp b (close-cleanup-row sp a st)
+  _ -> st
+
+check-using-bind: DecisionHooks -> (List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> UType -> Store -> (CoreTerm, Store)) -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Span -> String -> Expr -> Expr -> UType -> Store -> (CoreTerm, Store)
+check-using-bind hooks check-do classes kinds families env locals sp location binder rhs rest expected st =
+  case rhs of
+    ETuple _ (EArg _ acquire (EArg _ close (EArgsEnd _))) ->
+      (case (hooks.hook-infer) classes kinds families env locals acquire st of
+        (resource, checked) ->
+          (case fresh-id checked of
+            (res-id, after-res) ->
+              let res-ty = normalize after-res (core-type resource)
+                  res-scheme = mono res-ty
+                  env-res = if binder == "_" then env else proof-let-env env (MkLocalBinding binder res-scheme res-id (after-res.level)) res-id res-scheme resource after-res
+              in case (hooks.hook-infer) classes kinds families env locals close after-res of
+                (close-term, after-close) ->
+                  let (domain, row, result, opened) = arrow-parts location (core-type close-term) after-close
+                      matched = unify location result (primitive-type "Unit") (unify location domain res-ty opened)
+                      -- The synthesized lambda gets its effect row from Dispose.
+                      -- Select the instance after matching its domain and before
+                      -- defaulting residual handler rows or checking the body.
+                      (cleanup, resolved) = case close of
+                        ELam _ [PVar _ name] _ | name == "#using_res" ->
+                          resolve-inventory-term False classes (env-inventory env) (env-givens env) close-term matched
+                        _ -> (close-term, matched)
+                      closed = close-cleanup-row location (normalize resolved row) resolved
+                      after-close-domain = case check-row-property-tree (env-givens env) "Direct" (normalize closed row) of
+                        None -> closed
+                        Some message -> add-error location (string-concat "using cleanup must be Direct: " message) closed
+                  in case fresh-id after-close-domain of
+                    (close-id, after-close-id) ->
+                      let close-ty = normalize after-close-id (core-type close-term)
+                          close-scheme = mono close-ty
+                      in case check-do classes kinds families env-res locals sp rest expected (check-borrow-binding location env (normalize after-close-id res-ty) after-close-id) of
+                        (body, done) ->
+                          let consumes = using-body-consumes res-id body
+                              res-local = CLocal location res-ty res-id binder []
+                              close-local = CLocal location close-ty close-id "#using-close" []
+                              primitive = if consumes then
+                                  protect-live-prefix location res-id res-local close-local body
+                                else
+                                  CPrimitive location expected "using-cleanup" (CArgument location body (CArgument location res-local (CArgument location close-local (CArgumentsEnd location))))
+                          in (CLet location expected res-id (string-concat "#using:" binder) res-scheme resource (CLet location expected close-id "#using-close" close-scheme cleanup primitive), done)))
+    other -> term-error location "using binding needs an acquisition and cleanup pair" st
+trace-type: UType
+trace-type = UCon (interface-global "effect/throw.Trace") KType
+
+infer-take-trace: Span -> Store -> (CoreTerm, Store)
+infer-take-trace sp st = (CPrimitive sp trace-type "take-trace" (CArgumentsEnd sp), st)
+
+infer-forward-trace: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Expr -> Store -> (CoreTerm, Store)
+infer-forward-trace hooks classes kinds families env locals sp trace err st =
+  case (hooks.hook-check) classes kinds families env locals trace trace-type st of
+    (tr, s1) -> case (hooks.hook-infer) classes kinds families env locals err s1 of
+      (value, s2) -> (CPrimitive sp (core-type value) "forward-trace" (CArgument sp tr (CArgument sp value (CArgumentsEnd sp))), s2)
+
+infer-cause-scope: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Expr -> Option UType -> Store -> (CoreTerm, Store)
+infer-cause-scope hooks classes kinds families env locals sp cause body expected st =
+  case (case expected of
+    Some wanted -> (hooks.hook-check) classes kinds families env locals body wanted st
+    None -> (hooks.hook-infer) classes kinds families env locals body st) of
+    (arm, checked) -> case normalize checked (core-effects arm) of
+      URow UEnd -> (arm, checked)
+      _ -> case (hooks.hook-infer) classes kinds families env locals cause checked of
+        (segment, done) -> (CPrimitive sp (core-type arm) "with-cause" (CArgument sp segment (CArgument sp arm (CArgumentsEnd sp))), done)
+
+infer-try-catch: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Expr -> Option UType -> Store -> (CoreTerm, Store)
+infer-try-catch hooks classes kinds families env locals sp body-expr arms-expr expected st =
+  let arms = catch-arm-list arms-expr in
+  case (hooks.hook-infer) classes kinds families env locals body-expr st of
+    (body-core, s1) -> case group-catch-arms kinds env locals [] arms s1 of
+      (groups, s2) -> case groups of
+        [] -> term-error sp "try expression needs at least one catch arm with an error type" s2
+        other -> let active = active-try-groups s2 (core-effects body-core) groups in
+          case build-try-nest classes kinds families env sp active body-core s2 of
+            (nested, s3) ->
+              let nested-ty = normalize s3 (core-type nested) in
+              case fresh-id s3 of
+                (id, s4) ->
+                  let local-name = string-concat "#try-result-" (nat-to-string id)
+                      sc = mono nested-ty
+                      binding = MkLocalBinding local-name sc id (s4.level)
+                      env2 = proof-let-env env binding id sc nested s4
+                      throw-sym = throw-binding-symbol env2
+                      dispatch = build-try-dispatch sp families env2 active 0 local-name throw-sym s4
+                  in case (case expected of
+                        Some want -> (hooks.hook-check) classes kinds families env2 locals dispatch want s4
+                        None -> (hooks.hook-infer) classes kinds families env2 locals dispatch s4) of
+                    (dispatch-core, s5) ->
+                      let term = CLet sp (normalize s5 (core-type dispatch-core)) id local-name sc nested dispatch-core
+                      in (normalize-term-types s5 term, s5)

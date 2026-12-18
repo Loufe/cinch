@@ -6,10 +6,14 @@
 -- `compiler/Diagnostic` reporting.
 
 import algebra/semigroup ((<>))
-import cinch/ast (DData, DFun, DGeneratedGroup, DImport, DInstance, DMeta, Decl, EAlt, EAltsEnd, EAnn, EApp, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECase, ECon, EDo, EDoLet, EFamilyCon, EIf, ELam, ELet, ELetRec, ELetScope, EList, ELocalGroup, ELocalMemo, ELocalStrict, ENeg, EProject, EQuote, ERecord, ERecordField, ERecordInit, ERecordSpread, ESplice, ETuple, ETypeApp, EVar, Expr, FactRow, MetaFact, MetaFnEq, MetaFnSig, MetaLint, MetaRule, Module, Pat, Program, TApp, TForall, TFun, TFunEff, TName, TUsageArrow, TUsing, TypeExpr, decl-spine, decls-of, module-decls)
+import cinch/ast (DData, DExtend, DFun, DGeneratedGroup, DImport, DInstance, DMeta, Decl, EAlt, EAltsEnd, EAnn, EApp, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECase, ECon, EDo, EDoLet, EFamilyCon, EIf, ELam, ELet, ELetRec, ELetScope, EList, ELocalGroup, ELocalMemo, ELocalStrict, ENeg, EProject, EQuote, ERecord, ERecordField, ERecordInit, ERecordSpread, ESplice, ETuple, ETypeApp, EVar, Expr, FactRow, MetaFact, MetaFnEq, MetaFnSig, MetaLint, MetaRule, Module, Pat, Program, TApp, TForall, TFun, TFunEff, TName, TUsageArrow, TUsing, TypeExpr, decl-spine, decls-of, module-decls)
 import cinch/meta/eval (MetaEvalState, MetaFnEnv, build-fn-env, eval-meta-expr, eval-quote-payload, eval-rule-body)
 import cinch/meta/tables (builtin-compiler-row-decls, collect-class-mods, collect-snapshot-paths, head-ctor-symbol, is-derive-req-stub, populate-reflection-tables, populate-snapshots, render-table-record-decls, sig-symbol-of-head)
-import cinch/meta/types (MetaSiteCtx, MetaTableStore, MetaVal, MVDeclAst, MVExprAst, MVInstanceDeclAst, MVModulePath, MVSpan, MVString, MVSymbol, MVTypeDeclAst, MVValueDeclAst, empty-table-store, has-meta-work, table-insert-row, table-rows, table-total-rows)
+import cinch/meta/types (MetaSiteCtx, MetaTableStore, MetaVal, MVDeclAst, MVExprAst, MVInstanceDeclAst, MVList, MVTypeExpr, MVModulePath, MVSpan, MVString, MVSymbol, MVTypeDeclAst, MVValueDeclAst, empty-table-store, has-meta-work, table-insert-row, table-rows, table-total-rows)
+import cinch/core/ops (CoreDefinition)
+import cinch/meta/tables (populate-resolved-instances, reflect-generated-instances)
+import cinch/meta/types (normalize-table-name)
+import data/list (foldl, concat-map)
 import cinch/parse (parse-generated-declarations)
 import cinch/parse/token (Fix)
 import cinch/report (Diagnostic)
@@ -20,11 +24,11 @@ import data/list (List, Nil, Cons, map, reverse, any, find, filter-map, elem, lo
 import data/nat
 import data/option (Option, None, Some)
 import data/result (Result, Err, Ok)
-import data/string (pack, string-from-bytes, unpack)
+import data/string (pack, string-from-bytes, string-to-bytes, unpack)
 import text/lex/token (Span)
 import text/scan (string-contains, string-drop, string-index-of, string-join, string-split-on, string-starts-with, string-strip)
 
-export collect-snapshot-paths, has-meta-work, run-meta-program
+export collect-snapshot-paths, has-meta-work, run-meta-program, run-resolution-lints
 
 default-meta-fixes: List (String, Fix)
 default-meta-fixes =
@@ -73,7 +77,73 @@ run-meta-program prog loaded-snaps =
         store2 = insert-fact-decls fn-env prog store1
         store3 = run-rules-fixpoint 8 fn-env (prog.modules) store2
         cap-errs = check-manifest-capabilities loaded-snaps store3
-    in materialize-sinks fn-env prog store3 (snap-errs <> quote-args-errs <> cap-errs)
+    in case materialize-sinks fn-env prog store3 (snap-errs <> quote-args-errs <> cap-errs) of
+      (updated, notes, errors) ->
+        if not (any (\m -> any late-lint (module-decls m)) (updated.modules)) then (updated, notes, errors)
+        else let frozen = filter-map freeze-input (hash-map-to-list loaded-snaps)
+             in (Program (updated.span) (map (retain-lint-inputs frozen) (updated.modules)), notes, errors)
+
+-- Parsed module headers cross parMap. Bytes is mutable, so retain the
+-- validated JSON and manifest text as immutable Strings.
+freeze-input: (String, Bytes) -> Option (String, String)
+freeze-input (path, raw) = case string-from-bytes raw of
+  Some txt -> Some (path, txt)
+  None -> None
+
+-- Resolution lints must not run with an empty table before type checking:
+-- negative queries would report a false failure. Keep the same snapshots
+-- and plugin grants for the late pass, including in the in-memory server.
+reads-resolution: Expr -> Bool
+reads-resolution expr = case expr of
+  EDo _ stmts -> reads-resolution stmts
+  EArg _ stmt rest -> reads-resolution stmt || reads-resolution rest
+  EBind _ _ rhs -> reads-resolution rhs
+  EApp _ fn arg -> reads-resolution fn || reads-resolution arg
+  EBin _ _ l r -> reads-resolution l || reads-resolution r
+  EVar _ n -> normalize-table-name n == "meta/resolved-instances"
+  ECon _ n _ -> normalize-table-name n == "meta/resolved-instances"
+  ERecord _ n _ -> normalize-table-name n == "meta/resolved-instances"
+  _ -> False
+
+late-lint: Decl -> Bool
+late-lint d = case d of
+  DMeta _ (MetaLint _ _ _ body _) -> reads-resolution body
+  _ -> False
+
+retain-lint-inputs: List (String, String) -> Module -> Module
+retain-lint-inputs snaps m =
+  let ds = module-decls m
+  in if not (any late-lint ds) then m else
+    Module (m.span) (m.name) (decl-spine (m.span) (map (retain-lint-input snaps) ds))
+
+retain-lint-input: List (String, String) -> Decl -> Decl
+retain-lint-input snaps d = case d of
+  DMeta sp (MetaLint s scoped n body _) | reads-resolution body ->
+    DMeta sp (MetaLint s scoped n body (Some snaps))
+  _ -> d
+
+resolution-lints: Module -> List (String, Span, Expr, List (String, String))
+resolution-lints m = filter-map (\d -> case d of
+  DMeta sp (MetaLint _ _ _ body (Some snaps)) -> Some (m.name, sp, body, snaps)
+  _ -> None) (module-decls m)
+
+run-resolution-lints: Program -> List CoreDefinition -> List Diagnostic
+run-resolution-lints prog defs =
+  if not (has-meta-work prog) then [] else
+  let lints = concat-map resolution-lints (prog.modules)
+  in case lints of
+    [] -> []
+    (_, _, _, frozen) : _ ->
+      let env = build-fn-env prog
+          snaps = foldl (\acc (path, txt) -> hash-map-insert path (string-to-bytes txt) acc) hash-map-empty frozen
+          (reflected, errors) = populate-snapshots prog snaps (populate-reflection-tables prog empty-table-store)
+          facts = insert-fact-decls env prog reflected
+          rules = run-rules-fixpoint 8 env (prog.modules) facts
+          rows = populate-resolved-instances defs rules
+          checked = foldl (\store (owner, sp, body, _) ->
+            eval-rule-body 20000 (MetaEvalState env store (MetaSiteCtx owner sp)) body) rows lints
+          (_, diagnostics) = collect-diag-rows (table-rows "compiler/Diagnostic" checked) [] []
+      in errors <> check-manifest-capabilities snaps checked <> diagnostics
 
 -- ---------------------------------------------------------------------------
 -- Manifest `[[meta_plugins]]` capability enforcement (`E-META-CAPABILITY`)
@@ -173,7 +243,7 @@ row-origin-module row = case lookup "#origin_module" row of
 
 has-plugin-cap: String -> String -> List (String, List String) -> Bool
 has-plugin-cap rule-mod needed grants = case find (\(m, _) -> m == rule-mod) grants of
-  Some (_, caps) -> elem needed caps || (needed /= "diagnostics" && elem "decls" caps)
+  Some (_, caps) -> elem needed caps || (needed /= "diagnostics" && needed /= "open_variants" && elem "decls" caps)
   None -> False
 
 check-table-cap:
@@ -211,11 +281,12 @@ check-manifest-capabilities loaded-snaps store = case hash-map-lookup "__cinch_p
       case owned of
         [] -> []
         _ ->
-          let (s1, e1) = check-table-cap owned grants "compiler/TypeDecl" "type-decls" (table-rows "compiler/TypeDecl" store) [] [] in
-          let (s2, e2) = check-table-cap owned grants "compiler/ValueDecl" "value-decls" (table-rows "compiler/ValueDecl" store) s1 e1 in
-          let (s3, e3) = check-table-cap owned grants "compiler/InstanceDecl" "instance-decls" (table-rows "compiler/InstanceDecl" store) s2 e2 in
-          let (_, e4) = check-table-cap owned grants "compiler/Diagnostic" "diagnostics" (table-rows "compiler/Diagnostic" store) s3 e3 in
-          reverse e4
+          let (s1, e1) = check-table-cap owned grants "compiler/TypeDecl" "types" (table-rows "compiler/TypeDecl" store) [] [] in
+          let (s2, e2) = check-table-cap owned grants "compiler/ValueDecl" "values" (table-rows "compiler/ValueDecl" store) s1 e1 in
+          let (s3, e3) = check-table-cap owned grants "compiler/InstanceDecl" "instances" (table-rows "compiler/InstanceDecl" store) s2 e2 in
+          let (s4, e4) = check-table-cap owned grants "compiler/Diagnostic" "diagnostics" (table-rows "compiler/Diagnostic" store) s3 e3 in
+          let (_, e5) = check-table-cap owned grants "compiler/OpenVariant" "open_variants" (table-rows "compiler/OpenVariant" store) s4 e4 in
+          reverse e5
 
 type-expr-returns-code: TypeExpr -> Bool
 type-expr-returns-code ty = case ty of
@@ -343,9 +414,18 @@ run-rules-fixpoint rounds fn-env ms store =
   if rounds == 0 then store
   else
     let before = table-total-rows store
-        next = run-rules-pass fn-env ms store
+        pass = run-rules-pass fn-env ms store
+        emitted = tag-origin-rows ms (table-rows "compiler/InstanceDecl" pass)
+        next = reflect-generated-instances ms (filter-map generated-instances emitted) pass
         after = table-total-rows next
     in if after == before then next else run-rules-fixpoint (rounds - 1) fn-env ms next
+
+-- Reflect generated heads on the next pass. Materialization reports
+-- parse errors once and sends every declaration through ordinary checking.
+generated-instances: (String, String, Span, String) -> Option (String, List Decl)
+generated-instances (home, origin, _, src) = case parse-generated-declarations origin src default-meta-fixes of
+  Ok ds -> Some (home, ds)
+  Err _ -> None
 
 run-rules-pass: MetaFnEnv -> List Module -> MetaTableStore -> MetaTableStore
 run-rules-pass fn-env ms store = case ms of
@@ -365,7 +445,7 @@ run-mod-rules fn-env mname ds store = case ds of
             DMeta sp (MetaRule _ _ _ _ body) ->
               let st = MetaEvalState fn-env store (MetaSiteCtx mname sp) in
               eval-rule-body 20000 st body
-            DMeta sp (MetaLint _ _ _ body) ->
+            DMeta sp (MetaLint _ _ _ body _) | not (reads-resolution body) ->
               let st = MetaEvalState fn-env store (MetaSiteCtx mname sp) in
               eval-rule-body 20000 st body
             _ -> store in
@@ -379,13 +459,53 @@ materialize-sinks fn-env prog store init-errs =
           <> tag-origin-rows (prog.modules) (table-rows "compiler/ValueDecl" store)
           <> tag-origin-rows (prog.modules) (table-rows "compiler/InstanceDecl" store) in
   let groups = group-decl-rows raw-decl-rows hash-map-empty [] in
-  let (injected-map, parse-errs) = parse-emitted-groups groups hash-map-empty [] in
+  let (variants, variant-errs) = foldl (install-variant (prog.modules)) (hash-map-empty, []) (table-rows "compiler/OpenVariant" store) in
+  let (injected-map, parse-errs) = parse-emitted-groups groups variants variant-errs in
   let has-mc = has-module-named "meta/compiler" (prog.modules) in
   let (updated-mods, syn-errs) = augment-modules has-mc fn-env store (prog.modules) injected-map [] [] in
   let (notes, diag-errs) = collect-diag-rows (table-rows "compiler/Diagnostic" store) [] [] in
   let unhandled-errs = unhandled-derive-errors prog store injected-map
       sp = prog.span
   in (Program sp updated-mods, notes, init-errs <> parse-errs <> syn-errs <> diag-errs <> unhandled-errs)
+
+-- An OpenVariant grant permits a single constructor. Check the parsed
+-- shape before admitting it to the same resolution and scope checks as
+-- a handwritten extension, even if a field contains declaration syntax.
+variant-fields: List MetaVal -> Option String
+variant-fields fields = case fields of
+  [] -> Some ""
+  MVTypeExpr ty : rest -> case variant-fields rest of
+    Some tail -> Some (" (" <> string-join "/" (string-split-on "." ty) <> ")" <> tail)
+    None -> None
+  _ -> None
+
+variant-shape: String -> List MetaVal -> TypeExpr -> Bool
+variant-shape target fields ty = case (fields, ty) of
+  ([], TName _ name) -> name == target
+  (_ : rest, TFun _ _ result) -> variant-shape target rest result
+  _ -> False
+
+install-variant:
+  List Module ->
+  (HashMap String (List Decl), List Diagnostic) ->
+  List (String, MetaVal) ->
+  (HashMap String (List Decl), List Diagnostic)
+install-variant ms (acc, errors) row =
+  let sp = Span 0 0 1 1
+      bad = (acc, Diagnostic "bootstrap.meta" sp "invalid compiler/OpenVariant declaration" : errors)
+  in case (lookup "open_type" row, lookup "ctor_name" row, lookup "arg_types" row, lookup "owner_module" row) of
+    (Some (MVSymbol target), Some (MVString ctor), Some (MVList args), Some (MVModulePath home)) ->
+      if not (has-module-named home ms) || not (string-contains "/" target) then bad
+      else case variant-fields args of
+        None -> bad
+        Some fields ->
+          let src = "extend " <> target <> " | " <> ctor <> fields in
+          case parse-generated-declarations home src default-meta-fixes of
+            Ok [DExtend _ name [(key, ty)]] | name == target && key == ctor && variant-shape target args ty ->
+              let ds = case hash-map-lookup home acc of Some prev -> prev; None -> [] in
+              (hash-map-insert home (DExtend sp name [(key, ty)] : ds) acc, errors)
+            _ -> bad
+    _ -> bad
 
 tag-origin-rows: List Module -> List (List (String, MetaVal)) -> List (String, String, Span, String)
 tag-origin-rows ms rows = filter-map (tag-origin-row) rows
@@ -490,7 +610,7 @@ imports-meta-compiler-consumer ds = case ds of
 
 builtin-meta-compiler-import: String
 builtin-meta-compiler-import =
-  "import meta/compiler (TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep, CompilerTypeDecl, CompilerInstanceDecl, CompilerValueDecl, CompilerDeriveRequest, CompilerDiagnostic, CompilerHideSymbol, CompilerAllowLint, CompilerDenyLint, CompilerTest, CompilerArtifact, CompilerWrapFn, CompilerWrapOrder, MetaTypes, MetaFields, MetaCtors, MetaSourceInstances, MetaModules, MetaFunctions, MetaInstances, MetaSyntaxIslands)"
+  "import meta/compiler (TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep, CompilerTypeDecl, CompilerInstanceDecl, CompilerValueDecl, CompilerOpenVariant, CompilerDeriveRequest, CompilerDiagnostic, CompilerHideSymbol, CompilerAllowLint, CompilerDenyLint, CompilerTest, CompilerArtifact, CompilerWrapFn, CompilerWrapOrder, MetaTypes, MetaFields, MetaCtors, MetaSourceInstances, MetaModules, MetaFunctions, MetaInstances, MetaResolvedInstances, MetaSyntaxIslands)"
 
 has-emitted-instance-for: String -> List (List (String, MetaVal)) -> Bool
 has-emitted-instance-for mname rows = any (row-is-instance-for mname) rows

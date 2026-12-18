@@ -5,7 +5,7 @@ import cinch/elaboration (checked-scheme)
 import cinch/body-contract (ForeignParameter, RuntimePrimVariant)
 import cinch/total (TotalFunction)
 import cinch/object (llvm-object-symbol)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEGiven, CEInstance, CForget, CGuard, CIf, CInt, CLambda, CLet, CLocal, CPAs, CPConstructor, CPDone, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveFunctions, CRefine, CRefineProof, CRequire, CTuple, CUse, CWith, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CorePattern, CoreTerm, UniformData, ValueField, core-constructor-fields, core-data-constructors, core-data-layout, core-data-params, core-effects, core-type, handler-clause-type, handler-parts, handler-performs)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEGiven, CEInstance, CForget, CGuard, CIf, CInt, CLambda, CLet, CLocal, CPAs, CPConstructor, CPDone, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveFunctions, CRefine, CRefineProof, CRequire, CTuple, CUse, CWith, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CorePattern, CoreTerm, UniformData, ValueField, core-constructor-fields, core-data-constructors, core-data-layout, core-data-params, core-effects, core-type, handler-clause-type, handler-parts, handler-performs, CUnit)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/grind/simplex (erased-pattern)
 import cinch/foreign
@@ -366,7 +366,9 @@ ev-op-sig ty acc = case ty of
   UFunEff a row b -> if ev-is-op-arrow b then ev-op-sig b (acc <> [a]) else Some (acc <> [a], row, b)
   UPi id name a row b -> if ev-is-op-arrow b then ev-op-sig b (acc <> [a]) else Some (acc <> [a], row, b)
   UProofFun p row b -> if ev-is-op-arrow b then ev-op-sig b acc else Some (acc, row, b)
-  other -> None
+  other -> case deferral-parts other of
+    Some (row, result) -> Some (acc, row, result)
+    None -> None
 ev-op-arity: UType -> Nat
 ev-op-arity ty = case ev-op-sig ty [] of
   Some (arg-tys, row, ret-ty) -> list-length arg-tys
@@ -448,7 +450,11 @@ ev-operation-closure sp orig-ty cur-ty name actuals next-id acc = case cur-ty of
       CLambda sp cur-ty (CPVar sp domain next-id "#op-arg") (ev-build-op-spine sp (CUse sp orig-ty name "operation" actuals) (acc <> [arg]))
   UProofFun predicate row result ->
     CLambda sp cur-ty (CPProof sp predicate next-id "#op-proof") (ev-operation-closure sp orig-ty result name actuals (next-id + 1) acc)
-  other -> CPrimitive sp cur-ty "#unhandled-operation" (CArgumentsEnd sp)
+  other -> case deferral-parts cur-ty of
+    Some (row, result) ->
+      let unit = UCon "Unit" KType
+      in CLambda sp cur-ty (CPWild sp unit) (CApply sp result (CUse sp orig-ty name "operation" actuals) (CUnit sp unit))
+    None -> CPrimitive sp cur-ty "#unhandled-operation" (CArgumentsEnd sp)
 
 dup-capture-pairs: List (UType, String) -> Writer -> (Writer, List UType, List String)
 dup-capture-pairs pairs w = case pairs of
@@ -1020,6 +1026,11 @@ csr-term-leaves fuel scoped self-name term = case term of
     None -> case term of
       CUse sp ty name role actuals | role == "constructor" -> Some ([(name, [])], [])
       other2 -> if fuel == 0 then None else (case call-spine term [] of
+        -- A saturated monomorphic self call introduces no new result
+        -- constructor. The other paths must still prove the whole plan.
+        Some (g, [], args) | g == self-name -> (case worker-definition g scoped of
+          Some gd | list-null (scheme-params (gd.scheme)) && list-length args == list-length (definition-parameters gd) -> Some ([], [])
+          _ -> None)
         Some (g, actuals, args) | g /= self-name -> (case worker-definition g scoped of
           Some gd | list-length args == list-length (definition-parameters gd) ->
             (case source-scheme-classes (scoped.context) (scheme-params (gd.scheme)) actuals of
@@ -1150,14 +1161,17 @@ global-tail-target definitions group w name actuals evidence args = case hash-ma
     else None
   None -> None
 
-fold-field-roots: CorePattern -> List String -> List Local
-fold-field-roots fields words = case fields of
-  CPDone sp -> []
-  CPField sp (CPProof at predicate id binder) rest -> fold-field-roots rest words
-  CPField sp first rest -> case words of
-    [] -> []
-    word : more -> (Discard (pattern-type first) word) : (fold-field-roots rest more)
-  other -> []
+-- An unboxed case owns the returned words even when its pattern binds
+-- none of them. A catch-all has no field spine; use the producer's layout.
+fold-field-roots: CorePattern -> List Nat -> List String -> List Local
+fold-field-roots fields classes words = case fields of
+  CPField sp (CPProof at predicate id binder) rest -> fold-field-roots rest classes words
+  other -> case (classes, words) of
+    (code : cs, word : ws) -> case fields of
+      CPField sp first rest -> Discard (pattern-type first) word : fold-field-roots rest cs ws
+      _ -> if code == 1 || code == 2 then DiscardCounted word : fold-field-roots fields cs ws
+        else fold-field-roots fields cs ws
+    _ -> []
 
 all-raw-flat: RuntimeContext -> List (Option Nat, UType, Nat) -> Bool
 all-raw-flat ctx flat = all (\entry -> case entry of

@@ -1988,6 +1988,26 @@ fn scan_source_tokens_inner(
                     target_imps.push((name, true));
                 }
             }
+            // Keep the lightweight dependency scan in sync with the
+            // witness helpers added by the full parser.
+            tok if (matches!(tok, lexer::Tok::Meta) || matches!(tok, lexer::Tok::VarId(s) if s == "throw"))
+                && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(lexer::Tok::At))
+                && matches!(tokens.get(i + 2).map(|t| &t.tok), Some(lexer::Tok::LBrace))
+                && (matches!(tokens.get(i + 3).map(|t| &t.tok), Some(lexer::Tok::ConId(_)))
+                    || matches!(tokens.get(i + 4).map(|t| &t.tok), Some(lexer::Tok::QualSlash))) =>
+            {
+                let target = if let Some(&(block_idx, _)) = block_stack.last() {
+                    &mut module_blocks[block_idx].derive_imports
+                } else {
+                    &mut root_derive_imports
+                };
+                for name in ["effect/throw", "data/trace", "data/option", "data/list"] {
+                    if !target.iter().any(|m| m == name) {
+                        target.push(name.to_owned());
+                    }
+                }
+                i += 1;
+            }
             lexer::Tok::Import => {
                 if brace_depth == 1 && block_stack.is_empty() {
                     has_top_level_non_module = true;

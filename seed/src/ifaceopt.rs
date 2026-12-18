@@ -855,6 +855,13 @@ pub(crate) fn encode_core_with(e: &Core, allow_template_nodes: bool) -> Option<J
             letters(classes).into(),
         ]),
         Core::Bubble if allow_template_nodes => JsonValue::Arr(vec!["bubble".into()]),
+        Core::EvAllocEntry if allow_template_nodes => {
+            JsonValue::Arr(vec!["evalloc".into()])
+        }
+        Core::Fault if allow_template_nodes => JsonValue::Arr(vec!["fault".into()]),
+        Core::Zero(class) if allow_template_nodes => {
+            JsonValue::Arr(vec!["zero".into(), class_str(*class).into()])
+        }
         Core::Join { id, params, body, rest } if allow_template_nodes => JsonValue::Arr(vec![
             "join".into(),
             (id.0 as u64).into(),
@@ -1105,6 +1112,9 @@ pub fn decode_core_with(value: &JsonValue, allow_param: bool) -> Result<Core, Pa
             Core::InstDict(id, subs.into(), classes.into())
         }
         "bubble" if allow_param => Core::Bubble,
+        "evalloc" if allow_param => Core::EvAllocEntry,
+        "fault" if allow_param => Core::Fault,
+        "zero" if allow_param => Core::Zero(one_class(1)?),
         "join" if allow_param => {
             let mut params = Vec::new();
             for p in arg(2)?.as_array()? {

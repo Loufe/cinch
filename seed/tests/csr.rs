@@ -29,6 +29,17 @@ fn run_leak_checked(tag: &str, source: &str) -> String {
 }
 
 #[test]
+fn abort_releases_unboxed_payloads_even_without_a_field_binder() {
+    run_leak_checked(
+        "csr-abort",
+        common::cinch_corpus::source(
+            "csr",
+            "abort_releases_unboxed_payloads_even_without_a_field_binder",
+        ),
+    );
+}
+
+#[test]
 fn result_chains_with_counted_payloads_and_wildcards_are_leak_free() {
     run_leak_checked(
         "csr-result-chain",

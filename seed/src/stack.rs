@@ -1068,6 +1068,13 @@ fn primitive_requires_heap_argument(op: PrimOp, position: usize) -> bool {
             | crate::stm::StmOp::CellCast | crate::stm::StmOp::CellAddr) && position == 0,
         PrimOp::Slots { op: crate::slots::SlotOp::Write, .. } => position == 2,
         PrimOp::Slots { op: crate::slots::SlotOp::EnsureUnique | crate::slots::SlotOp::RunMut, .. } => position == 0,
+        PrimOp::Managed { op, .. } => match op {
+            crate::managed::ManagedOp::New
+            | crate::managed::ManagedOp::LocalNew
+            | crate::managed::ManagedOp::OwnedNew => position == 0 || position == 1,
+            crate::managed::ManagedOp::WithMut => position == 1,
+            _ => false,
+        },
         PrimOp::Platform(crate::core::PlatformOp::BytesEnsureUnique) => position == 0,
         PrimOp::Delay | PrimOp::Bytes(crate::core::BytesOp::Data) => position == 0,
         PrimOp::Conc(

@@ -176,7 +176,7 @@ fn collect_ast_eff_names(row: &ast::EffectRow, out: &mut HashSet<String>) {
             out.insert(a.text.clone());
         }
     }
-    if let Some(tail) = &row.tail {
+    for tail in &row.tails {
         out.insert(tail.text.clone());
     }
 }
@@ -552,6 +552,18 @@ impl Checker {
     }
 
     pub(crate) fn ty_may_retain_borrow_closure(&self, ty: &Ty) -> bool {
+        self.ty_may_retain_borrow_closure_with(ty, true)
+    }
+
+    /// Region-retention test for a call whose callee type freshly instantiated
+    /// a higher-rank region parameter. Rigid outer type parameters cannot be
+    /// instantiated with a type naming that fresh region, so they do not force
+    /// the borrow to stay live past the call.
+    pub(crate) fn ty_may_retain_borrow_closure_with(
+        &self,
+        ty: &Ty,
+        rigid_param_hides: bool,
+    ) -> bool {
         let z = self.uni.zonk(ty);
         matches!(
             z,
@@ -561,7 +573,7 @@ impl Checker {
                 | Ty::Lazy { .. }
                 | Ty::Forall(..)
                 | Ty::Qual(..)
-        ) || self.value_may_hide_scope(&z, &mut Vec::new(), 32)
+        ) || self.value_may_hide_scope_with(&z, &mut Vec::new(), 32, rigid_param_hides)
     }
 
     /// Extract `(root_local, root_scheme_ty, field_names, field_ast_names)` when `term`

@@ -2023,6 +2023,10 @@ pub enum PrimOp {
     /// `cinch_slots_*`), specialized by the element's representation
     /// (`crate::slots`).
     Slots { op: crate::slots::SlotOp, classes: [Class; 2] },
+    /// Finalized-resource primitives (`cinch.runtime.managed*`/`owned*`;
+    /// `KIND_FINALIZED` blocks, `seed/runtime/src/finalized.rs`),
+    /// specialized by payload/result representation (`crate::managed`).
+    Managed { op: crate::managed::ManagedOp, classes: [Class; 2] },
     /// Scoped explicit allocator capability intrinsics (`Effect.Allocator`).
     Alloc { op: AllocOp, classes: [Class; 2] },
     /// Mathematical `Nat` operations on opaque runtime words
@@ -2150,6 +2154,17 @@ pub enum EvOp {
     EntrySlotAborts,
     EntrySlotMode,
     Abort,
+    TraceSite,
+    TraceTail,
+    CleanupSite,
+    TakeTrace,
+    RestoreTrace,
+    TracePrompt,
+    BeginAttachment,
+    EndCleanup,
+    Attach,
+    EnterCause,
+    LeaveCause,
     Capture,
     IsYielding,
     IsCaught,
@@ -2173,6 +2188,17 @@ impl EvOp {
             EvOp::EntrySlotAborts => "evEntrySlotAborts",
             EvOp::EntrySlotMode => "evEntrySlotMode",
             EvOp::Abort => "evAbort",
+            EvOp::TraceSite => "evTraceSite",
+            EvOp::TraceTail => "evTraceTail",
+            EvOp::CleanupSite => "evCleanupSite",
+            EvOp::TakeTrace => "evTakeTrace",
+            EvOp::RestoreTrace => "evRestoreTrace",
+            EvOp::TracePrompt => "evTracePrompt",
+            EvOp::BeginAttachment => "evBeginAttachment",
+            EvOp::EndCleanup => "evEndCleanup",
+            EvOp::Attach => "evAttach",
+            EvOp::EnterCause => "evEnterCause",
+            EvOp::LeaveCause => "evLeaveCause",
             EvOp::Capture => "evCapture",
             EvOp::IsYielding => "evIsYielding",
             EvOp::IsCaught => "evIsCaught",
@@ -2196,6 +2222,17 @@ impl EvOp {
             "evEntrySlotAborts" => EvOp::EntrySlotAborts,
             "evEntrySlotMode" => EvOp::EntrySlotMode,
             "evAbort" => EvOp::Abort,
+            "evTraceSite" => EvOp::TraceSite,
+            "evTraceTail" => EvOp::TraceTail,
+            "evCleanupSite" => EvOp::CleanupSite,
+            "evTakeTrace" => EvOp::TakeTrace,
+            "evRestoreTrace" => EvOp::RestoreTrace,
+            "evTracePrompt" => EvOp::TracePrompt,
+            "evBeginAttachment" => EvOp::BeginAttachment,
+            "evEndCleanup" => EvOp::EndCleanup,
+            "evAttach" => EvOp::Attach,
+            "evEnterCause" => EvOp::EnterCause,
+            "evLeaveCause" => EvOp::LeaveCause,
             "evCapture" => EvOp::Capture,
             "evIsYielding" => EvOp::IsYielding,
             "evIsCaught" => EvOp::IsCaught,
@@ -2220,6 +2257,17 @@ impl EvOp {
             EvOp::EntrySlotAborts => "cinch_ev_entry_slot_aborts",
             EvOp::EntrySlotMode => "cinch_ev_entry_slot_mode",
             EvOp::Abort => "cinch_ev_abort",
+            EvOp::TraceSite => "cinch_ev_trace_index",
+            EvOp::TraceTail => "cinch_ev_trace_tail",
+            EvOp::CleanupSite => "cinch_ev_cleanup_index",
+            EvOp::TakeTrace => "cinch_ev_take_trace",
+            EvOp::RestoreTrace => "cinch_ev_restore_trace",
+            EvOp::TracePrompt => "cinch_ev_trace_prompt",
+            EvOp::BeginAttachment => "cinch_ev_begin_attachment",
+            EvOp::EndCleanup => "cinch_ev_end_cleanup",
+            EvOp::Attach => "cinch_ev_attach",
+            EvOp::EnterCause => "cinch_ev_enter_cause",
+            EvOp::LeaveCause => "cinch_ev_leave_cause",
             EvOp::Capture => "cinch_ev_capture",
             EvOp::IsYielding => "cinch_ev_is_yielding",
             EvOp::IsCaught => "cinch_ev_is_caught",
@@ -2236,7 +2284,8 @@ impl EvOp {
         match self {
             EvOp::PushEx | EvOp::YieldRehandle | EvOp::TakeYieldCont => 5,
             EvOp::Push => 4,
-            EvOp::Abort | EvOp::Capture => 3,
+            EvOp::TraceSite | EvOp::TraceTail | EvOp::CleanupSite | EvOp::Abort | EvOp::Capture => 3,
+            EvOp::TakeTrace | EvOp::RestoreTrace | EvOp::TracePrompt | EvOp::BeginAttachment | EvOp::EndCleanup | EvOp::Attach | EvOp::EnterCause | EvOp::LeaveCause => 1,
             EvOp::VtableSlot | EvOp::EntrySlotAborts | EvOp::EntrySlotMode => 2,
             EvOp::Pop | EvOp::Lookup | EvOp::EntryMarker | EvOp::IsCaught | EvOp::YieldExtend => 1,
             // Zero-arg runtime queries take a dummy Unit/0 arg in Core::App so
@@ -2296,6 +2345,67 @@ impl PrimOp {
 
     /// The intrinsic symbol names recognised on `foreign import ccall`.
     pub fn from_symbol(sym: &str) -> Option<PrimOp> {
+        if let Some(name) = sym.strip_prefix("cinch.val.") {
+            if name == "stackBorrowMut" {
+                return Some(Self::Value(ValOp::StackBorrowMut));
+            }
+            if name == "rawCellBorrowMut" {
+                return Some(Self::Value(ValOp::RawCellBorrowMut));
+            }
+            if name == "touch" {
+                return Some(Self::Value(ValOp::Touch));
+            }
+            if let Some(rest) = name.strip_prefix("repeat.") {
+                if let Ok(layout) = rest.parse::<u32>() {
+                    return Some(Self::Value(ValOp::FixedArrayRepeat { layout }));
+                }
+            }
+            if let Some(rest) = name.strip_prefix("borrowPtr.") {
+                if let Some((layout, is_mut)) = rest.split_once('.') {
+                    if let (Ok(layout), Ok(is_mut)) =
+                        (layout.parse::<u32>(), is_mut.parse::<u8>())
+                    {
+                        return Some(Self::Value(ValOp::ValBorrowPtr {
+                            layout,
+                            is_mut: is_mut != 0,
+                        }));
+                    }
+                }
+            }
+            if let Some(rest) = name.strip_prefix("pload.") {
+                if let Some((layout, offset)) = rest.split_once('.') {
+                    if let (Ok(layout), Ok(offset)) =
+                        (layout.parse::<u32>(), offset.parse::<u64>())
+                    {
+                        return Some(Self::Value(ValOp::PlaceLoad { layout, offset }));
+                    }
+                }
+            }
+            if let Some(rest) = name.strip_prefix("pstore.") {
+                if let Some((layout, offset)) = rest.split_once('.') {
+                    if let (Ok(layout), Ok(offset)) =
+                        (layout.parse::<u32>(), offset.parse::<u64>())
+                    {
+                        return Some(Self::Value(ValOp::PlaceStore { layout, offset }));
+                    }
+                }
+            }
+            if let Some(rest) = name.strip_prefix("gep.") {
+                if let Ok(offset) = rest.parse::<u64>() {
+                    return Some(Self::Value(ValOp::PlaceGep { offset }));
+                }
+            }
+            if let Some(rest) = name.strip_prefix("idx.") {
+                if let Ok(stride) = rest.parse::<u64>() {
+                    return Some(Self::Value(ValOp::PlaceIndex { stride }));
+                }
+            }
+            if let Some(rest) = name.strip_prefix("static.") {
+                if let Ok(id) = rest.parse::<u32>() {
+                    return Some(Self::Value(ValOp::StaticAddr { id }));
+                }
+            }
+        }
         if sym == "cinch.val.refAsPtr" {
             return Some(Self::Value(ValOp::RefAsPtr));
         }
@@ -2360,6 +2470,11 @@ impl PrimOp {
             for op in crate::slots::SlotOp::ALL {
                 if name == op.name() {
                     return Some(Self::Slots { op, classes: [Class::Param(0), Class::Param(1)] });
+                }
+            }
+            for op in crate::managed::ManagedOp::ALL {
+                if name == op.name() {
+                    return Some(Self::Managed { op, classes: [Class::Param(0), Class::Param(1)] });
                 }
             }
             for op in AllocOp::ALL {
@@ -2633,6 +2748,7 @@ impl PrimOp {
             Channel { op, .. } => return format!("cinch.runtime.{}", op.name()),
             Select(op) => return format!("cinch.runtime.{}", op.name()),
             Slots { op, .. } => return format!("cinch.runtime.{}", op.name()),
+            Managed { op, .. } => return format!("cinch.runtime.{}", op.name()),
             Alloc { op, .. } => return format!("cinch.runtime.{}", op.name()),
             Nat(op) => return format!("cinch.runtime.nat{}", op.name()),
             Int(op) => return format!("cinch.runtime.int{}", op.name()),
@@ -2762,6 +2878,7 @@ impl PrimOp {
             Channel { op, .. } => op.sig().0.len(),
             Select(op) => op.sig().0.len(),
             Slots { op, .. } => op.sig().0.len(),
+            Managed { op, .. } => op.sig().0.len(),
             Alloc { op, .. } => op.sig().0.len(),
             Bound { .. } => 0,
             Nat(NatOp::FromI64 | NatOp::ToI64 | NatOp::FromU128 | NatOp::ToU128)
@@ -2863,6 +2980,7 @@ impl PrimOp {
             Channel { op, .. } => op.sig(),
             Select(op) => op.sig(),
             Slots { op, .. } => op.sig(),
+            Managed { op, .. } => op.sig(),
             Alloc { op, .. } => op.sig(),
             Value(_) => (Vec::new(), Ty::Unit),
             Nat(NatOp::Add | NatOp::Sub | NatOp::Cmp | NatOp::FromI64 | NatOp::ToI64)
@@ -5071,6 +5189,9 @@ pub struct InstanceDef {
     /// the class's. A method unit's vector is the instance's followed by
     /// those.
     pub own: Vec<usize>,
+    /// (logical method, own parameter) positions of higher-kinded type
+    /// formers. These always use the object ABI, even across modules.
+    pub own_formers: Vec<(usize, usize)>,
 }
 
 /// Per-constructor plan inside a polymorphic pointer-tagged niche sum (Tier 1C).
@@ -10895,6 +11016,9 @@ impl PrimOp {
         if let PrimOp::Slots { op, classes } = self {
             return op != crate::slots::SlotOp::FoldNat && classes[0] == Class::Wide;
         }
+        if let PrimOp::Managed { op, classes } = self {
+            return op.params().iter().enumerate().any(|(i, _)| classes.get(i) == Some(&Class::Wide));
+        }
         prim_touches_wide(self)
     }
 }
@@ -11488,7 +11612,7 @@ pub(crate) fn child_slots_imm(e: &Core) -> Vec<&Core> {
 
 /// Visit a term's immediate children in `child_slots` order without
 /// collecting them.
-fn each_child<'a>(e: &'a Core, visit: &mut impl FnMut(&'a Core)) {
+pub(crate) fn each_child<'a>(e: &'a Core, visit: &mut impl FnMut(&'a Core)) {
     match e {
         Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
         | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc | Core::SyntaxLit(..)

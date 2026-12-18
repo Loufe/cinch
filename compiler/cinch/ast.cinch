@@ -187,7 +187,9 @@ data MetaDecl
   | MetaLattice: Span -> String -> List TypeParam -> TypeExpr -> MetaDecl
   | MetaAttr: Span -> String -> List TypeParam -> Option TypeExpr -> List String -> MetaDecl
   | MetaRule: Span -> Bool -> String -> Option TypeExpr -> Expr -> MetaDecl
-  | MetaLint: Span -> Bool -> String -> Expr -> MetaDecl
+  -- Post-check lints retain their original snapshot inputs, never a path
+  -- to reopen after elaboration.
+  | MetaLint: Span -> Bool -> String -> Expr -> Option (List (String, String)) -> MetaDecl
   | MetaTest: Span -> String -> Expr -> MetaDecl
   | MetaFnSig: Span -> String -> TypeExpr -> MetaDecl
   | MetaFnEq: Span -> String -> List Pat -> Expr -> MetaDecl
@@ -207,7 +209,7 @@ meta-decl-span d = case d of
   MetaLattice s n params ty -> s
   MetaAttr s n params payload targets -> s
   MetaRule s scoped n ty body -> s
-  MetaLint s scoped n body -> s
+  MetaLint s scoped n body _ -> s
   MetaTest s n body -> s
   MetaFnSig s n ty -> s
   MetaFnEq s n pats body -> s
@@ -222,7 +224,7 @@ meta-decl-name d = case d of
   MetaLattice s n params ty -> Some n
   MetaAttr s n params payload targets -> Some n
   MetaRule s scoped n ty body -> Some n
-  MetaLint s scoped n body -> Some n
+  MetaLint s scoped n body _ -> Some n
   MetaTest s n body -> None
   MetaFnSig s n ty -> Some n
   MetaFnEq s n pats body -> Some n
@@ -244,7 +246,7 @@ data TypeExpr
   | TFun: Span -> TypeExpr -> TypeExpr -> TypeExpr
   | TFunEff: Span -> TypeExpr -> TypeExpr -> TypeExpr -> TypeExpr
   | TUsageArrow: Span -> String -> TypeExpr -> TypeExpr
-  | TRow: Span -> TypeExpr -> Option String -> TypeExpr
+  | TRow: Span -> TypeExpr -> List String -> TypeExpr
   | TTuple: Span -> TypeExpr -> TypeExpr
   | TList: Span -> TypeExpr -> TypeExpr
   | TStrLit: Span -> String -> TypeExpr
@@ -881,6 +883,9 @@ data Decl
   | DDecl: Span -> Decl -> Decl -> Decl
   | DDeclsEnd: Span -> Decl
   | DUnmodeled: Span -> String -> Decl
+  -- Keep policies and guards intact until each module has resolved its own names.
+  | DResolve: Span -> Bool -> String -> List TypeParam -> TypeExpr -> Option TypeExpr -> Decl -> Decl
+  | DResolveClause: Span -> Option String -> List (String, String) -> TypeExpr -> Decl -> Decl
 
 data BenchKind
   | BenchCaseKind: BenchKind
@@ -987,6 +992,8 @@ decl-span d = case d of
   DProp s n params body -> s
   DClass s n params members -> s
   DInstance s is-implicit name params class-app members -> s
+  DResolve s _ _ _ _ _ _ -> s
+  DResolveClause s _ _ _ _ -> s
   DFixity s assoc prec ops -> s
   DImport s path mods alias members hidden args -> s
   DExport s text items -> s
@@ -1061,6 +1068,8 @@ decl-name d = case d of
   DProp s n params body -> Some n
   DClass s n params members -> Some n
   DInstance s is-implicit name params class-app members -> Some name
+  DResolve s _ _ _ _ _ _ -> None
+  DResolveClause s _ _ _ _ -> None
   DFixity s assoc prec ops -> None
   DImport s path mods alias members hidden args -> Some path
   DExport s text items -> None

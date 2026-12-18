@@ -7,6 +7,10 @@ import cinch/document (Json, JArr, JArrEnd, JBool, JFloat, JNum, JNull, JObj, JO
 import cinch/meta/types (MetaTableStore, MetaVal, MVBool, MVCon, MVInt, MVList, MVModulePath, MVNat, MVOption, MVRecord, MVSpan, MVString, MVSymbol, MVTypeExpr, MVUnit, normalize-table-name, render-type-expr, table-insert-row)
 import cinch/parse/island (SyntaxIslandRow, extract-program-syntax-islands)
 import cinch/report (Diagnostic)
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (CEArgument, CEInstance, CMethod, CQualElim, CQualifiedUse, CoreEvidence, CoreTerm, core-term-children)
+import cinch/type/syntax (UApp, UCon, UType)
+import cinch/export-type (export-global)
 import data/bool (not)
 import data/bytes
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
@@ -22,9 +26,9 @@ import text/parse (Parsed)
 import text/scan (string-contains, string-drop, string-ends-with, string-index-of, string-join, string-split-on, string-starts-with, string-strip, string-take)
 
 export SnapshotSpec (..), is-derive-req-stub
-export collect-class-mods, head-ctor-symbol, resolve-derive-sig, sig-symbol-of-head
+export reflect-generated-instances, collect-class-mods, head-ctor-symbol, resolve-derive-sig, sig-symbol-of-head
 export collect-snapshot-specs, collect-snapshot-paths
-export populate-snapshots, populate-reflection-tables
+export populate-snapshots, populate-reflection-tables, populate-resolved-instances
 export render-table-record-decls, builtin-compiler-row-decls
 
 -- | Parsed `snapshot` directive metadata needed for I/O loading and table insert.
@@ -737,6 +741,9 @@ resolve-derive-sig mname cls class-map =
           if cls == "Generic" then "data/generic/Generic"
           else if cls == "Eq" then "relation/eq/Eq"
           else if cls == "Show" then "text/show/Show"
+          else if cls == "Serialize" || cls == "Deserialize" then "data/serde/" <> cls
+          else if cls == "FromAttachment" then "data/trace/FromAttachment"
+          else if cls == "Throwable" then "effect/throw/Throwable"
           else if cls == "ToJSON" then "text/json/types/ToJSON"
           else if cls == "FromJSON" then "text/json/types/FromJSON"
           else mname <> "/" <> cls
@@ -1001,7 +1008,9 @@ populate-mods attr-schemas class-map type-owners ms store = case ms of
           , ("span", span-to-mv (m.span))
           ] in
     let s1 = table-insert-row "meta/modules" mod-row store
-        s2 = populate-mod-decls attr-schemas class-map type-owners tattrs mname ds s1
+        -- Local type names shadow equally named types in sibling modules.
+        local-owners = collect-mod-type-owners mname ds type-owners
+        s2 = populate-mod-decls attr-schemas class-map local-owners tattrs mname ds s1
     in populate-mods attr-schemas class-map type-owners rest s2
 
 normalize-ctor-name: String -> String -> String
@@ -1019,17 +1028,60 @@ ctor-name-of-type mname ty = case ty of
   TForall _ _ body -> ctor-name-of-type mname body
   _ -> ""
 
-#[diverges]
+-- Reflection keys an instance by the first argument of the signature.
+-- The other arguments are not part of head_type, even for an applied head.
+instance-target: TypeExpr -> Option TypeExpr
+instance-target ty = case ty of
+  TApp _ _ args -> case type-args-of args of
+    first : _ -> Some first
+    [] -> None
+  TUsing _ _ body -> instance-target body
+  TForall _ _ body -> instance-target body
+  _ -> None
+
 head-ctor-symbol: String -> TypeExpr -> String
-head-ctor-symbol mname head-ty = case head-ty of
-  TName _ n -> normalize-ctor-name mname n
-  TApp _ f args ->
-    case reverse (type-args-of args) of
-      last-arg : _ -> ctor-name-of-type mname last-arg
-      [] -> head-ctor-symbol mname f
-  TUsing _ _ body -> head-ctor-symbol mname body
-  TForall _ _ body -> head-ctor-symbol mname body
-  _ -> ""
+head-ctor-symbol mname head-ty = case instance-target head-ty of
+  Some ty -> ctor-name-of-type mname ty
+  None -> ""
+
+instance-constraints: String -> HashMap String String -> TypeExpr -> List MetaVal
+instance-constraints home classes ty = case ty of
+  TUsing _ bounds body ->
+    let items = case bounds of TTuple _ args -> type-args-of args; _ -> [bounds] in
+    map (\bound -> MVString (sig-symbol-of-head home classes bound)) items <> instance-constraints home classes body
+  TForall _ _ body -> instance-constraints home classes body
+  _ -> []
+
+reflect-instance: Bool -> HashMap String String -> HashMap String String -> String -> Decl -> MetaTableStore -> MetaTableStore
+reflect-instance source classes owners home d store = case d of
+  DInstance sp implicit name params head-ty _ ->
+    let pnames = map (\(TypeParam _ pname _ _) -> pname) params
+        target = case instance-target head-ty of
+          Some ty -> render-qualified-type-expr owners pnames ty
+          None -> ""
+        ctor = head-ctor-symbol home head-ty
+        row =
+          [ ("symbol", MVSymbol (home <> "/" <> name))
+          , ("module", MVModulePath home)
+          , ("signature", MVSymbol (sig-symbol-of-head home classes head-ty))
+          , ("head_type", MVTypeExpr target)
+          , ("head_ctor", MVSymbol ctor)
+          , ("constraints", MVList (instance-constraints home classes head-ty))
+          , ("is_implicit", MVBool implicit)
+          , ("span", span-to-mv sp)
+          ]
+        frozen = if source then table-insert-row "meta/source-instances" row store else store
+        origin = if source then "Source" else "Derived"
+    in table-insert-row "meta/instances" (row <> [("origin", MVSymbol origin)]) frozen
+  _ -> store
+
+reflect-generated-instances: List Module -> List (String, List Decl) -> MetaTableStore -> MetaTableStore
+reflect-generated-instances ms groups store = case groups of
+  [] -> store
+  _ ->
+    let classes = collect-class-mods ms hash-map-empty
+        owners = collect-type-owners ms default-prelude-type-owners
+    in foldl (\acc (home, ds) -> foldl (\st d -> reflect-instance False classes owners home d st) acc ds) store groups
 
 sig-symbol-of-head: String -> HashMap String String -> TypeExpr -> String
 sig-symbol-of-head mname class-map head-ty = case head-ty of
@@ -1154,19 +1206,7 @@ populate-mod-decls attr-schemas class-map type-owners tattrs mname ds store = ca
                     , ("span", span-to-mv sp)
                     ] in
               insert-type-attr-rows attr-schemas mname sym raw-attrs (table-insert-row "meta/types" trow store)
-            DInstance sp is-imp iname _ head-ty _ ->
-              let sig-sym = sig-symbol-of-head mname class-map head-ty in
-              let hctor = head-ctor-symbol mname head-ty in
-              let irow =
-                    [ ("symbol", MVSymbol (mname <> "/" <> iname))
-                    , ("module", MVModulePath mname)
-                    , ("signature", MVSymbol sig-sym)
-                    , ("head_type", MVTypeExpr (render-type-expr head-ty))
-                    , ("head_ctor", MVSymbol hctor)
-                    , ("is_implicit", MVBool is-imp)
-                    , ("span", span-to-mv sp)
-                    ] in
-              table-insert-row "meta/source-instances" irow store
+            DInstance _ _ _ _ _ _ -> reflect-instance True class-map type-owners mname d store
             DSig sp fname _ ->
               let sym = mname <> "/" <> fname in
               let raw-attrs = case hash-map-lookup fname tattrs of Some xs -> xs; None -> [] in
@@ -1279,13 +1319,61 @@ has-decl-named target ds = case ds of
     has-decl-named target (decls-of inner <> rest)
   _ : rest -> has-decl-named target rest
 
+-- Dictionary trials can backtrack. Only read the selected evidence on
+-- checked terms, including nested dictionaries passed to a winning clause.
+audit-symbol: String -> MetaVal
+audit-symbol name = case export-global name of
+  Ok global -> MVSymbol (string-join "/" (string-split-on "." global))
+  Err _ -> MVSymbol name
+
+audit-owner: UType -> Option String
+audit-owner ty = case ty of
+  UApp fn _ -> audit-owner fn
+  UCon owner _ -> Some owner
+  _ -> None
+
+audit-evidence: String -> MetaTableStore -> CoreEvidence -> MetaTableStore
+audit-evidence caller store ev = case ev of
+  CEArgument _ first rest -> audit-evidence caller (audit-evidence caller store first) rest
+  CEInstance _ ty name _ args ->
+    let nested = audit-evidence caller store args
+    in case string-split-on "__resolve_" name of
+      _ : suffix : _ -> case (string-split-on "__clause__" suffix, audit-owner ty) of
+        (header : label : rest, Some owner) -> case string-split-on "_" header of
+          digits : _ -> table-insert-row "meta/resolved-instances"
+            [ ("caller", audit-symbol caller), ("signature", audit-symbol owner)
+            , ("clause", MVString (string-join "__clause__" (label : rest)))
+            , ("rank", MVNat (parse-attr-nat (unpack digits) 0)) ] nested
+          [] -> nested
+        _ -> nested
+      _ -> nested
+  _ -> store
+
+#[diverges]
+audit-term: String -> MetaTableStore -> CoreTerm -> MetaTableStore
+audit-term caller store term =
+  let evidence = case term of
+        CMethod _ _ _ _ _ _ args -> args
+        CQualifiedUse _ _ _ _ _ args -> args
+        CQualElim _ _ _ args -> args
+        _ -> []
+      here = foldl (audit-evidence caller) store evidence
+  in foldl (audit-term caller) here (core-term-children term)
+
+audit-definition: MetaTableStore -> CoreDefinition -> MetaTableStore
+audit-definition store def =
+  foldl (\acc clause -> case clause of CoreClause _ _ rhs -> audit-term (def.name) acc rhs) store (def.clauses)
+
+populate-resolved-instances: List CoreDefinition -> MetaTableStore -> MetaTableStore
+populate-resolved-instances defs store = foldl audit-definition store defs
+
 -- | Builtin AST handle & `compiler/*` sink record types needed when checking
 -- `meta/compiler.cinch` itself from source.
 builtin-compiler-row-decls: Module -> Option String
 builtin-compiler-row-decls m =
   if m.name /= "meta/compiler" || has-decl-named "CompilerDiagnostic" (module-decls m) then None
   else Some (string-join "\n"
-    [ "export TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep, CompilerTypeDecl, CompilerInstanceDecl, CompilerValueDecl, CompilerDeriveRequest, CompilerDiagnostic, CompilerHideSymbol, CompilerAllowLint, CompilerDenyLint, CompilerTest, CompilerArtifact, CompilerWrapFn, CompilerWrapOrder, MetaTypes, MetaFields, MetaCtors, MetaSourceInstances, MetaModules, MetaFunctions, MetaInstances, MetaSyntaxIslands"
+    [ "export TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep (..), CompilerTypeDecl (..), CompilerInstanceDecl (..), CompilerValueDecl (..), CompilerOpenVariant (..), CompilerDeriveRequest (..), CompilerDiagnostic (..), CompilerHideSymbol (..), CompilerAllowLint (..), CompilerDenyLint (..), CompilerTest (..), CompilerArtifact (..), CompilerWrapFn (..), CompilerWrapOrder (..), MetaTypes (..), MetaFields (..), MetaCtors (..), MetaSourceInstances (..), MetaModules (..), MetaFunctions (..), MetaInstances (..), MetaResolvedInstances (..), MetaSyntaxIslands (..)"
     , "data TypeDeclAst | TypeDeclAst: String -> TypeDeclAst"
     , "data InstanceDeclAst | InstanceDeclAst: String -> InstanceDeclAst"
     , "data ValueDeclAst | ValueDeclAst: String -> ValueDeclAst"
@@ -1295,6 +1383,7 @@ builtin-compiler-row-decls m =
     , "data CompilerTypeDecl = { module: ModulePath, decl: TypeDeclAst, origin: Span }"
     , "data CompilerInstanceDecl = { module: ModulePath, decl: InstanceDeclAst, origin: Span }"
     , "data CompilerValueDecl = { module: ModulePath, decl: ValueDeclAst, origin: Span }"
+    , "data CompilerOpenVariant = { open_type: Symbol, ctor_name: String, arg_types: List TypeExpr, owner_module: ModulePath, span: Span }"
     , "data CompilerDeriveRequest = { target: Symbol, signature: Symbol, options: Option MetaDyn, target_module: ModulePath, span: Span }"
     , "data CompilerDiagnostic = { severity: Symbol, code: String, span: Span, message: String, notes: List (Span, String), code_flow: List (Span, String), suggest_edit: Option (Span, String, String), target: Option Symbol }"
     , "data CompilerHideSymbol = { in_module: ModulePath, symbol: Symbol, reason: String, span: Span }"
@@ -1311,5 +1400,6 @@ builtin-compiler-row-decls m =
     , "data MetaModules = { path: ModulePath, package: String, is_parameterized: Bool, exports: List Symbol, attrs: List Attr, span: Span }"
     , "data MetaFunctions = { symbol: Symbol, module: ModulePath, name: String, scheme: Scheme, effects: List Symbol, constraints: List String, diverges: Bool, is_exported: Bool, attrs: List Attr, span: Span, is_prim: Bool, is_foreign: Bool }"
     , "data MetaInstances = { symbol: Symbol, module: ModulePath, signature: Symbol, head_type: TypeExpr, head_ctor: Symbol, constraints: List String, is_implicit: Bool, span: Span, origin: Symbol }"
+    , "data MetaResolvedInstances = { caller: Symbol, signature: Symbol, clause: String, rank: Nat }"
     , "data MetaSyntaxIslands = { site_id: Nat, fn_name: String, module: ModulePath, tag: String, tag_name: String, parts: List String, part_spans: List Span, hole_count: Nat, hole_spans: List Span, span: Span }"
     ])

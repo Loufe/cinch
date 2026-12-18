@@ -31,7 +31,7 @@ import cinch/ownership (term-uses-id)
 import cinch/document
 import cinch/target (isa-llvm-features)
 import data/hash-map (HashMap, hash-map-lookup)
-import cinch/runtime-ir/plan (BindingIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, Writer, WwKeep, WwParam, WwUnboxed, active-niche-layout, argument-words, arguments, arity, base, call, cat, constructor, data-declaration, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, display-global-name, drop-givens, entry, field-owner, flat-pattern-fields, fresh, fresh-serial, given-types, global, global-parts, head, insn-parts, insn2, insn3, insn4, insn5, insn6, is-value-type, join, knot-slot-type, line, line-label, list-is-singleton, list-non-empty, list-null, local, named, pattern-type, program-arch, program-borrow-modes, program-ownership, program-returns-unique, program-wasm, program-wasm32, proof-stage-arities, refuse, runtime-givens, runtime-parameters, runtime-source-call, runtime-source-set-trace, runtime-source-slots, runtime-source-word-call, scheme-supported, source-scheme-classes, strict-value-field, symbol, take-parameter-root, type-value-size-align, value-dependencies, is-val-class, val-class-align, val-class-size, value-llvm, value-llvms, wide-type, with-representations, word-class, worker-definition, worker-open, writer-program)
+import cinch/runtime-ir/plan (BindingIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, Writer, WwKeep, WwParam, WwUnboxed, active-niche-layout, argument-words, arguments, arity, base, call, cat, constructor, data-declaration, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, display-global-name, drop-givens, entry, field-owner, flat-pattern-fields, former-kind, fresh, fresh-serial, given-types, global, global-parts, head, insn-parts, insn2, insn3, insn4, insn5, insn6, is-value-type, join, knot-slot-type, line, line-label, list-is-singleton, list-non-empty, list-null, local, named, pattern-type, program-arch, program-borrow-modes, program-ownership, program-returns-unique, program-wasm, program-wasm32, proof-stage-arities, refuse, runtime-givens, runtime-parameters, runtime-source-call, runtime-source-set-trace, runtime-source-slots, runtime-source-word-call, scheme-supported, source-scheme-classes, strict-value-field, symbol, take-parameter-root, type-value-size-align, value-dependencies, is-val-class, val-class-align, val-class-size, value-llvm, value-llvms, wide-type, with-representations, word-class, worker-definition, worker-open, writer-program)
 import cinch/runtime-ir/llvm (StaticAddress, StaticBits, StaticWord, all-i64-llvms, class-vector, constructor-tag, count-op, description-escaped, descriptor-symbol, final-result, id-present, load-word, local-in-recursive-functions, machine-integer-builtin, method-own-quants, nat-arithmetic-builtin, niche-ctor-lookup, pattern-binds, program-concurrent, regular-constructor, repr-param-count, runtime-source-pair-captures, runtime-type-equal, shape-description, store-fields, term-uses, unsupported, val-code, wide-code, with-descriptor)
 import cinch/runtime-ir/ownership (apply-words, array-argument-classes, array-head-class, clause-pattern-irrefutable, constructor-call-context, count-line, deferred-constructor, erased-constructor-call, fast-bytes-builtin, foreign-marshal-one, foreign-null-message, knot-local, knot-pointer, knot-read, lookup-hints, name-listed, term-fields, term-types, typed-arguments, unwrap-let-var, val-refusal, wide-refusal)
 
@@ -47,7 +47,7 @@ program-arena-phases info = case program-ownership info of
   OwnershipPlan borrows frame-borrows consumed arenas concurrent ret-uniq -> arenas
 function-hints: ProgramInfo -> String -> FunctionHints
 function-hints info name = case info of
-  ProgramInfo datas descriptions instances (BindingIndex callable foreigns (Some hints) definitions borrows) versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request -> lookup-hints name hints
+  ProgramInfo datas descriptions instances (BindingIndex callable foreigns (Some hints) definitions borrows origins) versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request -> lookup-hints name hints
   other -> FunctionHints "" False None False
 function-hint: ProgramInfo -> String -> String
 function-hint info name = case function-hints info name of FunctionHints inline cold loop mv -> inline
@@ -60,7 +60,7 @@ default-own: List Quant -> List Nat
 default-own qs = filter-map own-quant qs
 
 own-quant: Quant -> Option Nat
-own-quant q = if kind-equal (q.kind) KType then Some 1 else None
+own-quant q = if kind-equal (q.kind) KType || former-kind (q.kind) then Some 1 else None
 matching-version-classes: String -> Nat -> MethodVersion -> Option (List Nat)
 matching-version-classes owner slot version = case version of
   MethodVersion name index classes -> if owner == name && slot == index then Some classes else None
@@ -72,13 +72,28 @@ classes-before first second = case first of
 insert-version: List Nat -> List (List Nat) -> List (List Nat)
 insert-version classes versions = case versions of
   [] -> [classes]
-  first : rest -> if classes-before classes first then classes : versions else first : (insert-version classes rest)
-sort-versions: List (List Nat) -> List (List Nat)
-sort-versions versions = case versions of [] -> []; first : rest -> insert-version first (sort-versions rest)
+  first : rest -> if classes-before classes first then classes : versions
+    else if classes-before first classes then first : (insert-version classes rest) else versions
+add-versions: List (List Nat) -> List (List Nat) -> List (List Nat)
+add-versions versions found = case found of
+  [] -> versions
+  first : rest -> add-versions (insert-version first versions) rest
+
+-- Separate clients can instantiate each Type independently. Type formers
+-- use the object ABI and erased parameters occupy no representation slot.
+method-layouts: List Quant -> List (List Nat)
+method-layouts qs = case qs of
+  [] -> [[]]
+  q : rest -> let tails = method-layouts rest in
+    if kind-equal (q.kind) KType then
+      map (\xs -> 0 : xs) tails <> map (\xs -> 1 : xs) tails <> map (\xs -> 2 : xs) tails
+    else if former-kind (q.kind) then map (\xs -> 1 : xs) tails else tails
 member-versions: Writer -> String -> CoreClassMethod -> List (List Nat)
-member-versions w owner member = case filter-map (matching-version-classes owner (class-method-slot member)) ((writer-program w).versions) of
-  [] -> [default-own (method-own-quants member)]
-  found -> sort-versions found
+member-versions w owner member =
+  let found = filter-map (matching-version-classes owner (class-method-slot member)) ((writer-program w).versions) in
+  case (writer-program w).exposed of
+    Some _ -> add-versions (method-layouts (method-own-quants member)) found
+    None -> case found of [] -> [default-own (method-own-quants member)]; other -> add-versions [] found
 primary-method-slots: Writer -> String -> List CoreClassMethod -> List MethodSlot
 primary-method-slots w owner members = case members of
   [] -> []
@@ -288,7 +303,9 @@ array-list-abi w = case (data-declaration (global-data-core-list) (writer-progra
   other -> False
 array-drop-classes: Nat -> List Nat -> List Nat
 array-drop-classes operation classes = let element = array-head-class classes in
-  if operation == 4 || operation == 105 then [0, 2, element]
+  if operation == 107 || operation == 108 || operation == 109 || operation == 113 then [0, 0]
+  else if operation == 110 || operation == 111 || operation == 112 || operation == 114 then [0]
+  else if operation == 4 || operation == 105 then [0, 2, element]
   else if operation == 23 then [1, 0, 0]
   else if operation == 28 then [0, 0, 0, 0]
   else if operation == 103 then [0]
@@ -1185,7 +1202,7 @@ def-isa-mask: ProgramInfo -> List CoreDefinition -> CoreDefinition -> Nat
 def-isa-mask info definitions d =
   if program-wasm info then 0
   else case info of
-    ProgramInfo datas descriptions instances (BindingIndex callable (ForeignBindings names symbols pointers isa-masks) hints defs borrows) versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request ->
+    ProgramInfo datas descriptions instances (BindingIndex callable (ForeignBindings names symbols pointers isa-masks) hints defs borrows origins) versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request ->
       case hash-map-lookup (d.name) isa-masks of
         Some m -> m
         None -> 0

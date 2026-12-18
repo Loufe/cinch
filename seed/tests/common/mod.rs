@@ -621,3 +621,36 @@ pub fn assert_documented(name: &str, source: &str) {
         assert!(!text.contains("golang") && !text.contains("go's") && !text.contains(" go "), "{name}: {} names another standard library", declaration.id);
     }
 }
+
+/// Check source consumption with every frontend. Where the driver supports
+/// emit_modules and package_objects, require the client to run with only the
+/// producer's compiled package available.
+pub fn run_package_client(module: &str, library: &str, app: &str) -> i32 {
+    let file = format!("{module}.cinch");
+    if external_frontend::configured().expect("frontend").is_some()
+        || release_seed::configured().expect("release seed").is_some()
+    {
+        let dir = project(module, &[(&file, library), ("Main.cinch", app)]);
+        return drive_opts(Mode::Run, &dir, "Main.cinch", None, &DriverOptions::default())
+            .expect("run multi-module client");
+    }
+    let producer = project(module, &[(&file, library)]);
+    let object = producer.join(format!("{module}.o"));
+    let emit = DriverOptions {
+        emit_modules: vec![module.into()],
+        ..Default::default()
+    };
+    drive_opts(Mode::EmitObject, &producer, &file, Some(object.clone()), &emit)
+        .expect("emit provider object");
+    std::fs::rename(producer.join(&file), producer.join("source.hidden")).unwrap();
+    let consumer = project("package-client", &[("Main.cinch", app)]);
+    let opts = DriverOptions {
+        package_objects: vec![object],
+        ..Default::default()
+    };
+    let code = drive_opts(Mode::Run, &consumer, "Main.cinch", None, &opts)
+        .expect("load the provider from its package");
+    cleanup(&consumer);
+    cleanup(&producer);
+    code
+}

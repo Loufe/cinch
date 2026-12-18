@@ -12,7 +12,7 @@ import cinch/index
 import cinch/total
 import cinch/body-contract
 import cinch/guarded
-import data/list (any, concat-map, elem, filter-map, foldl, map)
+import data/list (any, concat-map, elem, filter-map, foldl, map, sort-by)
 import data/nat (nat-from-int, nat-to-int)
 import text/show (int-to-string)
 import text/scan (string-starts-with, string-ends-with)
@@ -121,8 +121,8 @@ register-external word-bits sp name category ty metadata rows classes kinds env 
   else if category == "builtin-constructor" then register-decision-constructor sp name metadata env (check-kernel-cache sp name category ty classes kinds st)
   else if category == "value" && imported-foreign-value metadata kinds then register-imported-foreign word-bits sp name ty metadata classes kinds env st
   else if category == "method" then
-    case (field "class" metadata, field "slot" metadata, resolved-text metadata) of
-      (JStr identity, JNum slot, Some text) -> if slot < 0 then (env, add-error sp "negative method dictionary slot" st)
+    case (field "class" metadata, field "slot" metadata) of
+      (JStr identity, JNum slot) -> if slot < 0 then (env, add-error sp "negative method dictionary slot" st)
         else case imported-scheme sp classes kinds ty metadata st of
           (sc, ss) -> let owner = interface-global identity in
             let checked = if method-slot-valid owner name (nat-from-int slot) rows && self-requirement owner sc then ss
@@ -246,6 +246,16 @@ register-ctors kinds owner group qs cs env st = case cs of
               constructor = if string-starts-with "#codata:" name then owner else name
               sp = check-positive kinds (type-expr-span ty) ty constructor group 0 (domains (scheme-body sc)) sr
           in case add-binding (type-expr-span ty) name sc "constructor" env sp of (e, se) -> register-ctors kinds owner group qs rest e se
+-- A provider with no variants has no embedded layout decisions. The
+-- consuming world supplies all constructors and seals their tags together.
+extensible-world-type: String -> List Decl -> Bool
+extensible-world-type owner ds = case ds of
+  [] -> False
+  DExternal _ name "type" _ metadata : rest | name == owner ->
+    (case (field "open_scope" metadata, field "ctors" metadata, field "parameters" metadata) of
+      (JStr "World", JArrEnd, JArrEnd) -> True
+      _ -> False)
+  _ : rest -> extensible-world-type owner rest
 operation-syntax: Span -> List TypeParam -> TypeExpr -> TypeExpr
 operation-syntax sp inherited ty = case ty of
   TForall at binders body -> TForall sp (forall-param-spine sp (inherited <> forall-params-of binders)) body
@@ -443,11 +453,63 @@ checked-imported-default sp classes kinds families env description member import
             in if core-definition-checked-contracts-closed bodies guards closed then
               (Some (expand-default-clauses original (scheme-body actual)), done)
               else (None, add-error sp "imported default is not closed at its defining method scheme" done)
+instance-class-owner: TypeExpr -> Option String
+instance-class-owner ty = case ty of
+  TName sp name -> Some name
+  TApp sp head args -> instance-class-owner head
+  TUsing sp bounds body -> instance-class-owner body
+  TForall sp binders body -> instance-class-owner body
+  other -> None
+instance-class-description: TypeContext -> TypeExpr -> Option CoreClass
+instance-class-description kinds head-type = case instance-class-owner head-type of
+  Some owner -> find (\description -> owner == description.name || owner == diagnostic-member-name (description.name)) (kinds.source-classes)
+  None -> None
+instance-head-type-args: String -> TypeExpr -> List TypeExpr
+instance-head-type-args owner ty = case ty of
+  TApp sp head args -> case head of
+    TName at name -> if name == owner || diagnostic-member-name name == owner then type-args-of args else []
+    other -> []
+  TForall sp binders body -> instance-head-type-args owner body
+  TUsing sp bounds body -> instance-head-type-args owner body
+  other -> []
+kind-param-domains: Kind -> List Kind
+kind-param-domains kind = case kind of
+  KFun domain result -> domain : (kind-param-domains result)
+  other -> []
+instance-class-param-kinds: TypeContext -> TypeExpr -> (String, List Kind)
+instance-class-param-kinds kinds head-type = case instance-class-description kinds head-type of
+  Some description -> (description.name, kind-param-domains description.kind)
+  None -> case instance-class-owner head-type of
+    Some owner -> (owner, case context-kind owner kinds of Some kind -> kind-param-domains kind; None -> [])
+    None -> ("", [])
+instance-direct-param-kind: String -> List Kind -> List TypeExpr -> Option Kind
+instance-direct-param-kind name kinds args = case (kinds, args) of
+  (kind : more, TName at arg : rest) -> if arg == name then Some kind else instance-direct-param-kind name more rest
+  (kind : more, other : rest) -> instance-direct-param-kind name more rest
+  other -> None
+instance-param-kind-syntax: Span -> Kind -> Option TypeExpr
+instance-param-kind-syntax sp kind = case kind of
+  KRow -> Some (TName sp "Row")
+  KRegion -> Some (TName sp "Region")
+  other -> None
+annotate-instance-parameters: TypeContext -> TypeExpr -> List TypeParam -> List TypeParam
+annotate-instance-parameters kinds head-type ps =
+  let (owner, param-kinds) = instance-class-param-kinds kinds head-type in
+  let args = instance-head-type-args owner head-type in
+  map (\parameter -> case parameter of
+    TypeParam sp name None implicit -> case instance-direct-param-kind name param-kinds args of
+      Some kind -> case instance-param-kind-syntax sp kind of
+        Some syntax -> TypeParam sp name (Some syntax) implicit
+        None -> parameter
+      None -> parameter
+    other -> other) ps
 source-instance-scheme: Span -> List (String, Kind) -> TypeContext -> List TypeParam -> TypeExpr -> Store -> (Scheme, Store)
-source-instance-scheme sp classes kinds ps head-type st = case parameters False kinds [] ps 0 [] st of
-  (qs, prepared) -> case make-explicit-scheme False classes kinds qs head-type prepared of
-    (sc, checked) -> if checked-class-type classes (scheme-body sc) && contract-scheme-closed sc then (sc, checked)
-      else (sc, add-error sp "source instance needs a closed saturated signature target" checked)
+source-instance-scheme sp classes kinds ps head-type st =
+  let annotated = annotate-instance-parameters kinds head-type ps in
+  case parameters False kinds [] annotated 0 [] st of
+    (qs, prepared) -> case make-explicit-scheme False classes kinds qs head-type prepared of
+      (sc, checked) -> if checked-class-type classes (scheme-body sc) && contract-scheme-closed sc then (sc, checked)
+        else (sc, add-error sp "source instance needs a closed saturated signature target" checked)
 unwrap-multishot-op: TypeExpr -> TypeExpr
 unwrap-multishot-op ty = case ty of
   TMultishotOp s inner -> inner
@@ -541,6 +603,10 @@ register-declaration vcfg all rows classes kinds d env st =
   DEffect s owner ps ops -> register-operations classes kinds ps ops env st
   DData s owner ps cs -> case parameters False kinds [] (inferred-data-parameters kinds ps cs) 0 [] st of
     (qs, sq) -> register-ctors kinds owner (data-group all owner) qs cs env sq
+  DExtend s owner cs ->
+    if extensible-world-type owner (all.graph-declarations) then
+      register-ctors kinds owner (data-group all owner) [] cs env st
+    else (env, add-error s ("E-OPEN-NOT-OPEN: extend requires an imported world-open type with no fixed constructors: " <> diagnostic-member-name owner) st)
   DDataFamily s owner ps -> (env, st)
   DDataInstance s owner pat-args cs ->
     let pat-qs = pattern-vars-to-quants kinds owner (type-args-of pat-args) in
@@ -1237,12 +1303,24 @@ data-instance-decls-ctors owner ds = case ds of
 append-data-instance-ctors: List Decl -> List CheckedBinding -> List CoreData -> Store -> (List CoreData, Store)
 append-data-instance-ctors ds env datas st = case ds of
   [] -> (datas, st)
+  DExtend sp name cs : rest -> case checked-constructors cs env st of
+    (ctors, s1) -> append-data-instance-ctors rest env (seal-world-ctors name ctors datas) s1
   (DDataInstance sp name pat-args cs) : rest ->
     case checked-constructors cs env st of
       (ctors, s1) ->
         let updated = append-ctors-to-core-data name ctors datas in
         append-data-instance-ctors rest env updated s1
   _ : rest -> append-data-instance-ctors rest env datas st
+-- Use nominal owner and constructor spelling rather than extension order.
+seal-world-ctors: String -> List CoreConstructor -> List CoreData -> List CoreData
+seal-world-ctors owner ctors datas = case datas of
+  [] -> []
+  d : rest -> if core-data-name d == owner then
+    let all = sort-by world-ctor-order (core-data-constructors d <> ctors) in
+    MkCoreData zero owner (core-data-kind d) (core-data-params d) all : rest
+    else d : seal-world-ctors owner ctors rest
+world-ctor-order: CoreConstructor -> CoreConstructor -> Ordering
+world-ctor-order a b = if a.constructor-name == b.constructor-name then EQ else if a.constructor-name < b.constructor-name then LT else GT
 append-ctors-to-core-data: String -> List CoreConstructor -> List CoreData -> List CoreData
 append-ctors-to-core-data owner ctors datas = case datas of
   [] -> []

@@ -54,14 +54,17 @@ import data/option
 import data/path
 import data/result
 import data/string
+import effect/dispose (Dispose)
+import effect/throw (Throw)
 import prim/sys
 import relation/eq
 import relation/ord
 
-export FsError, NotFound, PermissionDenied, AlreadyExists, NotADirectory, IsADirectory, InvalidName, IoError
-export FileKind, FileIsFile, FileIsDirectory, FileIsOther
+export FsError (..)
+export FileKind (..)
 export FileMeta (..), file-meta-kind, file-meta-size
 export fs-read, fs-write, fs-list, fs-metadata, fs-rename
+export FsEffect, FsFile (..), fs-open-file!, fs-read-file!, fs-write-file!, fs-close-file!, with-fs-file!
 
 
 -- What went wrong, named (the `std::io::ErrorKind` vocabulary the
@@ -337,3 +340,32 @@ insert-name x xs = case xs of
   Cons y ys -> case x <= y of
     True -> Cons x (Cons y ys)
     False -> Cons y (insert-name x ys)
+
+-- =========================================================================
+-- Mockable fine-grained filesystem effect surface (`#[direct] effect Fs`)
+-- =========================================================================
+
+-- | A linear open-handle owned by the `Fs` effect.
+data %1 FsFile
+  | MkFsFile: I64 -> FsFile
+
+#[direct]
+effect FsEffect
+  fs-open-file!: Path -> [FsEffect, Throw FsError] FsFile
+  fs-read-file!: Mut FsFile -> [FsEffect, Throw FsError] Bytes
+  fs-write-file!: Mut FsFile -> Bytes -> [FsEffect, Throw FsError] Unit
+  fs-close-file!: FsFile %1 -> [FsEffect] Unit
+
+with-fs-file!:
+  forall a.
+  [FsEffect, Throw FsError] FsFile ->
+  (forall (s: Region). Mut s FsFile -> [FsEffect, Throw FsError] a) ->
+  [FsEffect, Throw FsError] a
+with-fs-file! acquire body = do
+  using f <- acquire with (\h -> fs-close-file! h)
+  result <- body f
+  fs-close-file! f
+  pure result
+
+instance Dispose_FsFile: Dispose FsFile [FsEffect]
+  dispose h = fs-close-file! h

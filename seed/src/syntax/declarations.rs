@@ -372,6 +372,11 @@ fn local(decl: &mut LocalDecl, visit: &mut impl FnMut(&mut Name, RefKind)) {
 fn statement(stmt: &mut DoStmt, visit: &mut impl FnMut(&mut Name, RefKind)) {
     match stmt {
         DoStmt::Bind { pat, term: body, .. } => { pattern(pat, visit); term(body, visit); }
+        DoStmt::Using { pat, term: body, close, .. } => {
+            pattern(pat, visit);
+            term(body, visit);
+            if let Some(close) = close { term(close, visit); }
+        }
         DoStmt::Expr { term: body, .. } | DoStmt::Splice { body, .. } => term(body, visit),
         DoStmt::Let { decls, .. } => for decl in decls { local(decl, visit); },
     }
@@ -469,6 +474,15 @@ fn term(body: &mut Term, visit: &mut impl FnMut(&mut Name, RefKind)) {
             for stmt in stmts { statement(stmt, visit); }
         }
         Term::Handle(body, handler, _) => { term(body, visit); term(handler, visit); }
+        Term::TryCatch { body, arms, .. } => {
+            term(body, visit);
+            for arm in arms {
+                if let Some(ty) = &mut arm.error_ty { type_node(ty, visit); }
+                pattern(&mut arm.pat, visit);
+                if let Some(guard) = &mut arm.guard { term(guard, visit); }
+                term(&mut arm.body, visit);
+            }
+        }
         Term::Handler(handler) => {
             path(&mut handler.effect, RefKind::Effect, visit);
             if let Some((ret_pat, ret_body)) = &mut handler.ret_clause {
@@ -521,6 +535,13 @@ fn term(body: &mut Term, visit: &mut impl FnMut(&mut Name, RefKind)) {
 fn declaration(decl: &mut Decl, visit: &mut impl FnMut(&mut Name, RefKind)) {
     match decl {
         Decl::Attributed { inner, .. } => declaration(inner, visit),
+        Decl::Resolve(resolve) => {
+            if let Some(name) = &mut resolve.name { visit(name, RefKind::Value); }
+            for clause in &mut resolve.clauses {
+                if let Some(name) = &mut clause.name { visit(name, RefKind::Value); }
+                for eq in &mut clause.methods { equation(eq, visit); }
+            }
+        }
         Decl::Module(m) => {
             visit(&mut m.name, RefKind::Type);
             for d in &mut m.decls { declaration(d, visit); }

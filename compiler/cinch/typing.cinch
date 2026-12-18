@@ -5,7 +5,7 @@ import cinch/type/subst (borrow-type-parts, kind-equal, refinement-view, type-ki
 import cinch/type (Scheme, arrow-shape, clocked-later-parts, deferral-parts, erased-value-arrow, lazy-parts, mono, number-literal-carrier, scheme-body, scheme-params, scheme-requirements, sing-type-parts, substitute-bound, uquals-list)
 import cinch/index
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEGiven, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CorePattern, CoreTerm, core-constructor-fields, core-data-constructors, core-data-name, core-data-params, core-effects, core-type, evidence-type, handler-body-allowed, handler-clause-type, handler-escapes-k, handler-operation-scheme, handler-parts, handler-performs, handler-residual, handler-resumption-safe-for, memo-residual, mutable-borrow, recursive-box-slots, recursive-captures, recursive-function-ids, recursive-functions, runtime-term-children, scope-callback-parts, scope-parameters, state-residual, task-body-parts, term-children)
-import cinch/core/ops (CoreClause, CoreDefinition, ProofScope, borrowed-carrier, core-mutable-writes, guard-fallthrough-writes, opening-value-types, recursive-value-writes, row-has-multishot-effect, row-has-unhandled-abort-effect, scope-region-closed, scope-value, scoped-branch-writes, task-join-result, task-parts, task-result-type, term-aborts-uninhabited, with-proof-effects)
+import cinch/core/ops (op-head-is-throw, CoreClause, CoreDefinition, ProofScope, borrowed-carrier, core-mutable-writes, guard-fallthrough-writes, opening-value-types, recursive-value-writes, row-has-multishot-effect, row-has-unhandled-abort-effect, scope-region-closed, scope-value, scoped-branch-writes, task-join-result, task-parts, task-result-type, term-aborts-uninhabited, with-proof-effects)
 import cinch/core/total (erasable-value-argument, make-proof-scope, volatile-borrow-index, with-checked-body-bindings)
 import cinch/core/grind/poly (facts-after-writes, forgotten-tuple-fields, reflexive-equality, required-body, writes-move-nothing)
 import cinch/core/grind/simplex (PriorCaseGuard, PriorClause, core-alternative-covers, pattern-result, recursive-proof-scope, with-guarded-bindings)
@@ -19,7 +19,7 @@ import cinch/kinds
 import cinch/proof (Proposition)
 import cinch/nominal (interface-global)
 import text/lex/token (Span)
-import text/scan (string-starts-with)
+import text/scan (string-drop, string-starts-with)
 import data/hash-map (hash-map-lookup)
 import algebra/semigroup
 import data/list (all, any, concat-map, filter, filter-map, find, find-map, foldr, map)
@@ -99,6 +99,15 @@ alternatives-typed-with context scope gamma facts scrutinee expected priors alte
 -- refl` has a `Prop` carrier, and demanding `KType` here refused every proof
 -- former after the definition closure had already accepted it.
 #[diverges]
+throw-argument-valid: TypingContext -> CoreTerm -> CoreTerm -> Bool
+throw-argument-valid context callee argument =
+  if op-head-is-throw callee || metadata-pack callee then not (context-has-type-mults context && context-type-is-restricted context (core-type argument))
+  else True
+metadata-pack: CoreTerm -> Bool
+metadata-pack term = case term of
+  CQualifiedUse _ _ name _ _ _ -> name == interface-global "effect/throw.metadata-segment"
+  CUse _ _ name _ _ -> name == interface-global "effect/throw.metadata-segment"
+  _ -> False
 checked-term: TypingContext -> TypeScope -> ProofScope -> List Proposition -> CoreTerm -> Bool
 checked-term context scope gamma facts term = checked-term-carrier (core-type term) && wf context scope (core-type term) && (case term of
   CUse sp ty name role actuals -> actual-types context scope actuals
@@ -110,8 +119,8 @@ checked-term context scope gamma facts term = checked-term-carrier (core-type te
   CChar sp ty value -> type-is "Char" ty && char-value value
   CSymbol sp ty value -> type-is "Symbol" ty
   CUnit sp ty -> type-is "Unit" ty
-  CApply sp ty f x -> checked-application context scope gamma facts ty empty-row f x
-  CApplyEff sp ty row f x -> wf context scope row && checked-application context scope gamma facts ty row f x
+  CApply sp ty f x -> checked-application context scope gamma facts ty empty-row f x && throw-argument-valid context f x
+  CApplyEff sp ty row f x -> wf context scope row && checked-application context scope gamma facts ty row f x && throw-argument-valid context f x
   CHandler sp ty returned operations -> checked-handler context scope gamma facts ty returned operations
   CHandle sp ty label residual body handled-by -> checked-handle context scope gamma facts ty label residual body handled-by
   CProofRef sp predicate id display -> scoped-erased-witness-lemmas (context.promoted) [] gamma facts predicate term
@@ -225,6 +234,26 @@ checked-term context scope gamma facts term = checked-term-carrier (core-type te
     else if name == "ref-set" then ref-set-checked ty args
     else if has name ["memo-alloc", "memo-init", "memo-demand"] then checked-memo-primitive context scope ty name args
     else if string-starts-with "val-" name then checked-value-primitive context scope gamma facts ty name args
+    else if name == "take-trace" then (case args of
+      CArgumentsEnd _ -> equal-type-in context ty (UCon (interface-global "effect/throw.Trace") KType)
+      _ -> False)
+    else if name == "forward-trace" then (case args of
+      CArgument _ tr (CArgument _ err (CArgumentsEnd _)) ->
+        equal-type-in context (core-type tr) (UCon (interface-global "effect/throw.Trace") KType)
+        && equal-type-in context ty (core-type err)
+      _ -> False)
+    else if name == "with-cause" || name == "with-metadata" then (case args of
+      CArgument _ segment (CArgument _ body (CArgumentsEnd _)) ->
+        effects-fit (core-effects segment) (URow UEnd)
+        && equal-type-in context (core-type segment) (UCon (interface-global "effect/throw.TraceSegment") KType)
+        && equal-type-in context ty (core-type body)
+      _ -> False)
+    else if name == "using-consumed" || name == "trace-prompt" then (case args of
+      CArgument _ body (CArgumentsEnd _) -> equal-type-in context ty (core-type body)
+      other -> False)
+    else if name == "using-cleanup" || name == "using-unwind" then (case args of
+      CArgument _ body (CArgument _ res (CArgument _ close (CArgumentsEnd _))) -> equal-type-in context ty (core-type body)
+      other -> False)
     else if string-starts-with "#with-repr:" name then (case args of CArgument _ inner (CArgumentsEnd _) -> equal-type-in context ty (core-type inner); other -> False)
     else primitive-types ty name args)
     && (if name == "val-local-scope" then True else argument-terms context scope gamma facts args)
@@ -566,6 +595,16 @@ task-bound-error-with context allow-many sp id ty body =
   else None
 task-bound-error: TypingContext -> Span -> Nat -> UType -> CoreTerm -> Option (Span, String)
 task-bound-error context = task-bound-error-with context False
+binding-bound-error: TypingContext -> Span -> Nat -> String -> UType -> CoreTerm -> Option (Span, String)
+binding-bound-error context sp id name ty body =
+  if string-starts-with "#using:" name then
+    let binder = string-drop 7 name
+        count = local-use-count context id body
+    in if use-count-fits UsageOne count then None else
+      (case count of
+        Some (_, high) | high > 1 -> Some (sp, string-concat-all ["using resource ", binder, " must be used at most once, but is used ", usage-detail count])
+        other -> Some (sp, string-concat-all ["using resource ", binder, " is consumed on some continuing paths but not others; consume it on every continuing path or none"]))
+  else task-bound-error context sp id ty body
 task-pattern-use-error-with: TypingContext -> Bool -> CorePattern -> CoreTerm -> Option (Span, String)
 task-pattern-use-error-with context allow-many p body = case p of
   CPVar sp ty id name -> task-bound-error-with context allow-many sp id ty body
@@ -754,7 +793,7 @@ task-callable context env scopes spawning site callback = case callback of
 knot-region-name: UType -> Option String
 knot-region-name region = case region of
   URigid id name level KRegion ->
-    if string-starts-with "#core" name then None
+    if string-starts-with "#core" name || string-starts-with "#method-parameter-" name then None
     else (case unpack name of
       first : rest -> if char-code first == 35 then Some (pack rest) else None
       [] -> None)
@@ -849,7 +888,7 @@ task-trace context env scopes consuming term =
       in TaskTrace failure (task-free-regions env free <> task-active-regions scopes (concat-map task-regions (task-free-evidence [] body))) (task-free-sharing context free && task-types-property context True [] 64 (task-free-evidence [] body))
     CLet sp ty id name sc rhs body -> let value = task-trace context env scopes True rhs in
       let result = task-trace context ((TaskLocal id (scheme-body sc) (value.trace-regions) (value.trace-shared) (transferred-alias context env rhs)) : env) scopes consuming body
-          failure = first-task-error (task-bound-error context sp id (scheme-body sc) body) (first-task-error (value.trace-error) (result.trace-error))
+          failure = first-task-error (binding-bound-error context sp id name (scheme-body sc) body) (first-task-error (value.trace-error) (result.trace-error))
       in TaskTrace failure (result.trace-regions) (result.trace-shared)
     CRecursiveFunctions sp ty members body ->
       let functions = recursive-functions members
@@ -990,7 +1029,14 @@ task-call-trace context env scopes sp result f x = case task-forwarded-scope con
     let input = task-trace context env scopes False x
         is-ctor = task-constructor-call f
         skip-honesty = is-ctor || is-oneshot-resume-call env f
-        honesty = signature-honesty-call-error (context.data-map) (context.usage) sp skip-honesty (core-type f) x
+        honesty = if metadata-pack f && any (\(id, ty) -> transferable-local context env id || context-type-is-restricted context ty) (task-free [] x) then
+            Some (sp, "meta cannot capture a linear or affine binding")
+          else if metadata-pack f && (type-holds-borrow (core-type x) || escaping-k-captures-region (task-free [] x)) then
+            Some (sp, "meta cannot capture a borrow")
+          else if throw-argument-valid context f x then
+            signature-honesty-call-error (context.data-map) (context.usage) sp skip-honesty (core-type f) x
+          else if metadata-pack f then Some (sp, "meta requires a %many value type")
+          else Some (sp, "throw requires a %many value type; throwing a linear or affine value would smuggle an open resource through an error")
         escapes = if is-ctor then None else knot-escape sp (input.trace-regions)
         failure = first-task-error (function.trace-error) (first-task-error (input.trace-error) (first-task-error honesty escapes))
     in task-result-trace context result (TaskTrace failure
@@ -1652,6 +1698,7 @@ checked-definition-error context definition =
         Some error -> Some error
         None -> if definition-structure-closed context definition then None
           else Some (at, "independent Core typing disagrees with the declaration or term: " <> definition.name)
+
 definition-structure-closed: TypingContext -> CoreDefinition -> Bool
 definition-structure-closed context definition = (case context of TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap -> global-definition-typed-contracts-referenced-in families promoted globals definition)
   && (case openings-scope context empty-type-scope (definition.openings) of

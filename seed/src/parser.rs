@@ -784,6 +784,8 @@ pub(crate) fn token_as_ident_segment(tok: &Tok) -> Option<String> {
         Tok::Where => Some("where".into()),
         Tok::Handle => Some("handle".into()),
         Tok::With => Some("with".into()),
+        Tok::Try => Some("try".into()),
+        Tok::Catch => Some("catch".into()),
         Tok::Resume => Some("resume".into()),
         Tok::Return => Some("return".into()),
         Tok::Forall => Some("forall".into()),
@@ -874,6 +876,13 @@ fn section(mut term: Term) -> Term {
     Term::Lam(args, Box::new(term), span)
 }
 
+enum ResolveMember {
+    Method(Equation),
+    Sig((Name, Type)),
+}
+
+mod trace_witness;
+
 struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
@@ -882,6 +891,7 @@ struct Parser<'a> {
     stop_at_by: bool,
     stop_at_on: bool,
     island_ordinal: u64,
+    witness_signatures: std::collections::BTreeSet<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -895,6 +905,7 @@ impl<'a> Parser<'a> {
             stop_at_by: false,
             stop_at_on: false,
             island_ordinal: 0,
+            witness_signatures: Default::default(),
         }
     }
 
@@ -1040,10 +1051,128 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
+    // Lower before scoping so the pattern alias and its cold use share
+    // hygiene, including clauses that destructure the original argument.
+    fn expand_trace_attributes(decls: &mut Vec<Decl>) {
+        let mut traced = BTreeMap::new();
+        let mut redactions = Vec::new();
+        let mut import_at = None;
+        for decl in decls.iter() {
+            let Decl::Attributed { attrs, inner } = decl else { continue };
+            let redact = attrs.iter().any(|a| a.name() == "redact");
+            match &**inner {
+                Decl::ValueSig { name, .. } if attrs.iter().any(|a| a.name() == "trace") => {
+                    traced.insert(name.text.clone(), redact);
+                    if redact { import_at = Some(name.span); }
+                }
+                Decl::Data(data) if redact => {
+                    import_at = Some(data.span);
+                    redactions.push(Self::redacted_instance(data));
+                }
+                _ => {}
+            }
+        }
+        if !traced.is_empty() {
+            for decl in decls.iter_mut() {
+                let mut inner = decl;
+                while let Decl::Attributed { inner: next, .. } = inner { inner = next; }
+                let Decl::Equation { eq, .. } = inner else { continue };
+                let Some(&masked) = traced.get(&eq.name.text) else { continue };
+                if eq.pats.is_empty() { continue; }
+                let eq = std::sync::Arc::make_mut(eq);
+                let mut stmts = Vec::with_capacity(eq.pats.len() + 1);
+                for (i, pat) in eq.pats.iter_mut().enumerate() {
+                    let span = pat.span();
+                    let value = if masked {
+                        Term::Con(Self::trace_path("TraceMask", span))
+                    } else {
+                        let name = match pat {
+                            Pat::Var(name, _) | Pat::As(name, ..) => name.clone(),
+                            _ => {
+                                let alias = Name::new(format!("$trace{i}"), span);
+                                let inner = std::mem::replace(pat, Pat::Wild(span));
+                                *pat = Pat::As(alias.clone(), Box::new(inner), span);
+                                alias
+                            }
+                        };
+                        Term::Var(VarPath { quals: vec![], name })
+                    };
+                    stmts.push(Self::meta_statement(value, span));
+                }
+                let span = eq.body.span();
+                let body = std::mem::replace(&mut eq.body, Term::Unit(span));
+                stmts.push(DoStmt::Expr { term: body, span });
+                eq.body = Term::Do { provider: None, stmts, span };
+            }
+        }
+        if let Some(span) = import_at {
+            decls.push(Decl::Import(Import {
+                path: ModPath { segments: vec![Name::new("effect", span), Name::new("throw", span)] },
+                alias: Some(Name::new("$trace", span)), args: vec![], members: vec![], hidden: vec![], span,
+            }));
+            decls.extend(redactions);
+        }
+    }
+
+    fn trace_path(member: &str, span: Span) -> ConPath {
+        ConPath { segments: vec![Name::new("$trace", span), Name::new(member, span)] }
+    }
+
+    fn redacted_instance(data: &DataDecl) -> Decl {
+        let span = data.span;
+        let head = Type::Con(ConPath { segments: vec![data.name.clone()] }, span);
+        let ty = data.params.iter().fold(head, |t, p| {
+            Type::App(Box::new(t), Box::new(Type::Var(p.name.clone(), span)), span)
+        });
+        let class = Type::Con(Self::trace_path("Throwable", span), span);
+        Decl::Instance(InstDecl {
+            named: false, name: Some(Name::new(format!("Throwable_Redacted_{}", data.name.text), span)),
+            params: Vec::new(), forall_binders: data.params.clone(), ctx: vec![],
+            target: Type::App(Box::new(class), Box::new(ty), span),
+            methods: vec![Equation {
+                name: Name::new("throwable-attachment", span), pats: vec![Pat::Wild(span)], guard: None,
+                body: Term::Con(Self::trace_path("RedactedAttachment", span)),
+                locals: vec![], attrs: vec![], span,
+            }],
+            method_sigs: vec![], repr_builders: vec![], repr_justifies: vec![], repr_specializes: vec![],
+            resolve_ladder: None, resolve_rank: 0, span,
+        })
+    }
+
+    fn meta_statement(value: Term, span: Span) -> DoStmt {
+        let marker = Term::Var(VarPath { quals: Vec::new(), name: Name::new("$meta", span) });
+        DoStmt::Expr { term: Term::App(Box::new(marker), vec![value], span), span }
+    }
+
     fn finish_module_decls(&mut self, decls: Vec<Decl>) -> Result<(Vec<Import>, Vec<Decl>)> {
         let decls = Self::hoist_machine_props(decls);
         let decls = crate::ast::splice_sig_members(decls);
-        let decls = Self::expand_axiom_decls(decls);
+        let mut decls = Self::expand_axiom_decls(decls);
+        Self::expand_trace_attributes(&mut decls);
+        self.add_witness_decls(&mut decls)?;
+        let original_len = decls.len();
+        for index in 0..original_len {
+            if let Decl::Resolve(ladder) = &decls[index] {
+                if let Some(marker) = ladder.selection() {
+                    let span = marker.span;
+                    let name = ladder.name.clone();
+                    decls.push(Decl::Signature(SigDecl {
+                        name: marker.class.segments[0].clone(),
+                        params: vec![TypeBinder {
+                            slot: None,
+                            name: Name::new("policy", span), ann: None, specificity: Specificity::Specified,
+                        }],
+                        type_members: vec![], member_decls: vec![], methods: vec![], defaults: vec![], laws: vec![], span,
+                    }));
+                    decls.push(Decl::Instance(InstDecl {
+                        named: true, name, params: vec![], forall_binders: vec![], ctx: vec![],
+                        target: Type::App(Box::new(Type::Con(marker.class, span)), Box::new(marker.args[0].clone()), span),
+                        methods: vec![], method_sigs: vec![], repr_builders: vec![], repr_justifies: vec![],
+                        repr_specializes: vec![], resolve_ladder: None, resolve_rank: 0, span,
+                    }));
+                }
+            }
+        }
         let mut imports = Vec::new();
         for d in &decls {
             if let Decl::Import(i) = d {
@@ -1186,6 +1315,7 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::LBrace, "`{`")?;
         let inner_attrs = self.parse_inner_attr_list_impl(true)?;
         let saved_fixities = std::mem::take(&mut self.own_fixities);
+        let saved_witnesses = std::mem::take(&mut self.witness_signatures);
         let mut raw_decls = Vec::new();
         if !self.at(&Tok::RBrace) {
             loop {
@@ -1225,6 +1355,7 @@ impl<'a> Parser<'a> {
         self.own_fixities = saved_fixities;
         let mod_name = path.parts().join("/");
         let (imports, decls) = self.finish_module_decls(shapes::lower(raw_decls)?)?;
+        self.witness_signatures = saved_witnesses;
         Ok(Module {
             inner_attrs,
             attrs,
@@ -1355,6 +1486,16 @@ impl<'a> Parser<'a> {
             Tok::VarId(s) if s == "named" && matches!(self.peek_tok_at(1), Some(Tok::Instance)) => {
                 self.bump();
                 Ok(Decl::Instance(self.parse_instance(true)?))
+            }
+            Tok::VarId(s) if s == "resolve" && matches!(self.peek_tok_at(1), Some(Tok::Instance)) => {
+                Ok(Decl::Resolve(self.parse_resolve_decl(false)?))
+            }
+            Tok::VarId(s) if s == "named"
+                && matches!(self.peek_tok_at(1), Some(Tok::VarId(w)) if w == "resolve")
+                && matches!(self.peek_tok_at(2), Some(Tok::Instance)) =>
+            {
+                self.bump();
+                Ok(Decl::Resolve(self.parse_resolve_decl(true)?))
             }
             Tok::Data => {
                 if matches!(self.peek_tok_at(1), Some(Tok::VarId(s)) if s == "family")
@@ -2746,6 +2887,181 @@ impl<'a> Parser<'a> {
     }
 
     #[crate::grows_stack]
+    fn parse_resolve_decl(&mut self, named: bool) -> Result<ResolveDecl> {
+        let start = self.bump().span; // resolve
+        self.expect(&Tok::Instance, "`instance` after `resolve`")?;
+        let (name, params, forall_binders) = if named || self.resolve_has_name() {
+            let n = match self.peek_tok() {
+                Tok::ConId(_) => self.parse_ctor_name("resolve instance name")?,
+                _ => self.parse_value_name()?,
+            };
+            let ps = self.parse_params()?;
+            self.expect_tight_colon("`:` after resolve instance name")?;
+            if ps.iter().any(|b| b.ann.is_some() || b.is_inferred()) {
+                (Some(n), Vec::new(), ps)
+            } else {
+                (Some(n), ps.into_iter().map(|b| b.name).collect::<Vec<_>>(), Vec::new())
+            }
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
+        let mut target = self.parse_type_atom()?;
+        while self.starts_type_atom()
+            && !matches!(self.peek_tok(), Tok::VarId(s) if s == "extending")
+        {
+            let arg = self.parse_type_atom()?;
+            let span = target.span();
+            target = Type::App(Box::new(target), Box::new(arg), span);
+        }
+        let extending = if matches!(self.peek_tok(), Tok::VarId(s) if s == "extending") {
+            self.bump();
+            Some(self.parse_type_app()?)
+        } else {
+            None
+        };
+        let clauses = self.parse_resolve_clauses()?;
+        Ok(ResolveDecl { named, name, params, forall_binders, target, extending, clauses, span: start })
+    }
+
+    fn resolve_has_name(&self) -> bool {
+        let mut k = 0usize;
+        let mut depth = 0usize;
+        while let Some(tok) = self.peek_tok_at(k) {
+            match tok {
+                Tok::LBrace => return false,
+                Tok::LParen | Tok::LBracket => depth += 1,
+                Tok::RParen | Tok::RBracket => if depth > 0 { depth -= 1 },
+                Tok::Colon if depth == 0 => return true,
+                Tok::VarId(s) if s == "extending" && depth == 0 => return false,
+                Tok::Eof => return false,
+                _ => {}
+            }
+            k += 1;
+        }
+        false
+    }
+
+    #[crate::grows_stack]
+    fn parse_resolve_clauses(&mut self) -> Result<Vec<ResolveClause>> {
+        let explicit = self.at(&Tok::LBrace) && !self.peek().virtual_;
+        while self.at(&Tok::Semicolon) && self.peek().virtual_ { self.bump(); }
+        let has_open = if self.at(&Tok::LBrace) { self.bump(); true } else { false };
+        let mut clauses = Vec::new();
+        loop {
+            while self.at(&Tok::Semicolon) { self.bump(); }
+            if self.at(&Tok::RBrace) || self.at(&Tok::Eof) { break; }
+            if !self.at(&Tok::Pipe) { break; }
+            let clause_col = self.peek().span.col();
+            clauses.push(self.parse_resolve_clause_layout(clause_col)?);
+            while self.at(&Tok::Semicolon) && self.peek().virtual_ { self.bump(); }
+        }
+        if has_open && self.at(&Tok::RBrace) { self.bump(); }
+        if clauses.is_empty() {
+            return Err(self.err("a resolve instance needs at least one clause"));
+        }
+        let _ = explicit;
+        Ok(clauses)
+    }
+
+    fn parse_resolve_member(&mut self) -> Result<ResolveMember> {
+        let mname = self.parse_value_name()?;
+        if self.at(&Tok::Colon) {
+            self.bump();
+            let ty = self.parse_type()?;
+            Ok(ResolveMember::Sig((mname, ty)))
+        } else {
+            self.parse_equation_rest(mname, true).map(ResolveMember::Method)
+        }
+    }
+
+    #[crate::grows_stack]
+    fn parse_resolve_clause(&mut self) -> Result<ResolveClause> {
+        let span = self.peek().span;
+        if self.at(&Tok::Pipe) { self.bump(); }
+        let (name, order, guard) = self.parse_resolve_clause_header()?;
+        self.expect(&Tok::Darrow, "`=>` after the resolve clause guard")?;
+        let members = self.parse_block_items("the resolve clause body", |p| p.parse_resolve_member())?;
+        let mut methods = Vec::new();
+        let mut method_sigs = Vec::new();
+        for member in members {
+            match member {
+                ResolveMember::Method(eq) => methods.push(eq),
+                ResolveMember::Sig(sig) => method_sigs.push(sig),
+            }
+        }
+        Ok(ResolveClause { name, order, guard, methods, method_sigs, span })
+    }
+
+    fn parse_resolve_clause_layout(&mut self, clause_col: u32) -> Result<ResolveClause> {
+        let span = self.peek().span;
+        if self.at(&Tok::Pipe) { self.bump(); }
+        let (name, order, guard) = self.parse_resolve_clause_header()?;
+        self.expect(&Tok::Darrow, "`=>` after the resolve clause guard")?;
+        let mut methods = Vec::new();
+        let mut method_sigs = Vec::new();
+        loop {
+            if self.at(&Tok::Eof) || self.at(&Tok::RBrace) { break; }
+            if self.at(&Tok::Semicolon) {
+                self.bump();
+                if self.at(&Tok::Pipe) || self.at(&Tok::RBrace) || self.at(&Tok::Eof) { break; }
+                continue;
+            }
+            if self.at(&Tok::Pipe) && self.peek().span.col() <= clause_col { break; }
+            if self.peek().span.col() < clause_col && self.peek().span.line() > span.line() { break; }
+            match self.parse_resolve_member()? {
+                ResolveMember::Method(eq) => methods.push(eq),
+                ResolveMember::Sig(sig) => method_sigs.push(sig),
+            }
+        }
+        Ok(ResolveClause { name, order, guard, methods, method_sigs, span })
+    }
+
+    fn parse_resolve_clause_header(&mut self) -> Result<(Option<Name>, Vec<ResolveOrderRel>, Type)> {
+        let save = self.pos;
+        let mut name = None;
+        let mut order = Vec::new();
+        if matches!(self.peek_tok(), Tok::VarId(_) | Tok::ConId(_)) {
+            let n = self.parse_value_name()?;
+            if self.at(&Tok::LParen) {
+                self.bump();
+                loop {
+                    let rel_name = match self.peek_tok().clone() {
+                        Tok::VarId(s) if s == "before" || s == "after" => {
+                            self.bump();
+                            let target = self.parse_value_name()?;
+                            if s == "before" { ResolveOrderRel::Before(target) } else { ResolveOrderRel::After(target) }
+                        }
+                        t => return Err(self.err(format!("expected `before` or `after` in clause order, found {}", describe(&t)))),
+                    };
+                    order.push(rel_name);
+                    if self.at(&Tok::Comma) {
+                        self.bump();
+                    } else {
+                        self.expect(&Tok::RParen, "`)` closing clause order")?;
+                        break;
+                    }
+                }
+            }
+            if self.at(&Tok::Colon) {
+                self.bump();
+                name = Some(n);
+            } else {
+                self.pos = save;
+                order.clear();
+            }
+        }
+        let guard = self.parse_type_app()?;
+        let guard = if self.at(&Tok::Tilde) {
+            let tilde = self.peek().span;
+            self.bump();
+            let right = self.parse_type_app()?;
+            let span = guard.span();
+            Type::Infix(vec![guard, right], vec![Name::new("~", tilde)], span)
+        } else { guard };
+        Ok((name, order, guard))
+    }
+
+    #[crate::grows_stack]
     fn parse_instance(&mut self, named: bool) -> Result<InstDecl> {
         let start = self.peek().span;
         self.expect(&Tok::Instance, "`instance`")?;
@@ -2963,6 +3279,8 @@ impl<'a> Parser<'a> {
             repr_builders,
             repr_justifies,
             repr_specializes,
+            resolve_ladder: None,
+            resolve_rank: 0,
             span: start,
         })
     }
@@ -4626,6 +4944,8 @@ impl<'a> Parser<'a> {
             Tok::VarId(s) if s == "have" && self.starts_have_by() => self.parse_have_by(),
             Tok::Handle => self.parse_handle(),
             Tok::With => self.parse_with(),
+            Tok::Try => self.parse_try_catch(),
+            Tok::Catch => Err(self.err("`catch` must follow a `try` block")),
             Tok::Forall => Err(self.err(
                 "forall terms are not supported in the bootstrap slice; write the quantifier in a type",
             )),
@@ -5619,6 +5939,7 @@ impl<'a> Parser<'a> {
         let first = match self.peek_tok() {
             Tok::Case => self.parse_case()?,
             Tok::Do => self.parse_do()?,
+            Tok::Try => self.parse_try_catch()?,
             _ => self.parse_application()?,
         };
         let mut terms = vec![first];
@@ -5655,6 +5976,7 @@ impl<'a> Parser<'a> {
             match self.peek_tok() {
                 Tok::Case => terms.push(self.parse_case()?),
                 Tok::Do => terms.push(self.parse_do()?),
+                Tok::Try => terms.push(self.parse_try_catch()?),
                 Tok::Backslash
                 | Tok::Let
                 | Tok::Letrec
@@ -5714,7 +6036,16 @@ impl<'a> Parser<'a> {
                     cur = Term::App(Box::new(cur), std::mem::take(&mut args), span);
                 }
                 self.bump(); // `@`
-                if self.at(&Tok::LBrace) {
+                if matches!(&cur, Term::Var(v) if v.name.text == "throw")
+                    && self.at(&Tok::LBrace) && self.starts_slash_con_path_at(1)
+                {
+                    let span = cur.span();
+                    cur = self.witnessed_throw(cur, span)?;
+                } else if matches!(&cur, Term::Var(v) if v.name.text == "with-witness"
+                    && v.quals.last().is_some_and(|q| q.text == "trace"))
+                {
+                    cur = self.witness_query(cur.span())?;
+                } else if self.at(&Tok::LBrace) {
                     self.bump();
                     let mut supplies = Vec::new();
                     if !self.at(&Tok::RBrace) {
@@ -6512,6 +6843,50 @@ impl<'a> Parser<'a> {
         Ok(Term::Case(Box::new(scrut), alts, span))
     }
 
+    /// `try { stmts } catch { arm -> term; ... }`.
+    #[crate::grows_stack]
+    fn parse_try_catch(&mut self) -> Result<Term> {
+        let span = self.expect(&Tok::Try, "`try`")?.span;
+        let stmts = self.parse_block_items("the try block", |p| p.parse_do_stmt())?;
+        if stmts.is_empty() {
+            return Err(Error::at(span, "a try block needs at least one statement"));
+        }
+        let body = Term::Do { provider: None, stmts, span };
+        self.expect(&Tok::Catch, "`catch` after the try block")?;
+        let arms = self.parse_block_items("the catch block", |p| p.parse_catch_arm())?;
+        if arms.is_empty() {
+            return Err(Error::at(span, "a catch block needs at least one arm"));
+        }
+        Ok(Term::TryCatch { body: Box::new(body), arms, span })
+    }
+
+    #[crate::grows_stack]
+    fn parse_catch_arm(&mut self) -> Result<crate::ast::CatchArm> {
+        let span = self.peek().span;
+        let pat = self.parse_pattern_cons()?;
+        let error_ty = if self.at(&Tok::Colon) {
+            self.bump();
+            Some(self.parse_type_atom()?)
+        } else {
+            None
+        };
+        let guard = if self.at(&Tok::Pipe) {
+            self.bump();
+            Some(self.parse_term()?)
+        } else {
+            None
+        };
+        let trace = if self.at(&Tok::With) {
+            self.bump();
+            Some(self.parse_value_name()?)
+        } else {
+            None
+        };
+        self.expect(&Tok::Arrow, "`->` after the catch arm pattern")?;
+        let body = self.parse_term()?;
+        Ok(crate::ast::CatchArm { error_ty, pat, guard, trace, body, span })
+    }
+
     /// `do [(Provider)] { stmts }`.
     #[crate::grows_stack]
     fn parse_do(&mut self) -> Result<Term> {
@@ -6586,9 +6961,33 @@ impl<'a> Parser<'a> {
             let decls = self.parse_block_items("the local block", |p| p.parse_local_decl())?;
             return Ok(DoStmt::Let { decls, span });
         }
+        if self.at(&Tok::Meta) && !self.starts_slash_path() {
+            self.bump();
+            let value = if self.at(&Tok::At) && matches!(self.peek_tok_at(1), Some(Tok::LBrace)) {
+                self.bump();
+                let pack = self.witness_pack(span)?;
+                Self::witnessed(pack, self.parse_term()?, span)
+            } else {
+                self.parse_term()?
+            };
+            return Ok(Self::meta_statement(value, span));
+        }
         if self.at_splice_slot("stmts") {
             let (sspan, body) = self.parse_splice_slot("stmts")?;
             return Ok(DoStmt::Splice { body, span: sspan });
+        }
+        if self.at_kw("using") {
+            self.bump();
+            let pat = self.parse_pattern()?;
+            self.expect(&Tok::LArrow, "`<-` after the `using` binding pattern")?;
+            let term = self.parse_term()?;
+            let close = if self.at(&Tok::With) {
+                self.bump();
+                Some(self.parse_term()?)
+            } else {
+                None
+            };
+            return Ok(DoStmt::Using { pat, term, close, span });
         }
         let save = self.pos;
         if let Ok(pat) = self.parse_pattern() {
@@ -7351,7 +7750,7 @@ impl<'a> Parser<'a> {
                     let site = self.bump().span;
                     let tail = if self.at(&Tok::RBrace) { None } else { Some(self.slot_name()?) };
                     self.expect(&Tok::RBrace, "closing effect row")?;
-                    let row = EffectRow { labels: vec![], label_tys: vec![], tail, span: site };
+                    let row = EffectRow { labels: vec![], label_tys: vec![], tails: tail.into_iter().collect(), span: site };
                     let arg = Type::Comp(row, Box::new(Type::Unit(site)), site);
                     atom = Type::App(Box::new(Type::Con(head, span)), Box::new(arg), span);
                 } else {
@@ -7578,29 +7977,14 @@ impl<'a> Parser<'a> {
         let span = self.expect(&Tok::LBracket, "`[` starting effect row")?.span;
         let mut labels = Vec::new();
         let mut label_tys = Vec::new();
-        let mut tail = None;
-        if self.at(&Tok::DotDot) && !matches!(self.peek_tok_at(1), Some(Tok::ConId(_))) {
-            self.bump();
-            let t_span = self.peek().span;
-            match self.peek_tok().clone() {
-                Tok::VarId(s) if s != "_" => {
-                    self.bump();
-                    tail = Some(Name::new(s, t_span));
-                }
-                t => {
-                    return Err(self.err(format!(
-                        "expected a row variable after `..`, found {}",
-                        describe(&t)
-                    )))
-                }
-            }
-        } else if matches!(self.peek_tok(), Tok::VarId(_))
+        let mut tails = Vec::new();
+        if matches!(self.peek_tok(), Tok::VarId(_))
             && matches!(self.peek_tok_at(1), Some(Tok::RBracket))
         {
             let t_span = self.peek().span;
             if let Tok::VarId(s) = self.peek_tok().clone() {
                 self.bump();
-                tail = Some(Name::new(s, t_span));
+                tails.push(Name::new(s, t_span));
             }
         } else if !self.at(&Tok::RBracket) {
             loop {
@@ -7620,7 +8004,8 @@ impl<'a> Parser<'a> {
                     match self.peek_tok().clone() {
                         Tok::VarId(s) if s != "_" => {
                             self.bump();
-                            tail = Some(Name::new(s, t_span));
+                            if tails.iter().any(|n: &Name| n.text == s) { return Err(self.err("duplicate effect row tail")); }
+                            tails.push(Name::new(s, t_span));
                         }
                         t => {
                             return Err(self.err(format!(
@@ -7628,6 +8013,10 @@ impl<'a> Parser<'a> {
                                 describe(&t)
                             )))
                         }
+                    }
+                    if self.at(&Tok::Comma) && matches!(self.peek_tok_at(1), Some(Tok::DotDot)) {
+                        self.bump();
+                        continue;
                     }
                     break;
                 }
@@ -7671,7 +8060,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Tok::RBracket, "`]` closing the effect row")?;
-        Ok(EffectRow { labels, label_tys, tail, span })
+        Ok(EffectRow { labels, label_tys, tails, span })
     }
 
     #[crate::grows_stack]
@@ -7917,6 +8306,25 @@ fn resolve_module(m: &mut Module, fix: &FixityTable) -> Result<()> {
 }
 
 #[crate::grows_stack]
+fn resolve_resolve_decl(resolve: &mut ResolveDecl, fix: &FixityTable) -> Result<()> {
+    for b in &mut resolve.forall_binders {
+        if let Some(ann) = &mut b.ann { resolve_type(ann, fix)?; }
+    }
+    resolve_type(&mut resolve.target, fix)?;
+    if let Some(parent) = &mut resolve.extending { resolve_type(parent, fix)?; }
+    for clause in &mut resolve.clauses {
+        match &mut clause.guard {
+            Type::Infix(terms, ops, _) if ops.len() == 1 && ops[0].text == "~" => {
+                for term in terms { resolve_type(term, fix)?; }
+            }
+            other => resolve_type(other, fix)?,
+        }
+        for (_, ty) in &mut clause.method_sigs { resolve_type(ty, fix)?; }
+        for eq in &mut clause.methods { resolve_equation(eq, fix)?; }
+    }
+    Ok(())
+}
+
 fn resolve_inst_decl(inst: &mut InstDecl, fix: &FixityTable) -> Result<()> {
     for b in &mut inst.forall_binders {
         if let Some(ann) = &mut b.ann {
@@ -8074,6 +8482,7 @@ fn resolve_module_decl(d: &mut Decl, fix: &FixityTable) -> Result<()> {
             resolve_equation(eq, fix)?;
         }
         Decl::Instance(inst) => resolve_inst_decl(inst, fix)?,
+        Decl::Resolve(resolve) => resolve_resolve_decl(resolve, fix)?,
         Decl::ValueSig { name, ty, .. } => {
             resolve_name_splice(name, fix)?;
             resolve_type(ty, fix)?;
@@ -8434,6 +8843,19 @@ fn resolve_term(t: &mut Term, fix: &FixityTable) -> Result<()> {
                 }
             }
         }
+        Term::TryCatch { body, arms, .. } => {
+            resolve_term(body, fix)?;
+            for arm in arms {
+                if let Some(ty) = &mut arm.error_ty {
+                    resolve_type(ty, fix)?;
+                }
+                resolve_pat(&mut arm.pat, fix)?;
+                if let Some(guard) = &mut arm.guard {
+                    resolve_term(guard, fix)?;
+                }
+                resolve_term(&mut arm.body, fix)?;
+            }
+        }
         Term::Ann(e, ty, _) => {
             resolve_term(e, fix)?;
             resolve_type(ty, fix)?;
@@ -8486,6 +8908,11 @@ fn resolve_term(t: &mut Term, fix: &FixityTable) -> Result<()> {
                     DoStmt::Bind { pat, term, .. } => {
                         resolve_pat(pat, fix)?;
                         resolve_term(term, fix)?;
+                    }
+                    DoStmt::Using { pat, term, close, .. } => {
+                        resolve_pat(pat, fix)?;
+                        resolve_term(term, fix)?;
+                        if let Some(close) = close { resolve_term(close, fix)?; }
                     }
                     DoStmt::Expr { term, .. } => {
                         resolve_term(term, fix)?
@@ -9321,7 +9748,7 @@ mod tests {
                                 assert_eq!(eff.labels.len(), 1);
                                 assert_eq!(eff.labels[0].0.parts(), vec!["Eval"]);
                                 assert_eq!(eff.labels[0].1.len(), 1);
-                                assert_eq!(eff.tail.as_ref().unwrap().text, "e");
+                                assert_eq!(eff.tails[0].text, "e");
                             }
                             other => panic!("expected Comp type, got {other:?}"),
                         }
@@ -9392,7 +9819,7 @@ mod tests {
                 match res.as_ref() {
                     Type::Comp(eff, _, _) => {
                         assert_eq!(eff.labels[0].0.parts(), vec!["IO"]);
-                        assert_eq!(eff.tail.as_ref().unwrap().text, "e");
+                        assert_eq!(eff.tails[0].text, "e");
                     }
                     other => panic!("expected Comp return, got {other:?}"),
                 }

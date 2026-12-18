@@ -7604,6 +7604,7 @@ pub(crate) fn simplify_with_foreign_and_projection(
 ) {
     report.max_iterations = opts.max_iterations as usize;
     if opts.max_iterations == 0 {
+        expose_trace_loops(program);
         return;
     }
     let mut tables = Tables::new(program);
@@ -7750,6 +7751,7 @@ pub(crate) fn simplify_with_foreign_and_projection(
     if opts.late_known_constructor && !opts.known_constructor_computed {
         late_known_constructor(program, &tables, &mut fresh, &mut ticks);
     }
+    expose_trace_loops(program);
     if opts.inline && opts.specialise_arguments {
         closed_loop::guard_tails(program, &mut fresh);
         accumulator::lower(program, &mut fresh);
@@ -10381,6 +10383,25 @@ fn unit_mentions(e: &Core, out: &mut Vec<String>) {
     }
 }
 
+// Preserve guarded self calls until specialization has had a chance
+// to prove the callbacks cannot yield and erase their abort arms.
+fn expose_trace_loops(program: &mut Program) {
+    for f in &mut program.fns {
+        crate::check::expose_traced_self_calls(&mut f.body, &f.id, f.params.len());
+    }
+}
+
+fn prim_may_yield(prim: &PrimOp) -> bool {
+    use crate::core::EvOp;
+    match prim {
+        // Forcing an effectful computation can abort during acquisition,
+        // before a resource exists to be released.
+        PrimOp::Force => true,
+        PrimOp::Ev { op, .. } => !matches!(op, EvOp::IsYielding | EvOp::TraceSite),
+        _ => false,
+    }
+}
+
 /// Eliminate `evIsYielding` bubble guards around expressions that cannot
 /// yield after specialization (e.g., `SeqResult.bind` / `SeqOption.bind`
 /// specialized to a pure continuation), and restore inlining on functions
@@ -10450,7 +10471,7 @@ fn collect_yield_info(
     callees: &mut Vec<String>,
 ) {
     match e {
-        Core::Prim(PrimOp::Ev { op, .. }) if *op != crate::core::EvOp::IsYielding => {
+        Core::Prim(prim) if prim_may_yield(prim) => {
             *direct = true;
             return;
         }
@@ -10467,7 +10488,7 @@ fn collect_yield_info(
                         *direct = true;
                     }
                 }
-                Core::Prim(PrimOp::Ev { op, .. }) if *op != crate::core::EvOp::IsYielding => {
+                Core::Prim(prim) if prim_may_yield(prim) => {
                     *direct = true;
                 }
                 Core::Prim(_) | Core::Ctor(..) => {}
@@ -10500,13 +10521,13 @@ fn collect_yield_info(
 #[crate::grows_stack]
 fn expr_may_yield(e: &Core, may_yield: &HashSet<String>, defined: &HashSet<String>) -> bool {
     match e {
-        Core::Prim(PrimOp::Ev { op, .. }) if *op != crate::core::EvOp::IsYielding => return true,
+        Core::Prim(prim) if prim_may_yield(prim) => return true,
         Core::EvAllocEntry | Core::Demand(..) | Core::Foreign(_) => return true,
         Core::App(head, args) => {
             let head_yields = match head.as_ref() {
                 Core::Global(g, _) => !defined.contains(g.0.as_str()) || may_yield.contains(g.0.as_str()),
-                Core::Prim(PrimOp::Ev { op, .. }) => *op != crate::core::EvOp::IsYielding,
-                Core::Prim(_) | Core::Ctor(..) => false,
+                Core::Prim(prim) => prim_may_yield(prim),
+                Core::Ctor(..) => false,
                 _ => true,
             };
             if head_yields {

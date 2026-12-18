@@ -78,6 +78,8 @@
 mod arrays_codegen;
 #[path = "slots_codegen.rs"]
 mod slots_codegen;
+#[path = "managed_codegen.rs"]
+mod managed_codegen;
 #[path = "mvar_codegen.rs"]
 mod mvar_codegen;
 #[path = "sync_codegen.rs"]
@@ -959,6 +961,10 @@ fn emit_module_cow(
         crate::slots::DECLARES[5],
         crate::slots::DECLARES[6],
         crate::slots::DECLARES[7],
+        crate::managed::DECLARES[0],
+        crate::managed::DECLARES[1],
+        crate::managed::DECLARES[2],
+        crate::managed::DECLARES[3],
         "declare i64 @cinch_tensor_reshape(i64, i64)",
         "declare i64 @cinch_tensor_shape(i64)",
         "declare i64 @cinch_tensor_data(i64)",
@@ -1056,6 +1062,17 @@ fn emit_module_cow(
         "declare i64 @cinch_ev_entry_slot_aborts(ptr, i64)",
         "declare i64 @cinch_ev_entry_slot_mode(ptr, i64)",
         "declare i64 @cinch_ev_abort(i64, i64, i64)",
+        "declare i64 @cinch_ev_trace_index(ptr, i32)",
+        "declare i64 @cinch_ev_trace_tail(ptr, i32, i64)",
+        "declare i64 @cinch_ev_cleanup_index(ptr, i32)",
+        "declare i64 @cinch_ev_take_trace()",
+        "declare i64 @cinch_ev_restore_trace(i64)",
+        "declare i64 @cinch_ev_trace_prompt()",
+        "declare i64 @cinch_ev_begin_attachment()",
+        "declare i64 @cinch_ev_end_cleanup()",
+        "declare i64 @cinch_ev_attach(i64)",
+        "declare i64 @cinch_ev_enter_cause(i64)",
+        "declare i64 @cinch_ev_leave_cause()",
         "declare i64 @cinch_ev_capture(i64, i64, i64)",
         "declare i64 @cinch_ev_is_yielding()",
         "declare i64 @cinch_ev_is_caught(i64)",
@@ -1761,6 +1778,10 @@ fn emit_module_cow(
     }
     for mut u in units {
         let primitive = primitive_symbols.contains(&u.name);
+        // A downstream specialization can introduce a runtime ISA check
+        // after LLVM has optimized away every use in this package. Keep
+        // these helpers in the object, coalescing copies at final link.
+        let exported_check = object && primitive && u.name.starts_with("__cinch.cpu_has_isa_");
         // A unit's tail worker (`name#tail`) is defined, and private, with
         // its unit: a private copy named by symbol covers its worker too.
         let owner = u.name.strip_suffix("#tail").unwrap_or(&u.name).to_string();
@@ -1798,7 +1819,7 @@ fn emit_module_cow(
                 // Calls within the recursive group bind in this link image.
                 // Its entry points stay externally visible in a static object.
                 Some("dso_local")
-            } else if odr(&owner) {
+            } else if exported_check || odr(&owner) {
                 Some("weak_odr")
             } else {
                 (object && primitive).then_some("linkonce_odr")
@@ -1820,7 +1841,7 @@ fn emit_module_cow(
             // that belongs to this module.
             out.push_str(&format!(
                 "define {}i64 @{}() {{\nentry:\n  ret i64 ptrtoint (ptr {} to i64)\n}}\n",
-                if primitive { "linkonce_odr " } else if odr(&u.name) { "weak_odr " } else { "" },
+                if exported_check || odr(&u.name) { "weak_odr " } else if primitive { "linkonce_odr " } else { "" },
                 quote(&format!("{}.object-closure", u.name)),
                 static_payload(&format!("{}.clo", u.name), reg.closure_desc(&u.name))
             ));
@@ -3524,10 +3545,12 @@ pub(crate) fn prim_result_class(op: PrimOp) -> Option<Class> {
         PrimOp::RwLock { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Channel { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Slots { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
+        PrimOp::Managed { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Alloc { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Ev { op, class } => Some(match op {
             crate::core::EvOp::VtableSlot
             | crate::core::EvOp::IdClosure
+            | crate::core::EvOp::TakeTrace
             | crate::core::EvOp::TakeYieldCont => Class::Obj,
             crate::core::EvOp::TakeYieldArg => class,
             _ => Class::Raw,
@@ -3578,6 +3601,14 @@ pub(crate) fn prim_param_classes(op: PrimOp) -> Vec<Class> {
                 .collect()
         }
         PrimOp::Slots { op, classes } => {
+            let params = op.params();
+            op.sig()
+                .0
+                .iter()
+                .map(|t| crate::repr::repr_of(t, &params, &SigTypes, &mut |_| {}).subst(&classes))
+                .collect()
+        }
+        PrimOp::Managed { op, classes } => {
             let params = op.params();
             op.sig()
                 .0
@@ -3640,7 +3671,8 @@ pub(crate) fn prim_param_classes(op: PrimOp) -> Vec<Class> {
             crate::core::EvOp::Push => vec![Class::Raw, Class::Raw, Class::Obj, Class::Raw],
             crate::core::EvOp::PushEx => vec![Class::Raw, Class::Raw, Class::Obj, Class::Raw, Class::Raw],
             crate::core::EvOp::Abort | crate::core::EvOp::Capture => vec![Class::Raw, Class::Raw, class],
-            crate::core::EvOp::YieldExtend => vec![Class::Obj],
+            crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite => vec![Class::Obj, Class::Raw, Class::Raw],
+            crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace | crate::core::EvOp::Attach | crate::core::EvOp::EnterCause => vec![Class::Obj],
             crate::core::EvOp::YieldRehandle | crate::core::EvOp::TakeYieldCont => {
                 vec![Class::Raw, Class::Obj, Class::Obj, Class::Raw, Class::Raw]
             }
@@ -3680,6 +3712,7 @@ pub(crate) fn prim_consumes(op: PrimOp, i: usize) -> bool {
         PrimOp::Channel { op, .. } => op.consumes(i),
         PrimOp::Select(op) => op.consumes(i),
         PrimOp::Slots { op, .. } => op.consumes(i),
+        PrimOp::Managed { op, .. } => op.consumes(i),
         PrimOp::Array {
             op: crate::arrays::ArrayOp::Set
                 | crate::arrays::ArrayOp::EnsureUnique
@@ -3689,7 +3722,7 @@ pub(crate) fn prim_consumes(op: PrimOp, i: usize) -> bool {
         PrimOp::Platform(crate::core::PlatformOp::BytesEnsureUnique) => i == 0,
         PrimOp::Conc(operation) => operation.consumes(i),
         PrimOp::Ev { op: crate::core::EvOp::Abort | crate::core::EvOp::Capture, .. } => i == 2,
-        PrimOp::Ev { op: crate::core::EvOp::YieldExtend, .. } => i == 0,
+        PrimOp::Ev { op: crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace | crate::core::EvOp::Attach | crate::core::EvOp::EnterCause, .. } => i == 0,
         PrimOp::ViewProxyNew { .. } => i == 0,
         PrimOp::WordOp { op: crate::core::WordOp::TagOr | crate::core::WordOp::Untag } => true,
         _ => false,
@@ -3723,7 +3756,7 @@ fn prim_payload_classes(op: PrimOp) -> Vec<Class> {
     if let PrimOp::Channel { op, classes } = op {
         return if op.returns_option() { vec![classes[0]] } else { vec![] };
     }
-    if matches!(op, PrimOp::Stm { .. } | PrimOp::Slots { .. } | PrimOp::Alloc { .. }) {
+    if matches!(op, PrimOp::Stm { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Alloc { .. }) {
         return vec![];
     }
     if op == PrimOp::Conc(ConcOp::IoRead) {
@@ -7378,7 +7411,7 @@ impl NarrowSig {
         if !op.touches_wide() {
             return None;
         }
-        if matches!(op, PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Array { packed: None, .. }) {
+        if matches!(op, PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Array { packed: None, .. }) {
             let cross = |c| if c == Class::Wide { Cross::WIDE } else { Cross::WORD };
             return Some(NarrowSig { params: prim_param_classes(op).into_iter().map(cross).collect(),
                 ret: cross(prim_result_class(op).unwrap_or(Class::Raw)) });
@@ -8340,6 +8373,13 @@ fn refuse_unlowered_wide(program: &Program) -> Result<()> {
             return refuse("a boundary-layout (`repr(C)`) field");
         }
         if let Some(op) = f.prim {
+            if let PrimOp::Managed { op, classes } = op {
+                if let Some(reason) = op.refusals(classes) {
+                    return err(format!(
+                        "`{unit}` cannot hold {reason}"
+                    ));
+                }
+            }
             let val_cell = match op {
                 PrimOp::Stm { classes, .. } if classes.iter().any(|c| c.is_val()) => Some("a `TVar` cell"),
                 PrimOp::MVar { classes, .. } if classes.iter().any(|c| c.is_val()) => Some("an `MVar` cell"),
@@ -8829,6 +8869,12 @@ fn wide_prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op:
     if let Slots { op: slot_op, classes } = op {
         slots_codegen::emit(b, reg, slot_op, classes);
         return Ok(());
+    }
+    if let Managed { op: managed_op, .. } = op {
+        return err(format!(
+            "`{}` cannot hold an `I128`/`U128` value (design/wide-scalars.md section 10)",
+            managed_op.name()
+        ));
     }
     if let Array { op: array_op, classes, packed: None } = op {
         // A columnar zip synthesizes tuple fields inside the word-only
@@ -10726,6 +10772,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
             arrays_codegen::emit_compute(b, reg, name, op, compute_op)
         }
         Slots { op: slot_op, classes } => slots_codegen::emit(b, reg, slot_op, classes),
+        Managed { op: managed_op, classes } => managed_codegen::emit(b, reg, managed_op, classes),
         Alloc { op: alloc_op, classes } => {
             use crate::core::AllocOp::*;
             let ret_code = scan_code(classes[0]);
@@ -11671,6 +11718,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
+                TraceSite | TraceTail | CleanupSite => unreachable!("site literals are lowered in the containing unit"),
                 Abort | Capture => {
                     let r = rt_call(
                         b,
@@ -11679,7 +11727,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
-                IsCaught | YieldExtend => {
+                IsCaught | YieldExtend | RestoreTrace | Attach | EnterCause => {
                     let r = rt_call(b, ev_op.extern_name(), &["i64 %p0".to_string()]);
                     ret(b, &r);
                 }
@@ -11697,7 +11745,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
-                IsYielding | YieldSlot | TakeYieldArg | IdClosure => {
+                IsYielding | YieldSlot | TakeYieldArg | IdClosure | TakeTrace | TracePrompt | BeginAttachment | EndCleanup | LeaveCause => {
                     let r = rt_call(b, ev_op.extern_name(), &[]);
                     ret(b, &r);
                 }
@@ -14036,6 +14084,8 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         b,
         reg,
         unit: f.id.0.to_string(),
+        call_sites: Vec::new(),
+        tail_trace: None,
         arity: f.arity(),
         width,
         ret: narrow.map_or(Cross::WORD, |s| s.ret),
@@ -14180,11 +14230,39 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         e.b.line(&format!("store ptr null, ptr {hole_slot}"));
         e.trmc = Some((root_slot, hole_slot));
     }
+    #[crate::grows_stack]
+    fn traces_tail(node: &Core) -> bool {
+        // each_child visits the arguments of a saturated application.
+        // Its primitive head belongs to the application itself.
+        if matches!(node, Core::App(head, _) if matches!(head.as_ref(),
+            Core::Prim(PrimOp::Ev { op: crate::core::EvOp::TraceTail, .. }))) {
+            return true;
+        }
+        let mut found = false;
+        crate::core::each_child(node, &mut |child| found = found || traces_tail(child));
+        found
+    }
+    if traces_tail(&f.body) {
+        let site = e.b.alloca_ty("i32");
+        let trips = e.b.alloca_i64();
+        e.b.line(&format!("store i32 0, ptr {site}"));
+        e.b.line(&format!("store i64 0, ptr {trips}"));
+        e.tail_trace = Some((site, trips));
+    }
     let loop_label = e.b.label();
     e.b.line(&format!("br label %{loop_label}"));
     e.b.start(&loop_label);
     e.loop_label = loop_label;
-    e.emit_tail(&f.body)
+    e.emit_tail(&f.body)?;
+    if !e.call_sites.is_empty() {
+        // A widened tail worker has a different link symbol. Its private
+        // constants use the original function identity at both ends.
+        e.b.global(format!(
+            "@{} = private unnamed_addr constant [{} x {{ ptr, i32, i32 }}] [{}]",
+            quote(&format!("{}.callsites", e.unit)), e.call_sites.len(), e.call_sites.join(", "),
+        ));
+    }
+    Ok(())
 }
 
 /// The locals of `f` whose class is `Wide`: its wide parameters and every
@@ -14252,7 +14330,8 @@ fn collect_prims(e: &Core, out: &mut BTreeSet<PrimOp>, has_view_proxies: &mut bo
         if let Core::Prim(op) = node {
             if matches!(op, PrimOp::ViewProxyNew { .. }) {
                 *has_view_proxies = true;
-            } else if !matches!(op, PrimOp::Value(_) | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. }) {
+            } else if !matches!(op, PrimOp::Value(_) | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. }
+                | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite, .. }) {
                 out.insert(*op);
             }
         }
@@ -14433,6 +14512,9 @@ struct CoreEmitter<'a, 'b> {
     reg: &'a Registry,
     /// The unit's name, for unique private constant names.
     unit: String,
+    call_sites: Vec<String>,
+    // Per loop activation, including when a fiber suspends in a nested handler.
+    tail_trace: Option<(String, String)>,
     /// The unit's declared arity (parameters are `LocalId(0..arity)`).
     arity: usize,
     /// The unit's parameter count (its arity, or the group width of a
@@ -15839,12 +15921,77 @@ impl CoreEmitter<'_, '_> {
             Core::Prim(
                 PrimOp::ViewProxyNew { .. }
                 | PrimOp::ViewProxyIs
-                | PrimOp::ViewProxyCarrier { .. },
+                | PrimOp::ViewProxyCarrier { .. }
+                | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite, .. },
             ) => None,
             Core::Prim(op) => Some((op.symbol(), op.arity())),
             Core::Foreign(n) => self.reg.foreigns.get(n).map(|p| (n.clone(), p.arity())),
             _ => None,
         }
+    }
+
+    fn string_address(&mut self, ctor: &crate::core::GlobalId, bytes: &[u8]) -> Result<String> {
+        // The runtime `String` constant (a string literal's
+        // value): ONE shared read-only data-section object, the
+        // representation constructor's block wrapping a static
+        // buffer, referenced directly (no construction, no
+        // allocation). `String` is immutable and its backing is
+        // never handed out mutably, so the shared object is
+        // semantics-transparent. The object is
+        // `{ hdr; bytes_word; hdr; len; data_word; data... }`:
+        // word 1 is the `StrBuf` block (`ctor_body`'s `{ field0 }`,
+        // its tag in its header's layout id), words 3-4 the
+        // `Bytes` box (`Bytes { len; data }`, the runtime's
+        // `repr(C)` pair), the data bytes inline. Words 0 and 2
+        // are the two blocks' immortal headers, so both are
+        // addressed one word past their header like any block
+        // (an escaped `StrBuf` descriptor adds its word first).
+        // The buffer's header kind is `KIND_BYTES_STATIC`: a
+        // mutation attempt takes the defined read-only fault
+        // instead of writing to constant data.
+        let fields = self.reg.ctors.get(ctor.0.as_str()).map(|(_, f)| *f).ok_or_else(|| {
+            crate::Error::plain(format!("unknown constructor {ctor}"))
+        })?;
+        if fields != 1 {
+            return err(format!(
+                "the string constant's constructor {ctor} takes {fields} fields, expected 1"
+            ));
+        }
+        let desc = self.reg.ctor_desc(&ctor.0)?;
+        let field = desc_field(desc);
+        let unit = self.unit.clone();
+        let name = self.b.dec_name(&unit);
+        let qname = quote(&name);
+        let mut parts: Vec<(String, String)> = Vec::new();
+        if desc_escaped(desc) {
+            parts.push(("ptr".into(), format!("ptr {}", desc_symbol_for(&self.reg.descs.borrow(), desc))));
+        }
+        let at = parts.len();
+        let data_ty = format!("[{} x i8]", bytes.len());
+        let ty = {
+            let mut t: Vec<&str> = parts.iter().map(|(t, _)| t.as_str()).collect();
+            t.extend(["i64", "ptr", "i64", "i64", "ptr", &data_ty]);
+            format!("{{ {} }}", t.join(", "))
+        };
+        let gep = |i: usize, tail: &str| {
+            format!("getelementptr inbounds ({ty}, ptr @{qname}, i64 0, i32 {}{tail})", at + i)
+        };
+        let str_hdr = block::static_header(block::KIND_CTOR, field) as i64;
+        let buf_hdr = block::static_header(block::KIND_BYTES_STATIC, 2) as i64;
+        let data = if bytes.is_empty() {
+            "[0 x i8] zeroinitializer".to_string()
+        } else {
+            format!("[{} x i8] c\"{}\"", bytes.len(), c_string_bytes(bytes))
+        };
+        parts.push((String::new(), format!("i64 {str_hdr}")));
+        parts.push((String::new(), format!("ptr {}", gep(3, ""))));
+        parts.push((String::new(), format!("i64 {buf_hdr}")));
+        parts.push((String::new(), format!("i64 {}", bytes.len())));
+        parts.push((String::new(), format!("ptr {}", gep(5, ", i64 0"))));
+        parts.push((String::new(), data));
+        let init: Vec<&str> = parts.iter().map(|(_, v)| v.as_str()).collect();
+        self.b.global(format!("@{qname} = internal constant {ty} {{ {} }}", init.join(", ")));
+        Ok(gep(1, ""))
     }
 
     /// Emit `e`; the result is the name of an `i64`-valued operand (an SSA
@@ -15950,68 +16097,9 @@ impl CoreEmitter<'_, '_> {
                 Ok(r)
             }
             Core::ConstString { ctor, bytes } => {
-                // The runtime `String` constant (a string literal's
-                // value): ONE shared read-only data-section object, the
-                // representation constructor's block wrapping a static
-                // buffer, referenced directly (no construction, no
-                // allocation). `String` is immutable and its backing is
-                // never handed out mutably, so the shared object is
-                // semantics-transparent. The object is
-                // `{ hdr; bytes_word; hdr; len; data_word; data... }`:
-                // word 1 is the `StrBuf` block (`ctor_body`'s `{ field0 }`,
-                // its tag in its header's layout id), words 3-4 the
-                // `Bytes` box (`Bytes { len; data }`, the runtime's
-                // `repr(C)` pair), the data bytes inline. Words 0 and 2
-                // are the two blocks' immortal headers, so both are
-                // addressed one word past their header like any block
-                // (an escaped `StrBuf` descriptor adds its word first).
-                // The buffer's header kind is `KIND_BYTES_STATIC`: a
-                // mutation attempt takes the defined read-only fault
-                // instead of writing to constant data.
-                let fields = self.reg.ctors.get(ctor.0.as_str()).map(|(_, f)| *f).ok_or_else(|| {
-                    crate::Error::plain(format!("unknown constructor {ctor}"))
-                })?;
-                if fields != 1 {
-                    return err(format!(
-                        "the string constant's constructor {ctor} takes {fields} fields, expected 1"
-                    ));
-                }
-                let desc = self.reg.ctor_desc(&ctor.0)?;
-                let field = desc_field(desc);
-                let unit = self.unit.clone();
-                let name = self.b.dec_name(&unit);
-                let qname = quote(&name);
-                let mut parts: Vec<(String, String)> = Vec::new();
-                if desc_escaped(desc) {
-                    parts.push(("ptr".into(), format!("ptr {}", desc_symbol_for(&self.reg.descs.borrow(), desc))));
-                }
-                let at = parts.len();
-                let data_ty = format!("[{} x i8]", bytes.len());
-                let ty = {
-                    let mut t: Vec<&str> = parts.iter().map(|(t, _)| t.as_str()).collect();
-                    t.extend(["i64", "ptr", "i64", "i64", "ptr", &data_ty]);
-                    format!("{{ {} }}", t.join(", "))
-                };
-                let gep = |i: usize, tail: &str| {
-                    format!("getelementptr inbounds ({ty}, ptr @{qname}, i64 0, i32 {}{tail})", at + i)
-                };
-                let str_hdr = block::static_header(block::KIND_CTOR, field) as i64;
-                let buf_hdr = block::static_header(block::KIND_BYTES_STATIC, 2) as i64;
-                let data = if bytes.is_empty() {
-                    "[0 x i8] zeroinitializer".to_string()
-                } else {
-                    format!("[{} x i8] c\"{}\"", bytes.len(), c_string_bytes(bytes))
-                };
-                parts.push((String::new(), format!("i64 {str_hdr}")));
-                parts.push((String::new(), format!("ptr {}", gep(3, ""))));
-                parts.push((String::new(), format!("i64 {buf_hdr}")));
-                parts.push((String::new(), format!("i64 {}", bytes.len())));
-                parts.push((String::new(), format!("ptr {}", gep(5, ", i64 0"))));
-                parts.push((String::new(), data));
-                let init: Vec<&str> = parts.iter().map(|(_, v)| v.as_str()).collect();
-                self.b.global(format!("@{qname} = internal constant {ty} {{ {} }}", init.join(", ")));
+                let address = self.string_address(ctor, bytes)?;
                 let r = self.b.reg();
-                self.b.line(&format!("{r} = ptrtoint ptr {} to i64", gep(1, "")));
+                self.b.line(&format!("{r} = ptrtoint ptr {address} to i64"));
                 Ok(r)
             }
             Core::Bool(b) => Ok(if *b { "1" } else { "0" }.to_string()),
@@ -16163,6 +16251,14 @@ impl CoreEmitter<'_, '_> {
                 Ok("0".to_string())
             }
             Core::Bubble => {
+                if let Some((site, trips)) = &self.tail_trace {
+                    let id = self.b.reg();
+                    let n = self.b.reg();
+                    self.b.line(&format!("{id} = load i32, ptr {site}"));
+                    self.b.line(&format!("{n} = load i64, ptr {trips}"));
+                    let table = quote(&format!("{}.callsites", self.unit));
+                    rt_call(self.b, "cinch_ev_trace_tail", &[format!("ptr @{table}"), format!("i32 {id}"), format!("i64 {n}")]);
+                }
                 self.settle_tokens(0);
                 if let Some((sz, al)) = self.val_ret {
                     match ValueAbi::of_size_align(sz, al) {
@@ -17159,6 +17255,31 @@ impl CoreEmitter<'_, '_> {
     fn emit_app(&mut self, f: &Core, args: &[Core]) -> Result<String> {
         if let Some(result) = self.immediate_comparison(f, args)? {
             return Ok(result);
+        }
+        if let Core::Prim(PrimOp::Ev { op: op @ (crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite), .. }) = f {
+            let [Core::ConstString { ctor, bytes }, Core::Int(line), Core::Int(column)] = args else {
+                return err("trace site requires a constant name and source position");
+            };
+            let id = u32::try_from(self.call_sites.len())
+                .map_err(|_| crate::Error::plain("too many trace sites in one unit"))?;
+            let address = self.string_address(ctor, bytes)?;
+            self.call_sites.push(format!(
+                "{{ ptr, i32, i32 }} {{ ptr {address}, i32 {line}, i32 {column} }}"
+            ));
+            if *op == crate::core::EvOp::TraceTail {
+                let Some((site, trips)) = &self.tail_trace else {
+                    return err("tail trace outside a loop worker");
+                };
+                let n = self.b.reg();
+                let next = self.b.reg();
+                self.b.line(&format!("store i32 {id}, ptr {site}"));
+                self.b.line(&format!("{n} = load i64, ptr {trips}"));
+                self.b.line(&format!("{next} = add i64 {n}, 1"));
+                self.b.line(&format!("store i64 {next}, ptr {trips}"));
+                return Ok("0".to_string());
+            }
+            let table = quote(&format!("{}.callsites", self.unit));
+            return Ok(rt_call(self.b, op.extern_name(), &[format!("ptr @{table}"), format!("i32 {id}")]));
         }
         if let Core::Prim(PrimOp::Value(op)) = f {
             return self.emit_val_op(*op, args);
@@ -19726,7 +19847,7 @@ int main(void) {
             std::fs::create_dir_all(&dir).unwrap();
             let input = dir.join("Library.cinch");
             std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "object_explicit_roots_and_method_families_link")).unwrap();
-            let roots = parse_object_roots(r#"{"schema":1,"units":[{"symbol":"Library.choose","classes":"T"},{"symbol":"Library.choose","classes":"R"}],"dictionaries":[{"symbol":"Library.PolyInt","classes":""},{"symbol":"Library.PolyBool","classes":""}],"methods":[{"class":"Library.Poly","slot":0,"own":"T"},{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
+            let roots = parse_object_roots(r#"{"schema":1,"units":[{"symbol":"Library.choose","classes":"T"},{"symbol":"Library.choose","classes":"R"}],"dictionaries":[{"symbol":"Library.PolyInt","classes":""},{"symbol":"Library.PolyBool","classes":""}],"methods":[{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
             let profile = crate::core::TargetProfile { rc_debug: true, ..crate::core::TargetProfile::native() };
             let opts = crate::driver::DriverOptions { object_roots: roots.clone(), ..Default::default() };
             let out = dir.join("library.o");
@@ -19740,12 +19861,12 @@ int main(void) {
             assert_eq!(choose, ["Library.choose@R", "Library.choose@T"]);
             let family = m["method_families"].as_array().unwrap().iter().find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Poly").unwrap().as_object().unwrap();
             assert_eq!(family["declared_methods"].as_num().unwrap(), 1);
-            assert_eq!(family["slots"].to_canonical_string(), "[{\"logical\":0,\"own\":\"R\",\"physical\":0},{\"logical\":0,\"own\":\"T\",\"physical\":1}]");
+            assert_eq!(family["slots"].to_canonical_string(), "[{\"logical\":0,\"own\":\"R\",\"physical\":0},{\"logical\":0,\"own\":\"O\",\"physical\":1},{\"logical\":0,\"own\":\"T\",\"physical\":2}]");
             let dictionaries = m["dictionaries"].as_object().unwrap();
             for name in ["Library.PolyInt", "Library.PolyBool"] {
                 let d = dictionaries[name].as_object().unwrap();
                 assert_eq!(d["class"].as_str().unwrap(), "Library.Poly");
-                assert_eq!(d["methods"].as_array().unwrap().len(), 2);
+                assert_eq!(d["methods"].as_array().unwrap().len(), 3);
             }
             // Blocks describe themselves: the consumer registers no table.
             let mut consumer = "declare void @cinch_reclaim_enable()\n".to_string();
@@ -19787,7 +19908,7 @@ int main(void) {{
   cinch_drop(big);
   return cinch_exit_check(0);
 }}
-"#, prefix=block::DICT_PREFIX_WORDS, next=block::DICT_PREFIX_WORDS+1)).unwrap();
+"#, prefix=block::DICT_PREFIX_WORDS, next=block::DICT_PREFIX_WORDS+2)).unwrap();
             let clang = std::env::var("CINCH_CLANG").unwrap_or_else(|_| "clang".into());
             let link = Command::new(&clang).arg(dir.join("consumer.ll")).arg(dir.join("main.c")).arg(&out).arg(runtime_lib()).arg("-o").arg(dir.join("program")).output().unwrap();
             assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
@@ -19821,7 +19942,7 @@ int main(void) {{
             std::fs::create_dir_all(&dir).unwrap();
             let input = dir.join("Library.cinch");
             std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "method_root_publishes_its_family_without_a_rooted_dictionary")).unwrap();
-            let roots = parse_object_roots(r#"{"schema":1,"units":[],"dictionaries":[],"methods":[{"class":"Library.Poly","slot":0,"own":"T"},{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
+            let roots = parse_object_roots(r#"{"schema":1,"units":[],"dictionaries":[],"methods":[{"class":"Library.Poly","slot":0,"own":"RO"}]}"#).unwrap();
             let profile = crate::core::TargetProfile::native();
             let opts = crate::driver::DriverOptions { object_roots: roots, ..Default::default() };
             let out = dir.join("library.o");
@@ -19830,7 +19951,20 @@ int main(void) {{
             let family = manifest.as_object().unwrap()["method_families"].as_array().unwrap().iter()
                 .find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Poly")
                 .expect("a rooted method publishes its class's family").as_object().unwrap();
-            assert_eq!(family["slots"].to_canonical_string(), "[{\"logical\":0,\"own\":\"R\",\"physical\":0},{\"logical\":0,\"own\":\"T\",\"physical\":1}]");
+            let slots = family["slots"].as_array().unwrap();
+            let layouts = slots.iter().enumerate().map(|(index, slot)| {
+                let slot = slot.as_object().unwrap();
+                assert_eq!(slot["logical"].as_num().unwrap(), 0);
+                assert_eq!(slot["physical"].as_num().unwrap() as usize, index);
+                slot["own"].as_str().unwrap()
+            }).collect::<Vec<_>>();
+            assert_eq!(layouts, ["RR", "RO", "RT", "OR", "OO", "OT", "TR", "TO", "TT"]);
+            let higher = manifest.as_object().unwrap()["method_families"].as_array().unwrap().iter()
+                .find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Higher")
+                .expect("an uncalled method publishes its valid layouts").as_object().unwrap();
+            let layouts = higher["slots"].as_array().unwrap().iter()
+                .map(|s| s.as_object().unwrap()["own"].as_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(layouts, ["OR", "OO", "OT"]);
             let _ = std::fs::remove_dir_all(&dir);
         }).unwrap().join().unwrap();
     }
@@ -20382,6 +20516,7 @@ int main(void) {{
                 class: "Add".to_string(),
                 tparams: 0,
                 own: vec![0],
+                own_formers: Vec::new(),
             },
             InstanceDef {
                 id: gid("Main.Add_Maybe"),
@@ -20391,6 +20526,7 @@ int main(void) {{
                 class: "Add".to_string(),
                 tparams: 0,
                 own: vec![0],
+                own_formers: Vec::new(),
             },
         ];
         assert_eq!(run("instance_dictionary_and_method_call", &prog), 42);

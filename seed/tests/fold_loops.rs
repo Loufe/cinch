@@ -332,6 +332,7 @@ fn check_against_manual(
 // callee back to a vtable load. An ordinary callback is still forbidden.
 fn direct_callbacks(body: &str) -> bool {
     let mut handler_values = BTreeSet::new();
+    let mut handler_ptrs = BTreeSet::new();
     let mut slots = BTreeSet::new();
     for line in body.lines().map(str::trim) {
         // The seed spills the vtable entry to a local slot. Trace only
@@ -351,6 +352,19 @@ fn direct_callbacks(body: &str) -> bool {
         if let Some((result, slot)) = line.split_once(" = load i64, ptr ") {
             if slots.contains(slot) {
                 handler_values.insert(result);
+            }
+        }
+        // The seed can tail-call the second application of a handler.
+        // Its first argument is the closure pointer from the vtable path.
+        if let Some((ptr, cast)) = line.split_once(" = inttoptr i64 ") {
+            if cast.strip_suffix(" to ptr").is_some_and(|v| handler_values.contains(v)) {
+                handler_ptrs.insert(ptr);
+            }
+        }
+        if let Some((_, call)) = line.split_once(" = musttail call tailcc i64 %") {
+            let closure = call.split_once("(ptr ").and_then(|(_, args)| args.split(',').next());
+            if closure.is_some_and(|ptr| handler_ptrs.contains(ptr)) {
+                continue;
             }
         }
         if !line.contains("call ") {
@@ -383,6 +397,12 @@ fn handler_dispatch_does_not_mask_indirect_callbacks() {
                     %partial = call i64 @__apply(i64 %h, i64 1, ptr %a)\n\
                     %r = call i64 @__apply(i64 %partial, i64 1, ptr %b)";
     assert!(direct_callbacks(dispatch));
+    let tail = "%closure = inttoptr i64 %partial to ptr\n\
+                %v = musttail call tailcc i64 %entry(ptr %closure, i64 1)";
+    assert!(direct_callbacks(&format!("{dispatch}\n{tail}")));
+    assert!(!direct_callbacks(&format!(
+        "{dispatch}\n{}", tail.replace("%partial", "%arg0")
+    )));
     let spill = "%h = call i64 @cinch_ev_vtable_slot(ptr %e, i64 1)\nstore i64 %h, ptr %s";
     let reload = "%f = load i64, ptr %s\n%r = call i64 @__apply(i64 %f, i64 2, ptr %a)";
     assert!(direct_callbacks(&format!("{spill}\n{reload}")));
@@ -1014,23 +1034,8 @@ fn conditional_operation_preserves_multiple_resumptions() {
 // The last guarded loop in a large module still needs a bounded stack.
 #[test]
 fn guarded_loops_do_not_compete_for_stack_safety() {
-    use std::fmt::Write;
-    let mut source = String::from(
-        "import data/nat\nimport data/int\nimport data/result\nimport effect/throw\n\n",
-    );
-    let mut result = String::from("0");
-    for i in 1..=8 {
-        writeln!(
-            source,
-            "#[decreases(n)]\nwalk{i}: Nat -> [Throw Nat] Nat\n\
-             walk{i} n = if n == 0 then throw {i} else walk{i} (n - 1)\n\n\
-             check{i}: Nat -> Int\n\
-             check{i} n = case catch (walk{i} n) of\n  Err x -> if x == {i} then 0 else 1\n  Ok _ -> 1\n"
-        ).unwrap();
-        result = format!("{result} + check{i} 250000");
-    }
-    writeln!(source, "main: Int\nmain = {result}").unwrap();
-    let (exit, output) = run_project_source_io(&source, b"", &[]).unwrap();
+    let source = common::cinch_corpus::source("fold_loops", "guarded_loops_do_not_compete_for_stack_safety");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
 }
 

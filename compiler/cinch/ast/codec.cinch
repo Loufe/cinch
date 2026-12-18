@@ -252,6 +252,9 @@ decl-unmodeled-count d = case d of
   DProp s n params body -> params-unmodeled params + type-unmodeled-count body
   DClass s n params members -> params-unmodeled params + decls-unmodeled members
   DInstance s is-implicit name params class-app members -> params-unmodeled params + type-unmodeled-count class-app + decls-unmodeled members
+  DResolve _ _ _ params target parent clauses ->
+    params-unmodeled params + type-unmodeled-count target + (case parent of Some ty -> type-unmodeled-count ty; None -> 0) + decls-unmodeled clauses
+  DResolveClause _ _ _ guard members -> type-unmodeled-count guard + decls-unmodeled members
   DFixity s assoc prec ops -> 0
   DImport s path mods alias members hidden args -> expr-list-unmodeled args
   DExport s text items -> 0
@@ -377,7 +380,7 @@ source-identity-type value = case value of
   TFun part0 part1 part2 -> JArr (JStr "TFun") (JArr (source-identity-type part1) (JArr (source-identity-type part2) (JArrEnd)))
   TFunEff part0 part1 part2 part3 -> JArr (JStr "TFunEff") (JArr (source-identity-type part1) (JArr (source-identity-type part2) (JArr (source-identity-type part3) (JArrEnd))))
   TUsageArrow sp usage arrow -> JArr (JStr "TUsageArrow") (JArr (JStr usage) (JArr (source-identity-type arrow) JArrEnd))
-  TRow part0 part1 part2 -> JArr (JStr "TRow") (JArr (source-identity-type part1) (JArr (source-identity-optional part2) (JArrEnd)))
+  TRow part0 part1 part2 -> JArr (JStr "TRow") (JArr (source-identity-type part1) (JArr (case part2 of [] -> JNull; [name] -> JStr name; names -> source-identity-names names) JArrEnd))
   TTuple part0 part1 -> JArr (JStr "TTuple") (JArr (source-identity-type part1) (JArrEnd))
   TList part0 part1 -> JArr (JStr "TList") (JArr (source-identity-type part1) (JArrEnd))
   TStrLit part0 part1 -> JArr (JStr "TStrLit") (JArr (JStr part1) (JArrEnd))
@@ -627,6 +630,15 @@ default-global-tag tag =
 
 -- The interface body is syntax, never checked Core. Decode only the
 -- portable forms and rebuild their lexical scopes before elaboration.
+#[diverges]
+default-row-names: Json -> Option (List String)
+default-row-names names = case names of
+  JArrEnd -> Some []
+  JArr (JStr name) rest | default-local name -> (case default-row-names rest of
+    Some more -> Some (name : more)
+    None -> None)
+  _ -> None
+
 default-local: String -> Bool
 default-local name =
   let bs = string-to-bytes name in
@@ -859,8 +871,11 @@ default-type sp globals syntax = case syntax of
     (case default-type sp globals value of Some body -> Some (TUnpackField sp unpacked body); None -> None)
   JArr (JStr tag) (JArr labels (JArr tail JArrEnd)) | tag == "TRow" ->
     (case (default-type sp globals labels, tail) of
-      (Some fields, JNull) -> Some (TRow sp fields None)
-      (Some fields, JStr name) -> if default-local name then Some (TRow sp fields (Some name)) else None
+      (Some fields, JNull) -> Some (TRow sp fields [])
+      (Some fields, JStr name) -> if default-local name then Some (TRow sp fields [name]) else None
+      (Some fields, names) -> case default-row-names names of
+        Some tails -> Some (TRow sp fields tails)
+        None -> None
       other -> None)
   JArr (JStr tag) (JArr left (JArr right JArrEnd)) | tag == "TProj" -> case right of
     JStr field -> (case default-type sp globals left of
@@ -1382,7 +1397,7 @@ meta-unmodeled d = case d of
   MetaRule s scoped n ty body -> case ty of
     Some t -> type-unmodeled-count t + expr-unmodeled-count body
     None -> expr-unmodeled-count body
-  MetaLint s scoped n body -> expr-unmodeled-count body
+  MetaLint s scoped n body _ -> expr-unmodeled-count body
   MetaTest s n body -> expr-unmodeled-count body
   MetaFnSig s n ty -> type-unmodeled-count ty
   MetaFnEq s n pats body -> expr-unmodeled-count body

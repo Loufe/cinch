@@ -145,7 +145,7 @@ pub(crate) fn check_coherence_iter<'a>(ifaces: impl IntoIterator<Item = &'a Ifac
     let mut seen: HashMap<(&str, &str), &str> = HashMap::new();
     for f in by_module.values() {
         for inst in &f.exports.instances {
-            if !inst.implicit {
+            if !inst.implicit || inst.resolve_ladder.is_some() {
                 continue;
             }
             let key = (inst.class.as_str(), inst.target.as_str());
@@ -784,6 +784,9 @@ pub struct InstanceExport {
     /// dictionary is selected by name and may coexist with other
     /// implementations of the same class).
     pub implicit: bool,
+    /// Ordered `resolve instance` ladder name and clause rank.
+    pub resolve_ladder: Option<String>,
+    pub resolve_rank: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1709,6 +1712,8 @@ impl Iface {
                         ("ctx", (&inst.ctx).into()),
                         ("methods", (&inst.methods).into()),
                         ("implicit", inst.implicit.into()),
+                        ("resolve_ladder", match &inst.resolve_ladder { Some(ladder) => JsonValue::Str(ladder.clone()), None => JsonValue::Null }),
+                        ("resolve_rank", JsonValue::Num(inst.resolve_rank as u64)),
                     ]);
                     // Omit the field when the instance supplies no body authority.
                     if !inst.method_bodies.is_empty() {
@@ -2329,6 +2334,14 @@ impl Iface {
                 ctx: field_list(o, "ctx")?,
                 methods: field_list(o, "methods")?,
                 implicit: field_bool(o, "implicit")?,
+                resolve_ladder: match o.get("resolve_ladder") {
+                    Some(JsonValue::Str(ladder)) => Some(ladder.clone()),
+                    _ => None,
+                },
+                resolve_rank: match o.get("resolve_rank") {
+                    Some(JsonValue::Num(rank)) => *rank as usize,
+                    _ => 0,
+                },
             });
             let instance = instances.last().unwrap();
             if instance.id.is_empty() || instance.class.is_empty() || instance.target.is_empty()
@@ -4287,6 +4300,8 @@ mod tests {
             ctx: vec![],
             methods: vec!["Main.Add_Int.+".into()],
             implicit: true,
+            resolve_ladder: None,
+            resolve_rank: 0,
         });
         f.exports.fixities.push(FixityExport {
             op: "+".into(),
@@ -4630,6 +4645,8 @@ mod tests {
             ctx: vec![],
             methods: vec![],
             implicit: true,
+            resolve_ladder: None,
+            resolve_rank: 0,
         });
         assert!(check_coherence(&[f.clone(), g.clone()]).is_err());
         g.exports.instances[0].target = "Add Bool".into();

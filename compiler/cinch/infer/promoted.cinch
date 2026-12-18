@@ -954,12 +954,10 @@ convert-arrow external kinds locals sp argument row result st = case argument of
 convert-row: TypeContext -> List (String, UType) -> TypeExpr -> Store -> (UType, Store)
 convert-row kinds locals row st = case row of
   TRow s labels tail -> case convert-effects kinds locals labels st of
-    (out, checked) -> case tail of
-      None -> (URow out, checked)
-      Some name -> case lookup name locals of
-        Some rest -> if kind-equal (type-kind rest) KRow then (union-effects (URow out) rest, checked)
-          else bad s ("row parameter " <> name <> " has an incompatible kind or non-row use: effect row tail must have kind Row") checked
-        None -> bad s "effect row tail is not bound by this scheme" checked
+    (out, checked) -> foldl (\(row, current) name -> case lookup name locals of
+      Some rest -> if kind-equal (type-kind rest) KRow then (union-effects row rest, current)
+        else bad s ("row parameter " <> name <> " has an incompatible kind or non-row use: effect row tail must have kind Row") current
+      None -> bad s "effect row tail is not bound by this scheme" current) (URow out, checked) tail
   other -> bad (type-expr-span row) "malformed effect row syntax" st
 #[diverges]
 convert-effects: TypeContext -> List (String, UType) -> TypeExpr -> Store -> (UType, Store)
@@ -1004,7 +1002,12 @@ convert-args-pdk external kinds locals sp head pdks args st = case args of
       Some expected-pdk -> convert-promoted external kinds locals (Some expected-pdk) arg st
       None -> case value-carrier domain of
         Some carrier -> convert-index external kinds locals carrier arg st
-        None -> if kind-equal domain KProp then convert-predicate external kinds locals arg st else convert external kinds locals arg st) of
+        None -> if kind-equal domain KProp then convert-predicate external kinds locals arg st
+                else if kind-equal domain KRow then
+                  (case arg of
+                    TList s elems -> (case convert-effects kinds locals elems st of (out, checked) -> (URow out, checked))
+                    _ -> convert external kinds locals arg st)
+                else convert external kinds locals arg st) of
         (x, sx) ->
           let checked = case domain of
                 KValue _ | is-promoted-value-utype (normalize sx x) -> sx
@@ -1101,9 +1104,7 @@ collect-using-free-vars kinds ty bound acc = case ty of
   TUsageArrow _ _ arrow -> collect-using-free-vars kinds arrow bound acc
   TRow _ labels tail ->
     let acc1 = collect-using-free-vars kinds labels bound acc in
-    case tail of
-      Some t -> add-free-using-var kinds t bound acc1
-      None -> acc1
+    foldl (\names t -> add-free-using-var kinds t bound names) acc1 tail
   TTuple _ xs -> collect-using-free-vars kinds xs bound acc
   TList _ x -> collect-using-free-vars kinds x bound acc
   TStrLit _ _ -> acc

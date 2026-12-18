@@ -244,6 +244,8 @@ pub enum Tok {
     Do,
     Handle,
     With,
+    Try,
+    Catch,
     /// `prim` (primitive operations and inline target IR specification):
     /// a primitive operation with inline target-IR bodies.
     Prim,
@@ -419,6 +421,8 @@ fn keyword(w: &str) -> Option<Tok> {
         "do" => Do,
         "handle" => Handle,
         "with" => With,
+        "try" => Try,
+        "catch" => Catch,
         "prim" => Prim,
         "law" => Law,
         "foreign" => Foreign,
