@@ -1476,9 +1476,10 @@ impl<'a> DeclParser<'a> {
         body
     }
 
-    fn parse_let_expr(&mut self) -> u32 {
-        let kw = self.bump();
-        let base = self.scratch.len();
+    // Both expression lets and pure groups in do blocks establish
+    // layout at the first pattern. Append every binding to the caller's
+    // scratch range so a do block keeps its flat statement array.
+    fn parse_let_bindings(&mut self, in_do: bool) {
         // A first binding on the same line as `let` establishes layout
         // just like one on the following line.
         let block_col = self.peek_col();
@@ -1497,7 +1498,7 @@ impl<'a> DeclParser<'a> {
                 // Nested cases consume their own semicolons. Leave a
                 // separator between bindings for the enclosing loop.
                 self.end = saved_end;
-                let bind = self.chunk.push_node(AST_EXPR_DO_BIND, 0, pat, rhs, btok);
+                let bind = self.chunk.push_node(AST_EXPR_DO_BIND, u8::from(in_do), pat, rhs, btok);
                 self.scratch.push(bind);
             } else if pat != NO_NODE {
                 self.scratch.push(pat);
@@ -1506,6 +1507,12 @@ impl<'a> DeclParser<'a> {
             }
             let _ = self.eat_punct(H_SEMI);
         }
+    }
+
+    fn parse_let_expr(&mut self) -> u32 {
+        let kw = self.bump();
+        let base = self.scratch.len();
+        self.parse_let_bindings(false);
         let _ = self.eat_word(H_IN);
         let (es, el) = self.chunk.push_extra_slice(&self.scratch[base..]);
         self.scratch.truncate(base);
@@ -1647,9 +1654,8 @@ impl<'a> DeclParser<'a> {
                 let saved_end = self.end;
                 self.end = end;
                 let stmt = if is_let {
-                    let pat = self.parse_pat_atom();
-                    let rhs = if self.eat_op(H_EQ) { self.parse_expr(0) } else { NO_NODE };
-                    self.chunk.push_node(AST_EXPR_DO_BIND, 1, pat, rhs, stok)
+                    self.parse_let_bindings(true);
+                    NO_NODE
                 } else if let Some(arrow) = bind {
                     self.end = arrow;
                     let pat = self.parse_pat_full();
