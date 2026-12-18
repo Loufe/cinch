@@ -1576,8 +1576,71 @@ impl<'a> BodyChecker<'a> {
         self.chunk.push(CORE_INTRINSIC, CT_BOOL, op, start, count)
     }
 
+    fn lift_body(&mut self, tok: u32, body: u32, start: u32, arity: u16,
+                 locals: u16, rep: u8, leaf: bool) -> u32 {
+        let id = LIFTED_DEF_BIT | self.lifted_count;
+        self.lifted_count += 1;
+        self.chunk.fns.push(CoreFnMeta {
+            def_id: id, mod_id: self.mod_id as u32, name_tok: tok, name_hash: 0,
+            root_core: body, node_start: start, node_count: self.chunk.tag.len() as u32 - start,
+            arity, local_count: locals, ret_rep: rep, effect_mask: self.effect_mask,
+            is_leaf: u8::from(leaf), ownership_ok: 1,
+        });
+        id
+    }
+
+    // Only close a complete expression, never an intermediate application
+    // in the spine of a direct call. Captures are evaluated once, in order.
+    fn close_partial(&mut self, root: u32) -> u32 {
+        // Bare references also serve as raw native callbacks. Only
+        // applications with bound arguments require a capture environment.
+        if self.chunk.tag[root as usize] != CORE_APP { return root; }
+        let mut head = root as usize;
+        let mut supplied = 0;
+        while self.chunk.tag[head] == CORE_APP {
+            supplied += 1;
+            head = self.chunk.data_a[head] as usize;
+        }
+        let tag = self.chunk.tag[head];
+        let a = self.chunk.data_a[head];
+        let b = self.chunk.data_b[head];
+        let target = match tag {
+            CORE_CTOR => b,
+            CORE_GLOBAL => a,
+            _ => return root,
+        };
+        let Some(info) = self.hdr.defs.get(target as usize) else { return root };
+        let total = info.arity as usize;
+        if supplied >= total { return root; }
+        let base = self.scratch.len();
+        let mut at = root as usize;
+        for _ in 0..supplied {
+            self.scratch.push(self.chunk.data_b[at]);
+            at = self.chunk.data_a[at] as usize;
+        }
+        self.scratch[base..].reverse();
+        let (captures, count) = self.chunk.push_extra(&self.scratch[base..]);
+        self.scratch.truncate(base);
+        let start = self.chunk.tag.len() as u32;
+        let mut body = self.chunk.push(tag, CT_PTR, self.chunk.aux[head], a, b);
+        for k in 0..total {
+            let arg = if k < supplied {
+                let env = self.chunk.push(CORE_LOCAL, CT_PTR, 0, 0, 0);
+                self.chunk.push(CORE_PROJ, CT_I64, 0, env, (k + 2) as u32)
+            } else {
+                self.chunk.push(CORE_LOCAL, CT_I64, 0, (k - supplied + 1) as u32, 0)
+            };
+            body = self.chunk.push(CORE_APP, CT_I64, 0, body, arg);
+        }
+        let arity = u16::try_from(total - supplied + 1).expect("closure arity exceeds Core slot range");
+        let id = self.lift_body(info.name_tok, body, start, arity, arity, CT_I64, false);
+        self.is_leaf = false;
+        self.chunk.push(CORE_CLOSURE, CT_CLOSURE, count as u16, id, captures)
+    }
+
     fn check_expr(&mut self, node: u32, depth: u32) -> (u32, u32) {
-        self.check_expr_as(node, depth, TID_ANY)
+        let (root, ty) = self.check_expr_as(node, depth, TID_ANY);
+        (self.close_partial(root), ty)
     }
 
     fn check_expr_as(&mut self, node: u32, depth: u32, record_ty: u32) -> (u32, u32) {
@@ -1759,7 +1822,7 @@ impl<'a> BodyChecker<'a> {
                         }
                     }
                 }
-                let (cf, tf) = self.check_expr(a, depth + 1);
+                let (cf, tf) = self.check_expr_as(a, depth + 1, TID_ANY);
                 let (ca, ta) = self.check_expr(b, depth + 1);
                 self.apply((cf, tf), (ca, ta))
             }
@@ -1872,27 +1935,8 @@ impl<'a> BodyChecker<'a> {
                         lam_body = self.chunk.push(CORE_LET, lam_rep, inner_slot, proj, lam_body);
                     }
 
-                    let lam_local_count = self.next_slot;
-                    let lam_is_leaf = if self.is_leaf { 1 } else { 0 };
-                    let lam_node_count = (self.chunk.tag.len() as u32) - lam_node_start;
-                    let lifted_id = LIFTED_DEF_BIT | self.lifted_count;
-                    self.lifted_count += 1;
-
-                    self.chunk.fns.push(CoreFnMeta {
-                        def_id: lifted_id,
-                        mod_id: self.mod_id as u32,
-                        name_tok: tok,
-                        name_hash: 0,
-                        root_core: lam_body,
-                        node_start: lam_node_start,
-                        node_count: lam_node_count,
-                        arity,
-                        local_count: lam_local_count,
-                        ret_rep: lam_rep,
-                        effect_mask: self.effect_mask,
-                        is_leaf: lam_is_leaf,
-                        ownership_ok: 1,
-                    });
+                    let lifted_id = self.lift_body(tok, lam_body, lam_node_start, arity,
+                        self.next_slot, lam_rep, self.is_leaf);
 
                     // Restore enclosing function context & emit `CORE_CLOSURE(lifted_id, [captures...])`
                     self.locals = ctx.outer_locals;
@@ -2443,7 +2487,11 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                 if explicit < info.arity {
                     checker.next_slot = info.arity;
                 }
-                let (mut root_core, mut body_ty) = checker.check_expr(info.body_node, 0);
+                let (mut root_core, mut body_ty) = if explicit < info.arity {
+                    checker.check_expr_as(info.body_node, 0, TID_ANY)
+                } else {
+                    checker.check_expr(info.body_node, 0)
+                };
                 for slot in explicit..info.arity {
                     let (_, arg_ty, result) = checker.cells.inspect(&hdr.global_types, expected_ret);
                     let rep = checker.cells.core_rep(&hdr.global_types, arg_ty);
