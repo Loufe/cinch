@@ -1,6 +1,7 @@
 -- Scoped cleanup, causal context and typed catch dispatch.
 import cinch/ast
-import cinch/type/syntax (Kind, Store, UType, UMeta, KRow, add-error, URow, URowJoin, UEnd)
+import cinch/nominal (interface-global)
+import cinch/type/syntax (KType, UCon, Kind, Store, UType, UMeta, KRow, add-error, URow, URowJoin, UEnd)
 import cinch/type/pretty (fresh-id)
 import cinch/type/subst (normalize, unify)
 import cinch/type (mono)
@@ -18,7 +19,7 @@ import data/list (elem)
 import data/string (string-concat)
 import cinch/infer/try-catch (active-try-groups, build-try-dispatch, build-try-nest, catch-arm-list, group-catch-arms, throw-binding-symbol)
 
-export check-using-bind, infer-cause-scope, infer-try-catch
+export check-using-bind, infer-cause-scope, infer-forward-trace, infer-take-trace, infer-try-catch
 
 #[diverges]
 using-body-consumes: Nat -> CoreTerm -> Bool
@@ -107,6 +108,18 @@ check-using-bind hooks check-do classes kinds families env locals sp location bi
                                   CPrimitive location expected "using-cleanup" (CArgument location body (CArgument location res-local (CArgument location close-local (CArgumentsEnd location))))
                           in (CLet location expected res-id (string-concat "#using:" binder) res-scheme resource (CLet location expected close-id "#using-close" close-scheme cleanup primitive), done)))
     other -> term-error location "using binding needs an acquisition and cleanup pair" st
+trace-type: UType
+trace-type = UCon (interface-global "effect/throw.Trace") KType
+
+infer-take-trace: Span -> Store -> (CoreTerm, Store)
+infer-take-trace sp st = (CPrimitive sp trace-type "take-trace" (CArgumentsEnd sp), st)
+
+infer-forward-trace: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Expr -> Store -> (CoreTerm, Store)
+infer-forward-trace hooks classes kinds families env locals sp trace err st =
+  case (hooks.hook-check) classes kinds families env locals trace trace-type st of
+    (tr, s1) -> case (hooks.hook-infer) classes kinds families env locals err s1 of
+      (value, s2) -> (CPrimitive sp (core-type value) "forward-trace" (CArgument sp tr (CArgument sp value (CArgumentsEnd sp))), s2)
+
 infer-cause-scope: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Expr -> Option UType -> Store -> (CoreTerm, Store)
 infer-cause-scope hooks classes kinds families env locals sp cause body expected st =
   case (case expected of
