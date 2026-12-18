@@ -776,16 +776,22 @@ fn module_name(lines: &[&str], comment_lines: &HashSet<usize>) -> (String, Optio
 
 fn top_indent(lines: &[&str], module_line: Option<usize>, comment_lines: &HashSet<usize>) -> usize {
     let start = module_line.map(|line| line + 1).unwrap_or(0);
+    // Parentheses an import or export list has opened and not yet closed:
+    // the lines of such a list are indented and are not declarations.
+    let mut open_list = 0usize;
     for (index, line) in lines.iter().enumerate().skip(start) {
         if comment_lines.contains(&index) || line.trim().is_empty() {
             continue;
         }
         let stripped = line.trim();
-        if stripped.starts_with("import ")
-            || stripped.starts_with("export ")
-            || stripped.starts_with('{')
-            || stripped.starts_with('}')
-        {
+        let header = stripped.starts_with("import ") || stripped.starts_with("export ");
+        if header || open_list > 0 {
+            let opened = stripped.matches('(').count();
+            let closed = stripped.matches(')').count();
+            open_list = (open_list + opened).saturating_sub(closed);
+            continue;
+        }
+        if stripped.starts_with('{') || stripped.starts_with('}') {
             continue;
         }
         return line.len() - line.trim_start_matches(' ').len();
@@ -2419,6 +2425,12 @@ mod tests {
         assert_eq!(module.doc.as_ref().unwrap().summary, "The headless module.");
         assert_eq!(module.diagnostics.len(), 0);
         assert_eq!(module.orphans.len(), 0);
+        // An import list that runs over several indented lines does not set
+        // the indentation declarations are read at.
+        let listed = "-- | The listing module.\nimport data/core (\n  a,\n  b\n)\n\n-- | One.\none: Int\none = 1\n";
+        let module = parse_source(listed, Some("demo/listed"), "demo/listed.cinch", None, false).unwrap();
+        assert_eq!(module.declarations.len(), 1);
+        assert_eq!(module.declarations[0].name, "one");
         // With no imports the leading block belongs to the first declaration.
         let bare = "-- | One.\none: Int\none = 1\n";
         let module = parse_source(bare, Some("demo/bare"), "demo/bare.cinch", None, false).unwrap();
