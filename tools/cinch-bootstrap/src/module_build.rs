@@ -129,6 +129,15 @@ pub struct Graph {
     pub closure: BTreeMap<String, Vec<String>>,
 }
 
+// A new specialization changes its producer's ABI delta and therefore
+// the keys of every transitive client. Once a request arrives, drain the
+// current jobs and collect requests from ready siblings before restarting
+// the walk. Otherwise long downstream chains compile against a delta that
+// we already know will change. The normal cache checks still run on retry.
+fn dispatch_before_restart(imports: &[String], requested: &[(String, Json)]) -> bool {
+    requested.is_empty() || requested.iter().any(|(owner, _)| imports.contains(owner))
+}
+
 pub fn module_graph(files: BTreeMap<String, Vec<u8>>) -> Result<Graph, String> {
     let sources: BTreeMap<_, _> = files
         .into_iter()
@@ -2092,6 +2101,7 @@ impl Builder {
             if errors.is_empty() {
                 for name in &modules {
                     if !queued.contains(name)
+                        && dispatch_before_restart(&self.config.graph.imports[name], &requested)
                         && self.config.graph.imports[name]
                             .iter()
                             .all(|n| n == "Main" || completed.contains(n))
@@ -3185,6 +3195,18 @@ mod tests {
         let (main, back) = read_modules_manifest(&path).unwrap();
         assert_eq!(main, "main-sha");
         assert_eq!(back, digests);
+    }
+
+    #[test]
+    fn pending_roots_collect_siblings_before_restarting_the_walk() {
+        let pending = vec![("Producer".to_owned(), Json::Null)];
+        let client = vec!["Other".to_owned(), "Producer".to_owned()];
+        let downstream = vec!["Client".to_owned()];
+        assert!(dispatch_before_restart(&client, &pending));
+        assert!(!dispatch_before_restart(&downstream, &pending));
+        assert!(!dispatch_before_restart(&[], &pending));
+        assert!(dispatch_before_restart(&downstream, &[]));
+        assert!(dispatch_before_restart(&[], &[]));
     }
 
     #[test]

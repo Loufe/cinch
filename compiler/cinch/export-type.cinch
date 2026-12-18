@@ -5,7 +5,7 @@ import cinch/type/syntax (ArrowUsage, KEffect, KFun, KProp, KRegion, KRow, KType
 import cinch/type/subst (kind-equal, type-kind, valid-type)
 import cinch/type (Requirement, Scheme, lazy-parts, scheme-body, scheme-params, scheme-requirements, sing-type-parts, thunk-parts)
 import cinch/promote (is-promoted-fn-name, strip-promoted-fn-name)
-import cinch/nominal (decode-identity)
+import cinch/nominal (decode-defining-global)
 import cinch/builtin/names (portable-builtin-bindings)
 import cinch/ast
 import cinch/index
@@ -27,37 +27,18 @@ join: List (Result String String) -> Result String String
 join parts = case sequence parts of
   Err error -> Err error
   Ok strs -> Ok (string-concat-all strs)
--- The whole identity, or a refusal. The grammar is cinch/nominal's
--- `decode-identity`; a spelling is an identity only when it decodes
--- completely and canonically, so a trailing character or an escape that
--- does not spell one scalar is not a source name to compare against.
-decode: List Char -> Result String String
-decode input = case decode-identity input of
-  Some (value, []) -> if string-length value > 0 then Ok value else Err "empty encoded defining identity"
-  other -> Err "invalid encoded defining identity"
-split-owner: List Char -> List Char -> Result String (String, String)
-split-owner input prefix = case input of
-  [] -> Err "source defining identity has no member"
-  c : rest -> if char-code c == 46 then
-    (case (decode (reverse prefix), decode rest) of
-      (Ok owner, Ok member) -> Ok (owner, member)
-      (Err error, other) -> Err error
-      (other, Err error) -> Err error)
-    else split-owner rest (c : prefix)
 #[diverges]
 export-global: String -> Result String String
 -- Resolve reserves the unencoded runtime entry spelling for Main.main.
 -- Interfaces still record its defining source identity, like every value.
-export-global name = if string-starts-with "#effect." name then export-global (string-drop 8 name) else if name == "#kernel.MVar" then Ok "MVar" else if name == "#kernel.Channel" then Ok "Channel" else if name == "#kernel.STM" then Ok "STM" else if name == "#kernel.ForeignIO" then Ok "IO" else if name == "main" then Ok "Main.main" else case unpack name of
-  prefix : dot : rest -> if char-code dot == 46 && char-code prefix == 105 then decode rest
-    else if char-code dot == 46 && char-code prefix == 109 then
-      (case split-owner rest [] of Err error -> Err error; Ok (owner, member) -> Ok (string-concat-all [owner, ".", member]))
-    else if char-code dot == 46 && char-code prefix == 98 then
-      if name == "b.Io" then Ok "Io" else case find-builtin-name name portable-builtin-bindings of
-        Some member -> Ok member
-        None -> Err "unported kernel defining identity"
-    else Ok name
-  other -> Ok name
+export-global name = if string-starts-with "#effect." name then export-global (string-drop 8 name) else if name == "#kernel.MVar" then Ok "MVar" else if name == "#kernel.Channel" then Ok "Channel" else if name == "#kernel.STM" then Ok "STM" else if name == "#kernel.ForeignIO" then Ok "IO" else if name == "main" then Ok "Main.main" else
+  if string-starts-with "i." name then decode-defining-global False name
+  else if string-starts-with "m." name then decode-defining-global True name
+  else if string-starts-with "b." name then
+    if name == "b.Io" then Ok "Io" else case find-builtin-name name portable-builtin-bindings of
+      Some member -> Ok member
+      None -> Err "unported kernel defining identity"
+  else Ok name
 
 find-builtin-name: String -> List (String, String) -> Option String
 find-builtin-name symbol bindings = case bindings of
