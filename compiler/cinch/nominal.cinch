@@ -3,16 +3,15 @@
 
 import cinch/ast
 import cinch/builtin/names (array-type-name, cell-type-name, cell-effect-name)
-import cinch/packed-body (hold-package-source)
 import cinch/report (Diagnostic)
 import cinch/document
 import text/lex/token (Span)
 import algebra/semigroup
-import data/bytes (bytes-copy-range, bytes-data, bytes-get, bytes-len, bytes-new, bytes-set)
-import data/nat (nat-div, nat-rem, nat-to-i64, checked-nat-from-i64)
-import data/machine (wrapping-add-i64, lt-i64)
+import data/bytes (bytes-len-i64, bytes-set-u8-at, bytes-get, bytes-len, bytes-new, bytes-set)
+import data/nat (nat-div, nat-rem, checked-nat-from-i64)
+import data/machine (wrapping-add-i64, lt-i64, bit-and-i64, wrapping-shr-i64, wrapping-i64-to-u8)
 import data/char (char-from-code)
-import data/string (string-byte-length, string-from-bytes, string-to-bytes)
+import data/string (string-get-u8-at, string-byte-length-i64, string-byte-length, string-from-bytes, string-to-bytes)
 import text/scan (string-starts-with)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/list (elem)
@@ -162,128 +161,110 @@ hex-digit-code chars = case chars of
     else if code >= 97 && code <= 102 then Some (code - 87, rest)
     else None
   [] -> None
--- Read one byte and mark an escaped byte by adding 256. The outer
--- loops check the offset and retain the source buffer across the read.
-prim classify-identity-byte: I64 -> I64 -> I64
+-- Mark bytes requiring an escape by adding 256. Both passes read the
+-- immutable UTF-8 bytes in place, without exposing a backing pointer.
+prim classify-identity-byte: U8 -> I64
   unsafe llvm {
-    %input = inttoptr i64 %0 to ptr
-    %address = getelementptr i8, ptr %input, i64 %1
-    %code = load i8, ptr %address, align 1
-    %lowercase = or i8 %code, 32
+    %lowercase = or i8 %0, 32
     %alpha-index = sub i8 %lowercase, 97
     %alpha = icmp ult i8 %alpha-index, 26
-    %digit-index = sub i8 %code, 48
+    %digit-index = sub i8 %0, 48
     %digit = icmp ult i8 %digit-index, 10
-    %underscore = icmp eq i8 %code, 95
+    %underscore = icmp eq i8 %0, 95
     %alphanumeric = or i1 %alpha, %digit
     %plain = or i1 %alphanumeric, %underscore
-    %byte = zext i8 %code to i64
+    %byte = zext i8 %0 to i64
     %escaped = add i64 %byte, 256
     %marked = select i1 %plain, i64 %byte, i64 %escaped
     ret i64 %marked
   }
 #[decreases(fuel)]
-identity-escaped-size-f: Nat -> I64 -> I64 -> I64 -> I64 -> I64
+identity-escaped-size-f: Nat -> String -> I64 -> I64 -> I64 -> I64
 identity-escaped-size-f fuel input length at size =
   if fuel == 0 then size
   else if lt-i64 at length then
-    let code = classify-identity-byte input at
+    let code = classify-identity-byte (string-get-u8-at input at)
         next = if lt-i64 code 256 then wrapping-add-i64 size 1 else wrapping-add-i64 size 3
     in identity-escaped-size-f (fuel - 1) input length (wrapping-add-i64 at 1) next
   else size
 
-identity-escaped-size: I64 -> I64 -> I64 -> I64 -> I64
-identity-escaped-size input length at size =
-  case checked-nat-from-i64 length of
-    Some n -> identity-escaped-size-f (n + 1) input length at size
-    None -> size
+identity-escaped-size: String -> I64 -> I64
+identity-escaped-size input start =
+  identity-escaped-size-f (string-byte-length input) input (string-byte-length-i64 input) 0 start
 
+identity-digit: I64 -> U8
+identity-digit code =
+  wrapping-i64-to-u8 (wrapping-add-i64 (if lt-i64 code 10 then 48 else 87) code)
+
+-- The size pass and writer use the same classification. Offsets fit in
+-- I64 even at the maximum accepted input length. Check each destination
+-- against the actual buffer as well as the component's final position.
 #[decreases(fuel)]
-plain-identity-end-f: Nat -> I64 -> I64 -> I64 -> I64
-plain-identity-end-f fuel input length at =
-  if fuel == 0 then at
-  else if lt-i64 at length && lt-i64 (classify-identity-byte input at) 256 then
-    plain-identity-end-f (fuel - 1) input length (wrapping-add-i64 at 1)
-  else at
+write-identity-loop: Nat -> String -> I64 -> I64 -> Bytes -> I64 -> I64 -> Bool
+write-identity-loop fuel input length at output pos limit =
+  if at == length then pos == limit
+  else if fuel == 0 then False
+  else if 0 <= pos && pos < bytes-len-i64 output then
+    let code = classify-identity-byte (string-get-u8-at input at)
+        next = wrapping-add-i64 at 1
+    in if lt-i64 code 256 then
+      let plain = bytes-set-u8-at output pos (wrapping-i64-to-u8 code) in
+      write-identity-loop (fuel - 1) input length next output (wrapping-add-i64 pos 1) limit
+    else
+      let hi = wrapping-add-i64 pos 1
+          lo = wrapping-add-i64 pos 2
+      in if 0 <= hi && hi < bytes-len-i64 output && 0 <= lo && lo < bytes-len-i64 output then
+        let dollar = bytes-set-u8-at output pos 36
+            high = bytes-set-u8-at output hi (identity-digit (bit-and-i64 (wrapping-shr-i64 code 4) 15))
+            low = bytes-set-u8-at output lo (identity-digit (bit-and-i64 code 15))
+        in write-identity-loop (fuel - 1) input length next output (wrapping-add-i64 pos 3) limit
+      else False
+  else False
 
-plain-identity-end: I64 -> I64 -> I64 -> I64
-plain-identity-end input length at =
-  case checked-nat-from-i64 length of
-    Some n -> plain-identity-end-f (n + 1) input length at
-    None -> at
+write-identity-bytes: String -> Bytes -> I64 -> I64 -> Bool
+write-identity-bytes input output pos limit =
+  write-identity-loop (string-byte-length input) input (string-byte-length-i64 input) 0 output pos limit
 
-identity-hex-byte: InRange 0 15 Nat -> InRange 48 102 Nat
-identity-hex-byte code = if code < 10 then 48 + code else 87 + code
--- Copy complete runs of literal bytes. Punctuation and non-ASCII
--- characters still use the same lowercase escape at each byte.
-#[decreases(bytes-len input - at)]
-write-identity-bytes: Bytes -> I64 -> I64 -> Nat -> Bytes -> Nat -> Nat -> Bool
-write-identity-bytes input address length at output pos limit =
-  if at < bytes-len input then
-    let stop = hold-package-source input (plain-identity-end address length (nat-to-i64 at)) in
-    case checked-nat-from-i64 stop of
-      Some end | at <= end -> let count = end - at in
-        if at + count <= bytes-len input && pos + count <= bytes-len output then
-          let copied = if count == 0 then () else bytes-copy-range output input pos at count
-              next = pos + count
-          in if end < bytes-len input then
-            (if next + 2 < bytes-len output then
-              let code = bytes-get input end
-                  dollar = bytes-set output next 36
-                  high = bytes-set output (next + 1) (identity-hex-byte (nat-rem (nat-div code 16) 16))
-                  low = bytes-set output (next + 2) (identity-hex-byte (nat-rem code 16))
-              in write-identity-bytes input address length (end + 1) output (next + 3) limit
-            else False)
-          else next == limit
-        else False
-      other -> False
-  else pos == limit
-identity-global-bytes: Bytes -> Option String
+identity-global-bytes: String -> Option String
 identity-global-bytes input =
-  let size = bytes-len input in
+  let size = string-byte-length input in
   if size > 715827881 then None else
-    let length = nat-to-i64 size
-        address = bytes-data input
-        required = hold-package-source input (identity-escaped-size address length 0 2)
+    let required = identity-escaped-size input 2
     in case checked-nat-from-i64 required of
       Some count | count >= 2 ->
         let output = bytes-new count
             first = bytes-set output 0 105
             second = bytes-set output 1 46
-        in if write-identity-bytes input address length 0 output 2 count then string-from-bytes output else None
+        in if write-identity-bytes input output 2 required then string-from-bytes output else None
       other -> None
 interface-global: String -> String
-interface-global identity = case identity-global-bytes (string-to-bytes identity) of
+interface-global identity = case identity-global-bytes identity of
   Some name -> name
   None -> pack ('i' : '.' : (encode-identity (unpack identity) []))
 
 -- Both source symbols and object symbols use two independently escaped
 -- components. Compute the separator position from the encoded owner, then
 -- fill both components directly in the final UTF-8 buffer.
-qualified-bytes: Bool -> Bytes -> Bytes -> Option String
+qualified-bytes: Bool -> String -> String -> Option String
 qualified-bytes source home member =
-  let n = bytes-len home
-      m = bytes-len member
+  let n = string-byte-length home
+      m = string-byte-length member
   in if n + m > 715827881 then None else
-    let h = bytes-data home
-        v = bytes-data member
-        hn = nat-to-i64 n
-        vn = nat-to-i64 m
-        sep = hold-package-source home (identity-escaped-size h hn 0 2)
-        size = hold-package-source member (identity-escaped-size v vn 0 (wrapping-add-i64 sep 1))
+    let sep = identity-escaped-size home 2
+        size = identity-escaped-size member (wrapping-add-i64 sep 1)
     in case (checked-nat-from-i64 sep, checked-nat-from-i64 size) of
       (Some at, Some count) | at >= 2 && at < count ->
         let output = bytes-new count
             first = if source then bytes-set output 0 109 else bytes-set output 0 111
             second = bytes-set output 1 46
             dot = bytes-set output at 46
-        in if write-identity-bytes home h hn 0 output 2 at &&
-              write-identity-bytes member v vn 0 output (at + 1) count
+        in if write-identity-bytes home output 2 sep &&
+              write-identity-bytes member output (wrapping-add-i64 sep 1) size
            then string-from-bytes output else None
       other -> None
 
 qualified-global: Bool -> String -> String -> String
-qualified-global source home member = case qualified-bytes source (string-to-bytes home) (string-to-bytes member) of
+qualified-global source home member = case qualified-bytes source home member of
   Some symbol -> symbol
   None -> pack ((if source then 'm' else 'o') : '.' : encode-identity (unpack home) ('.' : encode-identity (unpack member) []))
 

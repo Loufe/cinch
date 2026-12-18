@@ -115,3 +115,16 @@ fn checked_schemes_have_portable_definition_owned_syntax() {
     assert_eq!(report.lines().count(), 45, "{report}");
     common::cleanup(&dir);
 }
+
+#[test]
+fn nominal_symbols_escape_utf8_bytes() {
+    let dir = common::project("nominal_symbols", &[
+        ("cinch/nominal.cinch", include_str!("../../compiler/cinch/nominal.cinch")),
+        ("Main.cinch", common::cinch_corpus::source("bootstrap_export_types", "nominal_symbols_escape_utf8_bytes")),
+    ]);
+    let exe = common::build_executable(&dir, "Main.cinch", "nominal-symbols")
+        .expect("compile nominal encoder checks");
+    let run = std::process::Command::new(exe).current_dir(&dir).output().unwrap();
+    assert_eq!(run.status.code(), Some(0), "{}", String::from_utf8_lossy(&run.stderr));
+    common::cleanup(&dir);
+}
