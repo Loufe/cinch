@@ -24,6 +24,7 @@ import cinch/parse/type (parse-path)
 import cinch/parse/type (sp-of)
 import category/foldable (foldr)
 import cinch/parse/boundary (delimiter-depth, tok-flag-open, tok-flag-close)
+import cinch/parse/boundary (skip-line-comment, skip-block-comment, scan-quoted)
 import cinch/parse/token-soa (token-flags, TokenTable, token-table-from-list, module-tokens, split-top-level-module-ranges-soa)
 import cinch/parse/token (Fix, attach-module-hotpatch-name, recover-decl)
 import cinch/parse/token (hotpatch-attribute, indexed-module-scope-fixes, is-boundary-tok, is-word-t)
@@ -59,11 +60,11 @@ parse-nat-to-u64 n = case checked-nat-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None -> max-bound-u64
 
-parse-range-chunk: Bytes -> HashMap String Module -> List (List LToken) -> List Module -> Option (List Module)
-parse-range-chunk src headers ranges acc = case ranges of
+parse-range-chunk: Bytes -> HashMap String Module -> List (String, Fix) -> List (List LToken) -> List Module -> Option (List Module)
+parse-range-chunk src headers fix ranges acc = case ranges of
   [] -> Some (reverse acc)
-  toks : rest -> case parse-module "Main" toks src headers [] of
-    POk m tail -> parse-range-chunk src headers rest (m : acc)
+  toks : rest -> case parse-module "Main" toks src headers fix of
+    POk m tail -> parse-range-chunk src headers fix rest (m : acc)
     PBad -> None
 
 -- String literals carry Bytes, so LToken cannot be placed in parMap's
@@ -79,28 +80,29 @@ parse-range-pair text headers width count left right =
 #[diverges]
 parse-ranges: String -> HashMap String Module -> Nat -> Nat -> List (List LToken) -> Option (List Module)
 parse-ranges text headers width count ranges =
-  if count <= width || count <= 1 then parse-range-chunk (string-to-bytes text) headers ranges []
+  if count <= width || count <= 1 then parse-range-chunk (string-to-bytes text) headers [] ranges []
   else case split-at (count / 2) ranges of
     (left, right) -> parse-range-pair text headers width count left right
 
-parse-modules-parallel: CompileTuning -> Bytes -> TokenTable -> HashMap String Module -> Option (List Module)
-parse-modules-parallel tuning src tok-table headers =
-  case split-top-level-module-ranges-soa tok-table of
-    None -> None
-    Some ranges ->
-      let count = list-length ranges in
-      if count <= 1 then None
-      else case string-from-bytes src of
-        Some src-text ->
-          parse-ranges src-text headers (tuning-chunk-size tuning count) count (map module-tokens ranges)
+-- Split once on the shared flag columns. Both passes consume the same
+-- bounded tokens and cannot scan across the next module. Keep recovery
+-- on the unsplit input when layout or a header is malformed.
+parse-module-ranges: CompileTuning -> Bytes -> TokenTable -> HashMap String Module -> List (String, Fix) -> Option (List Module)
+parse-module-ranges tuning src table interfaces fix =
+  case split-top-level-module-ranges-soa table of
+    Some (first : second : rest) ->
+      let ranges = map module-tokens (first : second : rest)
+          count = 2 + list-length rest
+          width = tuning-chunk-size tuning count
+      in case parse-range-chunk src hash-map-empty fix ranges [] of
         None -> None
-
-#[decreases(bytes-len bs - i)]
-bytes-all-ascii: Bytes -> Nat -> Bool
-bytes-all-ascii bs i =
-  if i < bytes-len bs then
-    if bytes-get bs i >= 128 then False else bytes-all-ascii bs (i + 1)
-  else True
+        Some headers ->
+          let indexed = index-module-names (flatten-modules-submodules (reverse headers)) interfaces in
+          if count <= width then parse-range-chunk src indexed [] ranges []
+          else case string-from-bytes src of
+            Some text -> parse-ranges text indexed width count ranges
+            None -> None
+    _ -> None
 
 unicode-math-alias: Nat -> Option String
 unicode-math-alias code = case code of
@@ -120,61 +122,34 @@ unicode-math-alias code = case code of
   215 -> Some "*"          -- ×
   _ -> None
 
-norm-unicode-chars: List Char -> Nat -> Bool -> Bool -> Bool -> List String -> List String
-norm-unicode-chars cs block-depth in-line in-str in-chr acc = case cs of
-  [] -> reverse acc
-  c : rest ->
-    let code = char-code c in
-    if in-line then
-      norm-unicode-chars rest block-depth (code /= 10) False False (pack [c] : acc)
-    else if block-depth > 0 then
-      if code == 123 then case rest of
-        d : more ->
-          if char-code d == 45 then
-            norm-unicode-chars more (block-depth + 1) False False False ("{-" : acc)
-          else norm-unicode-chars rest block-depth False False False (pack [c] : acc)
-        [] -> reverse (pack [c] : acc)
-      else if code == 45 then case rest of
-        d : more ->
-          if char-code d == 125 then
-            norm-unicode-chars more (block-depth - 1) False False False ("-}" : acc)
-          else norm-unicode-chars rest block-depth False False False (pack [c] : acc)
-        [] -> reverse (pack [c] : acc)
-      else norm-unicode-chars rest block-depth False False False (pack [c] : acc)
-    else if in-str then
-      if code == 92 then case rest of
-        d : more -> norm-unicode-chars more 0 False True False (pack [c, d] : acc)
-        [] -> reverse (pack [c] : acc)
-      else norm-unicode-chars rest 0 False (code /= 34) False (pack [c] : acc)
-    else if in-chr then
-      if code == 92 then case rest of
-        d : more -> norm-unicode-chars more 0 False False True (pack [c, d] : acc)
-        [] -> reverse (pack [c] : acc)
-      else norm-unicode-chars rest 0 False False (code /= 39) (pack [c] : acc)
-    else if code == 45 then case rest of
-      d : more ->
-        if char-code d == 45 then norm-unicode-chars more 0 True False False ("--" : acc)
-        else norm-unicode-chars rest 0 False False False ("-" : acc)
-      [] -> reverse ("-" : acc)
-    else if code == 123 then case rest of
-      d : more ->
-        if char-code d == 45 then norm-unicode-chars more 1 False False False ("{-" : acc)
-        else norm-unicode-chars rest 0 False False False ("{" : acc)
-      [] -> reverse ("{" : acc)
-    else if code == 34 then
-      norm-unicode-chars rest 0 False True False ("\"" : acc)
-    else if code == 39 then
-      norm-unicode-chars rest 0 False False True ("'" : acc)
-    else case unicode-math-alias code of
-      Some ascii -> norm-unicode-chars rest 0 False False False (ascii : acc)
-      None -> norm-unicode-chars rest 0 False False False (pack [c] : acc)
+-- Keep the input slab intact unless an operator actually changes.
+-- Only materialize the runs between replacements, never individual chars.
+source-run: Bytes -> Nat -> Nat -> String
+source-run src start end = slice-src src (Span (parse-nat-to-u64 start) (parse-nat-to-u64 end) 1 1)
+
+#[diverges]
+normalize-runs: Bytes -> Nat -> Nat -> List String -> Bytes
+normalize-runs src start i acc =
+  let end = bytes-len src in
+  if i >= end then case acc of
+    [] -> src
+    _ -> string-to-bytes (string-concat-all (reverse (source-run src start end : acc)))
+  else
+    let c = bytes-get src i in
+    if c == 34 || c == 39 then
+      normalize-runs src start (scan-quoted src (i + 1) end (bytes-get-u8 src i)) acc
+    else if (c == 45 || c == 123) && i + 1 < end && bytes-get src (i + 1) == 45 then
+      let next = if c == 45 then skip-line-comment src (i + 2) end else skip-block-comment src (i + 2) end 1 in
+      normalize-runs src start next acc
+    else if c < 128 then normalize-runs src start (i + 1) acc
+    else case utf8-at src i of
+      None -> src
+      Some (ch, width) -> case unicode-math-alias (char-code ch) of
+        None -> normalize-runs src start (i + width) acc
+        Some ascii -> normalize-runs src (i + width) (i + width) (ascii : source-run src start i : acc)
 
 normalize-unicode-source: Bytes -> Bytes
-normalize-unicode-source src =
-  if bytes-all-ascii src 0 then src
-  else case string-from-bytes src of
-    Some txt -> string-to-bytes (string-concat-all (norm-unicode-chars (unpack txt) 0 False False False []))
-    None -> src
+normalize-unicode-source src = normalize-runs src 0 0 []
 
 default-module-name: String -> String
 default-module-name name =
@@ -300,13 +275,6 @@ has-source-header-at bs pos =
     && bytes-get bs (pos + 9) == 58
     && bytes-get bs (pos + 10) == 32
 
-#[decreases(bytes-len bs - i)]
-find-line-end: Bytes -> Nat -> Nat
-find-line-end bs i =
-  if i >= bytes-len bs then bytes-len bs
-  else if bytes-get bs i == 10 then i
-  else find-line-end bs (i + 1)
-
 #[decreases(bytes-len bs - pos)]
 scan-source-sections: String -> Bytes -> Nat -> Nat -> Option (String, Nat, Nat) -> List (String, Nat, Nat, Nat) -> List (String, Nat, Nat, Nat)
 scan-source-sections entry-base bs pos line cur acc =
@@ -317,7 +285,7 @@ scan-source-sections entry-base bs pos line cur acc =
           Some (mname, start-b, start-l) -> (mname, start-b, n, start-l) : acc in
     reverse done
   else
-    let eol = find-line-end bs pos
+    let eol = skip-line-comment bs pos n
         next-pos = if eol < n then eol + 1 else n
     in if next-pos <= pos then
       let done = case cur of
@@ -389,20 +357,19 @@ parse-program-with-index-tuned tuning name raw-src interfaces =
     [] -> case lex-source lex-src of
       LexedFail s k -> Failed (Bundle name src ([EFail s (lex-error-message k)]))
       LexedTokens toks ->
-        let tok-table = token-table-from-list toks in
-        case parse-modules 0 (bytes-len src + 1) default-name toks src hash-map-empty (("$bootstrap-header", Fix "header" 0) : (scan-fixities-table tok-table)) [] of
-          POk headers rest ->
-            let indexed = index-module-names (flatten-modules-submodules (reverse headers)) interfaces in
-            case parse-modules-parallel tuning src tok-table indexed of
-              Some ms ->
-                let flat = flatten-modules-submodules ms in
-                Parsed (Program (program-span-of flat) flat) (module-fix-errors flat)
-              None -> case parse-modules 0 (bytes-len src + 1) default-name toks src indexed [] [] of
-                POk ms tail ->
-                  let flat = flatten-modules-submodules ms in
-                  Parsed (Program (program-span-of flat) flat) (module-fix-errors flat)
+        let table = token-table-from-list toks
+            fix = ("$bootstrap-header", Fix "header" 0) : scan-fixities-table table
+            finish = \ms -> let flat = flatten-modules-submodules ms in
+              Parsed (Program (program-span-of flat) flat) (module-fix-errors flat)
+        in case parse-module-ranges tuning src table interfaces fix of
+          Some ms -> finish ms
+          None -> case parse-modules 0 (bytes-len src + 1) default-name toks src hash-map-empty fix [] of
+            POk headers rest ->
+              let indexed = index-module-names (flatten-modules-submodules (reverse headers)) interfaces in
+              case parse-modules 0 (bytes-len src + 1) default-name toks src indexed [] [] of
+                POk ms tail -> finish ms
                 PBad -> Parsed (Program (Span 0 0 1 1) []) []
-          PBad -> Parsed (Program (Span 0 0 1 1) []) []
+            PBad -> Parsed (Program (Span 0 0 1 1) []) []
 
 program-span-of: List Module -> Span
 program-span-of ms = case ms of
