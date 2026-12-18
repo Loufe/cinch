@@ -2077,6 +2077,21 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn string_patterns_compare_contents_in_both_literal_representations() {
+        let main = stage4_fixture("string_patterns");
+        let home = stage4_fixture("string");
+        for exe in [
+            build_modules("raw_patterns", &[("Main", &main)]),
+            build_modules("wrapped_patterns", &[("Main", &main), ("prelude", &home)]),
+        ] {
+            let status = std::process::Command::new(&exe).status().unwrap();
+            std::fs::remove_file(exe).unwrap();
+            assert_eq!(status.code(), Some(42));
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn literals_use_the_resolved_private_string_constructor() {
         let home = stage4_fixture("string");
         let main = stage4_fixture("literal");

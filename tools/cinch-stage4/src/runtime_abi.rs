@@ -216,7 +216,9 @@ pub const RT_BUF_RESIZE_ZERO: u16 = 41;// (buf, new_len) -> buf
 pub const RT_TRAP: u16 = 42; // emitted inline on both targets
 pub const RT_MEMMOVE: u16 = 43; // (dst_ptr, src_ptr, len) -> dst_ptr
 pub const RT_BUF_COMPARE: u16 = 44; // lexicographic unsigned bytes -> -1, 0, 1
-pub const RT_COUNT: usize = 45;
+pub const RT_BUF_LITERAL_EQ: u16 = 45;
+pub const RT_LITERAL_EQ: u16 = 46;
+pub const RT_COUNT: usize = 47;
 
 /// The source ABI and the fast runtime ABI need not have identical
 /// arguments. For instance processArgCount takes Unit, not an empty tuple
@@ -478,6 +480,20 @@ unsafe extern "C" fn jit_buf_compare(a: *const Stage4ByteBuf, b: *const Stage4By
     (*a).len.cmp(&(*b).len) as i64
 }
 
+unsafe fn literal_bytes<'a>(s: *const u8) -> &'a [u8] {
+    std::slice::from_raw_parts(s.add(8), s.cast::<u64>().read_unaligned() as usize)
+}
+
+unsafe extern "C" fn jit_literal_eq(a: *const u8, b: *const u8) -> u64 {
+    (literal_bytes(a) == literal_bytes(b)) as u64
+}
+
+unsafe extern "C" fn jit_buf_literal_eq(a: *const Stage4ByteBuf, b: *const u8) -> u64 {
+    let literal = literal_bytes(b);
+    ((*a).len == literal.len() as u64 && (literal.is_empty() ||
+        libc::memcmp((*a).data.cast(), literal.as_ptr().cast(), literal.len()) == 0)) as u64
+}
+
 unsafe extern "C" fn jit_str_to_buf(s: *const u8) -> *mut Stage4ByteBuf {
     let b = libc::malloc(std::mem::size_of::<Stage4ByteBuf>()) as *mut Stage4ByteBuf;
     (*b).data = s.add(8).cast_mut();
@@ -560,6 +576,8 @@ pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
         RT_ALLOC_CLOSURE => stage4_alloc_closure as *const () as u64,
         RT_RC_DUP => stage4_rc_dup as *const () as u64,
         RT_RC_DROP => stage4_rc_drop as *const () as u64,
+        RT_BUF_LITERAL_EQ => jit_buf_literal_eq as *const () as u64,
+        RT_LITERAL_EQ => jit_literal_eq as *const () as u64,
         RT_BUF_COMPARE => jit_buf_compare as *const () as u64,
         RT_STR_TO_BUF => jit_str_to_buf as *const () as u64,
         RT_MEMMOVE => libc::memmove as *const () as u64,

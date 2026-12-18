@@ -1352,6 +1352,12 @@ impl<'a> BodyChecker<'a> {
         (c, ret_ty)
     }
 
+    fn string_literal(&mut self, tok: u32) -> u32 {
+        let off = self.tokens.off[tok as usize];
+        let len = self.tokens.len[tok as usize] as u32;
+        self.chunk.push(CORE_LIT_STR, CT_PTR, 0, off, len)
+    }
+
     fn check_expr(&mut self, node: u32, depth: u32) -> (u32, u32) {
         self.check_expr_as(node, depth, TID_ANY)
     }
@@ -1391,9 +1397,7 @@ impl<'a> BodyChecker<'a> {
                 (c, TID_FLOAT)
             }
             AST_EXPR_LIT_STR => {
-                let off = self.tokens.off[tok as usize];
-                let len = self.tokens.len[tok as usize] as u32;
-                let c = self.chunk.push(CORE_LIT_STR, CT_PTR, 0, off, len);
+                let c = self.string_literal(tok);
                 if let Some(id) = self.hdr.string_constructor {
                     self.is_leaf = false;
                     let (start, count) = self.chunk.push_extra(&[c]);
@@ -1778,6 +1782,22 @@ impl<'a> BodyChecker<'a> {
                                     } else {
                                         0
                                     };
+                                    if tk == crate::slab::TOK_STR {
+                                        use crate::runtime_abi::{RT_BUF_LITERAL_EQ, RT_LITERAL_EQ};
+                                        self.is_leaf = false;
+                                        let literal = self.string_literal(ptok);
+                                        // Project the same single-field wrapper constructed by
+                                        // expression literals. Standalone modules use raw rodata.
+                                        let (op, value) = if self.hdr.string_constructor.is_some() {
+                                            (RT_BUF_LITERAL_EQ, self.chunk.push(CORE_PROJ, CT_PTR, 0, scrut_ref, 0))
+                                        } else {
+                                            (RT_LITERAL_EQ, scrut_ref)
+                                        };
+                                        let (start, count) = self.chunk.push_extra(&[value, literal]);
+                                        let guard = self.chunk.push(CORE_INTRINSIC, CT_BOOL, op, start, count);
+                                        self.scratch.push(self.chunk.push(CORE_GUARDED_ALT, CT_I64, 0, guard, cr));
+                                        continue;
+                                    }
                                     let val = if tk == crate::slab::TOK_CHAR {
                                         self.decode_char_tok(ptok)
                                     } else {

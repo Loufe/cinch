@@ -601,14 +601,18 @@ impl<'a> FnLowerer<'a> {
                 let mut any_returns = false;
                 for k in 1..(b as usize) {
                     let alt = self.core.extra[a as usize + k] as usize;
-                    if alt < self.core.tag.len() && self.core.tag[alt] == CORE_ALT {
+                    if alt < self.core.tag.len() && matches!(self.core.tag[alt], CORE_ALT | CORE_GUARDED_ALT) {
+                        let guarded = self.core.tag[alt] == CORE_GUARDED_ALT;
                         let alt_kind = self.core.aux[alt];
                         let ptag = self.core.data_a[alt];
                         let rhs = self.core.data_b[alt];
                         let is_last = k + 1 == b as usize;
                         let is_wild = alt_kind == ALT_KIND_WILDCARD;
                         let l_next = self.alloc_label();
-                        if !is_last && !is_wild {
+                        if !is_last && guarded {
+                            let cmp = self.lower_node(ptag, depth + 1, false);
+                            self.chunk.emit(IR_BR_IF_ZERO, CT_UNIT, l_next, cmp, NO_VREG);
+                        } else if !is_last && !is_wild {
                             let ctag = self.alloc_vreg();
                             let cmp = self.alloc_vreg();
                             let lhs = if alt_kind == ALT_KIND_CTOR { vtag } else { vscrut };

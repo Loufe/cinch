@@ -535,18 +535,18 @@ impl<'a> RtAsm<'a> {
         start
     }
 
-    fn emit_buf_eq(&mut self) -> u32 {
-        // (x0 = a, x1 = b) -> 0/1
+    fn emit_buf_eq(&mut self, literal_a: bool, literal_b: bool) -> u32 {
+        // Buffers hold [data, len, cap], literals hold [len, bytes...].
         let start = self.align16();
-        self.push(enc_ldr_uoff(X9, X0, 8));
-        self.push(enc_ldr_uoff(X10, X1, 8));
+        self.push(enc_ldr_uoff(X9, X0, if literal_a { 0 } else { 8 }));
+        self.push(enc_ldr_uoff(X10, X1, if literal_b { 0 } else { 8 }));
         self.push(enc_cmp_reg(X9, X10));
         self.push(enc_b_cond(COND_EQ, 3));
         self.push(enc_movz(X0, 0, 0));
         self.push(enc_ret());
         self.prologue(16, 0);
-        self.push(enc_ldr_uoff(X0, X0, 0));
-        self.push(enc_ldr_uoff(X1, X1, 0));
+        self.push(if literal_a { enc_add_imm(X0, X0, 8) } else { enc_ldr_uoff(X0, X0, 0) });
+        self.push(if literal_b { enc_add_imm(X1, X1, 8) } else { enc_ldr_uoff(X1, X1, 0) });
         self.push(enc_mov_reg(X2, X9));
         self.bl_extern("memcmp");
         self.push(enc_cmp_imm(X0, 0));
@@ -995,7 +995,9 @@ pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable) -> EmittedRuntime 
     rt_offsets[RT_BUF_RESIZE_ZERO as usize] = asm.emit_buf_resize_zero();
     rt_offsets[RT_BUF_FREE as usize] = asm.emit_buf_free();
     rt_offsets[RT_BUF_COMPARE as usize] = asm.emit_buf_compare();
-    rt_offsets[RT_BUF_EQ as usize] = asm.emit_buf_eq();
+    rt_offsets[RT_BUF_EQ as usize] = asm.emit_buf_eq(false, false);
+    rt_offsets[RT_BUF_LITERAL_EQ as usize] = asm.emit_buf_eq(false, true);
+    rt_offsets[RT_LITERAL_EQ as usize] = asm.emit_buf_eq(true, true);
     rt_offsets[RT_BUF_SLICE_EQ as usize] = asm.emit_buf_slice_eq();
     rt_offsets[RT_BUF_FNV1A as usize] = asm.emit_buf_fnv1a();
     rt_offsets[RT_STR_TO_BUF as usize] = asm.emit_str_to_buf();

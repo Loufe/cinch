@@ -35,6 +35,8 @@ pub const CORE_CLOSURE: u8 = 26;    // data_a = fn_def_id, data_b = extra_start 
 pub const CORE_EXTERN_CALL: u8 = 27;// data_a = extern_sym_id, data_b = extra_start (args), aux = arg_count
 pub const CORE_INTRINSIC: u8 = 28;  // data_a = extra_start (args), data_b = arg_count, aux = rt_intrinsic_id
 
+pub const CORE_GUARDED_ALT: u8 = 29; // data_a = Boolean condition, data_b = rhs_node
+
 // ── Pattern alternative kinds (stored in `CoreSlab.aux` for `CORE_ALT`) ─────
 pub const ALT_KIND_CTOR: u16 = 0;     // compare heap/unboxed constructor tag == pat_tag
 pub const ALT_KIND_INT: u16 = 1;      // compare raw scalar int/char/bool == pat_tag
@@ -90,6 +92,7 @@ pub const CORE_LAYOUT: [u8; 32] = {
     t[CORE_LET as usize] = CLAY_AB;
     t[CORE_IF as usize] = CLAY_EXTRA;
     t[CORE_CASE as usize] = CLAY_EXTRA;
+    t[CORE_GUARDED_ALT as usize] = CLAY_AB;
     t[CORE_ALT as usize] = CLAY_B;
     t[CORE_TUPLE as usize] = CLAY_EXTRA;
     t[CORE_LIST as usize] = CLAY_EXTRA;

@@ -2804,6 +2804,7 @@ fn eval_core_node(
             let scrut = eval_core_node(core, def_to_fn, locals, core.extra[es], fuel)?;
             for k in 1..el {
                 let alt = core.extra[es + k] as usize;
+                if core.tag.get(alt) == Some(&CORE_GUARDED_ALT) { return None; }
                 if alt < core.tag.len() && core.tag[alt] == CORE_ALT {
                     let pat_tag = core.data_a[alt];
                     if pat_tag == NO_CORE || pat_tag as i64 == scrut {
