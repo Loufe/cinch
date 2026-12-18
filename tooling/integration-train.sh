@@ -23,7 +23,8 @@ CLEANUP_NO_PUSH=0
 
 on_exit() {
   local f
-  for f in "${CLEANUP_FILES[@]}"; do
+  # macOS Bash 3.2 treats an empty array as unset under nounset.
+  for f in "${CLEANUP_FILES[@]:-}"; do
     [[ -n "$f" ]] && rm -f "$f"
   done
   if (( CLEANUP_NO_PUSH == 0 )) && [[ -n "$CLEANUP_TRAIN_BRANCH" ]]; then
