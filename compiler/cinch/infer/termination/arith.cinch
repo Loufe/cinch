@@ -22,7 +22,7 @@ import cinch/core/syntax (CApply, CApplyEff, CArgument, CArgumentsEnd, CCast, CD
 import cinch/core/grind/graph (grind-la-proves-fast, grind-la-proves-omega)
 
 export MeasureExpr, MLit, MVar, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MNeg, MAdd, MSub, MMul
-export TermEnv (..), empty-term-env, with-hyp, bind-given, prove-omega, prove-unsat
+export TermEnv (..), empty-term-env, with-helpers, with-hyp, bind-given, prove-omega, prove-unsat
 export arith-var, short-global-name, decode-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id
 export parse-decreases-measures, eval-measure-at
 export type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, scheme-binder-facts
@@ -49,13 +49,19 @@ data TermEnv = {
   te-nonneg: List Nat,
   -- Instance bindings in scope: `with (add = I) in` as `(capability, I)`.
   te-givens: List (String, String),
+  -- Same-module helpers a call can be read through: a name, its
+  -- parameters and the body of its one all-variable clause.
+  te-helpers: List (String, List (Nat, UType), CoreTerm),
 }
 
 empty-term-env: TermEnv
-empty-term-env = TermEnv [] [] [] [] []
+empty-term-env = TermEnv [] [] [] [] [] []
+
+with-helpers: List (String, List (Nat, UType), CoreTerm) -> TermEnv -> TermEnv
+with-helpers helpers env = TermEnv (env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) helpers
 
 with-hyp: Proposition -> TermEnv -> TermEnv
-with-hyp p env = TermEnv (p : env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)
+with-hyp p env = TermEnv (p : env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)
 
 arith-var: Nat -> Arithmetic
 arith-var id = AVariable ("#v:" <> nat-to-string id)
@@ -231,7 +237,7 @@ unwrap-app-env-acc fuel env term args =
         _ : _ ->
           let next =
                 if string-starts-with "#dependent-function" lnm || string-starts-with "#argument-function" lnm then
-                  TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) (env.te-givens)
+                  TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)
                 else bind-let-facts f1 id sc rhs env in
           unwrap-app-env-acc f1 next body args
         [] -> (env, term, args))
@@ -449,7 +455,7 @@ lookup-given capability givens = case givens of
 bind-given: String -> CoreTerm -> TermEnv -> TermEnv
 bind-given capability value env = case unwrap-wrappers value of
   CUse _ _ dict role _ ->
-    if role == "instance" then TermEnv (env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) ((capability, dict) : env.te-givens)
+    if role == "instance" then TermEnv (env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) ((capability, dict) : env.te-givens) (env.te-helpers)
     else env
   other -> env
 
@@ -697,10 +703,66 @@ term-arith fuel env term =
           if (short == "bytes-len" || short == "bytesLen" || short == "bytes-len-i64" || short == "bytesLenI64" || short == "string-length" || short == "stringLen" || short == "array-length" || short == "arrayLen" || short == "vector-len" || short == "vectorLen" || short == "list-length") && not (head-is-base-len hd) then None
           else (case app-arith f env1 (core-type term) fn-name sp of
             Some value -> Some value
-            None -> (case div-step-parts f env other of
-              Some (lhs, d) -> Some (quotient lhs d)
-              None -> None))
+            None -> (case helper-arith f env1 fn-name sp of
+              Some value -> Some value
+              None -> (case div-step-parts f env other of
+                Some (lhs, d) -> Some (quotient lhs d)
+                None -> None)))
         None -> None
+
+-- Read a call to a small same-module helper as the arithmetic step it
+-- is: `minus a b = if b <= a then a - b else 0` at `minus n 1` is `n - 1`
+-- where the caller's facts prove the guard. The body read is the
+-- helper's own definition, with its parameters replaced all at once by
+-- the arguments; a clamp whose guard the caller cannot prove, a body that
+-- is not arithmetic, or a recursive helper reads as nothing.
+helper-arith: Nat -> TermEnv -> String -> List CoreTerm -> Option Arithmetic
+helper-arith f env fn-name actuals = case find-helper fn-name (env.te-helpers) of
+  None -> None
+  Some (params, body) -> case helper-actuals f env params actuals of
+    None -> None
+    Some bound ->
+      let inner = TermEnv [] params [] [] [] (env.te-helpers) in
+      case unwrap-wrappers body of
+        CIf _ _ cond yes no -> (case (term-const-int f inner no, term-cond f inner cond) of
+          (Some 0, Some guard) -> (case term-arith f (with-hyp guard inner) yes of
+            Some value -> if prove-omega (env.te-hyps) (bind-params-prop bound guard) then Some (bind-params bound value) else None
+            None -> None)
+          other -> None)
+        other -> (case term-arith f inner body of
+          Some value -> Some (bind-params bound value)
+          None -> None)
+find-helper: String -> List (String, List (Nat, UType), CoreTerm) -> Option (List (Nat, UType), CoreTerm)
+find-helper name helpers = case helpers of
+  [] -> None
+  (other, params, body) : rest -> if other == name then Some (params, body) else find-helper name rest
+helper-actuals: Nat -> TermEnv -> List (Nat, UType) -> List CoreTerm -> Option (List (String, Arithmetic))
+helper-actuals f env params actuals = case (params, actuals) of
+  ([], []) -> Some []
+  ((id, ty) : more, first : rest) -> (case (term-arith f env first, helper-actuals f env more rest) of
+    (Some value, Some tail) -> Some (("#v:" <> nat-to-string id, value) : tail)
+    other -> None)
+  other -> None
+bind-params: List (String, Arithmetic) -> Arithmetic -> Arithmetic
+bind-params bound a = case a of
+  AVariable s -> (case bound-value s bound of Some value -> value; None -> a)
+  APlus x y -> APlus (bind-params bound x) (bind-params bound y)
+  AMinus x y -> AMinus (bind-params bound x) (bind-params bound y)
+  ATimes x y -> ATimes (bind-params bound x) (bind-params bound y)
+  ACall name args -> ACall name (bind-params bound args)
+  AArgument x rest -> AArgument (bind-params bound x) (bind-params bound rest)
+  other -> a
+bound-value: String -> List (String, Arithmetic) -> Option Arithmetic
+bound-value name bound = case bound of
+  [] -> None
+  (other, value) : rest -> if other == name then Some value else bound-value name rest
+bind-params-prop: List (String, Arithmetic) -> Proposition -> Proposition
+bind-params-prop bound p = case p of
+  PCompare rel x y -> PCompare rel (bind-params bound x) (bind-params bound y)
+  PBoth a b -> PBoth (bind-params-prop bound a) (bind-params-prop bound b)
+  PEither a b -> PEither (bind-params-prop bound a) (bind-params-prop bound b)
+  PNegate a -> PNegate (bind-params-prop bound a)
+  other -> p
 
 carrier-name: UType -> String
 carrier-name ty = case unwrap-carrier ty of
@@ -762,7 +824,7 @@ arg-arith-with-facts idx env term =
                 [PCompare AtLeast x (AInteger 0),
                  PCompare AtMost (ATimes (AInteger d) x) lhs,
                  PCompare AtMost lhs (APlus (ATimes (AInteger d) x) (AInteger (d - 1)))] in
-          (TermEnv (extra <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens), Some x)
+          (TermEnv (extra <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers), Some x)
         else (env, None)
       None -> refined-result-arg idx env term
 
@@ -779,7 +841,7 @@ refined-result-arg idx env term =
   case (if term-calls-untrusted-foreign 32 term then [] else result-contract 8 x term) of
     [] -> (env, None)
     stated ->
-      (TermEnv (stated <> type-bounds-for-var x ty <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens), Some x)
+      (TermEnv (stated <> type-bounds-for-var x ty <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers), Some x)
 
 -- | What a term's type states of its value. An argument position at the
 -- base type forgets the callee's refinement; the value under the forgetting
@@ -889,11 +951,11 @@ cond-branch-facts fuel env cond truth =
         (Some True, Some False, _) -> cond-branch-facts f env c truth
         (Some True, _, False) ->
           let hc = cond-branch-facts f env c False in
-          let env1 = TermEnv (hc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
+          let env1 = TermEnv (hc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers) in
           hc <> cond-branch-facts f env1 n False
         (_, Some False, True) ->
           let hc = cond-branch-facts f env c True in
-          let env1 = TermEnv (hc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
+          let env1 = TermEnv (hc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers) in
           hc <> cond-branch-facts f env1 y True
         other ->
           case term-cond f env cond of
@@ -936,7 +998,7 @@ bind-let-facts fuel id sc rhs env =
   let ty-facts = type-bounds-for-var x ty <> type-bounds-for-var x (scheme-body sc) in
   let trusted-ref = not (term-calls-untrusted-foreign 32 rhs) in
   let ref-facts = if trusted-ref then refinement-prop x ty <> refinement-prop x (scheme-body sc) else [] in
-  let base-env = TermEnv (ty-facts <> ref-facts <> env.te-hyps) ((id, ty) : env.te-var-tys) ((id, rhs) : env.te-let-map) env.te-nonneg (env.te-givens) in
+  let base-env = TermEnv (ty-facts <> ref-facts <> env.te-hyps) ((id, ty) : env.te-var-tys) ((id, rhs) : env.te-let-map) env.te-nonneg (env.te-givens) (env.te-helpers) in
   let extra = case unwrap-wrappers rhs of
         CIf _ _ c a b ->
           (case term-cond fuel env c of
@@ -950,7 +1012,7 @@ bind-let-facts fuel id sc rhs env =
           (case term-arith fuel env rhs of
             Some rv -> [PCompare Equal x rv]
             None -> let-div-facts fuel env id rhs) in
-  TermEnv (extra <> base-env.te-hyps) (base-env.te-var-tys) (base-env.te-let-map) (base-env.te-nonneg) (base-env.te-givens)
+  TermEnv (extra <> base-env.te-hyps) (base-env.te-var-tys) (base-env.te-let-map) (base-env.te-nonneg) (base-env.te-givens) (base-env.te-helpers)
 
 index-to-arith: Nat -> Option Arithmetic -> IndexTerm -> Option Arithmetic
 index-to-arith var-id var-opt idx = case idx of
@@ -1068,7 +1130,7 @@ pattern-entry-facts pats env = case pats of
   [] -> env
   p : rest ->
     let (hs, vts) = pattern-facts-one p in
-    let next = TermEnv (hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
+    let next = TermEnv (hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers) in
     pattern-entry-facts rest next
 
 scheme-reqs-props: List Requirement -> List Proposition
@@ -1079,7 +1141,7 @@ scheme-reqs-props reqs = case reqs of
 scheme-param-facts: Scheme -> TermEnv -> TermEnv
 scheme-param-facts sc env =
   let hs = scheme-reqs-props (scheme-requirements sc) in
-  TermEnv (hs <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)
+  TermEnv (hs <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)
 
 -- A requirement names the scheme's own binders and a clause names its
 -- patterns. A parameter is one value under both names.
@@ -1117,7 +1179,7 @@ binder-links binders named = case binders of
 
 scheme-binder-facts: Scheme -> List (String, Arithmetic) -> TermEnv -> TermEnv
 scheme-binder-facts sc named env =
-  TermEnv (binder-links (scheme-binder-names (scheme-body sc)) named <> scheme-body-requirements (scheme-body sc) <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)
+  TermEnv (binder-links (scheme-binder-names (scheme-body sc)) named <> scheme-body-requirements (scheme-body sc) <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)
 
 case-arm-facts: TermEnv -> CoreTerm -> CorePattern -> TermEnv
 case-arm-facts env scrut pat =
@@ -1131,7 +1193,7 @@ case-arm-facts env scrut pat =
         (CLocal _ _ sid _ _, CPInt _ _ itxt) ->
           (case parse-int-literal itxt of Some iv -> [PCompare Equal (arith-var sid) (AInteger iv)]; None -> [])
         other -> [] in
-  TermEnv (checked-step-fact env scrut pat <> extra <> hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)
+  TermEnv (checked-step-fact env scrut pat <> extra <> hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)
 
 -- | The base library's checked step on a carrier of known range
 -- (`checked-add-i64`, `checked-sub-u32`): which way it moves, the carrier's
@@ -1359,8 +1421,8 @@ synth-from-cond fuel env cond =
     CIf _ _ c y n ->
       let hc = cond-branch-facts 12 env c True in
       let hnc = cond-branch-facts 12 env c False in
-      let env-t = TermEnv (hc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
-      let env-f = TermEnv (hnc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
+      let env-t = TermEnv (hc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers) in
+      let env-f = TermEnv (hnc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers) in
       synth-from-cond f env c <> synth-from-cond f env-t y <> synth-from-cond f env-f n
     other ->
       let (env1, hd, sp) = unwrap-app-env f env resolved in
@@ -1385,6 +1447,9 @@ synth-from-cmp op env a b =
     (Some Unequal, Some (AInteger 0), Some y) ->
       if prove-omega (env.te-hyps) (PCompare AtLeast y (AInteger 0)) then [y] else []
     (Some Unequal, Some x, Some y) -> [AMinus x y, AMinus y x]
+    -- `if pos == end then stop else go`: the loop runs where the two
+    -- differ, so the distance either way is a candidate like any other.
+    (Some Equal, Some x, Some y) -> [AMinus x y, AMinus y x]
     other -> []
 
 guard-measures-in-term: Nat -> TermEnv -> CoreTerm -> List Arithmetic
@@ -1404,8 +1469,8 @@ guard-measures-in-term fuel env term =
       let m0 = synth-from-cond 12 env cond in
       let hyps-t = cond-branch-facts 12 env cond True in
       let hyps-f = cond-branch-facts 12 env cond False in
-      let env-t = TermEnv (hyps-t <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
-      let env-f = TermEnv (hyps-f <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
+      let env-t = TermEnv (hyps-t <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers) in
+      let env-f = TermEnv (hyps-f <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers) in
       m0 <> guard-measures-in-term f env-t yes <> guard-measures-in-term f env-f no
     CCase _ _ scrut alts ->
       -- `case i < n of True -> ...` states a bound exactly as `if` does.
@@ -1413,7 +1478,7 @@ guard-measures-in-term fuel env term =
     CGuard _ _ cond body ->
       let m0 = synth-from-cond 12 env cond in
       let ht = cond-branch-facts 12 env cond True in
-      let env-t = TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
+      let env-t = TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers) in
       m0 <> guard-measures-in-term f env cond <> guard-measures-in-term f env-t body
     CWith _ _ given value body ->
       guard-measures-in-term f env value <> guard-measures-in-term f (bind-given (given.symbol) value env) body

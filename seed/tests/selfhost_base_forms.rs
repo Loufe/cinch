@@ -229,6 +229,26 @@ fn a_boolean_statement_is_an_equality() {
     assert!(error.contains("isproved"), "the refusal carries a counterexample: {error}");
 }
 
+/// A countdown stepped through a small clamping helper (`minus n 1`) is
+/// read through the helper's own definition where the caller's guard rules
+/// zero out, and stays refused where nothing does.
+#[test]
+fn a_clamped_helper_step_is_a_descent() {
+    check_sources(case("a_clamped_helper_step_is_a_descent"), "<test>")
+        .unwrap_or_else(|error| panic!("the countdown is not proved: {error}"));
+    let error = check_sources(case("a_clamped_helper_step_is_a_descent_2"), "<test>")
+        .expect_err("the clamp can hold the argument level");
+    assert!(error.contains("not proved terminating"), "the refusal names termination: {error}");
+}
+
+/// A loop that stops at `pos == end` and steps by a value it reads has only
+/// the distance between its two parameters as a measure.
+#[test]
+fn a_distance_between_parameters_is_a_measure() {
+    check_sources(case("a_distance_between_parameters_is_a_measure"), "<test>")
+        .unwrap_or_else(|error| panic!("the scan is not proved: {error}"));
+}
+
 /// The same alias in front of a value record's constructor: the record is
 /// built by the one saturated call, with no closure of the constructor.
 #[test]

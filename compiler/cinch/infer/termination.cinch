@@ -26,7 +26,7 @@ import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CEr
 import cinch/core/ops (CoreClause, CoreDefinition, scheme-concludes-prop, total-core-has)
 import cinch/logical (check-runtime-sct-reason, check-runtime-sct-scc-reason)
 import cinch/parallel (CompileTuning)
-import cinch/infer/termination/arith (MeasureExpr, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MVar, TermEnv, empty-term-env, with-hyp, bind-given, prove-omega, prove-unsat, arith-var, decode-global-name, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id, parse-decreases-measures, eval-measure-at, type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, scheme-binder-facts, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, guard-measures-in-term, cond-branch-facts, has-diverge-effect)
+import cinch/infer/termination/arith (MeasureExpr, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MVar, TermEnv, empty-term-env, with-helpers, with-hyp, bind-given, prove-omega, prove-unsat, arith-var, decode-global-name, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id, parse-decreases-measures, eval-measure-at, type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, scheme-binder-facts, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, guard-measures-in-term, cond-branch-facts, has-diverge-effect)
 
 export check-termination-and-redundant-diverges, collect-initial-div, def-owner-mod, imported-diverging, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag
 
@@ -326,7 +326,7 @@ calls-in-live-term fuel targets env term =
   case term of
     CLet _ _ id lnm sc rhs body ->
       if string-starts-with "#dependent-function" lnm || string-starts-with "#argument-function" lnm then
-        let next = TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) (env.te-givens) in
+        let next = TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers) in
         calls-in-live-term f targets next body
       else
         let (c1, l1) = calls-in-live-term f targets env rhs in
@@ -337,8 +337,8 @@ calls-in-live-term fuel targets env term =
       let (cc, lc) = calls-in-live-term f targets env cond in
       let ht = cond-branch-facts 12 env cond True in
       let hf = cond-branch-facts 12 env cond False in
-      let (cy, ly) = collect-calls-in-term f targets (TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)) yes in
-      let (cn, ln) = collect-calls-in-term f targets (TermEnv (hf <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)) no in
+      let (cy, ly) = collect-calls-in-term f targets (TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)) yes in
+      let (cn, ln) = collect-calls-in-term f targets (TermEnv (hf <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)) no in
       (cc <> cy <> cn, lc <> ly <> ln)
     CCase _ _ scrut alts ->
       let (cs, ls) = calls-in-live-term f targets env scrut in
@@ -347,7 +347,7 @@ calls-in-live-term fuel targets env term =
     CGuard _ _ cond body ->
       let (cc, lc) = calls-in-live-term f targets env cond in
       let ht = cond-branch-facts 12 env cond True in
-      let (cb, lb) = collect-calls-in-term f targets (TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)) body in
+      let (cb, lb) = collect-calls-in-term f targets (TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)) body in
       (cc <> cb, lc <> lb)
     CWith _ _ given value body ->
       let (cv, lv) = calls-in-live-term f targets env value in
@@ -379,7 +379,7 @@ unwrap-app-calls-acc fuel targets env term args =
       (case args of
         _ : _ ->
           if string-starts-with "#dependent-function" lnm || string-starts-with "#argument-function" lnm then
-            let next = TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) (env.te-givens) in
+            let next = TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers) in
             unwrap-app-calls-acc f1 targets next body args
           else
             let (c1, l1) = calls-in-live-term f1 targets env rhs in
@@ -956,7 +956,7 @@ process-sccs tuning home ds st fwd all-defs sccs = case sccs of
     let st2 = if any-div && any-jpl then report-jpl-diverges ds scc-defs st1 else st1 in
     if not any-div then
       let hd = head-def scc-defs in
-      case verify-scc-terminates st2 ds empty-term-env fwd scc-defs of
+      case verify-scc-terminates st2 ds (with-helpers (helper-table all-defs) empty-term-env) fwd scc-defs of
         Some reason -> (more-cands, more-proved, add-error (hd.s) reason st2)
         None ->
           if check-all-local-groups st2 scc-defs then (more-cands, more-proved, st2)
@@ -965,7 +965,7 @@ process-sccs tuning home ds st fwd all-defs sccs = case sccs of
       -- Non-fatal probe for #[diverges] members in this SCC.
       -- Matches seed: non-#[diverges] members in a mixed non-cancellable SCC
       -- are allowed because #[diverges] breaks the mutual recursion cycle.
-      let scc-ok = case verify-scc-terminates st2 ds empty-term-env fwd scc-defs of None -> True; Some _ -> False in
+      let scc-ok = case verify-scc-terminates st2 ds (with-helpers (helper-table all-defs) empty-term-env) fwd scc-defs of None -> True; Some _ -> False in
       let locals-ok = check-all-local-groups st2 scc-defs in
       if scc-ok && locals-ok then
         let new-cands = make-candidates home ds scc-defs True in
@@ -973,6 +973,21 @@ process-sccs tuning home ds st fwd all-defs sccs = case sccs of
       else
         (more-cands, more-proved, st2)
 
+-- The definitions a call can be read through: one clause whose patterns
+-- are all plain variables.
+helper-table: List CoreDefinition -> List (String, List (Nat, UType), CoreTerm)
+helper-table defs = case defs of
+  [] -> []
+  d : rest -> case d.clauses of
+    [CoreClause _ patterns body] -> (case helper-params patterns of
+      Some params -> (d.name, params, body) : helper-table rest
+      None -> helper-table rest)
+    other -> helper-table rest
+helper-params: List CorePattern -> Option (List (Nat, UType))
+helper-params patterns = case patterns of
+  [] -> Some []
+  CPVar _ ty id name : rest -> (case helper-params rest of Some more -> Some ((id, ty) : more); None -> None)
+  other -> None
 head-def: List CoreDefinition -> CoreDefinition
 head-def defs = case defs of
   d : _ -> d
