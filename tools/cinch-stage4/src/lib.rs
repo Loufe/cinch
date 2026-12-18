@@ -2307,6 +2307,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn inline_and_foreign_results_supply_class_receivers() {
+        let exe = build_fixture("import_receiver");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn constructor_patterns_preserve_variant_specific_receiver_types() {
         let exe = build_fixture("variant_receiver");
         let status = std::process::Command::new(&exe).status().unwrap();

@@ -950,22 +950,19 @@ impl<'a> DeclParser<'a> {
 
         let mut sig_node = NO_NODE;
         let mut body_node = NO_NODE;
+        while !self.at_end() && !self.is_op(H_EQ) && self.peek_kind() != TOK_COLON {
+            if (self.peek_flags() & FLAG_OPEN_DELIM) != 0 {
+                self.skip_balanced();
+            } else {
+                self.pos += 1;
+            }
+        }
         if self.peek_kind() == TOK_COLON {
             self.pos += 1;
-            sig_node = self.parse_type_until_op(H_EQ);
-        } else {
-            // Skip parameters until `:` or `=`
-            while !self.at_end() && !self.is_op(H_EQ) && self.peek_kind() != TOK_COLON {
-                if (self.peek_flags() & FLAG_OPEN_DELIM) != 0 {
-                    self.skip_balanced();
-                } else {
-                    self.pos += 1;
-                }
-            }
-            if self.peek_kind() == TOK_COLON {
-                self.pos += 1;
-                sig_node = self.parse_type_until_op(H_EQ);
-            }
+            sig_node = self.parse_type_until(|kind, hash| {
+                (kind == TOK_OP && hash == H_EQ) ||
+                    (tag == AST_DECL_PRIM && (hash == fnv1a(b"llvm") || hash == fnv1a(b"unsafe")))
+            });
         }
         if self.eat_op(H_EQ) {
             body_node = self.parse_expr(0);
@@ -1690,43 +1687,20 @@ impl<'a> DeclParser<'a> {
     }
 
     fn parse_type_until_op(&mut self, stop_op: u64) -> u32 {
-        let saved_end = self.end;
-        let mut depth = 0i32;
-        let mut scan = self.pos;
-        while scan < saved_end {
-            let fl = unsafe { *self.flags.get_unchecked(scan) };
-            if depth == 0
-                && unsafe { *self.kind.get_unchecked(scan) } == TOK_OP
-                && unsafe { *self.hash.get_unchecked(scan) } == stop_op
-            {
-                break;
-            }
-            if (fl & FLAG_OPEN_DELIM) != 0 {
-                depth += 1;
-            } else if (fl & FLAG_CLOSE_DELIM) != 0 && depth > 0 {
-                depth -= 1;
-            }
-            scan += 1;
-        }
-        self.end = scan;
-        let ty = self.parse_type_full();
-        self.pos = scan;
-        self.end = saved_end;
-        ty
+        self.parse_type_until(|kind, hash| kind == TOK_OP && hash == stop_op)
     }
 
     fn parse_type_until_kw(&mut self, stop_kw: u64) -> u32 {
+        self.parse_type_until(|kind, hash| kind == TOK_WORD && hash == stop_kw)
+    }
+
+    fn parse_type_until(&mut self, stop: impl Fn(u8, u64) -> bool) -> u32 {
         let saved_end = self.end;
         let mut depth = 0i32;
         let mut scan = self.pos;
         while scan < saved_end {
-            let fl = unsafe { *self.flags.get_unchecked(scan) };
-            if depth == 0
-                && unsafe { *self.kind.get_unchecked(scan) } == TOK_WORD
-                && unsafe { *self.hash.get_unchecked(scan) } == stop_kw
-            {
-                break;
-            }
+            let fl = self.flags[scan];
+            if depth == 0 && stop(self.kind[scan], self.hash[scan]) { break; }
             if (fl & FLAG_OPEN_DELIM) != 0 {
                 depth += 1;
             } else if (fl & FLAG_CLOSE_DELIM) != 0 && depth > 0 {
@@ -1929,9 +1903,19 @@ impl<'a> DeclParser<'a> {
                     return self.chunk.push_node(AST_TY_LIST, 0, elem, NO_NODE, lb);
                 }
                 if h == H_LBRACE {
-                    let lb = self.bump();
+                    // Preserve the carrier of { x: T | predicate }. Skip
+                    // the predicate from the opening brace so nested groups
+                    // cannot leak into the rest of the signature.
+                    let lb = self.pos;
                     self.skip_balanced();
-                    return self.chunk.push_node(AST_TY_REFINE, 0, NO_NODE, NO_NODE, lb);
+                    let after = self.pos;
+                    let saved_end = self.end;
+                    self.pos = lb + 1;
+                    self.end = after.saturating_sub(1);
+                    let carrier = self.parse_domain();
+                    self.pos = after;
+                    self.end = saved_end;
+                    return self.chunk.push_node(AST_TY_REFINE, 0, carrier, NO_NODE, lb as u32);
                 }
                 NO_NODE
             }

@@ -1836,6 +1836,7 @@ impl ClassSlab {
 
     fn signature_type(&self, scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab,
                       mut node: usize, facts: &mut signatures::Facts) -> Option<u64> {
+        node = ast.value_type(node);
         if ast.tag.get(node) == Some(&AST_TY_TUPLE) {
             // A structural product has no defining module. Its fields do,
             // so compose their resolved keys in declaration order.

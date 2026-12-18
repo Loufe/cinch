@@ -186,7 +186,7 @@ impl AstSlab {
         loop {
             node = match self.tag.get(node) {
                 Some(&AST_TY_FORALL) => self.data_b[node] as usize,
-                Some(&AST_TY_USING) => self.data_a[node] as usize,
+                Some(&AST_TY_USING) | Some(&AST_TY_REFINE) => self.data_a[node] as usize,
                 _ => return node,
             };
         }

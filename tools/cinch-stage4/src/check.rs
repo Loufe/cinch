@@ -496,7 +496,7 @@ fn lower_ast_type(
                 tslab.push(TY_APP, mult, inner, TID_UNIT)
             }
         }
-        AST_TY_REFINE => TID_INT,
+        AST_TY_REFINE => lower_ast_type(names, ast, tokens, tslab, a, depth + 1),
         _ => TID_ANY,
     }
 }

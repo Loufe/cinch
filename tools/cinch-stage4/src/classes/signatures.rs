@@ -177,7 +177,11 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
     let batches: Vec<_> = ast.mod_decl_ranges.par_iter().map(|&(start, end)| {
         let mut batch = Batch::default();
         for sig in &ast.decl_metas[start as usize..end as usize] {
-            if sig.decl_tag != AST_DECL_VAL_SIG { continue; }
+            // Inline and foreign declarations carry their own signature.
+            // Their results supply the same receiver evidence as a value
+            // signature, even when the primitive lowers to a single word.
+            if !matches!(sig.decl_tag, AST_DECL_VAL_SIG | AST_DECL_PRIM | AST_DECL_FOREIGN)
+                || sig.sig_node == NO_NODE { continue; }
             let module = sig.mod_id as usize;
             let Some(id) = hdr.mod_tables[module].get(sig.name_hash) else { continue };
             let scope = &hdr.scopes[module];
