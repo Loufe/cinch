@@ -21,6 +21,8 @@ use std::time::Instant;
 const H_TY_INT: u64 = fnv1a(b"Int");
 const H_TY_I64: u64 = fnv1a(b"I64");
 const H_TY_I32: u64 = fnv1a(b"I32");
+const H_TY_I128: u64 = fnv1a(b"I128");
+const H_TY_U128: u64 = fnv1a(b"U128");
 const H_TY_U64: u64 = fnv1a(b"U64");
 const H_TY_U32: u64 = fnv1a(b"U32");
 const H_TY_U16: u64 = fnv1a(b"U16");
@@ -376,6 +378,7 @@ pub(crate) fn prim_type_from_hash(h: u64) -> Option<u32> {
         H_TY_INT | H_TY_I64 | H_TY_I32 | H_TY_U64 | H_TY_U32 | H_TY_U16 | H_TY_U8 | H_TY_NAT => {
             Some(TID_INT)
         }
+        H_TY_I128 | H_TY_U128 => Some(TID_WIDE),
         H_TY_FLOAT | H_TY_F64 | H_TY_F32 => Some(TID_FLOAT),
         H_TY_BOOL => Some(TID_BOOL),
         H_TY_CHAR => Some(TID_CHAR),
@@ -489,7 +492,7 @@ fn lower_ast_type(
                     mult = MULT_MANY;
                 }
             }
-            if (inner as usize) < tslab.flags.len() && inner >= 8 {
+            if (inner as usize) < tslab.flags.len() && inner >= PRIMITIVE_COUNT {
                 tslab.flags[inner as usize] |= mult;
                 inner
             } else {
@@ -898,7 +901,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     // Flatten per-module defs + types into global contiguous `defs` & `global_types`
     let total_defs: usize = per_mod.iter().map(|m| m.defs.len()).sum();
     let total_fields: usize = per_mod.iter().map(|m| m.fields.len()).sum();
-    let total_types: usize = per_mod.iter().map(|m| m.local_types.tag.len().saturating_sub(8)).sum();
+    let total_types: usize = per_mod.iter().map(|m| m.local_types.tag.len().saturating_sub(PRIMITIVE_COUNT as usize)).sum();
     let mut global_types = TypeSlab::with_primitives(total_types + 32);
     let mut defs = Vec::with_capacity(total_defs);
     let mut scopes = Vec::with_capacity(num_mods);
@@ -913,17 +916,17 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
 
     for mut mh in per_mod {
         let def_base = defs.len() as u32;
-        let ty_base = (global_types.tag.len() as u32) - 8;
+        let ty_base = (global_types.tag.len() as u32) - PRIMITIVE_COUNT;
         let ex_base = global_types.extra.len() as u32;
 
-        // Rebase local_types[8..] into global_types
+        // Rebase only module-local types. Primitive IDs are shared.
         let lt = &mh.local_types;
-        for k in 8..lt.tag.len() {
+        for k in PRIMITIVE_COUNT as usize..lt.tag.len() {
             let t = lt.tag[k];
             let fl = lt.flags[k];
             let mut a = lt.data_a[k];
             let mut b = lt.data_b[k];
-            let rebase_tid = |x: u32| -> u32 { if x >= 8 && x != NO_TYPE { x + ty_base } else { x } };
+            let rebase_tid = |x: u32| -> u32 { if x >= PRIMITIVE_COUNT && x != NO_TYPE { x + ty_base } else { x } };
             match t {
                 TY_APP | TY_ARROW => {
                     a = rebase_tid(a);
@@ -941,7 +944,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             global_types.push(t, fl, a, b);
         }
         for &e in &lt.extra {
-            global_types.extra.push(if e >= 8 && e != NO_TYPE { e + ty_base } else { e });
+            global_types.extra.push(if e >= PRIMITIVE_COUNT && e != NO_TYPE { e + ty_base } else { e });
         }
 
         // Rebase module lookup table values
@@ -964,7 +967,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
 
         for mut d in mh.defs {
             d.def_id += def_base;
-            if d.scheme_ty >= 8 && d.scheme_ty != NO_TYPE {
+            if d.scheme_ty >= PRIMITIVE_COUNT && d.scheme_ty != NO_TYPE {
                 d.scheme_ty += ty_base;
             }
             if d.decl_tag != AST_DECL_INSTANCE && (!exports[d.mod_id as usize].explicit
@@ -1268,6 +1271,10 @@ impl<'a> BodyChecker<'a> {
 
     #[inline(always)]
     fn parse_i64_tok(&self, tok_idx: u32) -> i64 {
+        self.integer_bits(tok_idx) as i64
+    }
+
+    fn integer_bits(&self, tok_idx: u32) -> u128 {
         if (tok_idx as usize) >= self.tokens.off.len() {
             return 0;
         }
@@ -1275,24 +1282,24 @@ impl<'a> BodyChecker<'a> {
         let len = self.tokens.len[tok_idx as usize] as usize;
         let bytes = &self.src[off..off + len];
         if bytes.len() >= 2 && bytes[0] == b'0' && (bytes[1] == b'x' || bytes[1] == b'X') {
-            let mut v = 0u64;
+            let mut v = 0u128;
             for &b in &bytes[2..] {
                 if b == b'_' { continue; }
                 let d = match b {
-                    b'0'..=b'9' => (b - b'0') as u64,
-                    b'a'..=b'f' => (b - b'a' + 10) as u64,
-                    b'A'..=b'F' => (b - b'A' + 10) as u64,
+                    b'0'..=b'9' => (b - b'0') as u128,
+                    b'a'..=b'f' => (b - b'a' + 10) as u128,
+                    b'A'..=b'F' => (b - b'A' + 10) as u128,
                     _ => break,
                 };
                 v = v.wrapping_shl(4) | d;
             }
-            return v as i64;
+            return v;
         }
-        let mut v = 0i64;
+        let mut v = 0u128;
         for &b in bytes {
             if b == b'_' { continue; }
             if b >= b'0' && b <= b'9' {
-                v = v.wrapping_mul(10).wrapping_add((b - b'0') as i64);
+                v = v.wrapping_mul(10).wrapping_add((b - b'0') as u128);
             } else {
                 break;
             }
@@ -1822,7 +1829,13 @@ impl<'a> BodyChecker<'a> {
 
         match tag {
             AST_EXPR_LIT_INT => {
-                let val = self.parse_i64_tok(tok);
+                let val = self.integer_bits(tok);
+                if record_ty == TID_WIDE {
+                    let lo = self.chunk.push(CORE_LIT_INT, CT_I64, 0, val as u32, (val >> 32) as u32);
+                    let hi = self.chunk.push(CORE_LIT_INT, CT_I64, 0, (val >> 64) as u32, (val >> 96) as u32);
+                    let (start, count) = self.chunk.push_extra(&[lo, hi]);
+                    return (self.chunk.push(CORE_TUPLE, CT_PTR, 0, start, count), TID_WIDE);
+                }
                 let lo = val as u32;
                 let hi = ((val as u64) >> 32) as u32;
                 let c = self.chunk.push(CORE_LIT_INT, CT_I64, 0, lo, hi);
@@ -1977,8 +1990,13 @@ impl<'a> BodyChecker<'a> {
                     }
                 }
                 let (cf, tf) = self.check_expr_as(a, depth + 1, TID_ANY);
-                let (ca, ta) = self.check_expr(b, depth + 1);
-                self.apply((cf, tf), (ca, ta))
+                let arg = if self.ast.tag.get(b as usize) == Some(&AST_EXPR_LIT_INT) {
+                    let head = self.cells.resolve(tf);
+                    let (tag, param, _) = self.cells.inspect(&self.hdr.global_types, head);
+                    let expected = if tag == TY_ARROW { param } else { TID_ANY };
+                    self.check_expr_as(b, depth + 1, expected)
+                } else { self.check_expr(b, depth + 1) };
+                self.apply((cf, tf), arg)
             }
             AST_EXPR_BINOP => {
                 let oh = self.tokens.hash[tok as usize];

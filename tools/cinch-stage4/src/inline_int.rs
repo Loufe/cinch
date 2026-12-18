@@ -422,7 +422,11 @@ impl Fragment<'_> {
             match self.input.next()? {
                 b"ret" => {
                     let width = self.input.width()?;
-                    let mut root = self.operand(c, width)?;
+                    let mut root = if width == 128 {
+                        let (lo, hi) = self.wide_operand(c)?;
+                        let (start, count) = c.push_extra(&[lo, hi]);
+                        c.push(CORE_TUPLE, crate::type_slab::CT_PTR, 0, start, count)
+                    } else { self.operand(c, width)? };
                     self.input.expect(b"}")?;
                     // Pure aliases of a word projection can be returned
                     // directly. Keep the projection visible to the caller.

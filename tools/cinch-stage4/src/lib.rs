@@ -2080,14 +2080,28 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    fn package_text_checks_utf8_bounds_and_mutable_ownership() {
+    fn build_stdlib_fixture(case: &str) -> std::path::PathBuf {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/stdlib");
         let mut sources: Vec<_> = slab::discover_stdlib_modules(&root).unwrap().into_iter()
             .map(|(name, path)| (name, std::fs::read_to_string(path).unwrap())).collect();
-        sources.push(("Main".to_owned(), stage4_fixture("package_text")));
+        sources.push(("Main".to_owned(), stage4_fixture(case)));
         let modules: Vec<_> = sources.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
-        let exe = build_modules("package_text", &modules);
+        build_modules(case, &modules)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn substring_scans_use_wide_values_across_calls() {
+        let exe = build_stdlib_fixture("substring");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn package_text_checks_utf8_bounds_and_mutable_ownership() {
+        let exe = build_stdlib_fixture("package_text");
         // ASCII, é, overlong NUL, surrogate, above U+10FFFF.
         run_with_file(exe, &[65, 0xc3, 0xa9, 0xc0, 0x80, 0xed, 0xa0, 0x80, 0xf4, 0x90, 0x80, 0x80]);
     }

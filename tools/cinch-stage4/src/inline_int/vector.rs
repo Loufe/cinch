@@ -69,8 +69,32 @@ fn compare_bytes(c: &mut LocalCoreChunk, code: u16, mut a: u32, mut b: u32) -> u
     c.push(CORE_PRIMOP, CT_I64, PRIM_SHR, word, shift)
 }
 
+// Spread each predicate bit to the low bit of its own byte. Multiplying
+// by 255 fills just those lanes whose predicate was true.
+fn expand_mask(c: &mut LocalCoreChunk, mut x: u32) -> u32 {
+    for (shift, mask) in [
+        (28, 0x0000_000f_0000_000f),
+        (14, 0x0003_0003_0003_0003),
+        (7, 0x0101_0101_0101_0101),
+    ] {
+        let amount = literal(c, shift);
+        let moved = c.push(CORE_PRIMOP, CT_I64, PRIM_SHL, x, amount);
+        let combined = c.push(CORE_PRIMOP, CT_I64, PRIM_BIT_OR, x, moved);
+        let select = literal(c, mask);
+        x = c.push(CORE_PRIMOP, CT_I64, PRIM_BIT_AND, combined, select);
+    }
+    let byte = literal(c, 255);
+    c.push(CORE_PRIMOP, CT_I64, PRIM_MUL, x, byte)
+}
+
 impl Fragment<'_> {
     fn bytes(&mut self, c: &mut LocalCoreChunk, lanes: u32) -> Option<(u32, u32)> {
+        if self.input.pos < self.input.end
+            && self.input.tokens.hash[self.input.pos] == crate::parser::fnv1a(b"zeroinitializer")
+        {
+            self.input.next()?;
+            return Some((literal(c, 0), literal(c, 0)));
+        }
         if !self.input.vector_start() {
             if lanes == 16 {
                 return self.wide_operand(c);
@@ -114,6 +138,21 @@ impl Fragment<'_> {
         pred: &[u8],
     ) -> Option<(u32, u32)> {
         let (lanes, bits) = self.input.vector()?;
+        if bits == 1 && op == b"sext" {
+            let mask = self.operand(c, lanes)?;
+            self.input.expect(b"to")?;
+            if self.input.vector()? != (lanes, 8) {
+                return None;
+            }
+            let bottom = narrow(c, mask, 8);
+            let low = expand_mask(c, bottom);
+            if lanes == 8 {
+                return Some((64, low));
+            }
+            let shift = literal(c, 8);
+            let top = c.push(CORE_PRIMOP, CT_I64, PRIM_SHR, mask, shift);
+            return Some(self.pair(low, expand_mask(c, top)));
+        }
         if bits == 1 {
             let code = match op {
                 b"and" => PRIM_BIT_AND,
@@ -126,8 +165,49 @@ impl Fragment<'_> {
             let b = self.operand(c, lanes)?;
             return Some((lanes, c.push(CORE_PRIMOP, CT_I64, code, a, b)));
         }
+        if op == b"insertelement" {
+            // Only lane zero is defined. Poison in the other lanes may
+            // take any value, so choose zero until the shuffle.
+            self.input.expect(b"poison")?;
+            self.input.expect(b",")?;
+            self.input.expect(b"i8")?;
+            let first = self.operand(c, 8)?;
+            self.input.expect(b",")?;
+            if !matches!(self.input.width()?, 32 | 64) {
+                return None;
+            }
+            self.input.expect(b"0")?;
+            return if lanes == 8 {
+                Some((64, first))
+            } else {
+                Some(self.pair(first, literal(c, 0)))
+            };
+        }
         let (a, upper_a) = self.bytes(c, lanes)?;
         self.input.expect(b",")?;
+        if op == b"shufflevector" {
+            if self.input.vector()? != (lanes, 8) {
+                return None;
+            }
+            self.input.expect(b"poison")?;
+            self.input.expect(b",")?;
+            self.input.expect(b"<")?;
+            let count = self.input.next()?;
+            if count != (if lanes == 8 { b"8".as_slice() } else { b"16" }) {
+                return None;
+            }
+            for token in [b"x".as_slice(), b"i32", b">", b"zeroinitializer"] {
+                self.input.expect(token)?;
+            }
+            let byte = narrow(c, a, 8);
+            let repeat = literal(c, 0x0101_0101_0101_0101);
+            let word = c.push(CORE_PRIMOP, CT_I64, PRIM_MUL, byte, repeat);
+            return if lanes == 8 {
+                Some((64, word))
+            } else {
+                Some(self.pair(word, word))
+            };
+        }
         if op == b"extractelement" {
             if !matches!(self.input.width()?, 32 | 64) {
                 return None;

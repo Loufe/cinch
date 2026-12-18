@@ -22,6 +22,7 @@ pub const TY_LIST: u8 = 12;    // data_a = elem TypeId
 pub const TY_RIGID: u8 = 13;   // data_a = hash low (quantified type var)
 pub const TY_META: u8 = 14;    // data_a = local cell id in `CellStore`
 pub const TY_ANY: u8 = 15;     // dynamic/error recovery hole
+pub const TY_PRIM_WIDE: u8 = 16; // low and high machine words
 
 // ── Multiplicity & effect bitflags stored in `TypeSlab.flags` ───────────────
 pub const MULT_MANY: u8 = 0;
@@ -35,7 +36,7 @@ pub const EFF_STATE: u8 = 1 << 3;
 pub const EFF_EXN: u8 = 1 << 4;
 pub const EFF_ALLOC: u8 = 1 << 5;
 
-// ── Pre-interned primitive TypeIds (indices 0..8 in every TypeSlab!) ────────
+// ── Pre-interned primitive TypeIds ────────
 pub const TID_UNIT: u32 = 0;
 pub const TID_INT: u32 = 1;
 pub const TID_FLOAT: u32 = 2;
@@ -44,6 +45,8 @@ pub const TID_CHAR: u32 = 4;
 pub const TID_STR: u32 = 5;
 pub const TID_PTR: u32 = 6;
 pub const TID_ANY: u32 = 7;
+pub const TID_WIDE: u32 = 8;
+pub const PRIMITIVE_COUNT: u32 = TID_WIDE + 1;
 
 /// Compact 1-byte machine representation tag lowered from `TypeId` for CoreSlab / IrSlab / AArch64.
 pub const CT_UNIT: u8 = 0;
@@ -79,6 +82,7 @@ impl TypeSlab {
             (TY_PRIM_STR, TID_STR),
             (TY_PRIM_PTR, TID_PTR),
             (TY_ANY, TID_ANY),
+            (TY_PRIM_WIDE, TID_WIDE),
         ] {
             let id = s.push(t, 0, 0, 0);
             debug_assert_eq!(id, id_expected);
@@ -107,7 +111,7 @@ impl TypeSlab {
             TY_PRIM_FLOAT => CT_F64,
             TY_PRIM_BOOL => CT_BOOL,
             TY_ARROW | TY_FORALL => CT_CLOSURE,
-            TY_PRIM_STR | TY_PRIM_PTR | TY_LIST | TY_TUPLE | TY_CON | TY_APP => CT_PTR,
+            TY_PRIM_STR | TY_PRIM_PTR | TY_PRIM_WIDE | TY_LIST | TY_TUPLE | TY_CON | TY_APP => CT_PTR,
             _ => CT_I64,
         }
     }
@@ -307,7 +311,7 @@ impl LocalCellStore {
                     TY_PRIM_FLOAT => CT_F64,
                     TY_PRIM_BOOL => CT_BOOL,
                     TY_ARROW | TY_FORALL => CT_CLOSURE,
-                    TY_LIST | TY_TUPLE | TY_CON | TY_APP | TY_PRIM_STR | TY_PRIM_PTR => CT_PTR,
+                    TY_LIST | TY_TUPLE | TY_CON | TY_APP | TY_PRIM_STR | TY_PRIM_PTR | TY_PRIM_WIDE => CT_PTR,
                     _ => CT_I64,
                 };
             }
