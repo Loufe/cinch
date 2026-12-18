@@ -12629,6 +12629,7 @@ impl Checker {
         let method_source = imported_methods.as_deref().unwrap_or(inst.methods.as_slice());
         let mut method_fns = Vec::new();
         let mut method_own: Vec<usize> = Vec::new();
+        let mut own_formers = Vec::new();
         let mut seen = HashSet::new();
         let mut pres_methods: Vec<(String, GlobalId, Ty)> = Vec::new();
         let equations = (sig.methods.len() > 8).then(|| {
@@ -13012,8 +13013,15 @@ impl Checker {
                 .iter()
                 .filter(|p| !sig.params.contains(p))
                 .filter_map(|p| match body_map.get(p) {
-                    Some(Ty::Param(n)) => Some(n.to_string()),
+                    Some(Ty::Param(n)) => Some((p, n)),
                     _ => None,
+                })
+                .enumerate()
+                .map(|(index, (p, n))| {
+                    if mscheme.con_params.iter().any(|(name, _)| name == p) {
+                        own_formers.push((method_own.len(), index));
+                    }
+                    n.to_string()
                 })
                 .collect();
             method_own.push(own_names.len());
@@ -13169,6 +13177,7 @@ impl Checker {
             class: format!("{}.{}", sig.module, sig.name),
             tparams: params.len(),
             own: method_own,
+            own_formers,
         };
         if mparams > 0 {
             self.param_inst_defs
@@ -13751,6 +13760,7 @@ impl Checker {
                     class: base.class.clone(),
                     tparams: base.tparams,
                     own: base.own.clone(),
+                    own_formers: base.own_formers.clone(),
                 });
             }
         }
@@ -24375,6 +24385,7 @@ impl Checker {
                             class: crate::check::poly_family_of(k),
                             tparams: unit_tparams.len() - k,
                             own: vec![k],
+                            own_formers: Vec::new(),
                         });
                     }
                     let capture_prefix = h.capture_prefix;

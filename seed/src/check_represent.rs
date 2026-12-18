@@ -835,6 +835,7 @@ impl Checker {
             subdict_count: 0,
             methods: vec![info.inject_fn_id.clone(), info.from_carrier_id.clone()],
             own: vec![0, 0],
+            own_formers: Vec::new(),
         };
         self.instance_defs.push(inst_def);
 

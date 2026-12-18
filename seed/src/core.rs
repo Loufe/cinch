@@ -5189,6 +5189,9 @@ pub struct InstanceDef {
     /// the class's. A method unit's vector is the instance's followed by
     /// those.
     pub own: Vec<usize>,
+    /// (logical method, own parameter) positions of higher-kinded type
+    /// formers. These always use the object ABI, even across modules.
+    pub own_formers: Vec<(usize, usize)>,
 }
 
 /// Per-constructor plan inside a polymorphic pointer-tagged niche sum (Tier 1C).

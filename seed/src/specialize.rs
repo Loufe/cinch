@@ -1206,15 +1206,18 @@ fn library_method_roots(program: &Program, roots: &[ObjectRoot]) -> crate::Resul
         }
         let mut slots = 0;
         for (slot, &arity) in inst.own.iter().enumerate() {
-            let count = 3usize.saturating_pow(arity as u32);
+            let variable: Vec<_> = (0..arity)
+                .filter(|&index| !inst.own_formers.contains(&(slot, index)))
+                .collect();
+            let count = 3usize.saturating_pow(variable.len() as u32);
             slots = count.saturating_add(slots);
             if slots >= u16::MAX as usize {
                 return Err(crate::Error::plain(format!("too many dictionary slots for {class}")));
             }
             for mut index in 0..count {
-                let mut own = vec![Class::Raw; arity];
-                for code in own.iter_mut().rev() {
-                    *code = [Class::Raw, Class::Obj, Class::TObj][index % 3];
+                let mut own = vec![Class::Obj; arity];
+                for &position in variable.iter().rev() {
+                    own[position] = [Class::Raw, Class::Obj, Class::TObj][index % 3];
                     index /= 3;
                 }
                 result.push(ObjectRoot::Method { class: class.clone(), slot, own });

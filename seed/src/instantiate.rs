@@ -91,6 +91,7 @@ fn restore_poly_instances(source: &mut Program, templates: &[FnDef]) {
                     class: crate::check::poly_family_of(own),
                     tparams: vector.len(),
                     own: vec![own],
+                    own_formers: Vec::new(),
                 });
             }
         }

@@ -19959,6 +19959,12 @@ int main(void) {{
                 slot["own"].as_str().unwrap()
             }).collect::<Vec<_>>();
             assert_eq!(layouts, ["RR", "RO", "RT", "OR", "OO", "OT", "TR", "TO", "TT"]);
+            let higher = manifest.as_object().unwrap()["method_families"].as_array().unwrap().iter()
+                .find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Higher")
+                .expect("an uncalled method publishes its valid layouts").as_object().unwrap();
+            let layouts = higher["slots"].as_array().unwrap().iter()
+                .map(|s| s.as_object().unwrap()["own"].as_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(layouts, ["OR", "OO", "OT"]);
             let _ = std::fs::remove_dir_all(&dir);
         }).unwrap().join().unwrap();
     }
@@ -20510,6 +20516,7 @@ int main(void) {{
                 class: "Add".to_string(),
                 tparams: 0,
                 own: vec![0],
+                own_formers: Vec::new(),
             },
             InstanceDef {
                 id: gid("Main.Add_Maybe"),
@@ -20519,6 +20526,7 @@ int main(void) {{
                 class: "Add".to_string(),
                 tparams: 0,
                 own: vec![0],
+                own_formers: Vec::new(),
             },
         ];
         assert_eq!(run("instance_dictionary_and_method_call", &prog), 42);
