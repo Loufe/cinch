@@ -235,9 +235,12 @@ impl Fragment<'_> {
         }
         if op == b"call" {
             let width = self.input.width()?;
-            for token in [b"@".as_slice(), b"llvm", b".", b"ctpop", b"."] {
+            for token in [b"@".as_slice(), b"llvm", b"."] {
                 self.input.expect(token)?;
             }
+            let intrinsic = self.input.next()?;
+            if !matches!(intrinsic, b"ctpop" | b"cttz" | b"ctlz") { return None; }
+            self.input.expect(b".")?;
             if self.input.width()? != width {
                 return None;
             }
@@ -246,6 +249,33 @@ impl Fragment<'_> {
                 return None;
             }
             let mut value = self.operand(c, width)?;
+            if intrinsic != b"ctpop" {
+                self.input.expect(b",")?;
+                self.input.expect(b"i1")?;
+                self.input.expect(b"false")?;
+                let mask = literal(c, u64::MAX >> (64 - width));
+                if intrinsic == b"cttz" {
+                    // (x - 1) & ~x sets exactly the trailing zero bits.
+                    let one = literal(c, 1);
+                    let below = c.push(CORE_PRIMOP, CT_I64, PRIM_SUB, value, one);
+                    let inverted = c.push(CORE_PRIMOP, CT_I64, PRIM_BIT_XOR, value, mask);
+                    value = c.push(CORE_PRIMOP, CT_I64, PRIM_BIT_AND, below, inverted);
+                } else {
+                    // Fill down from the highest bit. Inverting within the
+                    // input width also gives the defined result for zero.
+                    let mut bits = 1;
+                    while bits < width {
+                        let slot = u32::from(self.arity) + self.bindings.len() as u32;
+                        self.bindings.push((b"", width, value));
+                        let x = c.push(CORE_LOCAL, CT_I64, 0, slot, 0);
+                        let shift = literal(c, bits.into());
+                        let shifted = c.push(CORE_PRIMOP, CT_I64, PRIM_SHR, x, shift);
+                        value = c.push(CORE_PRIMOP, CT_I64, PRIM_BIT_OR, x, shifted);
+                        bits *= 2;
+                    }
+                    value = c.push(CORE_PRIMOP, CT_I64, PRIM_BIT_XOR, value, mask);
+                }
+            }
             self.input.expect(b")")?;
             // Sum adjacent groups of bits in parallel, doubling their
             // width at each step. Bind intermediates once, as in LLVM SSA.
@@ -311,6 +341,8 @@ impl Fragment<'_> {
             b"add" => PRIM_ADD,
             b"sub" => PRIM_SUB,
             b"mul" => PRIM_MUL,
+            b"udiv" => PRIM_UDIV,
+            b"urem" => PRIM_UMOD,
             b"and" => PRIM_BIT_AND,
             b"or" => PRIM_BIT_OR,
             b"xor" => PRIM_BIT_XOR,
