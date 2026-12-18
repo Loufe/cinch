@@ -300,7 +300,7 @@ fn flags_digest(flags: &[String]) -> String {
 }
 
 fn object_flags(opt: usize, extra: &[String]) -> Vec<String> {
-    let mut flags = vec![format!("-O{opt}"), "-Wno-override-module".into()];
+    let mut flags = shard_ir::ir_compile_flags(opt);
     if sys::host_system() == "Linux" {
         flags.extend(["-ffunction-sections".into(), "-fdata-sections".into()]);
     }
@@ -1734,6 +1734,26 @@ impl Pool {
         Self { state, threads }
     }
 
+    fn submit_frontend(
+        &self,
+        weight: u64,
+        name: String,
+        tx: mpsc::Sender<Event>,
+        build: impl FnOnce(&str) -> Result<Front, String> + Send + 'static,
+    ) {
+        self.submit_priority(PRIORITY_FRONTEND, weight, move || {
+            let result = build(&name);
+            // Hold this slot until the coordinator queues newly unblocked
+            // frontends. Otherwise an object job can occupy the last slot
+            // just before a dependency unlocks the critical path. Dropping
+            // the completion (including on error) releases the worker.
+            let (release, wait) = mpsc::channel();
+            if tx.send(Event::Front(name, result, release)).is_ok() {
+                let _ = wait.recv();
+            }
+        });
+    }
+
     fn submit_priority(&self, tier: u8, weight: u64, job: impl FnOnce() + Send + 'static) {
         let (lock, cv) = &*self.state;
         let mut q = lock.lock().unwrap();
@@ -1764,7 +1784,7 @@ impl Drop for Pool {
 }
 
 enum Event {
-    Front(String, Result<Front, String>),
+    Front(String, Result<Front, String>, mpsc::Sender<()>),
     Object(
         String,
         usize,
@@ -1893,9 +1913,10 @@ struct Builder {
     shared_roots_path: Option<PathBuf>,
     built: BTreeMap<String, Arc<Built>>,
     pending_entries: BTreeMap<String, Vec<Option<String>>>,
-    pool: Pool,
-    tx: mpsc::Sender<Event>,
+    // Disconnect pending completions before joining pool threads on drop.
     rx: mpsc::Receiver<Event>,
+    tx: mpsc::Sender<Event>,
+    pool: Pool,
     objects_pending: usize,
     compiled: usize,
     reused: usize,
@@ -2130,6 +2151,7 @@ impl Builder {
         let mut errors = Vec::new();
         let mut library_requests = String::new();
         let mut partial_modules = Vec::new();
+        let mut handoff = None;
         loop {
             if errors.is_empty() {
                 for name in &modules {
@@ -2152,14 +2174,13 @@ impl Builder {
                             .collect();
                         let roots = self.roots.get(&name).cloned().unwrap_or_default();
                         let tx = self.tx.clone();
-                        self.pool.submit_priority(PRIORITY_FRONTEND, weight, move || {
-                            let result =
-                                build_one(&config, &cache_dir, &serve_pool, &name, &roots, &built);
-                            let _ = tx.send(Event::Front(name, result));
+                        self.pool.submit_frontend(weight, name, tx, move |name| {
+                            build_one(&config, &cache_dir, &serve_pool, name, &roots, &built)
                         });
                     }
                 }
             }
+            drop(handoff.take());
             if running == 0 {
                 break;
             }
@@ -2169,7 +2190,8 @@ impl Builder {
                         errors.push(e);
                     }
                 }
-                Event::Front(name, result) => {
+                Event::Front(name, result, release) => {
+                    handoff = Some(release);
                     running -= 1;
                     match result {
                         Err(e) => errors.push(e),
@@ -3340,6 +3362,24 @@ mod tests {
         assert!(weights["Root"] > weights["Heavy"]);
         assert!(weights["Heavy"] > weights["Light"]);
         assert!(weights["Light"] > weights["Alone"]);
+    }
+
+    #[test]
+    fn frontend_handoff_lets_new_dependencies_overtake_queued_objects() {
+        let pool = Pool::new(1);
+        let (tx, rx) = mpsc::channel();
+        let (order, results) = mpsc::channel();
+        pool.submit_frontend(1, "dependency".into(), tx, |_| Err("refused".into()));
+        let object = order.clone();
+        pool.submit_priority(PRIORITY_OBJECT, 100, move || object.send("object").unwrap());
+        let Event::Front(_, Err(_), release) = rx.recv().unwrap() else {
+            panic!("expected frontend error");
+        };
+        // The coordinator still has a ready sibling to dispatch on retry.
+        pool.submit_priority(PRIORITY_FRONTEND, 1, move || order.send("frontend").unwrap());
+        drop(release);
+        drop(pool);
+        assert_eq!(results.into_iter().collect::<Vec<_>>(), ["frontend", "object"]);
     }
 
     #[test]

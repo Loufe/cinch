@@ -2074,6 +2074,17 @@ pub fn compile_shards(
     Ok((code, log))
 }
 
+/// Shared defaults for compiling LLVM IR to an object. Apple Clang otherwise
+/// launches a separate cc1 process for each module or shard. Keep extra flags
+/// last so explicit driver options still take precedence.
+pub(crate) fn ir_compile_flags(opt: impl std::fmt::Display) -> Vec<String> {
+    let mut flags = vec![format!("-O{opt}"), "-Wno-override-module".to_string()];
+    if cfg!(target_os = "macos") {
+        flags.push("-fintegrated-cc1".into());
+    }
+    flags
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compile_shards_measured(
     shards: &[PathBuf],
@@ -2087,7 +2098,7 @@ pub fn compile_shards_measured(
     mut cache: Option<&mut ObjectCache>,
 ) -> Result<(i32, String, sys::ProcUsage), String> {
     let batch_started = std::time::Instant::now();
-    let mut flags = vec![format!("-O{opt_level}"), "-Wno-override-module".to_string()];
+    let mut flags = ir_compile_flags(opt_level);
     flags.extend(extra.iter().cloned());
 
     let mut entries: Vec<Option<PathBuf>> = Vec::with_capacity(shards.len());

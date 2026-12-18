@@ -94,6 +94,14 @@ pub struct LinkShardCache {
     pub files: Vec<(PathBuf, String)>,
 }
 
+/// A preceding build of the same sources can supply specialization requests
+/// even when a different seed means its generated IR may legitimately differ.
+#[derive(Clone, Copy)]
+pub enum PreviousStage<'a> {
+    RootsOnly(&'a Path),
+    Compare(&'a Path),
+}
+
 impl BootstrapContext {
     pub fn from_env() -> Self {
         let root = sys::find_repo_root();
@@ -1540,10 +1548,11 @@ impl BootstrapContext {
             } else {
                 None
             };
-            let compare_ir_with = if stage == 3 && !n_minus_1 {
-                Some(self.build.join("stage2"))
-            } else {
-                None
+            let previous_dir = self.build.join(format!("stage{}", stage - 1));
+            let previous = match (stage, n_minus_1) {
+                (3, true) => Some(PreviousStage::RootsOnly(&previous_dir)),
+                (3, false) => Some(PreviousStage::Compare(&previous_dir)),
+                _ => None,
             };
             return self.build_self_checked(
                 builder,
@@ -1556,7 +1565,7 @@ impl BootstrapContext {
                 true,
                 Some(&selected),
                 seed_kind,
-                compare_ir_with.as_deref(),
+                previous,
             );
         }
         let stage_started = Instant::now();
@@ -1819,7 +1828,7 @@ impl BootstrapContext {
         publish_interfaces: bool,
         selected: Option<&crate::base_artifact::AdmittedSelectedProvider>,
         seed_kind: Option<&str>,
-        compare_ir_with: Option<&Path>,
+        previous: Option<PreviousStage<'_>>,
     ) -> Result<PathBuf, String> {
         let fallback;
         let provider = match selected {
@@ -1978,6 +1987,11 @@ impl BootstrapContext {
             .unwrap_or_else(|| self.build.join("shard-cache"));
         let cache = std::sync::Arc::new(shard_ir::ObjectCache::new(obj_cache_dir, &clang)?);
 
+        let (roots_from, compare_ir_with) = match previous {
+            Some(PreviousStage::Compare(dir)) => (Some(dir), Some(dir)),
+            Some(PreviousStage::RootsOnly(dir)) => (Some(dir), None),
+            None => (None, None),
+        };
         let (compare_modules, compare_main_ir) = if let Some(prev_dir) = compare_ir_with {
             let prev_manifest = prev_dir.join("modules.json");
             if prev_manifest.is_file() {
@@ -2009,7 +2023,7 @@ impl BootstrapContext {
         }
 
         let mut extra_roots = Vec::new();
-        if let Some(prev_dir) = compare_ir_with {
+        if let Some(prev_dir) = roots_from {
             let prev_roots = prev_dir.join("discovered-roots.json");
             if prev_roots.is_file() {
                 extra_roots.push(prev_roots);
@@ -2626,7 +2640,7 @@ impl BootstrapContext {
                     true,
                     Some(&selected),
                     None,
-                    Some(&second),
+                    Some(PreviousStage::Compare(&second)),
                 )?;
                 converged = self.stages_match(&second, &third)?;
             }
