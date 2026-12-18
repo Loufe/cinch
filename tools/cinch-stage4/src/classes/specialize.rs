@@ -3,6 +3,27 @@
 //! dictionary from whichever caller happened to be checked first.
 use super::*;
 
+// Lifted closures bind their captures with leading lets. The first
+// two environment words hold the entry point and arity.
+fn capture_slots(core: &CoreSlab, node: usize, root: u32) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut body = root as usize;
+    std::iter::from_fn(move || {
+        while core.tag[body] == CORE_LET {
+            let projection = core.data_a[body] as usize;
+            if core.tag[projection] != CORE_PROJ { break; }
+            let env = core.data_a[projection] as usize;
+            if core.tag[env] != CORE_LOCAL || core.data_a[env] != 0 { break; }
+            let i = core.data_b[projection].checked_sub(2)?;
+            if i >= core.aux[node] as u32 { break; }
+            let value = core.extra[(core.data_b[node] + i) as usize] as usize;
+            let slot = core.aux[body] as usize;
+            body = core.data_b[body] as usize;
+            if core.tag[value] == CORE_LOCAL { return Some((slot, core.data_a[value] as usize)); }
+        }
+        None
+    })
+}
+
 struct Template {
     function: CoreFnMeta,
     receivers: Vec<usize>,
@@ -134,24 +155,9 @@ impl Functions {
             if core.tag[node] != CORE_CLOSURE || core.aux[node] == 0 { continue; }
             let target = core.data_a[node];
             let Some(child) = self.get(core, target) else { continue };
-            let mut captures = Vec::new();
-            let mut body = child.root_core as usize;
-            while core.tag[body] == CORE_LET {
-                let projection = core.data_a[body] as usize;
-                if core.tag[projection] != CORE_PROJ { break; }
-                let env = core.data_a[projection] as usize;
-                if core.tag[env] != CORE_LOCAL || core.data_a[env] != 0 { break; }
-                let Some(i) = core.data_b[projection].checked_sub(2) else { break };
-                if i >= core.aux[node] as u32 { break; }
-                let value = core.extra[(core.data_b[node] + i) as usize] as usize;
-                if core.tag[value] == CORE_LOCAL {
-                    let outer = core.data_a[value] as usize;
-                    if let Some(&key) = classes.callback_results.get(&(f.def_id, outer)) {
-                        captures.push((core.aux[body] as usize, key));
-                    }
-                }
-                body = core.data_b[body] as usize;
-            }
+            let captures: Vec<_> = capture_slots(core, node, child.root_core)
+                .filter_map(|(slot, outer)| Some((slot, *classes.callback_results.get(&(f.def_id, outer))?)))
+                .collect();
             if captures.is_empty() { continue; }
             let id = clone_definition(hdr, target, child.arity);
             for (slot, key) in captures {
@@ -208,7 +214,7 @@ fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
 // A literal closure belongs to one site. Resolve its inputs from the
 // caller before specializing calls inside its independently numbered body.
 fn infer_inputs(classes: &mut ClassSlab, core: &CoreSlab, functions: &Functions) {
-    if classes.signatures.inputs.is_empty() { return; }
+
     let evidence: Vec<_> = core.fns.par_iter().flat_map_iter(|f| {
         let start = f.node_start as usize;
         let end = start + f.node_count as usize;
@@ -216,6 +222,17 @@ fn infer_inputs(classes: &mut ClassSlab, core: &CoreSlab, functions: &Functions)
         if !core.tag[start..end].contains(&CORE_CLOSURE) { return found; }
         let mut calls = None;
         for n in start..end {
+            if core.tag[n] == CORE_CLOSURE && core.aux[n] != 0 {
+                let Some(child) = functions.get(core, core.data_a[n]) else { continue };
+                let params = classes.signatures.parameters(f.def_id);
+                if params.is_empty() || !calls.get_or_insert_with(|| CallIndex::new(core, f)).owns(n) { continue; }
+                for (slot, outer) in capture_slots(core, n, child.root_core) {
+                    if let Some(&ty) = params.get(outer).filter(|&&ty| ty != 0) {
+                        found.push((child.def_id, child.arity, slot, ty));
+                    }
+                }
+                continue;
+            }
             if core.tag[n] != CORE_GLOBAL { continue; }
             let Some(inputs) = classes.signatures.inputs.get(&core.data_a[n]) else { continue };
             let index = calls.get_or_insert_with(|| CallIndex::new(core, f));
@@ -241,6 +258,10 @@ fn infer_inputs(classes: &mut ClassSlab, core: &CoreSlab, functions: &Functions)
     }
     for ((id, arity, slot), key) in resolved {
         let Some(ty) = key else { continue };
+        if slot >= arity as usize {
+            classes.callback_results.insert((id, slot), (0, ty));
+            continue;
+        }
         if classes.signatures.parameters(id).is_empty() {
             classes.signatures.allocate(id, arity as usize, 0);
         }

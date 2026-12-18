@@ -1060,7 +1060,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     let mut expanded = Vec::new();
     for &id in &hdr.fn_def_ids {
         let def = &hdr.defs[id as usize];
-        if def.decl_tag != AST_DECL_VAL_DEF || def.arity != 0 || def.scheme_ty == TID_ANY { continue; }
+        if def.decl_tag != AST_DECL_VAL_DEF || def.scheme_ty == TID_ANY { continue; }
         let mut head = def.body_node as usize;
         let mut supplied = 0usize;
         while ast.tag.get(head) == Some(&AST_EXPR_APP) {
@@ -1079,8 +1079,8 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             declared += 1;
             ty = hdr.global_types.data_b[ty] as usize;
         }
-        if declared == missing as usize {
-            expanded.push((id, missing));
+        if declared == def.arity as usize + missing as usize {
+            expanded.push((id, declared as u16));
         }
     }
     for (id, arity) in expanded {
@@ -1688,10 +1688,22 @@ impl<'a> BodyChecker<'a> {
         let b = self.chunk.data_b[head];
         let local = tag == CORE_LOCAL;
         let (total, name_tok) = if local {
-            let Some(index) = self.locals.iter().rev()
-                .find(|l| u32::from(l.slot) == a).and_then(|l| l.closure) else { return root };
-            let lifted = self.chunk.fns[index.get() as usize - 1];
-            (lifted.arity as usize - 1, lifted.name_tok)
+            let Some(binding) = self.locals.iter().rev()
+                .find(|l| u32::from(l.slot) == a) else { return root };
+            if let Some(index) = binding.closure {
+                let lifted = self.chunk.fns[index.get() as usize - 1];
+                (lifted.arity as usize - 1, lifted.name_tok)
+            } else {
+                // A function parameter has no lifted body in this scope.
+                // Its declared arrows still specify the indirect call ABI.
+                let mut ty = binding.ty;
+                let mut arity = 0;
+                while let (TY_ARROW, _, result) = self.cells.inspect(&self.hdr.global_types, ty) {
+                    arity += 1;
+                    ty = result;
+                }
+                (arity, 0)
+            }
         } else {
             let target = match tag {
                 CORE_CTOR => b,
