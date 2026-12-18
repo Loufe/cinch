@@ -1194,10 +1194,7 @@ impl OuterCaptureCtx {
 
 struct Extract {
     dst: u16,
-    parent: u16,
-    index: u16,
-    record: Option<GlobalId>,
-    projected: crate::projections::Field,
+    projection: u32,
 }
 
 fn sequence_constructor(scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab,
@@ -1441,7 +1438,18 @@ impl<'a> BodyChecker<'a> {
                     let sub_ty = self.projected_type(expected_ty, field_idx as usize)
                         .unwrap_or_else(|| self.cells.fresh_var());
                     let sub_slot = self.alloc_anon_slot();
-                    extracts.push(Extract { dst: sub_slot, parent: scrut_slot, index: field_idx, record, projected });
+                    // Guard and body share the projection and its nominal evidence.
+                    let p = self.chunk.push(CORE_LOCAL, CT_PTR, 0, scrut_slot as u32, 0);
+                    if let Some(record) = record { self.chunk.nominals.push((p, crate::projections::TypeName::Declared(record))); }
+                    let param = match projected {
+                        crate::projections::Field::Parameter(i) => u16::try_from(i + 1).unwrap_or(0),
+                        _ => 0,
+                    };
+                    let proj = self.chunk.push(CORE_PROJ, CT_I64, param, p, field_idx as u32);
+                    if let crate::projections::Field::Named(id) = projected {
+                        self.chunk.nominals.push((proj, id));
+                    }
+                    extracts.push(Extract { dst: sub_slot, projection: proj });
                     self.bind_pattern_extracts(sub, sub_ty, MULT_MANY, sub_slot, extracts, depth + 1);
                 }
             }
@@ -1508,17 +1516,7 @@ impl<'a> BodyChecker<'a> {
 
     fn wrap_extracts(&mut self, extracts: &[Extract], mut body: u32, body_rep: u8) -> u32 {
         for field in extracts.iter().rev() {
-            let p = self.chunk.push(CORE_LOCAL, CT_PTR, 0, field.parent as u32, 0);
-            if let Some(record) = field.record { self.chunk.nominals.push((p, crate::projections::TypeName::Declared(record))); }
-            let param = match field.projected {
-                crate::projections::Field::Parameter(i) => u16::try_from(i + 1).unwrap_or(0),
-                _ => 0,
-            };
-            let proj = self.chunk.push(CORE_PROJ, CT_I64, param, p, field.index as u32);
-            if let crate::projections::Field::Named(id) = field.projected {
-                self.chunk.nominals.push((proj, id));
-            }
-            body = self.chunk.push(CORE_LET, body_rep, field.dst, proj, body);
+            body = self.chunk.push(CORE_LET, body_rep, field.dst, field.projection, body);
         }
         body
     }
@@ -2165,6 +2163,7 @@ impl<'a> BodyChecker<'a> {
 
                 // Slot 0 = env_ptr (closure struct pointer); slots 1..=nparams = lambda args!
                 self.next_slot = arity;
+                let lam_node_start = self.chunk.tag.len() as u32;
                 let mut extracts = Vec::new();
                 // A returned lambda consumes the remaining arrows of the
                 // enclosing signature. Keep parameter types when lifting it.
@@ -2183,7 +2182,6 @@ impl<'a> BodyChecker<'a> {
                     self.bind_pattern_extracts(pat, pty, MULT_MANY, (k + 1) as u16, &mut extracts, 0);
                 }
 
-                let lam_node_start = self.chunk.tag.len() as u32;
                 let (mut lam_body, tb) = self.check_value_as(cur_body, depth + 1, result);
                 let lam_rep = self.cells.core_rep(&self.hdr.global_types, tb);
                 lam_body = self.wrap_extracts(&extracts, lam_body, lam_rep);

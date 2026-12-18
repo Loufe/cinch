@@ -1821,7 +1821,12 @@ impl CallIndex {
             if child < start || child >= n { continue; }
             match core.tag[n] {
                 CORE_APP => { parents.entry(child).and_modify(|v| *v = None).or_insert(Some(n)); }
-                CORE_LET => { locals.entry(core.aux[n] as usize).and_modify(|v| *v = None).or_insert(Some(child)); }
+                CORE_LET => {
+                    // The guard and body can bind the same projection twice.
+                    locals.entry(core.aux[n] as usize).and_modify(|v| {
+                        if *v != Some(child) { *v = None; }
+                    }).or_insert(Some(child));
+                }
                 _ => {}
             }
         }
