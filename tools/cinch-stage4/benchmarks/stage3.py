@@ -7,6 +7,7 @@ Source preparation, bootstrap and the changed-source smoke run separately.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import statistics
@@ -35,6 +36,8 @@ def materialize(stage, corpus):
 PROBES = [
     ("salsa_compiler/cinch_build_default_query_cache_end_to_end", 42),
     ("arrays/array_test_interfaces", 0),
+    ("cinch_stage4/tuple_rows", 70),
+    ("cinch_stage4/tuple_borrow", 42),
 ]
 
 
@@ -45,9 +48,14 @@ def smoke(work, compiler, archive):
         (work / "probe.ll").unlink(missing_ok=True)
         subprocess.run([compiler, "--emit-ir-only", "probe.cinch", "probe.ll"],
                        cwd=work, check=True, timeout=15)
+        if source == "cinch_stage4/tuple_rows":
+            ir = (work / "probe.ll").read_bytes()
+            if b"call ptr @cinch.typed.alloc.ctor." in ir:
+                raise RuntimeError(f"{compiler} allocated a tuple for local pattern matching")
         subprocess.run(["clang", "-Wl,-dead_strip", "probe.ll", archive, "-o", "probe"],
                        cwd=work, check=True)
-        result = subprocess.run([work / "probe"], cwd=work, timeout=5)
+        result = subprocess.run([work / "probe"], cwd=work, timeout=5,
+                                env=dict(os.environ, CINCH_RC_DEBUG="1", CINCH_LEAK_CHECK="1"))
         if result.returncode != expected:
             raise RuntimeError(f"{compiler} compiled {source} to exit {result.returncode}")
 
@@ -94,7 +102,7 @@ def main():
               flush=True)
         for compiler in (stage / "cinch", image):
             smoke(work, compiler, archive)
-            print(f"{compiler.name} passed both executable probes")
+            print(f"{compiler.name} passed {len(PROBES)} executable probes")
         # The second refusal requires admitting the entire real interface
         # package, before attempting to open the object configuration.
         for package, config, expected in (
@@ -106,7 +114,7 @@ def main():
             if normal != fast:
                 raise RuntimeError(f"worker refusal differs: {normal!r} vs {fast!r}")
             print(f"worker diagnostics match for {expected.decode()}")
-        # Exercise two distinct compilations in the same process, including
+        # Exercise distinct compilations in the same process, including
         # recovery from invalid input and cleanup between phase arenas.
         requests = ["invalid"]
         outputs = []
@@ -156,7 +164,7 @@ def main():
                 if artifact.read_bytes() != original.read_bytes():
                     raise RuntimeError(f"{compiler} differs from Stage 3 for {original}")
             reference = emitted
-            print(f"{compiler.name} recovered from invalid input and compiled both clients")
+            print(f"{compiler.name} recovered from invalid input and compiled {len(PROBES)} clients")
         print(f"worker LLVM IR and {len(modules)} compiler module interfaces match byte for byte")
 
 

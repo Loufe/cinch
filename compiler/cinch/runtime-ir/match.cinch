@@ -2,7 +2,7 @@ import cinch/nominal (GlobalSymbol)
 import cinch/object (RuntimeUnit, LentContract, object-variant, llvm-object-symbol)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CCase, CCast, CDischarge, CForget, CGuard, CIf, CLet, CLocal, CPConstructor, CPDone, CPField, CPTuple, CPVar, CPWild, CProved, CRecursiveBinding, CRecursiveBindingsEnd, CRefine, CRefineProof, CRequire, CTuple, CUse, CorePattern, CoreTerm, UniformData, core-constructor-fields, core-data-layout, core-type, recursive-box-slots)
+import cinch/core/syntax (CArgument, CArgumentsEnd, CAlternative, CAlternativesEnd, CApply, CCase, CCast, CDischarge, CForget, CGuard, CIf, CLet, CLocal, CPConstructor, CPDone, CPField, CPProof, CPTuple, CPVar, CPWild, CProved, CRecursiveBinding, CRecursiveBindingsEnd, CRefine, CRefineProof, CRequire, CTuple, CUse, CorePattern, CoreTerm, UniformData, core-constructor-fields, core-data-layout, core-type, recursive-box-slots)
 import cinch/core/ops (CoreDefinition, unique)
 import cinch/core/late-case (cancel-construction)
 import cinch/core/grind/simplex (core-alternative-covers)
@@ -21,7 +21,7 @@ import data/array
 import cinch/ownership (term-uses-id, arm-has-reuse-alloc, alts-have-reuse-alloc)
 import cinch/document
 import cinch/runtime-ir/plan (ChainDispatch, HeaderDispatch, ImmediateDispatch, NoArm, RuntimeContext, TagArm, WordArm, Writer, arguments, arity, arm-plan, base, call, case-dispatch, cat, constructor, continue-if, count-boxed-ctor-arms, data-declaration, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, entry, ev-in-ev-function, flat-pattern-fields, fresh, head, insn-parts, insn2, insn3, insn5, insn6, is-value-type, join, line, line-label, list-at-least-two, list-null, local, named, program-has-view-proxies, refuse, resolve-view-proxy, row-guarded, scheme-supported, source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev, value-llvm, value-llvms, wide-type, with-representations, word-class, word-type, worker-definition, writer-program, ww-plan)
-import cinch/runtime-ir/llvm (same-classes, all-i64-llvms, any-arm-guarded, best-discriminating-pos, branch-direct-cmp, branch-select-i1, branch-unwrap-not, can-sink-reset-reuse, class-vector, constructor-context, constructor-tag-for, count-op, data-descriptor, drop-unused-reset-fields, dup-used-reset-fields, emit-phi-join, fields-are-dead, flat-field-ids, fvals-as-borrowed, gep-i64-slot, group-strings-by-byte, group-strings-by-len, has-top-guard, load-reset-fields, load-word, local-function-value, nat-switch-entries, prepare-match, request-data, runtime-source-bindings, single-ctor-fields, static-word, store-fields, string-bytes, trivial-pure-arm, unsupported, val-code, value-live-in-body, wide-code)
+import cinch/runtime-ir/llvm (pattern-is-dead, same-classes, all-i64-llvms, any-arm-guarded, best-discriminating-pos, branch-direct-cmp, branch-select-i1, branch-unwrap-not, can-sink-reset-reuse, class-vector, constructor-context, constructor-tag-for, count-op, data-descriptor, drop-unused-reset-fields, dup-used-reset-fields, emit-phi-join, fields-are-dead, flat-field-ids, fvals-as-borrowed, gep-i64-slot, group-strings-by-byte, group-strings-by-len, has-top-guard, load-reset-fields, load-word, local-function-value, nat-switch-entries, prepare-match, request-data, runtime-source-bindings, single-ctor-fields, static-word, store-fields, string-bytes, trivial-pure-arm, unsupported, val-code, value-live-in-body, wide-code)
 import cinch/runtime-ir/ownership (SwitchJoin, alternatives-llvm, borrowed-local-word, call-spine, clause-pattern-irrefutable, collect-string-arms, collect-tag-groups, deferred-constructor, drop-locals, erased-constructor-call, field-words, flat-field-types, free-reuse-token, fval-field-ids, inline-body-shape, is-bare-value-local, is-string-type, knot-local, knot-pointer, local-isa-scope, matching-reuse-ctor, request-layout, reset-partition-fields, stamp-reuse-header, store-reuse-words, switch-join, tag-group-switch-entries, term-fields, term-types, typed-call, typed-values, val-refusal, wide-refusal, writer-type-is-non-nullary-unique)
 import cinch/runtime-ir/array (all-clause-patterns-irrefutable, allocate-knots, args-have-frame-borrowed, clear-knots, cpr-agg-type, cpr-plan, function-is-multiversion, inline-admitted, inline-depth, parameter-locals, parameter-value, pop-inline, push-inline, release-terms, runtime-source-position, runtime-source-restore, wide-knot, ww-flatten-args, ww-param-llvms)
 import cinch/runtime-ir/foreign (CsrPlan, CsrArm, FoldCase, cpr-emit-extract, cpr-release-fields, csr-agg-type, csr-test-first, csr-emit-extract-words, csr-plan, ev-fresh-id, fold-alternatives, fold-field-locals, inline-scrutinee, known-constructor-fields, poly-class-positions, select-positions, vector-index, with-writer-rigids, writer-rigids, zip-classes)
@@ -29,6 +29,7 @@ import cinch/runtime-ir/alloc (ExprHooks, eval-borrow-args, allocate, allocate-t
 
 export FieldMove (..), branch, case-value-mode, case-value-mode-u, decision-constructor, decision-expression, emit-reset-reuse, evaluate-move, fold-known-case, inline-call, knot-expression, match-alternative, match-alternative-with-tag, match-clause, match-clause-info, move-field, poly-components, poly-project, tuple, worker-result
 export late-case, reset-reuse-arm
+export CaseInput (..), input-roots, match-input, tuple-input, case-input-value
 
 decision-constructor: Span -> Bool -> Writer -> (Writer, String)
 decision-constructor sp positive w = allocate w (if positive then 0 else 1) []
@@ -455,36 +456,99 @@ case-value-mode-u-inner hooks definitions locals w ty value owned is-uniq altern
                 (case collect-tag-groups one alternatives [] of
                   Some (groups, def-opt) | list-length groups >= 3 -> (case-grouped-switch hooks) definitions locals one ty value owned base groups def-opt
                   other -> (case-chain hooks) definitions locals one ty value owned alternatives)
+-- A case that only destructures a tuple of local words can read those
+-- words directly. Keep the enclosing locals alive through every guard and
+-- failed row. A pattern binding the whole tuple still needs the object.
+data CaseInput
+  | WordInput: Option String -> UType -> String -> Bool -> CaseInput
+  | TupleInput: List String -> CaseInput
+
+tuple-rows: CoreTerm -> Bool
+tuple-rows alternatives = case alternatives of
+  CAlternativesEnd _ -> True
+  CAlternative _ (CPTuple _ _ _) _ rest -> tuple-rows rest
+  CAlternative _ pat body rest -> pattern-is-dead (Some body) pat && tuple-rows rest
+  other -> False
+
+local-words: List Local -> Writer -> CoreTerm -> Option (List String)
+local-words locals w fields = case fields of
+  CArgumentsEnd _ -> Some []
+  CArgument _ first rest -> case first of
+    CLocal _ ty _ _ [] | word-type (w.context) ty -> (case borrowed-local-word locals first of
+      Some word -> (case local-words locals w rest of Some more -> Some (word : more); None -> None)
+      None -> None)
+    other -> None
+  other -> None
+
+tuple-input: List Local -> Writer -> CoreTerm -> CoreTerm -> Option CaseInput
+tuple-input locals w value alternatives = case value of
+  CTuple _ _ fields | tuple-rows alternatives -> (case local-words locals w fields of
+    Some words -> Some (TupleInput words)
+    None -> None)
+  other -> None
+
+input-roots: CaseInput -> List Local -> List Local
+input-roots input roots = case input of
+  WordInput _ ty value True -> Discard ty value : roots
+  other -> roots
+
+match-words: CoreTerm -> CorePattern -> List String -> String -> Writer -> (Writer, List Local)
+match-words body fields words failed w = case fields of
+  CPDone sp -> case words of
+    [] -> (w, [])
+    other -> (refuse w sp "extra tuple fields in case", [])
+  CPField _ (CPProof _ _ _ _) rest -> match-words body rest words failed w
+  CPField sp pat rest -> case words of
+    [] -> (refuse w sp "missing tuple field in case", [])
+    word : more -> if pattern-is-dead (Some body) pat then match-words body rest more failed w
+      else case match-pattern-with-tag None (Some body) pat word failed w of
+        (matched, bindings) -> case match-words body rest more failed matched of
+          (done, later) -> (done, bindings <> later)
+  other -> (refuse w (Span 0 0 1 1) "malformed tuple pattern", [])
+
+match-input: CaseInput -> CorePattern -> CoreTerm -> List Local -> String -> Writer -> (Writer, List Local, CoreTerm)
+match-input input pat body locals failed w = case input of
+  WordInput tag _ value _ -> match-alternative-with-tag tag pat body locals value failed w
+  TupleInput words -> case prepare-match [pat] body locals w of
+    ([CPTuple _ _ fields], rebuilt, ready) -> (case match-words rebuilt fields words failed ready of
+      (done, bindings) -> (runtime-source-bindings bindings done, bindings, rebuilt))
+    ([unused], rebuilt, ready) | pattern-is-dead (Some rebuilt) unused -> (ready, [], rebuilt)
+    other -> (refuse w (Span 0 0 1 1) "missing checked tuple pattern", [], body)
+
 -- The chain tests one alternative at a time and delivers each taken arm's
 -- value into an SSA `phi` at `casejoin` (zero `%slot = alloca`).
 case-chain: ExprHooks -> List CoreDefinition -> List Local -> Writer -> UType -> String -> Bool -> CoreTerm -> (Writer, String)
 case-chain hooks definitions locals w ty value owned alternatives =
+  let (ready-w, hoisted) =
+        if count-boxed-ctor-arms w alternatives >= 2 then
+          (case constructor-tag-for w ty value of (loaded, tag) -> (loaded, Some tag))
+        else (w, None) in
+  (case-input-value hooks) definitions locals ready-w (WordInput hoisted ty value owned) alternatives
+
+case-input-value: ExprHooks -> List CoreDefinition -> List Local -> Writer -> CaseInput -> CoreTerm -> (Writer, String)
+case-input-value hooks definitions locals w input alternatives =
   let result-ty = alternatives-llvm w alternatives in
   let (two, joined) = fresh w "casejoin" in
-  let (ready-w, hoisted) =
-        if count-boxed-ctor-arms two alternatives >= 2 then
-          (case constructor-tag-for two ty value of (loaded, tag) -> (loaded, Some tag))
-        else (two, None) in
-  case (case-rows-with-tag hooks) hoisted definitions locals ready-w ty value owned joined alternatives [] of
+  case (case-rows hooks) input definitions locals two joined alternatives [] of
     (finished, incoming) -> emit-phi-join finished joined result-ty incoming
 -- The LLVM type of the value a case's alternatives produce.
-case-rows-with-tag: ExprHooks -> Option String -> List CoreDefinition -> List Local -> Writer -> UType -> String -> Bool -> String -> CoreTerm -> List (String, String) -> (Writer, List (String, String))
-case-rows-with-tag hooks hoisted definitions locals w ty value owned joined alternatives incoming = case alternatives of
+case-rows: ExprHooks -> CaseInput -> List CoreDefinition -> List Local -> Writer -> String -> CoreTerm -> List (String, String) -> (Writer, List (String, String))
+case-rows hooks input definitions locals w joined alternatives incoming = case alternatives of
   CAlternativesEnd end -> (line w "  unreachable", incoming)
   CAlternative sp pattern body rest ->
     let (one, failed) = fresh w "nextalt" in
-    case match-alternative-with-tag hoisted pattern body locals value failed one of
+    case match-input input pattern body locals failed one of
       (matched, bindings, rebuilt) ->
-        let arm-locals = if owned then bindings <> ((Discard ty value) : locals) else bindings <> locals in
+        let arm-locals = bindings <> input-roots input locals in
         case (guarded-expression hooks) definitions arm-locals matched failed rebuilt of
         (done, result) ->
-          let cleaned = if owned then count-op False ty value done else done in
+          let cleaned = case input of WordInput _ ty value True -> count-op False ty value done; other -> done in
           let pred-blk = cleaned.block in
           let jumped = insn2 cleaned "  br label %" joined in
           let next-in = (result, pred-blk) : incoming in
           let last-irref = (case rest of CAlternativesEnd _ -> not (row-guarded rebuilt) && clause-pattern-irrefutable cleaned pattern; other -> False) in
           if last-irref then (jumped, next-in)
-          else (case-rows-with-tag hooks) hoisted definitions locals (line-label jumped failed) ty value owned joined rest next-in
+          else (case-rows hooks) input definitions locals (line-label jumped failed) joined rest next-in
   other -> (line (refuse w (Span 0 0 1 1) "malformed case alternative spine") "  unreachable", incoming)
 -- One switch for the whole case, then one block per arm. Each arm leaves
 -- through a block of its own, so the join names every predecessor and

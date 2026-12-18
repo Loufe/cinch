@@ -29,7 +29,7 @@ import cinch/runtime-ir/foreign (cpr-emit-extract, CsrPlan, FoldCase, all-raw-fl
 import cinch/runtime-ir/alloc (allocate-typed, bundled-let, closure-with, demand-worker, emit-memcmp-eq, fuse-scoped-arity, fuse-scoped-call, match-fields-for, request-demand, simple-word-let, specialize-local)
 import cinch/runtime-ir/ev (subst-given-term)
 import cinch/runtime-ir/prim (allocate-constructor-fields)
-import cinch/runtime-ir/match (reset-reuse-arm, FieldMove, branch, emit-reset-reuse, evaluate-move, late-case, match-alternative, match-alternative-with-tag, match-clause, match-clause-info, move-field, worker-result)
+import cinch/runtime-ir/match (CaseInput, WordInput, input-roots, match-input, tuple-input, reset-reuse-arm, FieldMove, branch, emit-reset-reuse, evaluate-move, late-case, match-alternative, match-alternative-with-tag, match-clause, match-clause-info, move-field, worker-result)
 import cinch/runtime-ir/expr (evidences, expr-hooks, expression, expressions)
 
 export constructor-worker, cpr-worker, cpr-ww-worker, csr-worker, ev-worker, global-tail-clauses, lambda-worker, proof-worker-stages-named, self-loop-return, source-tail-clauses, tail-borrow-operands, tail-result, trmc-loop-worker-borrowed, worker, worker-clauses, worker-clauses-arena, worker-clauses-sret, ww-worker
@@ -887,10 +887,12 @@ tail-result definitions locals roots context w failed input = let term = late-ca
       Some (word, remaining) -> tail-rows definitions locals remaining context w failed (core-type value) word True alternatives
       None -> case borrowed-local-word locals value of
         Some word -> tail-rows definitions locals roots context w failed (core-type value) word False alternatives
-        None ->
-          let (locals2, roots2) = move-case-scrut-locals locals roots value alternatives in
-          case expression definitions locals2 w value of
-            (ready, word) -> tail-rows definitions locals2 roots2 context ready failed (core-type value) word True alternatives
+        None -> case tuple-input locals w value alternatives of
+          Some input -> tail-chain-input input definitions locals roots context w alternatives
+          None ->
+            let (locals2, roots2) = move-case-scrut-locals locals roots value alternatives in
+            case expression definitions locals2 w value of
+              (ready, word) -> tail-rows definitions locals2 roots2 context ready failed (core-type value) word True alternatives
   CGuard sp ty condition body -> if core-alternative-covers term then
     tail-result definitions locals roots context w failed body
     else (case expression definitions locals w condition of
@@ -1421,7 +1423,7 @@ try-tail-single-arm definitions locals roots context w failed ty value drop-scru
 tail-rows: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> String -> UType -> String -> Bool -> CoreTerm -> Writer
 tail-rows definitions locals roots context w failed ty value drop-scrut alternatives =
   if is-value-type (w.context) ty || wide-type (w.context) ty then
-    tail-chain-with-tag None definitions locals roots context w ty value drop-scrut alternatives
+    tail-chain-input (WordInput None ty value drop-scrut) definitions locals roots context w alternatives
   else if program-has-view-proxies (writer-program w) && count-boxed-ctor-arms w alternatives > 0 then
     case resolve-view-proxy w value of
       (wf, eff) ->
@@ -1499,17 +1501,17 @@ tail-chain definitions locals roots context w ty value drop-scrut alternatives =
         if count-boxed-ctor-arms w alternatives >= 2 then
           (case constructor-tag-for w ty value of (loaded, tag) -> (loaded, Some tag))
         else (w, None) in
-  tail-chain-with-tag hoisted definitions locals roots context ready-w ty value drop-scrut alternatives
-tail-chain-with-tag: Option String -> List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> CoreTerm -> Writer
-tail-chain-with-tag hoisted definitions locals roots context w ty value drop-scrut alternatives = case alternatives of
+  tail-chain-input (WordInput hoisted ty value drop-scrut) definitions locals roots context ready-w alternatives
+tail-chain-input: CaseInput -> List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> CoreTerm -> Writer
+tail-chain-input input definitions locals roots context w alternatives = case alternatives of
   CAlternativesEnd end -> line w "  unreachable"
   CAlternative sp pattern body rest ->
     let (one, failed) = fresh w "nexttailalt" in
-    case match-alternative-with-tag hoisted pattern body locals value failed one of
+    case match-input input pattern body locals failed one of
       (matched, bindings, rebuilt) ->
-        let owned = if drop-scrut then (Discard ty value) : roots else roots
+        let owned = input-roots input roots
             done = tail-result definitions (bindings <> locals) owned context matched failed rebuilt
-        in tail-chain-with-tag hoisted definitions locals roots context (line-label done failed) ty value drop-scrut rest
+        in tail-chain-input input definitions locals roots context (line-label done failed) rest
   other -> line (refuse w (Span 0 0 1 1) "malformed case alternative spine") "  unreachable"
 
 -- The back edge stores all evaluated arguments after releasing the old
