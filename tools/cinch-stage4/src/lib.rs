@@ -2106,6 +2106,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn packed_masks_preserve_byte_order_signedness_and_both_words() {
+        let exe = build_fixture("vector_masks");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn inline_loads_preserve_width_and_byte_offsets() {
         let exe = build_fixture("inline_loads");
         let status = std::process::Command::new(&exe).status().unwrap();

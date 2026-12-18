@@ -1,6 +1,7 @@
 //! Lower straight-line integer LLVM fragments to ordinary Core operations.
 //! Keep narrow values as low bits in a word. Signed instructions explicitly
 //! sign-extend their operands. The fragment, including its widths, is the ABI.
+mod vector;
 use crate::core_slab::*;
 use crate::cpu_lex::CpuTokenSlab;
 use crate::type_slab::{CT_BOOL, CT_I64};
@@ -262,8 +263,11 @@ impl Fragment<'_> {
             let offset = self.operand(c, 64)?;
             return Some((0, c.push(CORE_PRIMOP, CT_I64, PRIM_ADD, base, offset)));
         }
+        if op == b"bitcast" {
+            return self.bitcast(c);
+        }
         if op == b"load" {
-            let width = self.input.width()?;
+            let width = self.input.packed_width()?;
             let load = match width {
                 8 => PRIM_LOAD_U8,
                 16 => PRIM_LOAD_U16,
@@ -360,6 +364,9 @@ impl Fragment<'_> {
         }
         let cmp = op == b"icmp";
         let pred = if cmp { self.input.next()? } else { op };
+        if self.input.vector_start() {
+            return self.vector_instruction(c, op, pred);
+        }
         let width = self.input.width()?;
         if width == 128 {
             return self.wide_instruction(c, op, pred);

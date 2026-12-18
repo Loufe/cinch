@@ -47,14 +47,14 @@ def smoke(work, compiler, archive):
             raise RuntimeError(f"{compiler} compiled {source} to exit {result.returncode}")
 
 
-def worker_refusal(work, compiler, config):
+def worker_refusal(work, compiler, package, config, expected):
     # Exercise the real CLI, including errno loads and diagnostic output.
     result = subprocess.run(
-        [compiler, "--serve-object", "--interfaces", "missing.cpk", "--objects", config],
+        [compiler, "--serve-object", "--interfaces", package, "--objects", config],
         input=b"quit\n", cwd=work, capture_output=True, timeout=10,
     )
-    if result.returncode != 7 or b"SysNotFound" not in result.stdout:
-        raise RuntimeError(f"{compiler} failed the missing package probe: {result!r}")
+    if result.returncode != 7 or expected not in result.stdout:
+        raise RuntimeError(f"{compiler} failed the {expected!r} refusal probe: {result!r}")
     return result.stdout, result.stderr
 
 
@@ -90,11 +90,17 @@ def main():
         for compiler in (stage / "cinch", image):
             smoke(work, compiler, archive)
             print(f"{compiler.name} passed both executable probes")
-        normal, fast = (worker_refusal(work, exe, stage / "base-objects.json")
-                        for exe in (stage / "cinch", image))
-        if normal != fast:
-            raise RuntimeError(f"worker refusal differs: {normal!r} vs {fast!r}")
-        print("worker missing package diagnostics match")
+        # The second refusal requires admitting the entire real interface
+        # package, before attempting to open the object configuration.
+        for package, config, expected in (
+            ("missing.cpk", stage / "base-objects.json", b"SysNotFound"),
+            (stage / "base.cpk", "missing.json", b"cannot read runtime object configuration"),
+        ):
+            normal, fast = (worker_refusal(work, exe, package, config, expected)
+                            for exe in (stage / "cinch", image))
+            if normal != fast:
+                raise RuntimeError(f"worker refusal differs: {normal!r} vs {fast!r}")
+            print(f"worker diagnostics match for {expected.decode()}")
 
 
 if __name__ == "__main__":
