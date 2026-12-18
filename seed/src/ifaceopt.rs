@@ -57,6 +57,7 @@ pub struct BodyExport {
     pub arity: usize,
     pub params: Vec<Class>,
     pub body: Core,
+    pub inline: Option<crate::core::InlineHint>,
 }
 
 /// One polymorphic template in the artifact: a generic function (`tparams > 0`)
@@ -128,12 +129,21 @@ impl Optimisation {
             .iter()
             .filter_map(|body| {
                 let encoded = encode_core(&body.body)?;
-                Some(JsonValue::obj([
-                    ("unit", body.unit.as_str().into()),
-                    ("arity", (body.arity as u64).into()),
-                    ("params", letters(&body.params).into()),
-                    ("body", encoded),
-                ]))
+                let mut fields: BTreeMap<String, JsonValue> = BTreeMap::new();
+                fields.insert("unit".into(), body.unit.as_str().into());
+                fields.insert("arity".into(), (body.arity as u64).into());
+                fields.insert("params".into(), letters(&body.params).into());
+                fields.insert("body".into(), encoded);
+                match body.inline {
+                    Some(crate::core::InlineHint::Always) => {
+                        fields.insert("inline".into(), "always".into());
+                    }
+                    Some(crate::core::InlineHint::Inline) => {
+                        fields.insert("inline".into(), "inline".into());
+                    }
+                    _ => {}
+                }
+                Some(JsonValue::Obj(fields))
             })
             .collect::<Vec<_>>();
         let mut tpls: Vec<_> = self.templates.iter().collect();
@@ -261,7 +271,24 @@ impl Optimisation {
                     "optimisation body {unit} reads a local outside its parameters"
                 )));
             }
-            bodies.push(BodyExport { unit, arity, params, body });
+            let inline = match r.get("inline") {
+                Some(v) if !matches!(v, JsonValue::Null) => match v.as_str()? {
+                    "always" => Some(crate::core::InlineHint::Always),
+                    "inline" => Some(crate::core::InlineHint::Inline),
+                    "never" => Some(crate::core::InlineHint::Never),
+                    other => {
+                        if skip_undecodable {
+                            None
+                        } else {
+                            return Err(ParseError::from(format!(
+                                "unknown inline hint {other:?} on optimisation body {unit}"
+                            )));
+                        }
+                    }
+                },
+                _ => None,
+            };
+            bodies.push(BodyExport { unit, arity, params, body, inline });
         }
         let mut templates = Vec::new();
         if let Some(tpl_val) = o.get("templates") {
@@ -405,7 +432,12 @@ pub fn for_module_in(
     let prefix = format!("{}.", iface.module);
     let defined: HashSet<&str> = program.fns.iter().map(|f| f.id.0.as_str()).collect();
     for f in &program.fns {
-        if !f.id.0.starts_with(&prefix) || !class.contains(f.id.0.as_str()) {
+        let explicit_inline = matches!(
+            f.hints.inline,
+            Some(crate::core::InlineHint::Always | crate::core::InlineHint::Inline)
+        ) && !f.hints.cold
+            && crate::core::size_of(&f.body) <= 256;
+        if !f.id.0.starts_with(&prefix) || (!class.contains(f.id.0.as_str()) && !explicit_inline) {
             continue;
         }
         if let Some(body) = exportable(f, &defined) {
@@ -446,7 +478,12 @@ impl<'a> ModuleBodyIndex<'a> {
         for function in &program.fns {
             let name = function.id.0.as_str();
             defined.insert(name);
-            if class.contains(name) {
+            let explicit_inline = matches!(
+                function.hints.inline,
+                Some(crate::core::InlineHint::Always | crate::core::InlineHint::Inline)
+            ) && !function.hints.cold
+                && crate::core::size_of(&function.body) <= 256;
+            if class.contains(name) || explicit_inline {
                 // A parent module's prefix also matches its nested modules.
                 // Preserve program order within every matching artifact.
                 for (dot, _) in name.match_indices('.') {
@@ -609,7 +646,12 @@ fn exportable(f: &FnDef, defined: &HashSet<&str>) -> Option<BodyExport> {
     // A `prim` unit's body is inline target IR, not Core, and a constructor
     // unit's body is generated as a block allocation; neither is a Core body
     // a consumer can copy.
-    if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
+    if f.prim.is_some()
+        || f.ctor.is_some()
+        || f.meta.prim_body
+        || f.hints.inline == Some(crate::core::InlineHint::Never)
+        || f.hints.cold
+    {
         return None;
     }
     if f.repr.params.iter().any(|c| c.is_param()) {
@@ -638,6 +680,7 @@ fn exportable(f: &FnDef, defined: &HashSet<&str>) -> Option<BodyExport> {
         arity: f.params.len(),
         params: f.repr.params.clone(),
         body: f.body.clone(),
+        inline: f.hints.inline,
     })
 }
 
@@ -1624,7 +1667,10 @@ fn body_def(body: BodyExport) -> FnDef {
         body: body.body,
         prim: None,
         ctor: None,
-        hints: crate::core::FnHints::default(),
+        hints: crate::core::FnHints {
+            inline: body.inline,
+            ..Default::default()
+        },
         meta: crate::core::FnMeta::default(),
         repr: crate::core::UnitRepr {
             tparams: 0,

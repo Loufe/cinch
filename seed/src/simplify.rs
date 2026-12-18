@@ -7249,6 +7249,9 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 if specs.made >= SPEC_TOTAL || specs.per_callee.get(&callee_base).copied().unwrap_or(0) >= SPEC_PER_CALLEE { continue; }
                 let Some(&def_idx) = fn_index.get(callee.as_str()) else { continue };
                 let def = &program.fns[def_idx];
+                if def.hints.inline == Some(crate::core::InlineHint::Never) || def.hints.cold {
+                    continue;
+                }
                 if def.meta.linear.iter().any(|(k, _)| *k == i) { continue; }
                 if def.repr.params.get(i).is_some_and(|c| matches!(c, Class::Wide) || c.is_val()) { continue; }
                 if matches!(shape.kind, ShapeKind::Int | ShapeKind::Bool)
@@ -9399,12 +9402,28 @@ fn candidate(
     let size = code_size(&f.body, tables);
     let is_recursive = recursive.contains(name.as_str());
     let valued = values.contains(name.as_str());
+    if f.hints.inline == Some(crate::core::InlineHint::Always) && !is_recursive {
+        return Ok(Admitted {
+            params: params(),
+            cases: Vec::new(),
+            fold: false,
+            charge: false,
+            certain: true,
+            weight: weighted(&f.body, tables),
+            size,
+            benefit: BENEFIT_CALL * 2,
+            case_fold_benefit: 0,
+            folds: false,
+            recursive: false,
+        });
+    }
+    let hint_inline = f.hints.inline == Some(crate::core::InlineHint::Inline) && !is_recursive;
     // The class rule is the threshold model's certain copy: a body cheap by
     // construction, under a per-shape node cap, is copied to every site with
     // no size test. The benefit model reaches the same conclusion from its
     // own numbers ([`SimplifyOptions::inline_small_size`]), so this arm is
     // only taken under the threshold model.
-    if opts.inline_model == InlineModel::Threshold {
+    if opts.inline_model == InlineModel::Threshold && !hint_inline {
         if let Some(shape) = unfold.get(name.as_str()) {
             if shape.cases == 0 {
                 let cap = if shape.chain { opts.inline_unfold } else { opts.inline_small };
@@ -9452,22 +9471,6 @@ fn candidate(
     // and each site then makes its own decision. A value use is refused
     // because the copy is no longer a replacement for every reference,
     // which is the size argument the class does not need.
-    if f.hints.inline == Some(crate::core::InlineHint::Always) && !is_recursive {
-        return Ok(Admitted {
-            params: params(),
-            cases: Vec::new(),
-            fold: false,
-            charge: false,
-            certain: true,
-            weight: weighted(&f.body, tables),
-            size,
-            benefit: BENEFIT_CALL * 2,
-            case_fold_benefit: 0,
-            folds: false,
-            recursive: false,
-        });
-    }
-    let hint_inline = f.hints.inline == Some(crate::core::InlineHint::Inline);
     let weight = weighted(&f.body, tables);
     match opts.inline_model {
         InlineModel::Threshold => {
@@ -9495,16 +9498,23 @@ fn candidate(
         // (`function_decl_inlining_decision_type.ml`): at or below
         // `small_function_size` the body is always inlined, above
         // `large_function_size` it is never considered, and between them a
-        // site test decides.
+        // site test decides. An explicit `#[inline]` raises the ceiling and
+        // marks non-recursive candidates certain without requiring known-ctor
+        // case folding.
         InlineModel::Benefit => {
-            if size > opts.inline_large_size {
+            let max_size = if hint_inline {
+                opts.inline_large_size.saturating_mul(2)
+            } else {
+                opts.inline_large_size
+            };
+            if size > max_size {
                 return Err(Refused::Large);
             }
             let unfold_small = unfold
                 .get(name.as_str())
                 .copied()
                 .filter(|s| s.cases == 0 && size <= opts.inline_small_size);
-            if valued && unfold_small.is_none() {
+            if valued && !hint_inline && unfold_small.is_none() {
                 return Err(Refused::Value);
             }
             let mut cases = Vec::new();
@@ -9513,7 +9523,7 @@ fn candidate(
             // duplicate. Keep its case rather than requiring a known
             // constructor at each call; later product-return lowering can
             // then see the caller taking apart that product directly.
-            let folds = !cases.is_empty() && !constructor_field_projector(f);
+            let folds = !hint_inline && !cases.is_empty() && !constructor_field_projector(f);
             let case_fold_benefit = if cases.is_empty() {
                 0
             } else {
@@ -9528,11 +9538,12 @@ fn candidate(
                 // call inside them. The narrow field-read exception above
                 // retains its one case and receives no fold credit.
                 fold: folds,
-                charge: unfold_small.map_or(true, |s| s.chain),
-                certain: size <= opts.inline_small_size,
+                charge: !hint_inline && unfold_small.map_or(true, |s| s.chain),
+                certain: hint_inline || size <= opts.inline_small_size,
                 weight,
                 size,
-                benefit: site_benefit(&f.body, tables, folds),
+                benefit: site_benefit(&f.body, tables, folds)
+                    + if hint_inline { BENEFIT_CALL } else { 0 },
                 case_fold_benefit,
                 folds,
                 recursive: is_recursive,
@@ -9786,7 +9797,13 @@ fn unfoldable_units(
         .fns
         .iter()
         .chain(foreign.iter())
-        .filter(|f| f.prim.is_none() && f.ctor.is_none() && !f.meta.prim_body)
+        .filter(|f| {
+            f.prim.is_none()
+                && f.ctor.is_none()
+                && !f.meta.prim_body
+                && f.hints.inline != Some(crate::core::InlineHint::Never)
+                && !f.hints.cold
+        })
         .map(|f| (f.id.0.as_str(), &f.body))
         .collect();
     let mut known: HashMap<String, Option<Shape>> = HashMap::new();
@@ -13412,5 +13429,109 @@ mod join_copy_tests {
         let mut targets = HashSet::new();
         validate_targets(&retained.body, &mut Vec::new(), &mut targets);
         assert!(!targets.is_empty(), "the refusal must concern a real scoped continuation");
+    }
+
+    #[test]
+    fn inline_annotations_honored_in_unfoldable_ifaceopt_and_simplify() {
+        let source = crate::cinch_corpus::source("src_simplify", "inline_annotations_honored");
+        let program = crate::driver::check_sources(source, "Main.cinch")
+            .expect("inline_annotations_honored checks");
+
+        let unfold = unfoldable_names(&program);
+        assert!(
+            !unfold.contains("Main.opaque-step"),
+            "#[inline(never)] must never enter unfoldable_names"
+        );
+        assert!(
+            !unfold.contains("Main.opaque-cb"),
+            "#[noinline] must never enter unfoldable_names"
+        );
+        assert!(
+            !unfold.contains("Main.cold-fallback"),
+            "#[cold] must never enter unfoldable_names"
+        );
+
+        // Verify `.cpk` interface optimisation export + round-trip honors inline annotations.
+        // Run non-inlining simplification first so dictionary projections lower to direct calls,
+        // matching `driver.rs` before `ModuleBodyIndex::new`.
+        let mut pre_export = program.clone();
+        let mut pre_report = SimplifyReport::default();
+        simplify(
+            &mut pre_export,
+            &SimplifyOptions {
+                inline: false,
+                ..SimplifyOptions::default()
+            },
+            &mut pre_report,
+        );
+        let export_unfold = unfoldable_names(&pre_export);
+        let index = crate::ifaceopt::ModuleBodyIndex::new(&pre_export, &export_unfold);
+        let opt = index.for_contract("Main", "test-hash".to_owned());
+        assert!(
+            !opt.bodies.iter().any(|b| {
+                b.unit == "Main.opaque-step"
+                    || b.unit == "Main.opaque-cb"
+                    || b.unit == "Main.cold-fallback"
+            }),
+            "ifaceopt must never export #[inline(never)], #[noinline], or #[cold] bodies"
+        );
+        let classify_export = opt
+            .bodies
+            .iter()
+            .find(|b| b.unit == "Main.classify-modes")
+            .expect("#[inline(always)] multi-case body must be exported in ifaceopt");
+        assert_eq!(classify_export.inline, Some(crate::core::InlineHint::Always));
+
+        let json = opt.to_json();
+        let decoded = crate::ifaceopt::Optimisation::from_json(&json)
+            .expect("ifaceopt JSON round-trips");
+        let decoded_classify = decoded
+            .bodies
+            .iter()
+            .find(|b| b.unit == "Main.classify-modes")
+            .expect("round-tripped classify-modes exists");
+        assert_eq!(decoded_classify.inline, Some(crate::core::InlineHint::Always));
+        let restored_fns = crate::ifaceopt::foreign_defs(&decoded);
+        let restored_fn = restored_fns
+            .iter()
+            .find(|f| f.id.0 == "Main.classify-modes")
+            .expect("foreign_defs reconstructs classify-modes FnDef");
+        assert_eq!(restored_fn.hints.inline, Some(crate::core::InlineHint::Always));
+
+        // Run full specialization + simplify (`specialize::optimize`) and verify direct calls:
+        // - `opaque-step`, `opaque-cb`, and `cold-fallback` calls remain out-of-line.
+        // - `classify-modes` and polymorphic `choose-pair` calls are monomorphized, inlined, and folded away.
+        let (optimized, _) =
+            crate::specialize::optimize(&program, &crate::core::TargetProfile::native())
+                .expect("specialize::optimize succeeds");
+        let compute = optimized
+            .fns
+            .iter()
+            .find(|f| f.id.0 == "Main.compute")
+            .unwrap_or_else(|| {
+                optimized
+                    .fns
+                    .iter()
+                    .find(|f| f.id.0 == "Main.main")
+                    .expect("Main.compute or Main.main exists")
+            });
+        let mut calls = Vec::new();
+        units_mentioned(&compute.body, &mut calls);
+        assert!(
+            calls.iter().any(|c| c == "Main.opaque-step"),
+            "#[inline(never)] call must be preserved: got {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c == "Main.opaque-cb"),
+            "#[noinline] call must be preserved: got {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c == "Main.classify-modes"),
+            "#[inline(always)] call must be inlined: got {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.starts_with("Main.choose-pair")),
+            "#[inline] call must be inlined: got {calls:?}"
+        );
     }
 }

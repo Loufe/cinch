@@ -16,9 +16,9 @@ import cinch/instance (CoreInstance)
 import cinch/object (LssUnitSummary, RuntimeObject)
 import cinch/source-emission (SourceEmissionRequest, source-emission-transform)
 import cinch/partial-eval/domain (pe-method-op, pe-spine)
-import cinch/partial-eval/env (PeTables, pe-build-tables, pe-index-ctors)
+import cinch/partial-eval/env (PeTables, pe-build-tables, pe-build-tables-with-hints, pe-index-ctors)
 import cinch/partial-eval/dict-spec (pe-specialize-dicts)
-import cinch/partial-eval/spec (PeSpecState, pe-defs-max-id, pe-empty-spec-state, pe-index-non-word-datas, pe-index-string-set, pe-online-def, pe-online-defs, pe-specialize-round)
+import cinch/partial-eval/spec (PeSpecState, pe-defs-max-id, pe-empty-spec-state, pe-index-non-word-datas, pe-index-string-set, pe-online-def, pe-online-defs, pe-specialize-round, pe-specialize-round-with-hints)
 import cinch/lambda-set/summary (lss-compute-export-summaries)
 import cinch/lowering-scope (LoweringScope, lowering-scope-allows-cross-def, lowering-scope-allows-cross-module)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
@@ -28,7 +28,7 @@ import algebra/semigroup
 
 export LssStats, lss-compute-export-summaries, lss-empty-stats, lss-stats-add, lss-stats-summary, partial-eval-program, partial-eval-program-with-instances, partial-eval-program-with-instances-and-datas
 export partial-eval-program-with-instances-and-source, partial-eval-program-with-instances-datas-and-source, partial-eval-program-with-instances-datas-stats-and-source, partial-eval-program-with-object-hints-stats-and-source, partial-eval-program-with-object-stats-and-source, partial-eval-program-with-roots, partial-eval-program-with-roots-and-source, partial-eval-program-with-scope
-export partial-eval-program-with-scope-object-hints-stats-and-source, partial-eval-program-with-source
+export partial-eval-program-with-scope-object-hints-stats-and-source, partial-eval-program-with-scope-object-inline-hints-stats-and-source, partial-eval-program-with-source
 
 pe-devirt-closures: List CoreData -> HashMap String Bool -> List CoreDefinition -> (List CoreDefinition, Bool)
 pe-devirt-closures datas opaque-set defs =
@@ -336,26 +336,30 @@ partial-eval-program-with-object-stats-and-source provider source datas instance
   partial-eval-program-with-object-hints-stats-and-source hash-map-empty provider source datas instances opaque-roots definitions
 
 partial-eval-program-with-object-hints-stats-and-source: HashMap String Nat -> Option RuntimeObject -> Option SourceEmissionRequest -> List CoreData -> List CoreInstance -> List String -> List CoreDefinition -> (List CoreData, List CoreDefinition, LssStats, Option SourceEmissionRequest)
-partial-eval-program-with-object-hints-stats-and-source spec-depths provider source datas instances opaque-roots definitions = case source of
+partial-eval-program-with-object-hints-stats-and-source spec-depths provider source datas instances opaque-roots definitions =
+  partial-eval-program-with-object-inline-hints-stats-and-source hash-map-empty spec-depths provider source datas instances opaque-roots definitions
+
+partial-eval-program-with-object-inline-hints-stats-and-source: HashMap String String -> HashMap String Nat -> Option RuntimeObject -> Option SourceEmissionRequest -> List CoreData -> List CoreInstance -> List String -> List CoreDefinition -> (List CoreData, List CoreDefinition, LssStats, Option SourceEmissionRequest)
+partial-eval-program-with-object-inline-hints-stats-and-source inline-hints spec-depths provider source datas instances opaque-roots definitions = case source of
   None ->
     let opaque-set = pe-index-string-set opaque-roots hash-map-empty
         dict-specd = pe-specialize-dicts definitions
         lifted = pe-lift-lambdas-program datas opaque-set dict-specd
         init-st = pe-empty-spec-state (pe-defs-max-id lifted + 1)
-    in case pe-specialize-round instances datas init-st lifted of
-      (st1, after1) -> case pe-specialize-round instances datas st1 after1 of
+    in case pe-specialize-round-with-hints inline-hints instances datas init-st lifted of
+      (st1, after1) -> case pe-specialize-round-with-hints inline-hints instances datas st1 after1 of
         (st2, after2) ->
           case pe-devirt-closures-with-object-hints-datas-and-stats spec-depths provider datas opaque-set instances after2 of
             (extra-datas, after3, did-devirt, stats) ->
               let all-datas = datas <> extra-datas in
               if did-devirt then (
-                let tables = pe-build-tables all-datas after3 in
+                let tables = pe-build-tables-with-hints inline-hints [] all-datas after3 in
                 (extra-datas, pe-online-defs tables after3, stats, None)
               ) else (extra-datas, after3, stats, None)
   Some request ->
     let start-id = pe-defs-max-id definitions + 1 in
-    case pe-specialize-round instances datas (PeSpecState hash-map-empty hash-map-empty 0 [] start-id source) definitions of
-      (first, after-first) -> case pe-specialize-round instances datas first after-first of
+    case pe-specialize-round-with-hints inline-hints instances datas (PeSpecState hash-map-empty hash-map-empty 0 [] start-id source) definitions of
+      (first, after-first) -> case pe-specialize-round-with-hints inline-hints instances datas first after-first of
         (second, after-second) -> ([], after-second, lss-empty-stats, second.source-request)
 
 -- Modular parametric higher-order summaries for exported `.cpk` library roots.
@@ -371,6 +375,10 @@ partial-eval-program-with-scope scope datas opaque-roots definitions =
 
 partial-eval-program-with-scope-object-hints-stats-and-source: LoweringScope -> HashMap String Nat -> Option RuntimeObject -> Option SourceEmissionRequest -> List CoreData -> List CoreInstance -> List String -> List CoreDefinition -> (List CoreData, List CoreDefinition, LssStats, Option SourceEmissionRequest)
 partial-eval-program-with-scope-object-hints-stats-and-source scope spec-depths provider source datas instances opaque-roots definitions =
+  partial-eval-program-with-scope-object-inline-hints-stats-and-source scope hash-map-empty spec-depths provider source datas instances opaque-roots definitions
+
+partial-eval-program-with-scope-object-inline-hints-stats-and-source: LoweringScope -> HashMap String String -> HashMap String Nat -> Option RuntimeObject -> Option SourceEmissionRequest -> List CoreData -> List CoreInstance -> List String -> List CoreDefinition -> (List CoreData, List CoreDefinition, LssStats, Option SourceEmissionRequest)
+partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider source datas instances opaque-roots definitions =
   if not (lowering-scope-allows-cross-def scope) then ([], definitions, lss-empty-stats, source)
-  else partial-eval-program-with-object-hints-stats-and-source spec-depths provider source datas instances opaque-roots definitions
+  else partial-eval-program-with-object-inline-hints-stats-and-source inline-hints spec-depths provider source datas instances opaque-roots definitions
 

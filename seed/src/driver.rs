@@ -10002,56 +10002,21 @@ fn driver_with_profile_opts_impl(
                 .chain(&program.imported_prims)
                 .map(|p| p.unit.clone())
                 .collect();
-            let mut all_pkg_bodies: Vec<crate::core::FnDef> = Vec::new();
             for object in &opts.package_objects {
                 let cpk_path = package_execution_path(object);
                 if cpk_path.exists() {
                     if let Ok(table) = crate::ifaceopt::load_package(&cpk_path) {
+                        for b in table.bodies {
+                            if present_fns.insert(b.id.0.to_string()) {
+                                foreign.push(b);
+                            }
+                        }
                         for p in table.prims {
                             if present_prims.insert(p.unit.clone()) {
                                 program.imported_prims.push(p);
                             }
                         }
-                        all_pkg_bodies.extend(table.bodies);
                     }
-                }
-            }
-            // Admit typeclass dictionary methods and any package helper that
-            // transitively reaches a target-IR `prim` (`present_prims` or
-            // `prim/machine.*`), while keeping ordinary non-`prim` package
-            // functions opaque to `.o` ABI summaries unless
-            // `--interface-optimisations` was explicitly requested.
-            let dict_methods: HashSet<&str> = program
-                .imported_dictionaries
-                .values()
-                .flat_map(|d| d.methods.iter().map(|(m, _)| m.as_str()))
-                .collect();
-            let mut prim_reaching: HashSet<String> = present_prims.clone();
-            loop {
-                let mut grew = false;
-                for b in &all_pkg_bodies {
-                    if prim_reaching.contains(b.id.0.as_ref()) {
-                        continue;
-                    }
-                    let mut mentioned = Vec::new();
-                    crate::simplify::units_mentioned(&b.body, &mut mentioned);
-                    if mentioned.iter().any(|u| {
-                        prim_reaching.contains(u.as_str()) || u.starts_with("prim/machine.")
-                    }) {
-                        prim_reaching.insert(b.id.0.to_string());
-                        grew = true;
-                    }
-                }
-                if !grew {
-                    break;
-                }
-            }
-            for b in all_pkg_bodies {
-                let name = b.id.0.as_ref();
-                if (dict_methods.contains(name) || prim_reaching.contains(name))
-                    && present_fns.insert(b.id.0.to_string())
-                {
-                    foreign.push(b);
                 }
             }
         }
