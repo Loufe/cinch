@@ -2380,30 +2380,52 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
     let first = chunk.extra[base as usize];
     let (valid, value) = match import.body {
         Runtime(RT_CLI_ARGC) => return chunk.push(CORE_INTRINSIC, CT_I64, RT_CLI_ARGC, 0, 0),
-        Runtime(RT_BUF_NEW) => {
-            // bytesNew promises zero-filled length, whereas buf-new only reserves capacity.
-            let buf = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_NEW, base, 1);
-            let (start, count) = chunk.push_extra(&[buf, first]);
-            return chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_RESIZE_ZERO, start, count);
+        Runtime(RT_BUF_NEW) | SlotsNew => {
+            // Reserve and zero the entire logical buffer. A slot count
+            // must fit in a signed byte length before converting to bytes.
+            let (size, check) = if matches!(import.body, SlotsNew) {
+                let max = (isize::MAX as u64) >> 3;
+                let limit = chunk.push(CORE_LIT_INT, CT_I64, 0, max as u32, (max >> 32) as u32);
+                let fits = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, first, limit);
+                let shift = chunk.push(CORE_LIT_INT, CT_I64, 0, 3, 0);
+                (chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHL, first, shift), Some(fits))
+            } else { (first, None) };
+            let (start, count) = chunk.push_extra(&[size]);
+            let buf = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_NEW, start, count);
+            let (start, count) = chunk.push_extra(&[buf, size]);
+            let value = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_RESIZE_ZERO, start, count);
+            let Some(valid) = check else { return value };
+            (valid, value)
         }
         Runtime(op) => return chunk.push(CORE_INTRINSIC, import.result, op, base, argc),
-        ArrayLen | ArrayGet { .. } => {
+        ArrayLen | ArrayGet { .. } | SlotsRead | SlotsWrite => {
             // Arrays share the contiguous byte buffer, with one machine
             // word per element. Check the index before shifting to bytes.
             let bytes = chunk.push(CORE_INTRINSIC, CT_I64, RT_BUF_LEN, base, 1);
             let shift = chunk.push(CORE_LIT_INT, CT_I64, 0, 3, 0);
             let length = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHR, bytes, shift);
-            let ArrayGet { none, some } = import.body else { return length };
+            if matches!(import.body, ArrayLen) { return length; }
             let index = chunk.extra[base as usize + 1];
             let valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULT, index, length);
             let offset = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHL, index, shift);
-            let (start, count) = chunk.push_extra(&[first, offset]);
-            let item = chunk.push(CORE_INTRINSIC, CT_I64, crate::runtime_abi::RT_BUF_GET_U64, start, count);
-            let yes = chunk.push(CORE_CTOR, CT_PTR, 1, hdr.defs[some as usize].ctor_tag as u32, some);
-            let found = chunk.push(CORE_APP, CT_PTR, 0, yes, item);
-            let missing = chunk.push(CORE_CTOR, CT_PTR, 0, hdr.defs[none as usize].ctor_tag as u32, none);
-            let (start, count) = chunk.push_extra(&[valid, found, missing]);
-            return chunk.push(CORE_IF, CT_PTR, 0, start, count);
+            if matches!(import.body, SlotsWrite) {
+                let word = chunk.extra[base as usize + 2];
+                let (start, count) = chunk.push_extra(&[first, offset, word]);
+                let store = chunk.push(CORE_INTRINSIC, CT_UNIT, crate::runtime_abi::RT_BUF_SET_U64, start, count);
+                let unit = chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
+                (valid, chunk.push(CORE_LET, CT_UNIT, argc as u16, store, unit))
+            } else {
+                let (start, count) = chunk.push_extra(&[first, offset]);
+                let item = chunk.push(CORE_INTRINSIC, CT_I64, crate::runtime_abi::RT_BUF_GET_U64, start, count);
+                if let ArrayGet { none, some } = import.body {
+                    let yes = chunk.push(CORE_CTOR, CT_PTR, 1, hdr.defs[some as usize].ctor_tag as u32, some);
+                    let found = chunk.push(CORE_APP, CT_PTR, 0, yes, item);
+                    let missing = chunk.push(CORE_CTOR, CT_PTR, 0, hdr.defs[none as usize].ctor_tag as u32, none);
+                    let (start, count) = chunk.push_extra(&[valid, found, missing]);
+                    return chunk.push(CORE_IF, CT_PTR, 0, start, count);
+                }
+                (valid, item)
+            }
         }
         IdentityWord => return first,
         Compare { signed } => {

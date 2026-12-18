@@ -268,6 +268,9 @@ pub(crate) fn system_import(name: &[u8], arity: usize) -> Option<RuntimeImport> 
 #[derive(Clone, Copy)]
 pub(crate) enum ImportBody {
     Runtime(u16),
+    SlotsNew,
+    SlotsRead,
+    SlotsWrite,
     ArrayLen,
     ArrayGet { none: u32, some: u32 },
     IdentityWord,
@@ -294,7 +297,10 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
         b"processArgCount" => (Runtime(RT_CLI_ARGC), &[CT_UNIT], CT_I64),
         b"processArg" => (Runtime(RT_CLI_ARGV), &[CT_I64], CT_PTR),
         b"arrayFromList" => (Runtime(RT_ARRAY_FROM_LIST), &[CT_PTR], CT_PTR),
-        b"arrayLen" => (ArrayLen, &[CT_PTR], CT_I64),
+        b"slotsNew" => (SlotsNew, &[CT_I64], CT_PTR),
+        b"slotsRead" => (SlotsRead, &[CT_PTR, CT_I64], CT_I64),
+        b"slotsWrite" => (SlotsWrite, &[CT_PTR, CT_I64, CT_I64], CT_UNIT),
+        b"arrayLen" | b"slotsLen" => (ArrayLen, &[CT_PTR], CT_I64),
         b"bytesCopy" => (CopyRange, &[CT_PTR, CT_PTR, CT_I64, CT_I64, CT_I64], CT_UNIT),
         b"bytesNew" => (Runtime(RT_BUF_NEW), &[CT_I64], CT_PTR),
         b"bytesLen" | b"bytesLenI64" => (Runtime(RT_BUF_LEN), &[CT_PTR], CT_I64),

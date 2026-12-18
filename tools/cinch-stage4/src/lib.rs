@@ -2347,6 +2347,23 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn word_slots_check_both_accesses_and_byte_size_overflow() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("slots");
+        let run = |arg| std::process::Command::new(&exe).arg(arg).status().unwrap();
+        let valid = run("a");
+        let write_overrun = run("ab");
+        let read_overrun = run("abc");
+        let overflow = run("abcd");
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(overflow.signal(), Some(5));
+        assert_eq!(valid.code(), Some(42));
+        assert_eq!(write_overrun.signal(), Some(5));
+        assert_eq!(read_overrun.signal(), Some(5));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn copy_range_preserves_overlap_and_checks_both_ranges() {
         use std::os::unix::process::ExitStatusExt;
         let exe = build_fixture("copy");
