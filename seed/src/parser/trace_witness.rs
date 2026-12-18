@@ -16,9 +16,7 @@ impl Parser<'_> {
         let [name] = path.segments.as_slice() else {
             return Err(self.err("import the witness signature by name"));
         };
-        let sig = name.text.to_string();
-        self.witness_signatures.insert(sig.clone());
-        Ok(sig)
+        Ok(name.text.to_string())
     }
 
     pub(super) fn witness_pack(&mut self, span: Span) -> Result<Term> {
@@ -27,6 +25,7 @@ impl Parser<'_> {
         let mut items = Vec::new();
         loop {
             let sig = self.witness_signature()?;
+            self.witness_signatures.insert(sig.clone());
             if !seen.insert(sig.clone()) {
                 return Err(Error::at(span, format!("duplicate witness `{sig}`")));
             }
@@ -98,8 +97,14 @@ impl Parser<'_> {
             "import effect/throw as cinchTraceSupport\nimport data/trace as cinchTraceQuery\n\
              import data/option as cinchTraceOption\nimport data/list as cinchTraceList\n",
         );
+        // The capturing module owns the constructor. An importing catch
+        // uses the same visitor, without extending Witness a second time.
+        let explicit = decls.iter().any(|d| matches!(d, Decl::Export(_)));
         // Each substitution is exactly one parsed constructor identifier.
         for sig in std::mem::take(&mut self.witness_signatures) {
+            if explicit {
+                source.push_str(&format!("export visitTrace{sig}\n"));
+            }
             source.push_str(&format!(
                 r#"
 extend cinchTraceSupport/Witness | TraceWitness{sig} (forall r. (forall a. {sig} a => a -> r) -> r)

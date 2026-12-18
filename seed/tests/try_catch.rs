@@ -337,3 +337,31 @@ fn redaction_also_hides_witness_dictionaries() {
     let source = common::cinch_corpus::source("try_catch", "redaction_also_hides_witness_dictionaries");
     assert_eq!(run_program("trace-witness-redact", source), 7);
 }
+
+#[test]
+fn imported_witness_visitors_use_the_producer_evidence() {
+    let producer =
+        common::cinch_corpus::source("try_catch", "imported_witness_visitors_use_the_producer_evidence");
+    let client = common::cinch_corpus::source(
+        "try_catch",
+        "imported_witness_visitors_use_the_producer_evidence_2",
+    );
+    let dir = common::project(
+        "imported-witness",
+        &[("producer.cinch", producer), ("Main.cinch", client)],
+    );
+    let exe = common::build(&dir, "Main.cinch", "prog").expect("build witness client");
+    let result = Command::new(exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_RC_DEBUG", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("leaked=0"));
+    common::cleanup(&dir);
+}

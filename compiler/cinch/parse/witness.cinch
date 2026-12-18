@@ -39,15 +39,20 @@ witness-throw sp sigs raise value =
 
 -- Keep a single extension for all occurrences of the same signature in
 -- a module. Only TCon names can enter this generated syntax.
-witness-source: List LToken -> String
-witness-source tokens = case collect-signatures tokens [] of
+witness-source: List Decl -> List LToken -> String
+witness-source ds tokens = case collect-signatures tokens [] of
   [] -> ""
   names -> string-concat-all ([
     "import effect/throw as cinchTraceSupport\n",
     "import data/trace as cinchTraceQuery\n",
     "import data/option as cinchTraceOption\n",
     "import data/list as cinchTraceList\n"
-    ] <> map signature-source names)
+    ] <> map (signature-source (any has-exports ds)) names)
+
+has-exports: Decl -> Bool
+has-exports d = case d of
+  DExport _ _ _ -> True
+  _ -> False
 
 collect-signatures: List LToken -> List String -> List String
 collect-signatures toks acc = case toks of
@@ -58,9 +63,6 @@ collect-signatures toks acc = case toks of
         case witness-list more [] of
           POk sigs _ -> collect-signatures rest (foldl add-signature acc sigs)
           PBad -> collect-signatures rest acc
-      else if name == "with-witness" then case lt-token arg of
-        TCon sig -> collect-signatures rest (add-signature acc sig)
-        _ -> collect-signatures rest acc
       else collect-signatures rest acc
     _ -> collect-signatures rest acc
   [] -> acc
@@ -68,8 +70,10 @@ collect-signatures toks acc = case toks of
 add-signature: List String -> String -> List String
 add-signature acc sig = if elem sig acc then acc else sig : acc
 
-signature-source: String -> String
-signature-source sig = string-concat-all [
+-- A consumer imports the visitor from the capturing module.
+signature-source: Bool -> String -> String
+signature-source explicit sig = string-concat-all [
+  if explicit then "export visitTrace" <> sig <> "\n" else "",
   "extend cinchTraceSupport/Witness | TraceWitness", sig, " (forall r. (forall a. ", sig, " a => a -> r) -> r)\n",
   "packTrace", sig, ": forall e. ", sig, " e => e -> cinchTraceSupport/Witness\n",
   "packTrace", sig, " e = TraceWitness", sig, " (\\visit -> visit e)\n",
