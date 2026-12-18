@@ -14,7 +14,8 @@
 import algebra/semigroup
 import data/bytes (bytes-len, bytes-get)
 import data/int (int-div, int-rem, int-to-i64)
-import data/nat (nat-to-i64, nat-from-int)
+import data/nat (nat-to-i64, nat-from-int, checked-nat-to-i64)
+import data/array-list (ArrayList, arraylist-empty, arraylist-get, arraylist-push)
 import data/string (string-compare, string-to-bytes)
 import prim/machine (wrapping-i64-to-u32, wrapping-i64-to-u64, wrapping-add-u32, wrapping-mul-u64, bit-and-u64, bit-or-u64, bit-xor-u64, wrapping-shl-u64, wrapping-shr-u64, eq-u64, ne-u64)
 import relation/eq (Eq)
@@ -174,8 +175,12 @@ normal-comparison positive op a b = case op of
     else PEither (PCompare Less a b) (PCompare Less b a)
   Unequal -> if not positive then PBoth (PCompare AtMost b a) (PCompare AtMost a b)
     else PEither (PCompare Less a b) (PCompare Less b a)
+conjuncts-onto: Proposition -> List Proposition -> List Proposition
+conjuncts-onto p rest = case p of
+  PBoth a b -> conjuncts-onto a (conjuncts-onto b rest)
+  other -> p : rest
 conjuncts: Proposition -> List Proposition
-conjuncts p = case p of PBoth a b -> conjuncts a <> conjuncts b; other -> [p]
+conjuncts p = conjuncts-onto p []
 at: forall a. Nat -> List a -> Option a
 at index xs = nth index xs
 citation-equal: Citation -> Citation -> Bool
@@ -260,39 +265,40 @@ floor-div c g = if g <= 0 then 0 else
   in if r < 0 then q - 1 else q
 terms-divisible: Int -> List (Arithmetic, Int) -> Bool
 terms-divisible g terms = if g <= 1 then False else all (\(key, amount) -> int-rem amount g == 0) terms
-lookup-derived: Nat -> Nat -> List Row -> Option Row
-lookup-derived id len derived =
-  if id < len then at (len - 1 - id) derived else None
-cited-row: List Proposition -> Proposition -> List Proposition -> List Row -> Nat -> Citation -> Option Row
-cited-row hypotheses goal alternatives derived derived-len reference = case reference of
-  Derived id -> lookup-derived id derived-len derived
+-- Derived citations are numbered in insertion order. Each split extends
+-- its own persistent prefix, so siblings can reuse the same next index.
+cited-row: List Proposition -> Proposition -> List Proposition -> ArrayList Row -> Citation -> Option Row
+cited-row hypotheses goal alternatives derived reference = case reference of
+  Derived id -> (case checked-nat-to-i64 id of
+    Some index -> arraylist-get derived (wrapping-i64-to-u64 index)
+    None -> None)
   other -> case cited hypotheses goal alternatives reference of
     Some p -> atom-row p
     None -> None
-sum-citations: List Proposition -> Proposition -> List Proposition -> List Row -> Nat -> List (Int, Citation) -> Option Row
-sum-citations hypotheses goal alternatives derived derived-len weights = case weights of
+sum-citations: List Proposition -> Proposition -> List Proposition -> ArrayList Row -> List (Int, Citation) -> Option Row
+sum-citations hypotheses goal alternatives derived weights = case weights of
   [] -> Some (Row [] 0)
-  (by, reference) : rest -> if by <= 0 then None else case cited-row hypotheses goal alternatives derived derived-len reference of
-    Some row -> case sum-citations hypotheses goal alternatives derived derived-len rest of
+  (by, reference) : rest -> if by <= 0 then None else case cited-row hypotheses goal alternatives derived reference of
+    Some row -> case sum-citations hypotheses goal alternatives derived rest of
       Some total -> Some (row-plus (row-scale by row) total)
       None -> None
     None -> None
-check-refutation: List Proposition -> Proposition -> List Proposition -> List Row -> Nat -> Certificate -> Bool
-check-refutation hypotheses goal alternatives derived derived-len certificate = case certificate of
+check-refutation: List Proposition -> Proposition -> List Proposition -> ArrayList Row -> Certificate -> Bool
+check-refutation hypotheses goal alternatives derived certificate = case certificate of
   Farkas [] -> False
-  Farkas weights -> case sum-citations hypotheses goal alternatives derived derived-len weights of Some total -> contradiction total; None -> False
+  Farkas weights -> case sum-citations hypotheses goal alternatives derived weights of Some total -> contradiction total; None -> False
   Split reference left right -> case cited hypotheses goal alternatives reference of
     Some (PEither a b) ->
-      check-refutation hypotheses goal (a : alternatives) derived derived-len left
-      && check-refutation hypotheses goal (b : alternatives) derived derived-len right
+      check-refutation hypotheses goal (a : alternatives) derived left
+      && check-refutation hypotheses goal (b : alternatives) derived right
     other -> False
   GcdCut [] divisor cont -> False
   GcdCut weights divisor cont -> if divisor <= 1 then False else
-    case sum-citations hypotheses goal alternatives derived derived-len weights of
+    case sum-citations hypotheses goal alternatives derived weights of
       Some (Row terms constant) ->
         if terms-divisible divisor terms then
           let cut-row = Row (div-terms divisor terms) (floor-div constant divisor) in
-          check-refutation hypotheses goal alternatives (cut-row : derived) (derived-len + 1) cont
+          check-refutation hypotheses goal alternatives (arraylist-push derived cut-row) cont
         else False
       None -> False
   IntSplit expr bound left right ->
@@ -301,15 +307,15 @@ check-refutation hypotheses goal alternatives derived derived-len certificate = 
         Affine terms constant ->
           let le-row = Row terms (bound - constant)
               ge-row = Row (scale-terms (-1) terms) (constant - bound - 1)
-          in check-refutation hypotheses goal alternatives (le-row : derived) (derived-len + 1) left
-          && check-refutation hypotheses goal alternatives (ge-row : derived) (derived-len + 1) right
+          in check-refutation hypotheses goal alternatives (arraylist-push derived le-row) left
+          && check-refutation hypotheses goal alternatives (arraylist-push derived ge-row) right
 check-normal-proof: List Proposition -> Proposition -> Proof -> Bool
 check-normal-proof hypotheses goal evidence = case evidence of
   Trivial -> case normal True goal of PTruth -> True; other -> False
   Conjunction left right -> case normal True goal of
     PBoth a b -> check-normal-proof hypotheses a left && check-normal-proof hypotheses b right
     other -> False
-  Refutation certificate -> check-refutation hypotheses goal [] [] 0 certificate
+  Refutation certificate -> check-refutation hypotheses goal [] arraylist-empty certificate
 check-proof: List Proposition -> Proposition -> Proof -> Bool
 check-proof hypotheses goal evidence = all valid-proposition hypotheses && valid-proposition goal && check-normal-proof hypotheses goal evidence
 
@@ -1042,17 +1048,19 @@ ibest-split-bucket xs best = case xs of
       ibest-split-bucket rest next-best
     other -> ibest-split-bucket rest best
 
-ibest-split-buckets: List (List (List (Int, Int), Option Int, Option Int)) -> Option (Int, Nat, List (Int, Int), Int, Int) -> Option (Int, Nat, List (Int, Int), Int, Int)
+-- Traverse in pm-values order. Equal bounds keep the first candidate.
+ibest-split-buckets: PMap (List (List (Int, Int), Option Int, Option Int)) -> Option (Int, Nat, List (Int, Int), Int, Int) -> Option (Int, Nat, List (Int, Int), Int, Int)
 ibest-split-buckets buckets best = case buckets of
-  [] -> best
-  b : rest -> ibest-split-buckets rest (ibest-split-bucket b best)
+  PMEmpty -> best
+  PMLeaf _ bucket -> ibest-split-bucket bucket best
+  PMNode c0 c1 c2 c3 ->
+    ibest-split-buckets c3 (ibest-split-buckets c2 (ibest-split-buckets c1 (ibest-split-buckets c0 best)))
 
 iomega-fm-finish: PVarTab -> IDirBounds -> List OmegaCut -> OmegaFmResult
 iomega-fm-finish vt bounds cuts = case cuts of
   _ : _ -> OmegaCuts (reverse cuts)
   [] ->
-    let buckets = pm-values (bounds.ib-map) [] in
-    case ibest-split-buckets buckets None of
+    case ibest-split-buckets (bounds.ib-map) None of
       Some (_, _, dir, lo, hi) -> OmegaFeasible (Some (arith-terms-from-ids (vt.pvt-by-id) dir, lo, hi))
       None -> OmegaFeasible None
 
@@ -1099,28 +1107,31 @@ fourier fuel limit rows = case irun-fm False fuel limit rows of
 
 -- References are rebuilt for each split context. Alternative indices
 -- cannot accidentally retain the depths from a sibling branch.
-reference-conjuncts: Citation -> List Proposition -> List (Citation, Proposition)
-reference-conjuncts reference ps = case ps of
-  [] -> []
-  p : rest -> (reference, p) : (reference-conjuncts (next-citation reference) rest)
+reference-conjuncts: Citation -> Proposition -> List (Citation, Proposition) -> List (Citation, Proposition)
+reference-conjuncts reference p rest = case p of
+  PBoth a b -> reference-leaves reference (conjuncts p) rest
+  other -> (reference, p) : rest
+reference-leaves: Citation -> List Proposition -> List (Citation, Proposition) -> List (Citation, Proposition)
+reference-leaves reference ps tail = case ps of
+  [] -> tail
+  p : rest -> (reference, p) : reference-leaves (next-citation reference) rest tail
 next-citation: Citation -> Citation
 next-citation reference = case reference of
   Hypothesis h c -> Hypothesis h (c + 1)
   NegatedGoal c -> NegatedGoal (c + 1)
   Alternative depth c -> Alternative depth (c + 1)
   Derived id -> Derived (id + 1)
-hypothesis-references: Nat -> List Proposition -> List (Citation, Proposition)
-hypothesis-references index hs = case hs of
-  [] -> []
-  h : rest -> reference-conjuncts (Hypothesis index 0) (conjuncts (normal True h)) <> hypothesis-references (index + 1) rest
+hypothesis-references: Nat -> List Proposition -> List (Citation, Proposition) -> List (Citation, Proposition)
+hypothesis-references index hs tail = case hs of
+  [] -> tail
+  h : rest -> reference-conjuncts (Hypothesis index 0) (normal True h) (hypothesis-references (index + 1) rest tail)
 alternative-references: Nat -> List Proposition -> List (Citation, Proposition)
 alternative-references depth ps = case ps of
   [] -> []
-  p : rest -> reference-conjuncts (Alternative depth 0) (conjuncts (normal True p)) <> alternative-references (depth + 1) rest
+  p : rest -> reference-conjuncts (Alternative depth 0) (normal True p) (alternative-references (depth + 1) rest)
 all-references: List Proposition -> Proposition -> List Proposition -> List (Citation, Proposition)
 all-references hypotheses goal alternatives = hypothesis-references 0 hypotheses
-  <> reference-conjuncts (NegatedGoal 0) (conjuncts (normal False goal))
-  <> alternative-references 0 alternatives
+  (reference-conjuncts (NegatedGoal 0) (normal False goal) (alternative-references 0 alternatives))
 rows-from: List (Citation, Proposition) -> List SearchRow
 rows-from references = case references of
   [] -> []
@@ -1136,7 +1147,7 @@ assumed-normal-refutation: List (Citation, Proposition) -> Proposition -> Propos
 assumed-normal-refutation references wanted goal = case references of
   [] -> None
   (reference, claim) : rest -> if proposition-equal claim wanted then
-    (case fourier 64 256 (rows-from ((reference, claim) : (reference-conjuncts (NegatedGoal 0) (conjuncts (normal False goal))))) of
+    (case fourier 64 256 (rows-from ((reference, claim) : (reference-conjuncts (NegatedGoal 0) (normal False goal) []))) of
       Some certificate -> Some certificate
       None -> assumed-normal-refutation rest wanted goal)
     else assumed-normal-refutation rest wanted goal
@@ -1209,7 +1220,7 @@ search-normal hypotheses goal = case goal of
   PBoth a b -> case search-normal hypotheses a of
     Some left -> case search-normal hypotheses b of Some right -> Some (Conjunction left right); None -> None
     None -> None
-  other -> case assumed-refutation (hypothesis-references 0 hypotheses) goal of
+  other -> case assumed-refutation (hypothesis-references 0 hypotheses []) goal of
     Some certificate -> Some (Refutation certificate)
     None -> case refute 8 hypotheses goal [] [] of Some certificate -> Some (Refutation certificate); None -> None
 
@@ -1340,7 +1351,7 @@ search-omega-normal hypotheses goal = case goal of
   PBoth a b -> case search-omega-normal hypotheses a of
     Some left -> case search-omega-normal hypotheses b of Some right -> Some (Conjunction left right); None -> None
     None -> None
-  other -> case assumed-refutation (hypothesis-references 0 hypotheses) goal of
+  other -> case assumed-refutation (hypothesis-references 0 hypotheses []) goal of
     Some certificate -> Some (Refutation certificate)
     None -> case omega-refute 6 6 hypotheses goal [] [] [] 0 of
       Some certificate -> Some (Refutation certificate)

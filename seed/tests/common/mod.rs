@@ -184,7 +184,7 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     // transitive imports of those modules (both compiler modules and any
     // non-base stdlib modules from `packages/stdlib/`) from this checkout,
     // preserving every explicitly supplied source (including custom fixture versions).
-    let base_modules: HashSet<String> = cinch::driver::base_package()
+    let mut base_modules: HashSet<String> = cinch::driver::base_package()
         .modules
         .iter()
         .map(|m| m.name.clone())
@@ -212,6 +212,16 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
                 }));
                 provided.insert(module);
             }
+        }
+    }
+    // Only compiler fixtures enqueue transitive imports. Their staged
+    // provider may include more modules than the seed's minimal base.
+    if !pending.is_empty() {
+        if let Ok(Some(frontend)) = external_frontend::configured() {
+            base_modules.extend(
+                external_frontend::validate_interfaces(&frontend.interfaces)
+                    .expect("read selected compiler's interface directory"),
+            );
         }
     }
     let bootstrap_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../compiler");
