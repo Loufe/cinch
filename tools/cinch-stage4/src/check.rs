@@ -1264,6 +1264,62 @@ impl<'a> BodyChecker<'a> {
     }
 
     #[inline]
+    fn pattern_head(&self, pat: u32) -> (u16, u32) {
+        let i = pat as usize;
+        let Some(&kind) = self.ast.tag.get(i) else { return (ALT_KIND_WILDCARD, 0) };
+        let tok = self.ast.tok[i];
+        match kind {
+            AST_PAT_LIT if self.tokens.kind[tok as usize] == crate::slab::TOK_CHAR =>
+                (ALT_KIND_INT, self.decode_char_tok(tok)),
+            AST_PAT_LIT => (ALT_KIND_INT, self.parse_i64_tok(tok) as u32),
+            AST_PAT_LIST if self.ast.data_b[i] == 0 => (ALT_KIND_CTOR, LIST_NIL_TAG),
+            AST_PAT_CON => match self.tokens.hash[tok as usize] {
+                crate::parser::H_LIST_CONS | H_OP_CONS => (ALT_KIND_CTOR, LIST_CONS_TAG),
+                H_TRUE => (ALT_KIND_INT, 1),
+                H_FALSE => (ALT_KIND_INT, 0),
+                hash => (ALT_KIND_CTOR, self.member(tok).map_or(hash as u32,
+                    |id| self.hdr.defs[id as usize].ctor_tag as u32)),
+            },
+            _ => (ALT_KIND_WILDCARD, 0),
+        }
+    }
+
+    // Build tests from the inside out. A constructor must match before
+    // projecting its fields, and every pattern must match before its guard.
+    // Plain outer tags use the shared case dispatch, with no extra Core.
+    fn pattern_condition(&mut self, pat: u32, value: u32, mut tail: Option<u32>, outer: bool) -> Option<u32> {
+        let i = pat as usize;
+        let kind = *self.ast.tag.get(i)?;
+        if matches!(kind, AST_PAT_CON | AST_PAT_TUPLE) {
+            let start = self.ast.data_a[i] as usize;
+            for k in (0..self.ast.data_b[i]).rev() {
+                let sub = self.ast.extra[start + k as usize];
+                if matches!(self.ast.tag.get(sub as usize), Some(&AST_PAT_VAR) | Some(&AST_PAT_WILD)) { continue; }
+                let field = self.chunk.push(CORE_PROJ, CT_I64, 0, value, k);
+                tail = self.pattern_condition(sub, field, tail, false);
+            }
+        }
+        let tok = self.ast.tok[i];
+        let test = if kind == AST_PAT_LIT && self.tokens.kind[tok as usize] == crate::slab::TOK_STR {
+            let literal = self.string_literal(tok);
+            self.string_eq(value, literal, false, true)
+        } else {
+            if outer && tail.is_none() { return None; }
+            let (kind, tag) = self.pattern_head(pat);
+            if kind == ALT_KIND_WILDCARD { return tail; }
+            let lhs = if kind == ALT_KIND_CTOR {
+                self.chunk.push(CORE_CTOR_TAG, CT_I64, 0, value, 0)
+            } else { value };
+            let rhs = self.chunk.push(CORE_LIT_INT, CT_I64, 0, tag, 0);
+            self.chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_EQ, lhs, rhs)
+        };
+        if let Some(next) = tail {
+            let no = self.chunk.push(CORE_LIT_INT, CT_BOOL, 0, 0, 0);
+            let (start, count) = self.chunk.push_extra(&[test, next, no]);
+            Some(self.chunk.push(CORE_IF, CT_BOOL, 0, start, count))
+        } else { Some(test) }
+    }
+
     fn wrap_extracts(&mut self, extracts: &[(u16, u16, u16)], mut body: u32, body_rep: u8) -> u32 {
         for &(dst_slot, parent_slot, field_idx) in extracts.iter().rev() {
             let p = self.chunk.push(CORE_LOCAL, CT_PTR, 0, parent_slot as u32, 0);
@@ -1848,6 +1904,11 @@ impl<'a> BodyChecker<'a> {
                         let mark = self.locals.len();
                         let mut extracts = Vec::new();
                         self.bind_pattern_extracts(pat, ts, MULT_MANY, scrut_slot, &mut extracts, 0);
+                        let (rhs, guard) = if self.ast.tag.get(rhs as usize) == Some(&AST_EXPR_GUARDED) {
+                            let (test, ty) = self.check_expr(self.ast.data_a[rhs as usize], depth + 1);
+                            self.cells.unify(&self.hdr.global_types, ty, TID_BOOL, 0);
+                            (self.ast.data_b[rhs as usize], Some(self.wrap_extracts(&extracts, test, CT_BOOL)))
+                        } else { (rhs, None) };
                         let (mut cr, tr) = self.check_expr(rhs, depth + 1);
                         self.exit_scope(mark);
                         self.chunk.unifications += 1;
@@ -1855,57 +1916,13 @@ impl<'a> BodyChecker<'a> {
                         let alt_rep = self.cells.core_rep(&self.hdr.global_types, tr);
                         cr = self.wrap_extracts(&extracts, cr, alt_rep);
 
-                        let (alt_kind, pat_tag) = if pat != NO_NODE && (pat as usize) < self.ast.tag.len() {
-                            let ptag_ast = self.ast.tag[pat as usize];
-                            let ptok = self.ast.tok[pat as usize];
-                            match ptag_ast {
-                                AST_PAT_WILD | AST_PAT_VAR | AST_PAT_TUPLE | AST_PAT_RECORD => {
-                                    (ALT_KIND_WILDCARD, 0u32)
-                                }
-                                AST_PAT_LIT => {
-                                    let tk = if (ptok as usize) < self.tokens.kind.len() {
-                                        self.tokens.kind[ptok as usize]
-                                    } else {
-                                        0
-                                    };
-                                    if tk == crate::slab::TOK_STR {
-                                        let literal = self.string_literal(ptok);
-                                        let guard = self.string_eq(scrut_ref, literal, false, true);
-                                        self.scratch.push(self.chunk.push(CORE_GUARDED_ALT, CT_I64, 0, guard, cr));
-                                        continue;
-                                    }
-                                    let val = if tk == crate::slab::TOK_CHAR {
-                                        self.decode_char_tok(ptok)
-                                    } else {
-                                        self.parse_i64_tok(ptok) as u32
-                                    };
-                                    (ALT_KIND_INT, val)
-                                }
-                                AST_PAT_LIST if self.ast.data_b[pat as usize] == 0 => (ALT_KIND_CTOR, LIST_NIL_TAG),
-                                AST_PAT_CON => {
-                                    let ph = if (ptok as usize) < self.tokens.hash.len() {
-                                        self.tokens.hash[ptok as usize]
-                                    } else {
-                                        0
-                                    };
-                                    if matches!(ph, crate::parser::H_LIST_CONS | H_OP_CONS) {
-                                        (ALT_KIND_CTOR, LIST_CONS_TAG)
-                                    } else if ph == H_TRUE {
-                                        (ALT_KIND_INT, 1u32)
-                                    } else if ph == H_FALSE {
-                                        (ALT_KIND_INT, 0u32)
-                                    } else if let Some(did) = self.member(ptok) {
-                                        (ALT_KIND_CTOR, self.hdr.defs[did as usize].ctor_tag as u32)
-                                    } else {
-                                        (ALT_KIND_CTOR, ph as u32)
-                                    }
-                                }
-                                _ => (ALT_KIND_WILDCARD, 0u32),
-                            }
+                        let condition = self.pattern_condition(pat, scrut_ref, guard, true);
+                        let alt_c = if let Some(test) = condition {
+                            self.chunk.push(CORE_GUARDED_ALT, CT_I64, 0, test, cr)
                         } else {
-                            (ALT_KIND_WILDCARD, 0u32)
+                            let (kind, tag) = self.pattern_head(pat);
+                            self.chunk.push(CORE_ALT, CT_I64, kind, tag, cr)
                         };
-                        let alt_c = self.chunk.push(CORE_ALT, CT_I64, alt_kind, pat_tag, cr);
                         self.scratch.push(alt_c);
                     }
                 }

@@ -568,6 +568,12 @@ impl<'a> FnLowerer<'a> {
                 self.chunk.emit(IR_CONST_I64, CT_UNIT, v, 0, 0);
                 v
             }
+            CORE_CTOR_TAG => {
+                let value = self.lower_node(a, depth + 1, false);
+                let tag = self.alloc_vreg();
+                self.chunk.emit(IR_LOAD_TAG, CT_I64, tag, value, NO_VREG);
+                tag
+            }
             CORE_CASE => {
                 if b == 0 {
                     let v = self.alloc_vreg();
@@ -608,7 +614,7 @@ impl<'a> FnLowerer<'a> {
                         let is_last = k + 1 == b as usize;
                         let is_wild = alt_kind == ALT_KIND_WILDCARD;
                         let l_next = self.alloc_label();
-                        if !is_last && guarded {
+                        if guarded {
                             let cmp = self.lower_node(ptag, depth + 1, false);
                             self.chunk.emit(IR_BR_IF_ZERO, CT_UNIT, l_next, cmp, NO_VREG);
                         } else if !is_last && !is_wild {
@@ -625,8 +631,12 @@ impl<'a> FnLowerer<'a> {
                             self.chunk.emit(IR_MOV, rep, res, vr, NO_VREG);
                             self.chunk.emit(IR_BR, CT_UNIT, l_join, NO_VREG, NO_VREG);
                         }
-                        if !is_last && !is_wild {
+                        if guarded || (!is_last && !is_wild) {
                             self.chunk.emit(IR_LABEL, CT_UNIT, l_next, NO_VREG, NO_VREG);
+                            if is_last {
+                                let trap = self.alloc_vreg();
+                                self.chunk.emit(IR_CALL_RT, CT_UNIT, trap, crate::runtime_abi::RT_TRAP as u32, 0);
+                            }
                         }
                         if is_wild {
                             break;

@@ -62,6 +62,7 @@ pub const AST_EXPR_NEG: u8 = 54;
 pub const AST_EXPR_CASE_ALT: u8 = 55;
 pub const AST_EXPR_DO_BIND: u8 = 56;
 pub const AST_EXPR_FIELD_INIT: u8 = 57;
+pub const AST_EXPR_GUARDED: u8 = 58; // condition and arm body
 
 // ── Type tags (64..95) ──────────────────────────────────────────────────────
 pub const AST_TY_VAR: u8 = 64;

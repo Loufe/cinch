@@ -151,6 +151,7 @@ pub const NODE_LAYOUT: [u8; 128] = {
     t[AST_EXPR_WHERE as usize] = LAY_NODE_AB;
     t[AST_EXPR_NEG as usize] = LAY_NODE_A;
     t[AST_EXPR_CASE_ALT as usize] = LAY_NODE_AB;
+    t[AST_EXPR_GUARDED as usize] = LAY_NODE_AB;
     t[AST_EXPR_DO_BIND as usize] = LAY_NODE_AB;
     t[AST_EXPR_FIELD_INIT as usize] = LAY_NODE_B;
 
@@ -1627,6 +1628,7 @@ impl<'a> DeclParser<'a> {
                 }
                 let atok = self.pos as u32;
                 let pat = self.parse_pat_full();
+                let guard = if self.eat_op(H_PIPE) { self.parse_expr(0) } else { NO_NODE };
                 if self.eat_op(H_ARROW) {
                     let (scan, _) = self.layout_end(alt_col);
                     let saved_end = self.end;
@@ -1634,6 +1636,9 @@ impl<'a> DeclParser<'a> {
                     let rhs = self.parse_expr(0);
                     self.pos = scan;
                     self.end = saved_end;
+                    let rhs = if guard == NO_NODE { rhs } else {
+                        self.chunk.push_node(AST_EXPR_GUARDED, 0, guard, rhs, atok)
+                    };
                     let alt = self.chunk.push_node(AST_EXPR_CASE_ALT, 0, pat, rhs, atok);
                     self.scratch.push(alt);
                 } else if pat == NO_NODE {
