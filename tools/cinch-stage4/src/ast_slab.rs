@@ -56,7 +56,6 @@ pub const AST_EXPR_LIST: u8 = 48;
 pub const AST_EXPR_RECORD: u8 = 49;
 pub const AST_EXPR_PROJ: u8 = 50;
 pub const AST_EXPR_ANN: u8 = 51;
-pub const AST_EXPR_WHERE: u8 = 52;
 pub const AST_EXPR_QUOTE: u8 = 53;
 pub const AST_EXPR_NEG: u8 = 54;
 pub const AST_EXPR_CASE_ALT: u8 = 55;

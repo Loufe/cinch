@@ -2186,6 +2186,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn where_functions_capture_outer_arguments_and_local_values() {
+        let exe = build_fixture("where_closure");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn case_guards_run_after_nested_tests_and_fall_through_on_false() {
         let exe = build_fixture("guards");
         let status = std::process::Command::new(&exe).status().unwrap();

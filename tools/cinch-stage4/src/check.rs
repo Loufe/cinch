@@ -2289,26 +2289,6 @@ impl<'a> BodyChecker<'a> {
                 }
                 (inner, inferred)
             }
-            AST_EXPR_WHERE => {
-                let mark = self.locals.len();
-                if b != NO_NODE && (b as usize) < self.ast.tag.len() {
-                    let es = self.ast.data_a[b as usize] as usize;
-                    let el = self.ast.data_b[b as usize] as usize;
-                    for k in 0..el {
-                        let sub = self.ast.extra[es + k];
-                        if (sub as usize) < self.ast.tag.len() && self.ast.tag[sub as usize] == AST_DECL_VAL_DEF {
-                            let st = self.ast.tok[sub as usize];
-                            let sh = self.tokens.hash[st as usize];
-                            let fv = self.cells.fresh_var();
-                            self.bind_local(sh, fv, MULT_MANY);
-                            let _ = self.check_expr(self.ast.data_b[sub as usize], depth + 1);
-                        }
-                    }
-                }
-                let res = self.check_expr(a, depth + 1);
-                self.exit_scope(mark);
-                res
-            }
             AST_EXPR_HANDLE => {
                 if b >= 2 {
                     let (cb, tb) = self.check_expr(self.ast.extra[a as usize], depth + 1);

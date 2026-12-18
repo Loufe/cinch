@@ -148,7 +148,6 @@ pub const NODE_LAYOUT: [u8; 128] = {
     t[AST_EXPR_RECORD as usize] = LAY_EXTRA;
     t[AST_EXPR_PROJ as usize] = LAY_NODE_A;
     t[AST_EXPR_ANN as usize] = LAY_NODE_AB;
-    t[AST_EXPR_WHERE as usize] = LAY_NODE_AB;
     t[AST_EXPR_NEG as usize] = LAY_NODE_A;
     t[AST_EXPR_CASE_ALT as usize] = LAY_NODE_AB;
     t[AST_EXPR_GUARDED as usize] = LAY_NODE_AB;
@@ -1128,9 +1127,24 @@ impl<'a> DeclParser<'a> {
                     }
                     let saved_end = self.end;
                     self.end = scan;
-                    let sub = self.parse_value_decl_node();
-                    if sub != NO_NODE {
-                        self.scratch.push(sub);
+                    let decl = self.parse_value_decl(0, 0);
+                    if decl.decl_tag == AST_DECL_VAL_DEF && decl.body_node != NO_NODE {
+                        // Lower local equations through the same bindings and
+                        // closure conversion as explicit let-bound lambdas.
+                        let tok = decl.name_tok;
+                        let params = self.chunk.data_a[decl.root_node as usize];
+                        let mut rhs = decl.body_node;
+                        if params != NO_NODE {
+                            let start = self.chunk.data_a[params as usize];
+                            let count = self.chunk.data_b[params as usize];
+                            for i in (start..start + count).rev() {
+                                let arg = self.chunk.extra[i as usize];
+                                rhs = self.chunk.push_node(AST_EXPR_LAM, 0, arg, rhs, tok);
+                            }
+                        }
+                        let pat = self.chunk.push_node(AST_PAT_VAR, 0, NO_NODE, NO_NODE, tok);
+                        let bind = self.chunk.push_node(AST_EXPR_DO_BIND, 0, pat, rhs, tok);
+                        self.scratch.push(bind);
                     }
                     self.pos = scan;
                     self.end = saved_end;
@@ -1139,7 +1153,7 @@ impl<'a> DeclParser<'a> {
             let (es, el) = self.chunk.push_extra_slice(&self.scratch[base..]);
             self.scratch.truncate(base);
             let wlist = self.chunk.push_node(AST_EXPR_DO, 0, es, el, wtok);
-            return self.chunk.push_node(AST_EXPR_WHERE, AST_FLAG_HAS_WHERE, e, wlist, wtok);
+            return self.chunk.push_node(AST_EXPR_LET, AST_FLAG_HAS_WHERE, wlist, e, wtok);
         }
         e
     }
