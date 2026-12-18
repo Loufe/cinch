@@ -59,8 +59,9 @@ pub struct MethodInfo {
     pub class_id: u32,
     pub name_hash: u64,
     pub slot_idx: u16,
-    /// For each class parameter, the method argument which supplies it.
-    pub argument_slots: [u8; 4],
+    /// Range of (method argument, class parameter) pairs in ClassSlab.
+    pub slot_start: u32,
+    pub slot_count: u32,
 }
 
 #[repr(C)]
@@ -503,6 +504,8 @@ pub struct ClassSlab {
     parameter_types: HashMap<u32, Vec<u64>>,
     return_types: HashMap<u32, (usize, u64)>,
     methods_by_def: HashMap<u32, usize>,
+    argument_slots: Vec<MethodArgument>,
+    applications: HashMap<u64, (u64, usize)>,
     pub class_by_hash: FlatHashMap,
     pub method_by_hash: FlatHashMap,
     pub tf_reduce_map: FlatHashMap,
@@ -784,6 +787,24 @@ impl ModuleScope {
     }
 }
 
+struct MethodArgument {
+    slot: usize,
+    parameter: usize,
+    applied: usize,
+}
+
+impl MethodInfo {
+    fn slots(self, slots: &[MethodArgument]) -> &[MethodArgument] {
+        &slots[self.slot_start as usize..][..self.slot_count as usize]
+    }
+}
+
+// Alpha-equivalent unconstrained applications share a key. Keep arity
+// and the resolved type constructor, independent of binder spelling.
+fn generic_head(head: u64, arity: usize) -> u64 {
+    mix2(mix2(fnv1a(b"type-application"), head), arity as u64)
+}
+
 /// Extract the primary type-head hash for an argument starting at `pos` inside `[pos..end)`.
 /// Handles `(t -> u)` (function shape), `(t, u)` (tuple shape), `[t]` (list shape),
 /// concrete constructors (`Int`, `Option`, `Fe`), and polymorphic type variables (`a`).
@@ -819,6 +840,13 @@ fn parse_head_arg(scope: &ModuleScope, tokens: &CpuTokenSlab, mut pos: usize, en
                 }
             }
             pos += 1;
+        }
+        if first_con != 0 && tokens.hash[start] == fnv1a(b"(") && tokens.kind[start + 1] == TOK_CON {
+            let (_, next) = scope.reference(tokens, start + 1, pos - 1);
+            if next < pos - 1 && (next..pos - 1).all(|i| tokens.kind[i] == TOK_VAR
+                && !tokens.hash[next..i].contains(&tokens.hash[i])) {
+                return (generic_head(first_con, pos - 1 - next), false, pos);
+            }
         }
         let mut shape_hash = 14695981039346656037u64;
         let mut tok_count = 0usize;
@@ -1349,6 +1377,7 @@ pub fn build_and_check_classes(
 
     let mut parameter_types = HashMap::new();
     let mut methods_by_def = HashMap::new();
+    let mut argument_slots = Vec::new();
     let mut return_types = HashMap::new();
     let mut private_bodies = HashMap::new();
     for def in &hdr.defs {
@@ -1382,23 +1411,18 @@ pub fn build_and_check_classes(
             class_by_hash.insert(hdr.scopes[cinfo.mod_id as usize].key(cinfo.name_hash), cid);
             for (slot, &mh) in ms.iter().enumerate() {
                 let mid = methods.len() as u32;
-                let mut argument_slots = [u8::MAX; 4];
+                let slot_start = argument_slots.len() as u32;
                 if let Some(id) = hdr.mod_tables[cinfo.mod_id as usize].get(mh) {
                     let def = &hdr.defs[id as usize];
                     let node = def.root_node as usize;
                     if def.decl_tag == AST_DECL_SIGNATURE && ast.tag.get(node) == Some(&AST_DECL_VAL_SIG)
                         && ast.decl_metas[def.decl_idx as usize].name_hash == cinfo.name_hash {
-                        let args = arrow_inputs(ast, tokens, ast.data_b[node], AST_TY_VAR);
-                        for (dst, param) in argument_slots.iter_mut().zip(params) {
-                            if let Some(pos) = args.iter().position(|a| a == param && *a != 0) {
-                                *dst = u8::try_from(pos).unwrap_or(u8::MAX);
-                            }
-                        }
+                        method_arguments(ast, tokens, ast.data_b[node] as usize, params, &mut argument_slots);
                         methods_by_def.insert(id, mid as usize);
                     }
                 }
                 methods.push(MethodInfo {
-                    argument_slots,
+                    slot_start, slot_count: argument_slots.len() as u32 - slot_start,
                     class_id: cid,
                     name_hash: mh,
                     slot_idx: slot as u16,
@@ -1440,9 +1464,10 @@ pub fn build_and_check_classes(
                     let group = &methods[start..start + class.method_len as usize];
                     if let Some(method) = group.iter().find(|m| m.name_hash == mh) {
                         let mut params = vec![0; hdr.defs[id as usize].arity as usize];
-                        for (i, &slot) in method.argument_slots.iter().enumerate() {
-                            if slot != u8::MAX && inst.var_mask & (1 << i) == 0 {
-                                if let Some(param) = params.get_mut(slot as usize) {
+                        for &MethodArgument { slot, parameter: i, applied } in method.slots(&argument_slots) {
+                            if applied != 0 { continue; }
+                            if inst.var_mask & (1 << i) == 0 {
+                                if let Some(param) = params.get_mut(slot) {
                                     *param = inst.head_hashes[i];
                                 }
                             }
@@ -1596,6 +1621,8 @@ pub fn build_and_check_classes(
         parameter_types,
         return_types,
         methods_by_def,
+        argument_slots,
+        applications: HashMap::new(),
         classes,
         methods,
         fundeps,
@@ -1626,11 +1653,11 @@ pub fn build_and_check_classes(
         let scope = &hdr.scopes[sig.mod_id as usize];
         let mut node = sig.sig_node as usize;
         while ast.tag.get(node) == Some(&AST_TY_ARROW) {
-            args.push(slab.nominal_type(ast, tokens, ast.data_a[node] as usize).map(|name| scope.key(name)).unwrap_or(0));
+            args.push(slab.signature_type(scope, ast, tokens, ast.data_a[node] as usize).unwrap_or(0));
             node = ast.data_b[node] as usize;
         }
-        if let Some(result) = slab.nominal_type(ast, tokens, node) {
-            slab.return_types.insert(id, (args.len(), scope.key(result)));
+        if let Some(result) = slab.signature_type(scope, ast, tokens, node) {
+            slab.return_types.insert(id, (args.len(), result));
         }
         if !args.is_empty() { slab.parameter_types.insert(id, args); }
     }
@@ -1638,17 +1665,28 @@ pub fn build_and_check_classes(
     slab
 }
 
-fn arrow_inputs(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: u32, kind: u8) -> Vec<u64> {
-    let mut inputs = Vec::new();
-    while ast.tag.get(node as usize) == Some(&AST_TY_ARROW) {
-        let arg = ast.data_a[node as usize] as usize;
-        let hash = if ast.tag.get(arg) == Some(&kind) {
-            tokens.hash.get(ast.tok[arg] as usize).copied().unwrap_or(0)
-        } else { 0 };
-        inputs.push(hash);
-        node = ast.data_b[node as usize];
+fn method_arguments(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: usize, params: &[u64],
+                    slots: &mut Vec<MethodArgument>) {
+    while matches!(ast.tag.get(node), Some(&AST_TY_FORALL | &AST_TY_USING)) {
+        node = ast.data_b[node] as usize;
     }
-    inputs
+    let mut slot = 0;
+    while ast.tag.get(node) == Some(&AST_TY_ARROW) {
+        let mut arg = ast.data_a[node] as usize;
+        let mut applied = 0;
+        while ast.tag.get(arg) == Some(&AST_TY_APP) {
+            arg = ast.data_a[arg] as usize;
+            applied += 1;
+        }
+        if ast.tag.get(arg) == Some(&AST_TY_VAR) {
+            let hash = tokens.hash[ast.tok[arg] as usize];
+            if let Some(parameter) = params.iter().take(4).position(|&p| p == hash && p != 0) {
+                slots.push(MethodArgument { slot, parameter, applied });
+            }
+        }
+        slot += 1;
+        node = ast.data_b[node] as usize;
+    }
 }
 
 struct Site {
@@ -1682,6 +1720,28 @@ impl CallIndex {
 }
 
 impl ClassSlab {
+    fn signature_type(&mut self, scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab, mut node: usize) -> Option<u64> {
+        if let Some(name) = self.nominal_type(ast, tokens, node) {
+            return Some(scope.key(name));
+        }
+        let mut args = Vec::new();
+        while ast.tag.get(node) == Some(&AST_TY_APP) {
+            let arg = ast.data_b[node] as usize;
+            if ast.tag.get(arg) != Some(&AST_TY_CON) { return None; }
+            args.push(scope.key(tokens.hash[ast.tok[arg] as usize]));
+            node = ast.data_a[node] as usize;
+        }
+        if args.is_empty() || ast.tag.get(node) != Some(&AST_TY_CON) { return None; }
+        let name = tokens.hash[ast.tok[node] as usize];
+        if self.tf_reduce_map.get(name).is_some() { return None; }
+        let head = scope.key(name);
+        let shape = std::iter::once(head).chain(args.iter().rev().copied())
+            .fold(14695981039346656037u64, |h, key| (h ^ key).wrapping_mul(1099511628211));
+        let exact = mix2(head, shape);
+        self.applications.insert(exact, (head, args.len()));
+        Some(exact)
+    }
+
     fn argument_hash(&self, core: &CoreSlab, params: &[u64], index: &CallIndex, mut arg: usize) -> Option<u64> {
         let mut applied = 0;
         loop {
@@ -1720,12 +1780,29 @@ impl ClassSlab {
         if class.arity > 4 { return None; }
         let params = self.parameter_types.get(&f.def_id).map_or(&[][..], Vec::as_slice);
         let mut query = DictGoalQuery { class_id: method.class_id, arity: class.arity as u8, ..Default::default() };
-        for i in 0..class.arity as usize {
-            let slot = method.argument_slots[i];
-            if slot == u8::MAX { return None; }
-            let arg = *args.get(slot as usize)?;
-            let h = self.argument_hash(core, params, index, arg)?;
-            query.arg_hashes[i] = self.reduce_type_family(h, &[]).unwrap_or(h);
+        for &MethodArgument { slot, parameter: i, applied } in method.slots(&self.argument_slots) {
+            let Some(&arg) = args.get(slot) else { continue };
+            let Some(h) = self.argument_hash(core, params, index, arg) else { continue };
+            let h = if applied == 0 {
+                self.reduce_type_family(h, &[]).unwrap_or(h)
+            } else {
+                let &(head, arity) = self.applications.get(&h)?;
+                if applied != arity { return None; }
+                head
+            };
+            if query.arg_hashes[i] != 0 && query.arg_hashes[i] != h { return None; }
+            query.arg_hashes[i] = h;
+        }
+        if query.arg_hashes[..class.arity as usize].contains(&0) { return None; }
+        if class.arity == 1 {
+            let cid = method.class_id as usize;
+            let hash = query.arg_hashes[0];
+            if let Some(&(head, arity)) = self.applications.get(&hash) {
+                let range = self.class_inst_offsets[cid] as usize..self.class_inst_offsets[cid + 1] as usize;
+                if !self.csr_instances[range].iter().any(|inst| inst.head_hashes[0] == hash) {
+                    query.arg_hashes[0] = generic_head(head, arity);
+                }
+            }
         }
         Some(query)
     }

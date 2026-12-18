@@ -551,7 +551,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         mod_name_map.insert(seg_hash, f.mod_id);
     }
 
-    let constructor_names = |root: u32| {
+    let member_names = |root: u32| {
         let r = root as usize;
         let start = ast.data_a[r] as usize;
         ast.extra[start..start + ast.data_b[r] as usize].iter().filter_map(|&ctor| {
@@ -567,8 +567,8 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                 | AST_DECL_VAL_DEF | AST_DECL_COREC | AST_DECL_PRIM | AST_DECL_FOREIGN) {
                 names.push(m.name_hash);
             }
-            if matches!(m.decl_tag, AST_DECL_DATA | AST_DECL_CODATA) && (m.root_node as usize) < ast.tag.len() {
-                names.extend(constructor_names(m.root_node));
+            if matches!(m.decl_tag, AST_DECL_DATA | AST_DECL_CODATA | AST_DECL_SIGNATURE) && (m.root_node as usize) < ast.tag.len() {
+                names.extend(member_names(m.root_node));
             }
         }
         names.sort_unstable();
@@ -594,9 +594,9 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         }
         if !export.constructors.is_empty() {
             for m in &ast.decl_metas[start as usize..end as usize] {
-                if matches!(m.decl_tag, AST_DECL_DATA | AST_DECL_CODATA)
+                if matches!(m.decl_tag, AST_DECL_DATA | AST_DECL_CODATA | AST_DECL_SIGNATURE)
                     && export.constructors.contains(&m.name_hash) && m.root_node != NO_NODE {
-                    export.members.extend(constructor_names(m.root_node));
+                    export.members.extend(member_names(m.root_node));
                 }
             }
         }
@@ -831,7 +831,9 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                                                 scheme_ty: TID_ANY,
                                                 body_node: NO_NODE,
                                                 root_node: child as u32,
-                                                arity: 1,
+                                                arity: if ast.tag[child] == AST_DECL_VAL_SIG {
+                                                    count_ast_type_arrows(ast, ast.data_b[child])
+                                                } else { 1 },
                                                 ctor_tag: 0,
                                                 decl_tag: m.decl_tag,
                                                 is_ctor: 0,
@@ -1828,7 +1830,8 @@ impl<'a> BodyChecker<'a> {
             }
             AST_EXPR_BINOP => {
                 let oh = self.tokens.hash[tok as usize];
-                let operator = self.resolve_global(oh).filter(|&id| {
+                let resolved = self.resolve_global(oh);
+                let operator = resolved.filter(|&id| {
                     let def = &self.hdr.defs[id as usize];
                     def.decl_tag == AST_DECL_VAL_DEF && def.arity == 2
                 });
@@ -1874,7 +1877,17 @@ impl<'a> BodyChecker<'a> {
                     }
                     crate::parser::H_LIST_CONS | H_OP_CONS => (PRIM_CONS, tr),
                     H_OP_APPEND => (PRIM_APPEND, tl),
-                    _ => (PRIM_CALL_OP, self.cells.fresh_var()),
+                    _ => {
+                        if let Some(id) = resolved.filter(|&id| {
+                            let def = &self.hdr.defs[id as usize];
+                            def.decl_tag == AST_DECL_SIGNATURE && def.arity == 2
+                        }) {
+                            let f = self.lower_reference(Some(id), tok, false);
+                            let partial = self.apply(f, (cl, tl));
+                            return self.apply(partial, (cr, tr));
+                        }
+                        (PRIM_CALL_OP, self.cells.fresh_var())
+                    }
                 };
                 if prim_op <= PRIM_OR {
                     self.chunk.unifications += 1;
