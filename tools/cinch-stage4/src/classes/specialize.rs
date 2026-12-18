@@ -197,8 +197,21 @@ fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
         let args = index.arguments(core, n);
         if args.len() != t.function.arity as usize { continue; }
         let params = classes.signatures.parameters(f.def_id);
-        let Some(mut keys) = t.receivers.iter().map(|&s| classes.argument_hash(core, params, index, args[s]))
-            .collect::<Option<Vec<_>>>() else { continue };
+        let Some(mut keys) = t.receivers.iter().map(|&slot| {
+            if let Some(key) = classes.argument_hash(core, params, index, args[slot]) {
+                return Some(key);
+            }
+            let mut key = 0;
+            if let Some(sources) = classes.signatures.receivers.get(&(t.function.def_id, slot)) {
+                for source in sources {
+                    let Some(&arg) = args.get(source.slot) else { continue };
+                    if let Some(other) = classes.source_type(core, params, index, arg, source) {
+                        key = classes.common_type(key, other)?;
+                    }
+                }
+            }
+            (key != 0).then_some(key)
+        }).collect::<Option<Vec<_>>>() else { continue };
         for &(slot, arity) in &t.callbacks {
             let key = if arity == 0 { classes.argument_hash(core, params, index, args[slot]) }
                 else { functions.callback(classes, core, f.def_id, args[slot], arity) };

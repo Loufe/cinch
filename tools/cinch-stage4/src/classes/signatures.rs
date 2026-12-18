@@ -17,6 +17,7 @@ pub(super) struct Source {
 
 pub(super) struct Signatures {
     pub origins: HashMap<u32, u32>,
+    pub receivers: HashMap<(u32, usize), Vec<Source>>,
     pub outputs: HashMap<(u32, u16), Vec<Source>>,
     pub arguments: HashMap<(u64, u32), u64>,
     pub inputs: HashMap<u32, Vec<CallbackInput>>,
@@ -31,6 +32,7 @@ impl Signatures {
     pub(super) fn new(count: usize) -> Self {
         Self {
             origins: HashMap::new(),
+            receivers: HashMap::new(),
             outputs: HashMap::new(),
             arguments: HashMap::new(),
             inputs: HashMap::new(),
@@ -86,6 +88,7 @@ impl Signatures {
     }
 
     fn append(&mut self, batch: Batch) {
+        for (key, source) in batch.receivers { self.receivers.entry(key).or_default().push(source); }
         for (key, source) in batch.outputs { self.outputs.entry(key).or_default().push(source); }
         self.arguments.extend(batch.facts.arguments);
         for (id, input) in batch.inputs { self.inputs.entry(id).or_default().push(input); }
@@ -103,6 +106,7 @@ impl Signatures {
 
 #[derive(Default)]
 struct Batch {
+    receivers: Vec<((u32, usize), Source)>,
     outputs: Vec<((u32, u16), Source)>,
     inputs: Vec<(u32, CallbackInput)>,
     result_args: Vec<((u32, u16), u64)>,
@@ -190,6 +194,15 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
             let start = batch.params.len();
             while ast.tag.get(node) == Some(&AST_TY_ARROW) {
                 let arg = ast.data_a[node] as usize;
+                // A binder may be visible on a second argument even when
+                // its receiver expression has no known type at the call site.
+                if ast.tag.get(arg) == Some(&AST_TY_VAR)
+                    && constrained(ast, tokens, sig.sig_node as usize, tokens.hash[ast.tok[arg] as usize]) {
+                    let receiver = batch.params.len() - start;
+                    sources(scope, ast, tokens, signature, arg, |source| {
+                        if source.slot != receiver { batch.receivers.push(((id, receiver), source)); }
+                    });
+                }
                 for (input, param) in domains(ast, arg) {
                     let callback = batch.params.len() - start;
                     sources(scope, ast, tokens, signature, param, |source| {
