@@ -4,9 +4,15 @@ use crate::{ast_slab::*, check::{GlobalDefInfo, GlobalId, ModuleScope}, cpu_lex:
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum TypeName {
+    Declared(GlobalId),
+    Primitive(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Field {
     Parameter(usize),
-    Named(GlobalId),
+    Named(TypeName),
     Recursive,
     Unknown,
 }
@@ -65,7 +71,14 @@ pub(crate) fn collect(ast: &AstSlab, tokens: &CpuTokenSlab, defs: &[GlobalDefInf
                 } else if application(ast, tokens, arg) == result {
                     field = Field::Recursive;
                 } else if let Some(id) = named_type(scope, ast, tokens, arg) {
-                    field = Field::Named(id);
+                    field = Field::Named(TypeName::Declared(id));
+                } else if ast.tag.get(arg) == Some(&AST_TY_CON) {
+                    // Builtins have no defining module. Preserve their spelling
+                    // for class selection even when their machine reps coincide.
+                    let name = tokens.hash[ast.tok[arg] as usize];
+                    if crate::check::prim_type_from_hash(name).is_some() {
+                        field = Field::Named(TypeName::Primitive(name));
+                    }
                 }
             }
             variant.push(field);

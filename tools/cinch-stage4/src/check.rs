@@ -371,7 +371,7 @@ fn count_ast_type_arrows(ast: &AstSlab, node: u32) -> u16 {
 }
 
 #[inline(always)]
-fn prim_type_from_hash(h: u64) -> Option<u32> {
+pub(crate) fn prim_type_from_hash(h: u64) -> Option<u32> {
     match h {
         H_TY_INT | H_TY_I64 | H_TY_I32 | H_TY_U64 | H_TY_U32 | H_TY_U16 | H_TY_U8 | H_TY_NAT => {
             Some(TID_INT)
@@ -1343,7 +1343,8 @@ impl<'a> BodyChecker<'a> {
                     let field = *self.hdr.constructor_fields.get(&id)?.get(slot)?;
                     return match field {
                         Field::Recursive => Some(root),
-                        Field::Named(id) => self.hdr.definition(id).map(|d| self.hdr.defs[d as usize].scheme_ty),
+                        Field::Named(crate::projections::TypeName::Primitive(name)) => prim_type_from_hash(name),
+                        Field::Named(crate::projections::TypeName::Declared(id)) => self.hdr.definition(id).map(|d| self.hdr.defs[d as usize].scheme_ty),
                         Field::Parameter(i) if i < arity => {
                             let mut node = root;
                             for _ in 0..arity - i - 1 {
@@ -1500,7 +1501,7 @@ impl<'a> BodyChecker<'a> {
     fn wrap_extracts(&mut self, extracts: &[Extract], mut body: u32, body_rep: u8) -> u32 {
         for field in extracts.iter().rev() {
             let p = self.chunk.push(CORE_LOCAL, CT_PTR, 0, field.parent as u32, 0);
-            if let Some(record) = field.record { self.chunk.nominals.push((p, record)); }
+            if let Some(record) = field.record { self.chunk.nominals.push((p, crate::projections::TypeName::Declared(record))); }
             let param = match field.projected {
                 crate::projections::Field::Parameter(i) => u16::try_from(i + 1).unwrap_or(0),
                 _ => 0,
@@ -2389,7 +2390,7 @@ impl<'a> BodyChecker<'a> {
                 };
                 let c = self.chunk.push(CORE_PROJ, CT_I64, 0, cb, slot);
                 if let Some(id) = nominal {
-                    self.chunk.nominals.push((c, id));
+                    self.chunk.nominals.push((c, crate::projections::TypeName::Declared(id)));
                     if let Some(def) = self.hdr.definition(id) {
                         return (c, self.hdr.defs[def as usize].scheme_ty);
                     }
@@ -2399,7 +2400,7 @@ impl<'a> BodyChecker<'a> {
             AST_EXPR_ANN => {
                 let (inner, inferred) = self.check_expr(a, depth + 1);
                 if let Some(id) = self.named_type(self.mod_id, b) {
-                    self.chunk.nominals.push((inner, id));
+                    self.chunk.nominals.push((inner, crate::projections::TypeName::Declared(id)));
                     if let Some(def) = self.hdr.definition(id) {
                         return (inner, self.hdr.defs[def as usize].scheme_ty);
                     }

@@ -775,6 +775,15 @@ impl RepresentationGraph {
     }
 }
 
+impl projections::TypeName {
+    fn class_key(self) -> u64 {
+        match self {
+            Self::Declared(id) => id.class_key(),
+            Self::Primitive(name) => name,
+        }
+    }
+}
+
 impl GlobalId {
     // Pack only at the class slab boundary, where SIMD lanes hold one word.
     fn class_key(self) -> u64 {

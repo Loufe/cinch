@@ -148,7 +148,7 @@ pub struct CoreSlab {
     // Sparse type evidence for annotations and projections. A machine
     // word alone cannot identify the instance required by a caller.
     pub(crate) pending_fields: Vec<(u32, u64)>,
-    pub(crate) nominals: Vec<(u32, crate::check::GlobalId)>,
+    pub(crate) nominals: Vec<(u32, crate::projections::TypeName)>,
     pub total_resolved_refs: usize,
     pub total_unifications: usize,
     pub type_warnings: usize,
@@ -169,7 +169,7 @@ pub struct LocalCoreChunk {
     // Sparse type evidence for annotations and projections. A machine
     // word alone cannot identify the instance required by a caller.
     pub(crate) pending_fields: Vec<(u32, u64)>,
-    pub(crate) nominals: Vec<(u32, crate::check::GlobalId)>,
+    pub(crate) nominals: Vec<(u32, crate::projections::TypeName)>,
     pub resolved_refs: usize,
     pub unifications: usize,
     pub type_warnings: usize,
