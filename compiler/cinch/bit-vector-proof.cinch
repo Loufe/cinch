@@ -748,8 +748,62 @@ one-bit-widened expression = case expression of
   BvResize 8 False inner -> expression-width inner == 1
   other -> False
 
+-- The values worth trying on every variable at once: all ones, and the
+-- first few literals the word itself mentions, since a comparison
+-- against a literal changes its answer there. Each shared value is
+-- visited once.
+#[diverges]
+probe-values: Nat -> List BvExpr -> HashMap String Bool -> List Int -> List Int
+probe-values fuel pending seen found = case pending of
+  [] -> found
+  first : rest -> if fuel == 0 || list-length found >= 6 then found else
+    let left = saturating-sub fuel 1 in
+    (case first of
+      BvConstant _ value -> probe-values left rest seen (if value == 0 || probe-known value found then found else value : found)
+      BvNot _ value -> probe-values left (value : rest) seen found
+      BvBinary _ _ a b -> probe-values left (a : b : rest) seen found
+      BvShift _ _ value amount -> probe-values left (case amount of BvLimited _ source -> value : source : rest; BvLiteral _ -> value : rest) seen found
+      BvComparison _ a b -> probe-values left (a : b : rest) seen found
+      BvResize _ _ value -> probe-values left (value : rest) seen found
+      BvSelect _ condition yes no -> probe-values left (condition : yes : no : rest) seen found
+      BvPack _ _ values -> probe-values left (values <> rest) seen found
+      BvShared key _ _ value -> (case hash-map-lookup key seen of
+        Some _ -> probe-values left rest seen found
+        None -> probe-values left (value : rest) (hash-map-insert key True seen) found)
+      other -> probe-values left rest seen found)
+
+probe-known: Int -> List Int -> Bool
+probe-known value found = case found of [] -> False; first : rest -> first == value || probe-known value rest
+
+probe-word: BvExpr -> List (String, Nat) -> Int -> Option (List Bool)
+probe-word expression variables value =
+  let env = probe-env value variables
+  in eval-bv-expr (shared-values env [expression] hash-map-empty) env expression
+
+probe-env: Int -> List (String, Nat) -> List (String, Nat, List Bool)
+probe-env value variables = case variables of
+  [] -> []
+  (key, width) : rest -> (key, width, bv-const-bool width value) : probe-env value rest
+
+probe-differs: BvExpr -> List (String, Nat) -> List Bool -> List Int -> Bool
+probe-differs expression variables base values = case values of
+  [] -> False
+  value : rest -> (case probe-word expression variables value of Some bits -> not (bv-eq-bool base bits); None -> False)
+    || probe-differs expression variables base rest
+
+-- Whether two valuations of the variables give the word different
+-- values. That shows it is no constant without a diagram, which is what
+-- nearly every branch condition met by symbolic evaluation comes to. A
+-- word the probes agree on is still decided by its diagram.
+varies: Nat -> BvExpr -> Bool
+varies fuel expression = case collect fuel [] expression of
+  None -> False
+  Some (width, variables, remaining) -> case probe-word expression variables 0 of
+    None -> False
+    Some base -> probe-differs expression variables base (probe-values fuel [expression] hash-map-empty [0 - 1])
+
 constant-value: Nat -> BvExpr -> Option Int
-constant-value fuel expression = case derive-diagram fuel expression (BvConstant (expression-width expression) 0) of
+constant-value fuel expression = if varies fuel expression then None else case derive-diagram fuel expression (BvConstant (expression-width expression) 0) of
   Some (BvCertificateData width variables nodes roots ignored) -> materialized-roots 1 roots
   other -> None
 
