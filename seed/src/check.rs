@@ -3572,10 +3572,7 @@ fn finalize_fn(
     } else {
         None
     };
-    let mut body = lower(&body, cx);
-    if has_ev {
-        expose_traced_self_calls(&mut body, &id, params.len());
-    }
+    let body = lower(&body, cx);
     cx.finish()?;
     {
         let mut tu = std::collections::BTreeSet::new();
@@ -3631,7 +3628,7 @@ fn finalize_fn(
 /// Only the bare propagation path is redundant. A handler, cleanup,
 /// attachment or other continuation must still run after the call.
 #[crate::grows_stack]
-fn expose_traced_self_calls(body: &mut crate::core::Core, unit: &GlobalId, arity: usize) {
+pub(crate) fn expose_traced_self_calls(body: &mut crate::core::Core, unit: &GlobalId, arity: usize) {
     use crate::core::{Core as C, EvOp};
     fn tail_marker(result: LocalId, rest: &C) -> Option<(LocalId, C)> {
         let C::Let(status, _, query, branch) = rest else { return None };
@@ -3702,6 +3699,7 @@ fn ev_prim_call(op: crate::core::EvOp, class: crate::repr::Class, args: Vec<crat
 }
 
 fn ev_yield_guard(
+    next_id: &mut usize,
     bubble: &crate::core::Core,
     rest: crate::core::Core,
 ) -> crate::core::Core {
@@ -3711,7 +3709,7 @@ fn ev_yield_guard(
             ev_prim_call(crate::core::EvOp::IsYielding, crate::repr::Class::Raw, vec![crate::core::Core::Int(0)]),
             crate::core::Core::Int(0),
         )),
-        CBranch::new(bubble.clone()),
+        CBranch::new(copy_exit(bubble, next_id)),
         CBranch::new(rest),
     )
 }
@@ -3856,6 +3854,20 @@ fn free_locals_core(e: &crate::core::Core, bound: &mut HashSet<LocalId>, out: &m
 /// Renumber a `Core` tree into fresh dense `LocalId`s starting with
 /// `params[0..params.len()]` mapped to `LocalId(0)..LocalId(params.len())`.
 fn renumber_core(e: &crate::core::Core, params: &[LocalId]) -> crate::core::Core {
+    let mut next = params.len();
+    copy_core(e, params, &mut next)
+}
+
+// An abort continuation can appear at several exits. Give its local
+// binders distinct ids at each use, leaving captured variables intact.
+fn copy_exit(exit: &crate::core::Core, next: &mut usize) -> crate::core::Core {
+    match exit {
+        crate::core::Core::Bubble | crate::core::Core::Zero(_) => exit.clone(),
+        _ => copy_core(exit, &[], next),
+    }
+}
+
+fn copy_core(e: &crate::core::Core, params: &[LocalId], next: &mut usize) -> crate::core::Core {
     use crate::core::Core as C;
     #[crate::grows_stack]
     fn go(e: &C, env: &mut HashMap<LocalId, LocalId>, next: &mut usize) -> C {
@@ -4004,8 +4016,7 @@ fn renumber_core(e: &crate::core::Core, params: &[LocalId]) -> crate::core::Core
     for (i, p) in params.iter().enumerate() {
         env.insert(*p, LocalId(i));
     }
-    let mut next = params.len();
-    go(e, &mut env, &mut next)
+    go(e, &mut env, next)
 }
 
 /// Look up the representation class of a lowered local in `LowerCx`.
@@ -4077,6 +4088,7 @@ fn ev_bind_yielding(
     lb: crate::core::Core,
     ret_class: Option<Class>,
     bubble: &crate::core::Core,
+    abort_site: Option<crate::core::Core>,
 ) -> crate::core::Core {
     use crate::core::{CmpOp, Core as C, EvOp};
     let fresh = |n: &mut usize| -> LocalId {
@@ -4127,12 +4139,16 @@ fn ev_bind_yielding(
             ext_l,
             Class::Raw,
             Box::new(ev_prim_call(EvOp::YieldExtend, Class::Raw, vec![C::Var(k_clo_l)])),
-            Box::new(bubble.clone()),
+            Box::new(copy_exit(bubble, next_id)),
         )),
     );
+    let mut abort = copy_exit(bubble, next_id);
+    if let Some(site) = abort_site {
+        abort = C::Let(fresh(next_id), Class::Raw, Box::new(site), Box::new(abort));
+    }
     let yield_branch = C::If(
         Box::new(ev_cmp_i64(CmpOp::Eq, C::Var(st_l), C::Int(1))),
-        CBranch::new(bubble.clone()),
+        CBranch::new(abort),
         CBranch::new(capture_branch),
     );
     let check_yield = C::Let(
@@ -4289,6 +4305,20 @@ fn lower_ev(
             frame, C::Int(i64::from(span.line())), C::Int(i64::from(span.col())),
         ])
     };
+    // ev_bind_yielding checks the status itself. Transfer the source
+    // site to that guard instead of checking twice around a single call.
+    // Keep cleanup scopes and other continuations inside the argument.
+    let lower_input = |arg: &ECore, class, next: &mut usize| {
+        let (inner, site) = match arg {
+            ECore::At(span, checked) => match checked.as_ref() {
+                ECore::EffCheck(inner, _) => (inner.as_ref(), Some(site_call(EvOp::TraceSite, span))),
+                _ => (arg, None),
+            },
+            ECore::EffCheck(inner, _) => (inner.as_ref(), None),
+            _ => (arg, None),
+        };
+        (lower_ev(inner, cx, next, &C::Zero(class)), site)
+    };
     match e {
         ECore::AbortCleanup { cleanups, body, ret_ty } => {
             let mut cleanup_bubble = bubble.clone();
@@ -4338,7 +4368,7 @@ fn lower_ev(
                     Box::new(ev_prim_call(EvOp::IsYielding, Class::Raw, vec![C::Int(0)])),
                     Box::new(C::If(
                         Box::new(ev_cmp_i64(CmpOp::Ne, C::Var(st_l), C::Int(0))),
-                        CBranch::new(bubble.clone()),
+                        CBranch::new(copy_exit(bubble, next_id)),
                         CBranch::new(C::Var(res_l)),
                     )),
                 )),
@@ -4418,13 +4448,13 @@ fn lower_ev(
                                 C::Int(*capture_mask as i64),
                             ],
                         )),
-                        Box::new(bubble.clone()),
+                        Box::new(copy_exit(bubble, next_id)),
                     )),
                 );
                 C::If(
                     Box::new(ev_cmp_i64(CmpOp::Eq, C::Var(st_local), C::Int(2))),
                     CBranch::new(rehandle_branch),
-                    CBranch::new(bubble.clone()),
+                    CBranch::new(copy_exit(bubble, next_id)),
                 )
             };
 
@@ -4557,7 +4587,7 @@ fn lower_ev(
             );
             if ecore_has_ev(handler) {
                 let h_val = lower_ev(handler, cx, next_id, &C::Zero(Class::Obj));
-                ev_bind_yielding(cx, next_id, h_local, Class::Obj, h_val, push_and_run, Some(out_class), bubble)
+                ev_bind_yielding(cx, next_id, h_local, Class::Obj, h_val, push_and_run, Some(out_class), bubble, None)
             } else {
                 let h_val = lower_plain(handler, cx);
                 C::Let(h_local, Class::Obj, Box::new(h_val), Box::new(push_and_run))
@@ -4604,7 +4634,7 @@ fn lower_ev(
                         payload_class,
                         vec![C::Var(marker_local), C::Int(*slot as i64), payload_word],
                     )),
-                    Box::new(bubble.clone()),
+                    Box::new(copy_exit(bubble, next_id)),
                 );
                 if let Some((tl, tapp)) = pack_bind {
                     body = C::Let(tl, Class::Obj, Box::new(tapp), Box::new(body));
@@ -4673,7 +4703,7 @@ fn lower_ev(
                 let ac = cx.class(&arg_tys[i]);
                 if ecore_has_ev(&args[i]) {
                     let av = lower_ev(&args[i], cx, next_id, &C::Zero(ac));
-                    core = ev_bind_yielding(cx, next_id, al, ac, av, core, Some(ret_class), bubble);
+                    core = ev_bind_yielding(cx, next_id, al, ac, av, core, Some(ret_class), bubble, None);
                 } else {
                     let av = lower_plain(&args[i], cx);
                     core = C::Let(al, ac, Box::new(av), Box::new(core));
@@ -4714,14 +4744,10 @@ fn lower_ev(
             cx.inferred.borrow_mut().insert(*l, c);
             let lb = lower_ev(body, cx, next_id, bubble);
             if ecore_has_ev(v) {
-                let v_unwrapped = match v.as_ref() {
-                    ECore::EffCheck(inner, _) => inner.as_ref(),
-                    other => other,
-                };
-                let lv = lower_ev(v_unwrapped, cx, next_id, &C::Zero(c));
+                let (lv, trace) = lower_input(v.as_ref(), c, next_id);
                 cx.record_source_binding(*l, &lv);
                 let ret_c = cx.expr_class(body);
-                ev_bind_yielding(cx, next_id, *l, c, lv, lb, ret_c, bubble)
+                ev_bind_yielding(cx, next_id, *l, c, lv, lb, ret_c, bubble, trace)
             } else {
                 let lv = lower_plain(v, cx);
                 cx.record_source_binding(*l, &lv);
@@ -4750,7 +4776,7 @@ fn lower_ev(
             }
             let mut jump = C::Jump { id: *id, args: values.iter().map(|(local, ..)| C::Var(*local)).collect() };
             for (local, class, value, yielding) in values.into_iter().rev() {
-                let rest = if yielding { ev_yield_guard(bubble, jump) } else { jump };
+                let rest = if yielding { ev_yield_guard(next_id, bubble, jump) } else { jump };
                 jump = C::Let(local, class, Box::new(value), Box::new(rest));
             }
             jump
@@ -4761,18 +4787,14 @@ fn lower_ev(
             if ecore_has_ev(c) {
                 let cl = fresh(next_id);
                 cx.inferred.borrow_mut().insert(cl, Class::Raw);
-                let c_unwrapped = match c.as_ref() {
-                    ECore::EffCheck(inner, _) => inner.as_ref(),
-                    other => other,
-                };
-                let cv = lower_ev(c_unwrapped, cx, next_id, &C::Zero(Class::Raw));
+                let (cv, trace) = lower_input(c.as_ref(), Class::Raw, next_id);
                 let br = C::If(
                     Box::new(C::Var(cl)),
                     CBranch(Box::new(crate::core::CBranchInner { weight: t.weight, body: Box::new(tb) })),
                     CBranch(Box::new(crate::core::CBranchInner { weight: f.weight, body: Box::new(fb) })),
                 );
                 let ret_c = cx.expr_class(&t.body).or_else(|| cx.expr_class(&f.body));
-                ev_bind_yielding(cx, next_id, cl, Class::Raw, cv, br, ret_c, bubble)
+                ev_bind_yielding(cx, next_id, cl, Class::Raw, cv, br, ret_c, bubble, trace)
             } else {
                 let cv = lower_plain(c, cx);
                 C::If(
@@ -4820,14 +4842,10 @@ fn lower_ev(
                 let sl = fresh(next_id);
                 let sc = cx.expr_class(scrut).unwrap_or(Class::Obj);
                 cx.inferred.borrow_mut().insert(sl, sc);
-                let s_unwrapped = match scrut.as_ref() {
-                    ECore::EffCheck(inner, _) => inner.as_ref(),
-                    other => other,
-                };
-                let sv = lower_ev(s_unwrapped, cx, next_id, &C::Zero(sc));
+                let (sv, trace) = lower_input(scrut.as_ref(), sc, next_id);
                 let case_node = C::Case { scrut: Box::new(C::Var(sl)), alts: lowered_alts };
                 let ret_c = alts.iter().find_map(|a| cx.expr_class(&a.body));
-                ev_bind_yielding(cx, next_id, sl, sc, sv, case_node, ret_c, bubble)
+                ev_bind_yielding(cx, next_id, sl, sc, sv, case_node, ret_c, bubble, trace)
             } else {
                 let sv = lower_plain(scrut, cx);
                 C::Case { scrut: Box::new(sv), alts: lowered_alts }
@@ -4861,12 +4879,8 @@ fn lower_ev(
             let mut core = C::App(Box::new(f_core), arg_cores);
             let ret_c = cx.expr_class(e);
             for (l, c, expr) in lifts.into_iter().rev() {
-                let unwrapped = match expr {
-                    ECore::EffCheck(inner, _) => inner.as_ref(),
-                    other => other,
-                };
-                let lv = lower_ev(unwrapped, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, ret_c, bubble);
+                let (lv, trace) = lower_input(expr, c, next_id);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, ret_c, bubble, trace);
             }
             core
         }
@@ -4884,11 +4898,7 @@ fn lower_ev(
             let dc = cx.expr_class(d).unwrap_or(Class::Obj);
             let dl = fresh(next_id);
             cx.inferred.borrow_mut().insert(dl, dc);
-            let d_unwrapped = match d.as_ref() {
-                ECore::EffCheck(inner, _) => inner.as_ref(),
-                other => other,
-            };
-            let dv = lower_ev(d_unwrapped, cx, next_id, &C::Zero(dc));
+            let (dv, trace) = lower_input(d.as_ref(), dc, next_id);
             let res_c = cx.class(ty);
             let proj = C::DictProj(
                 Box::new(C::Var(dl)),
@@ -4898,17 +4908,13 @@ fn lower_ev(
                 }),
                 res_c,
             );
-            ev_bind_yielding(cx, next_id, dl, dc, dv, proj, Some(res_c), bubble)
+            ev_bind_yielding(cx, next_id, dl, dc, dv, proj, Some(res_c), bubble, trace)
         }
         ECore::Proj(d, f, ty, before) => {
             let dc = cx.expr_class(d).unwrap_or(Class::Obj);
             let dl = fresh(next_id);
             cx.inferred.borrow_mut().insert(dl, dc);
-            let d_unwrapped = match d.as_ref() {
-                ECore::EffCheck(inner, _) => inner.as_ref(),
-                other => other,
-            };
-            let dv = lower_ev(d_unwrapped, cx, next_id, &C::Zero(dc));
+            let (dv, trace) = lower_input(d.as_ref(), dc, next_id);
             let res_c = cx.class(ty);
             let proj = C::Proj(
                 Box::new(C::Var(dl)),
@@ -4918,48 +4924,48 @@ fn lower_ev(
                     ..f.clone()
                 }),
             );
-            ev_bind_yielding(cx, next_id, dl, dc, dv, proj, Some(res_c), bubble)
+            ev_bind_yielding(cx, next_id, dl, dc, dv, proj, Some(res_c), bubble, trace)
         }
         ECore::Demand(d, ty) => {
             let dl = fresh(next_id);
             cx.inferred.borrow_mut().insert(dl, Class::Obj);
             let dv = lower_ev(d, cx, next_id, &C::Zero(Class::Obj));
             let res_c = cx.class(ty);
-            ev_bind_yielding(cx, next_id, dl, Class::Obj, dv, C::Demand(Box::new(C::Var(dl)), res_c), Some(res_c), bubble)
+            ev_bind_yielding(cx, next_id, dl, Class::Obj, dv, C::Demand(Box::new(C::Var(dl)), res_c), Some(res_c), bubble, None)
         }
         ECore::LazyInit(l, t) => {
             let tl = fresh(next_id);
             cx.inferred.borrow_mut().insert(tl, Class::Obj);
             let tv = lower_ev(t, cx, next_id, &C::Zero(Class::Obj));
-            ev_bind_yielding(cx, next_id, tl, Class::Obj, tv, C::LazyInit(*l, Box::new(C::Var(tl))), Some(Class::Raw), bubble)
+            ev_bind_yielding(cx, next_id, tl, Class::Obj, tv, C::LazyInit(*l, Box::new(C::Var(tl))), Some(Class::Raw), bubble, None)
         }
         ECore::BoxInit(l, v, ty) => {
             let vc = cx.class(ty);
             let vl = fresh(next_id);
             cx.inferred.borrow_mut().insert(vl, vc);
             let vv = lower_ev(v, cx, next_id, &C::Zero(vc));
-            ev_bind_yielding(cx, next_id, vl, vc, vv, C::BoxInit(*l, Box::new(C::Var(vl)), vc), Some(vc), bubble)
+            ev_bind_yielding(cx, next_id, vl, vc, vv, C::BoxInit(*l, Box::new(C::Var(vl)), vc), Some(vc), bubble, None)
         }
         ECore::RefSet(l, v, ty) => {
             let vc = cx.class(ty);
             let vl = fresh(next_id);
             cx.inferred.borrow_mut().insert(vl, vc);
             let vv = lower_ev(v, cx, next_id, &C::Zero(vc));
-            ev_bind_yielding(cx, next_id, vl, vc, vv, C::RefSet(*l, Box::new(C::Var(vl)), vc), Some(Class::Raw), bubble)
+            ev_bind_yielding(cx, next_id, vl, vc, vv, C::RefSet(*l, Box::new(C::Var(vl)), vc), Some(Class::Raw), bubble, None)
         }
         ECore::BoxGet(v, ty) => {
             let vl = fresh(next_id);
             cx.inferred.borrow_mut().insert(vl, Class::Obj);
             let vv = lower_ev(v, cx, next_id, &C::Zero(Class::Obj));
             let res_c = cx.class(ty);
-            ev_bind_yielding(cx, next_id, vl, Class::Obj, vv, C::BoxGet(Box::new(C::Var(vl)), res_c), Some(res_c), bubble)
+            ev_bind_yielding(cx, next_id, vl, Class::Obj, vv, C::BoxGet(Box::new(C::Var(vl)), res_c), Some(res_c), bubble, None)
         }
         ECore::BoxClear(v, ty) => {
             let vl = fresh(next_id);
             cx.inferred.borrow_mut().insert(vl, Class::Obj);
             let vv = lower_ev(v, cx, next_id, &C::Zero(Class::Obj));
             let vc = cx.class(ty);
-            ev_bind_yielding(cx, next_id, vl, Class::Obj, vv, C::BoxClear(Box::new(C::Var(vl)), vc), Some(Class::Raw), bubble)
+            ev_bind_yielding(cx, next_id, vl, Class::Obj, vv, C::BoxClear(Box::new(C::Var(vl)), vc), Some(Class::Raw), bubble, None)
         }
         ECore::MkClos { fn_id, env } => {
             let mut lifts = Vec::new();
@@ -4982,7 +4988,7 @@ fn lower_ev(
             };
             for (l, c, expr) in lifts.into_iter().rev() {
                 let lv = lower_ev(expr, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble, None);
             }
             core
         }
@@ -5010,7 +5016,7 @@ fn lower_ev(
             let mut core = C::InstDict(symbol, arg_cores.into(), cx.classes(tys).into());
             for (l, c, expr) in lifts.into_iter().rev() {
                 let lv = lower_ev(expr, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble, None);
             }
             core
         }
@@ -5044,7 +5050,7 @@ fn lower_ev(
             };
             for (l, c, expr) in lifts.into_iter().rev() {
                 let lv = lower_ev(expr, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble, None);
             }
             core
         }
@@ -5069,7 +5075,7 @@ fn lower_ev(
             };
             for (l, c, expr) in lifts.into_iter().rev() {
                 let lv = lower_ev(expr, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble, None);
             }
             core
         }

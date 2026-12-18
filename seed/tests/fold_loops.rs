@@ -332,6 +332,7 @@ fn check_against_manual(
 // callee back to a vtable load. An ordinary callback is still forbidden.
 fn direct_callbacks(body: &str) -> bool {
     let mut handler_values = BTreeSet::new();
+    let mut handler_ptrs = BTreeSet::new();
     let mut slots = BTreeSet::new();
     for line in body.lines().map(str::trim) {
         // The seed spills the vtable entry to a local slot. Trace only
@@ -351,6 +352,19 @@ fn direct_callbacks(body: &str) -> bool {
         if let Some((result, slot)) = line.split_once(" = load i64, ptr ") {
             if slots.contains(slot) {
                 handler_values.insert(result);
+            }
+        }
+        // The seed can tail-call the second application of a handler.
+        // Its first argument is the closure pointer from the vtable path.
+        if let Some((ptr, cast)) = line.split_once(" = inttoptr i64 ") {
+            if cast.strip_suffix(" to ptr").is_some_and(|v| handler_values.contains(v)) {
+                handler_ptrs.insert(ptr);
+            }
+        }
+        if let Some((_, call)) = line.split_once(" = musttail call tailcc i64 %") {
+            let closure = call.split_once("(ptr ").and_then(|(_, args)| args.split(',').next());
+            if closure.is_some_and(|ptr| handler_ptrs.contains(ptr)) {
+                continue;
             }
         }
         if !line.contains("call ") {
@@ -383,6 +397,12 @@ fn handler_dispatch_does_not_mask_indirect_callbacks() {
                     %partial = call i64 @__apply(i64 %h, i64 1, ptr %a)\n\
                     %r = call i64 @__apply(i64 %partial, i64 1, ptr %b)";
     assert!(direct_callbacks(dispatch));
+    let tail = "%closure = inttoptr i64 %partial to ptr\n\
+                %v = musttail call tailcc i64 %entry(ptr %closure, i64 1)";
+    assert!(direct_callbacks(&format!("{dispatch}\n{tail}")));
+    assert!(!direct_callbacks(&format!(
+        "{dispatch}\n{}", tail.replace("%partial", "%arg0")
+    )));
     let spill = "%h = call i64 @cinch_ev_vtable_slot(ptr %e, i64 1)\nstore i64 %h, ptr %s";
     let reload = "%f = load i64, ptr %s\n%r = call i64 @__apply(i64 %f, i64 2, ptr %a)";
     assert!(direct_callbacks(&format!("{spill}\n{reload}")));
