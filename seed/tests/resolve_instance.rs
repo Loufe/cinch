@@ -211,3 +211,10 @@ fn resolve_ladder_cycle_is_rejected() {
     let err = common::build(&dir, "Main.cinch", "prog").expect_err("cycle must be rejected");
     assert!(err.contains("cycle"), "{err}");
 }
+
+#[test]
+fn resolve_payload_codecs_from_object_without_source() {
+    let policy = common::cinch_corpus::source("resolve_instance", "resolve_payload_codecs_across_modules");
+    let app = common::cinch_corpus::source("resolve_instance", "resolve_payload_codecs_across_modules_2");
+    assert_eq!(common::run_package_client("codecs", policy, app), 129);
+}
