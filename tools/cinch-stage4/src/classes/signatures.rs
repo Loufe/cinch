@@ -17,7 +17,13 @@ pub(super) enum InputType {
 
 pub(super) struct Source {
     pub slot: usize,
-    pub projection: Option<(u64, u32)>,
+    pub path: Box<[Projection]>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Projection {
+    Argument(u64, u32),
+    Tuple(u32),
 }
 
 pub(super) struct Signatures {
@@ -171,22 +177,42 @@ fn sources(scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab, signature:
            param: usize, mut emit: impl FnMut(Source)) {
     if ast.tag.get(param) != Some(&AST_TY_VAR) { return; }
     let var = tokens.hash[ast.tok[param] as usize];
-    let matches = |n: usize| ast.tag.get(n) == Some(&AST_TY_VAR) && tokens.hash[ast.tok[n] as usize] == var;
-    for (slot, mut arg) in domains(ast, signature) {
-        if matches(arg) {
-            emit(Source { slot, projection: None });
-            continue;
+    fn visit(scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab, var: u64,
+             slot: usize, mut node: usize, path: &mut Vec<Projection>, emit: &mut impl FnMut(Source)) {
+        match ast.tag.get(node) {
+            Some(&AST_TY_VAR) if tokens.hash[ast.tok[node] as usize] == var => {
+                emit(Source { slot, path: path.as_slice().into() });
+            }
+            Some(&AST_TY_TUPLE) => {
+                let start = ast.data_a[node] as usize;
+                for (i, &item) in ast.extra[start..][..ast.data_b[node] as usize].iter().enumerate() {
+                    path.push(Projection::Tuple(i as u32));
+                    visit(scope, ast, tokens, var, slot, item as usize, path, emit);
+                    path.pop();
+                }
+            }
+            Some(&AST_TY_APP) => {
+                let mut head = node;
+                let mut count = 0;
+                while ast.tag.get(head) == Some(&AST_TY_APP) {
+                    count += 1;
+                    head = ast.data_a[head] as usize;
+                }
+                let Some(id) = projections::named_type(scope, ast, tokens, head) else { return };
+                while node != head {
+                    count -= 1;
+                    path.push(Projection::Argument(id.class_key(), count));
+                    visit(scope, ast, tokens, var, slot, ast.data_b[node] as usize, path, emit);
+                    path.pop();
+                    node = ast.data_a[node] as usize;
+                }
+            }
+            _ => {}
         }
-        let mut count = 0;
-        let mut matched = None;
-        while ast.tag.get(arg) == Some(&AST_TY_APP) {
-            if matches(ast.data_b[arg] as usize) { matched = Some(count); }
-            arg = ast.data_a[arg] as usize;
-            count += 1;
-        }
-        let Some(reverse) = matched else { continue };
-        let Some(head) = projections::named_type(scope, ast, tokens, arg) else { continue };
-        emit(Source { slot, projection: Some((head.class_key(), count - reverse - 1)) });
+    }
+    let mut path = Vec::new();
+    for (slot, arg) in domains(ast, signature) {
+        visit(scope, ast, tokens, var, slot, arg, &mut path, &mut emit);
     }
 }
 

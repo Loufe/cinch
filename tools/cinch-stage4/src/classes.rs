@@ -2000,10 +2000,17 @@ impl ClassSlab {
 
     fn source_type(&self, core: &CoreSlab, params: &[u64], index: &mut CallIndex, arg: usize,
                    source: &signatures::Source) -> Option<u64> {
-        let ty = self.argument_hash(core, params, index, arg)?;
-        let Some((head, field)) = source.projection else { return Some(ty) };
-        if self.applications.get(&ty)?.0 != head { return None; }
-        self.signatures.arguments.get(&(ty, field)).copied()
+        let mut ty = self.argument_hash(core, params, index, arg)?;
+        for step in &source.path {
+            ty = match *step {
+                signatures::Projection::Argument(head, field) => {
+                    if self.applications.get(&ty)?.0 != head { return None; }
+                    *self.signatures.arguments.get(&(ty, field))?
+                }
+                signatures::Projection::Tuple(field) => *self.field_types.get(&(ty, field))?,
+            };
+        }
+        Some(ty)
     }
 
     fn argument_hash(&self, core: &CoreSlab, params: &[u64], index: &mut CallIndex, arg: usize) -> Option<u64> {

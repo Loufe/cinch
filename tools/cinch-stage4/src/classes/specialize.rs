@@ -213,7 +213,10 @@ fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
         let args = index.arguments(core, n);
         if args.len() != t.function.arity as usize { continue; }
         let params = classes.signatures.parameters(f.def_id);
-        let Some(mut keys) = t.receivers.iter().map(|&slot| {
+        // Captures and direct method receivers use the same constraint.
+        // A pattern-bound value can inherit it from another argument
+        // sharing the binder, such as a collection of those values.
+        let mut receiver = |slot: usize| {
             if let Some(key) = classes.argument_hash(core, params, index, args[slot]) {
                 return Some(key);
             }
@@ -227,9 +230,11 @@ fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
                 }
             }
             (key != 0).then_some(key)
-        }).collect::<Option<Vec<_>>>() else { continue };
+        };
+        let Some(mut keys) = t.receivers.iter().copied().map(&mut receiver)
+            .collect::<Option<Vec<_>>>() else { continue };
         for &(slot, arity) in &t.callbacks {
-            let key = if arity == 0 { classes.argument_hash(core, params, index, args[slot]) }
+            let key = if arity == 0 { receiver(slot) }
                 else { functions.callback(classes, core, f.def_id, args[slot], arity) };
             let Some(key) = key else { break };
             keys.push(key);

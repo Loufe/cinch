@@ -117,10 +117,23 @@ def main():
             outputs.append(ir)
             requests.append(json.dumps(dict(client="ir", name="Main", source=path,
                                             ir=ir.name, layers=[])))
+        # Exercise library compilation too. Identical IR can still hide
+        # lost method families in the packed interface used by dependents.
+        layers = {}
+        for name in ("cinch/epoch", "cinch/host"):
+            module = stage / "modules" / name.replace("/", "__")
+            ir = work / (module.name + ".ll")
+            abi = ir.with_suffix(".cpk")
+            roots = module / "roots.json"
+            layers[ir] = module / "unit.ll"
+            layers[abi] = module / "layer.cpk"
+            requests.append(json.dumps(dict(name=name, source=str(module / (name + ".cinch")),
+                                            ir=str(ir), abi=str(abi), layers=[],
+                                            roots=str(roots) if roots.exists() else "")))
         data = ("\n".join(requests) + "\nquit\n").encode()
         reference = None
         for compiler in (stage / "cinch", image):
-            for ir in outputs:
+            for ir in [*outputs, *layers]:
                 ir.unlink(missing_ok=True)
                 ir.with_suffix(".ll.diagnostics").unlink(missing_ok=True)
             worker = subprocess.run(
@@ -128,7 +141,7 @@ def main():
                  "--objects", stage / "serve-base-objects.json"],
                 input=data, cwd=work, capture_output=True, timeout=20, check=False,
             )
-            expected = b'ready\n{"status":1}\n' + b'{"status":0}\n' * len(outputs)
+            expected = b'ready\n{"status":1}\n' + b'{"status":0}\n' * (len(requests) - 1)
             if worker.returncode or worker.stdout != expected or worker.stderr:
                 raise RuntimeError(f"{compiler} failed the worker protocol probe: {worker!r}")
             emitted = [ir.read_bytes() for ir in outputs]
@@ -136,9 +149,12 @@ def main():
                 raise RuntimeError(f"{compiler} emitted empty or stale IR")
             if reference is not None and emitted != reference:
                 raise RuntimeError("fast and normal worker IR differ")
+            for artifact, original in layers.items():
+                if artifact.read_bytes() != original.read_bytes():
+                    raise RuntimeError(f"{compiler} differs from Stage 3 for {original}")
             reference = emitted
             print(f"{compiler.name} recovered from invalid input and compiled both clients")
-        print("worker LLVM IR matches byte for byte")
+        print("worker LLVM IR and both compiler module interfaces match byte for byte")
 
 
 if __name__ == "__main__":
