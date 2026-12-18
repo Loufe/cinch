@@ -62,6 +62,8 @@ pub struct MethodInfo {
     pub class_id: u32,
     pub name_hash: u64,
     pub slot_idx: u16,
+    // Saturation arity and bare class parameter returned by this method.
+    result_param: Option<(usize, usize)>,
     /// Range of (method argument, class parameter) pairs in ClassSlab.
     pub slot_start: u32,
     pub slot_count: u32,
@@ -1432,17 +1434,18 @@ pub fn build_and_check_classes(
             for (slot, &mh) in ms.iter().enumerate() {
                 let mid = methods.len() as u32;
                 let slot_start = argument_slots.len() as u32;
+                let mut result_param = None;
                 if let Some(id) = hdr.mod_tables[cinfo.mod_id as usize].get(mh) {
                     let def = &hdr.defs[id as usize];
                     let node = def.root_node as usize;
                     if def.decl_tag == AST_DECL_SIGNATURE && ast.tag.get(node) == Some(&AST_DECL_VAL_SIG)
                         && ast.decl_metas[def.decl_idx as usize].name_hash == cinfo.name_hash {
-                        method_arguments(ast, tokens, ast.data_b[node] as usize, params, &mut argument_slots);
+                        result_param = method_arguments(ast, tokens, ast.data_b[node] as usize, params, &mut argument_slots);
                         methods_by_def[id as usize] = mid;
                     }
                 }
                 methods.push(MethodInfo {
-                    slot_start, slot_count: argument_slots.len() as u32 - slot_start,
+                    result_param, slot_start, slot_count: argument_slots.len() as u32 - slot_start,
                     class_id: cid,
                     name_hash: mh,
                     slot_idx: slot as u16,
@@ -1714,7 +1717,7 @@ pub fn build_and_check_classes(
 }
 
 fn method_arguments(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: usize, params: &[u64],
-                    slots: &mut Vec<MethodArgument>) {
+                    slots: &mut Vec<MethodArgument>) -> Option<(usize, usize)> {
     node = ast.value_type(node);
     let mut slot = 0;
     while ast.tag.get(node) == Some(&AST_TY_ARROW) {
@@ -1733,9 +1736,13 @@ fn method_arguments(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: usize, param
         slot += 1;
         node = ast.data_b[node] as usize;
     }
+    if ast.tag.get(node) != Some(&AST_TY_VAR) { return None; }
+    let hash = tokens.hash[ast.tok[node] as usize];
+    params.iter().take(4).position(|&p| p == hash && p != 0).map(|param| (slot, param))
 }
 
 struct Site {
+    end: usize,
     node: usize,
     method: MethodInfo,
     query: Option<DictGoalQuery>,
@@ -1748,6 +1755,7 @@ struct CallIndex {
     module: usize,
     parents: HashMap<usize, Option<usize>>,
     branches: HashMap<usize, Option<u64>>,
+    results: HashMap<usize, u64>,
     locals: HashMap<usize, Option<usize>>,
 }
 
@@ -1766,7 +1774,7 @@ impl CallIndex {
                 _ => {}
             }
         }
-        Self { function: f.def_id, module: f.mod_id as usize, parents, locals, branches: HashMap::new() }
+        Self { function: f.def_id, module: f.mod_id as usize, parents, locals, branches: HashMap::new(), results: HashMap::new() }
     }
 }
 
@@ -1862,6 +1870,7 @@ impl ClassSlab {
         let mut followed = 0;
         let mut ty = loop {
             if applied == 0 {
+                if let Some(&ty) = index.results.get(&arg) { break ty; }
                 if let Ok(i) = core.nominals.binary_search_by_key(&(arg as u32), |&(node, _)| node) {
                     break core.nominals[i].1.class_key();
                 }
@@ -1929,7 +1938,7 @@ impl ClassSlab {
         (ty != 0).then_some(ty)
     }
 
-    fn concrete_query(&self, core: &CoreSlab, f: &CoreFnMeta, method: MethodInfo, args: &[usize], index: &mut CallIndex) -> Option<DictGoalQuery> {
+    fn concrete_query(&self, core: &CoreSlab, f: &CoreFnMeta, node: usize, method: MethodInfo, args: &[usize], index: &mut CallIndex) -> Option<DictGoalQuery> {
         let class = self.classes[method.class_id as usize];
         if class.arity > 4 { return None; }
         let params = self.signatures.parameters(f.def_id);
@@ -1945,6 +1954,12 @@ impl ClassSlab {
                 head
             };
             query.arg_hashes[i] = self.common_type(query.arg_hashes[i], h)?;
+        }
+        // Preserve the actual result before dictionary lookup erases
+        // element types for instances polymorphic in their arguments.
+        if let Some((arity, param)) = method.result_param {
+            let ty = query.arg_hashes[param];
+            if args.len() == arity && ty != 0 { index.results.insert(node, ty); }
         }
         if query.arg_hashes[..class.arity as usize].contains(&0) { return None; }
         if class.arity == 1 {
@@ -2032,13 +2047,22 @@ pub fn elaborate_classes_parallel(cslab: &mut ClassSlab, hdr: &HeaderIndex, core
                 // Most functions have no methods. Build their reverse application
                 // index only when needed. A shared callee has no unique spine.
                 let calls = calls.get_or_insert_with(|| CallIndex::new(core, f));
-                let args = calls.arguments(core, n);
-                let query = cslab.concrete_query(core, f, method, &args, calls);
-                sites.push(Site { node: n, method, query });
+                let mut end = n;
+                while let Some(&Some(next)) = calls.parents.get(&end) { end = next; }
+                sites.push(Site { node: n, end, method, query: None });
             } else if def.name_hash == H_COERCE {
                 coercions += 1;
             } else if cslab.reduce_type_family(def.name_hash, &[]).is_some() {
                 reductions += 1;
+            }
+        }
+        if let Some(mut calls) = calls {
+            // Callees may precede their operands. The final application
+            // follows all operands, so process nested results inside out.
+            sites.sort_unstable_by_key(|s| s.end);
+            for site in &mut sites {
+                let args = calls.arguments(core, site.node);
+                site.query = cslab.concrete_query(core, f, site.end, site.method, &args, &mut calls);
             }
         }
         (sites, coercions, reductions)
