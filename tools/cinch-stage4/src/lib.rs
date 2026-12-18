@@ -2138,6 +2138,12 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn stdin_preserves_partial_reads_and_reports_eof() {
+        run_with_file(build_fixture("io_read"), &[255, 0, 65]);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn bytes_digest_returns_exact_binary_hashes() {
         let exe = build_fixture("sha256_bytes");
         let input = "digest".repeat(37);

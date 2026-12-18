@@ -247,7 +247,8 @@ pub(crate) const SYSTEM_CALLS: &[SystemCall] = &[
 ];
 pub const RT_IO_WRITE: u16 = (SYSTEM_BASE + SYSTEM_CALLS.len()) as u16;
 pub const RT_MAP_PACKAGE: u16 = RT_IO_WRITE + 1;
-pub const RT_COUNT: usize = RT_MAP_PACKAGE as usize + 1;
+pub const RT_IO_READ: u16 = RT_MAP_PACKAGE + 1;
+pub const RT_COUNT: usize = RT_IO_READ as usize + 1;
 
 pub(crate) fn system_call(id: usize) -> Option<&'static SystemCall> {
     SYSTEM_CALLS.get(id.checked_sub(SYSTEM_BASE)?)
@@ -670,6 +671,16 @@ unsafe extern "C" fn jit_map_package(fd: i64, len: u64) -> i64 {
     buf as i64
 }
 
+unsafe extern "C" fn jit_io_read(len: u64) -> *mut Stage4ByteBuf {
+    let buf = jit_buf_new(len);
+    while (*buf).len < len {
+        let n = libc::read(0, (*buf).data.add((*buf).len as usize).cast(), (len - (*buf).len) as usize);
+        if n <= 0 { break; }
+        (*buf).len += n as u64;
+    }
+    buf
+}
+
 unsafe extern "C" fn jit_io_write(buf: *const Stage4ByteBuf) -> u64 {
     use std::io::Write;
     if (*buf).len > 0 {
@@ -701,6 +712,7 @@ pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
         RT_STR_TO_BUF => jit_str_to_buf as *const () as u64,
         #[cfg(unix)]
         RT_MAP_PACKAGE => jit_map_package as *const () as u64,
+        RT_IO_READ => jit_io_read as *const () as u64,
         RT_IO_WRITE => jit_io_write as *const () as u64,
         RT_MEMMOVE => libc::memmove as *const () as u64,
         RT_ARRAY_FROM_LIST => jit_array_from_list as *const () as u64,

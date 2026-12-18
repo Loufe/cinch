@@ -697,6 +697,58 @@ impl<'a> RtAsm<'a> {
         start
     }
 
+    // x19 is the descriptor, x20 the requested length. Leave the
+    // descriptor open and the counted result in x22, including short reads.
+    fn read_buffer(&mut self) {
+        // Allocate ByteBuf of cap = limit + 1
+        self.push(enc_add_imm(X21, X20, 1));
+        self.push(enc_cmp_imm(X21, 64));
+        self.push(enc_b_cond(COND_HS, 2));
+        self.push(enc_movz(X21, 64, 0));
+        self.push(enc_movz(X0, 24, 0));
+        self.bl_extern("malloc");
+        self.push(enc_mov_reg(X22, X0)); // buf
+        self.push(enc_mov_reg(X0, X21));
+        self.bl_extern("malloc");
+        self.push(enc_mov_reg(X23, X0)); // data
+        self.push(enc_str_uoff(X23, X22, 0));
+        self.push(enc_str_uoff(X20, X22, 8));
+        self.push(enc_str_uoff(X21, X22, 16));
+
+        // Read loop: x24 = got = 0; while got < limit { n = read(fd, data + got, limit - got); if n <= 0 break; got += n }
+        self.push(enc_movz(X24, 0, 0));
+        let lp = self.words.len() as i64;
+        self.push(enc_cmp_reg(X24, X20));
+        let br_done_rd = self.words.len();
+        self.push(enc_b_cond(COND_HS, 0));
+        self.push(enc_mov_reg(X0, X19));
+        self.push(enc_add_reg(X1, X23, X24));
+        self.push(enc_sub_reg(X2, X20, X24));
+        self.bl_extern("read");
+        self.push(enc_cmp_imm(X0, 0));
+        let br_eof = self.words.len();
+        self.push(enc_b_cond(COND_LE, 0));
+        self.push(enc_add_reg(X24, X24, X0));
+        self.push(enc_b((lp - self.words.len() as i64) as i32));
+
+        let done_rd = self.words.len();
+        self.words[br_done_rd] = enc_b_cond(COND_HS, (done_rd as i64 - br_done_rd as i64) as i32);
+        self.words[br_eof] = enc_b_cond(COND_LE, (done_rd as i64 - br_eof as i64) as i32);
+        self.push(enc_str_uoff(X24, X22, 8));
+        self.push(enc_strb_reg(XZR, X23, X24)); // NUL terminate
+    }
+
+    fn emit_io_read(&mut self) -> u32 {
+        let start = self.align16();
+        self.prologue(64, 3);
+        self.push(enc_mov_reg(X20, X0));
+        self.push(enc_movz(X19, 0, 0));
+        self.read_buffer();
+        self.push(enc_mov_reg(X0, X22));
+        self.epilogue(64, 3);
+        start
+    }
+
     fn emit_fs_read_file(&mut self) -> u32 {
         // (x0 = path_buf) -> ByteBuf (or 0 on open failure)
         // Frame: [0..16] fp/lr, [16..64] x19..x24, [64..208] struct stat (144 B), [208..1232] cpath (1024 B)
@@ -721,42 +773,7 @@ impl<'a> RtAsm<'a> {
         self.push(enc_add_imm(X1, SP, 64));
         self.bl_extern("fstat");
         self.push(enc_ldr_uoff(X20, SP, 160)); // file_size
-        // Allocate ByteBuf of cap = file_size + 1
-        self.push(enc_add_imm(X21, X20, 1));
-        self.push(enc_cmp_imm(X21, 64));
-        self.push(enc_b_cond(COND_HS, 2));
-        self.push(enc_movz(X21, 64, 0));
-        self.push(enc_movz(X0, 24, 0));
-        self.bl_extern("malloc");
-        self.push(enc_mov_reg(X22, X0)); // buf
-        self.push(enc_mov_reg(X0, X21));
-        self.bl_extern("malloc");
-        self.push(enc_mov_reg(X23, X0)); // data
-        self.push(enc_str_uoff(X23, X22, 0));
-        self.push(enc_str_uoff(X20, X22, 8));
-        self.push(enc_str_uoff(X21, X22, 16));
-
-        // Read loop: x24 = got = 0; while got < file_size { n = read(fd, data + got, file_size - got); if n <= 0 break; got += n }
-        self.push(enc_movz(X24, 0, 0));
-        let lp = self.words.len() as i64;
-        self.push(enc_cmp_reg(X24, X20));
-        let br_done_rd = self.words.len();
-        self.push(enc_b_cond(COND_HS, 0));
-        self.push(enc_mov_reg(X0, X19));
-        self.push(enc_add_reg(X1, X23, X24));
-        self.push(enc_sub_reg(X2, X20, X24));
-        self.bl_extern("read");
-        self.push(enc_cmp_imm(X0, 0));
-        let br_eof = self.words.len();
-        self.push(enc_b_cond(COND_LE, 0));
-        self.push(enc_add_reg(X24, X24, X0));
-        self.push(enc_b((lp - self.words.len() as i64) as i32));
-
-        let done_rd = self.words.len();
-        self.words[br_done_rd] = enc_b_cond(COND_HS, (done_rd as i64 - br_done_rd as i64) as i32);
-        self.words[br_eof] = enc_b_cond(COND_LE, (done_rd as i64 - br_eof as i64) as i32);
-        self.push(enc_str_uoff(X24, X22, 8));
-        self.push(enc_strb_reg(XZR, X23, X24)); // NUL terminate
+        self.read_buffer();
         self.push(enc_mov_reg(X0, X19));
         self.bl_extern("close");
         self.push(enc_mov_reg(X0, X22));
@@ -1077,6 +1094,7 @@ pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable) -> EmittedRuntime 
     rt_offsets[RT_FS_WRITE_FILE as usize] = asm.emit_fs_write(false);
     rt_offsets[RT_FS_WRITE_EXEC as usize] = asm.emit_fs_write(true);
     rt_offsets[RT_MAP_PACKAGE as usize] = asm.emit_map_package();
+    rt_offsets[RT_IO_READ as usize] = asm.emit_io_read();
     rt_offsets[RT_IO_WRITE as usize] = asm.emit_io_write();
     rt_offsets[RT_IO_PRINT_BUF as usize] = asm.emit_io_print_buf(1);
     rt_offsets[RT_IO_EPRINT_BUF as usize] = asm.emit_io_print_buf(2);

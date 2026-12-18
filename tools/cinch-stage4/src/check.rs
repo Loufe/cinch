@@ -339,6 +339,18 @@ pub struct HeaderIndex {
 }
 
 impl HeaderIndex {
+    fn constructor(&self, family: u32, name: u64, arity: u16) -> Option<u32> {
+        let ty = &self.defs[family as usize];
+        let cid = self.mod_tables[ty.mod_id as usize].get(name)?;
+        let info = &self.defs[cid as usize];
+        (info.decl_idx == ty.decl_idx && info.is_ctor != 0 && info.arity == arity).then_some(cid)
+    }
+
+    fn option_constructors(&self, module: usize) -> Option<(u32, u32)> {
+        let ty = self.resolve_global(module, fnv1a(b"Option"))?;
+        Some((self.constructor(ty, fnv1a(b"None"), 0)?, self.constructor(ty, fnv1a(b"Some"), 1)?))
+    }
+
     #[inline]
     fn definition(&self, id: GlobalId) -> Option<u32> {
         self.mod_tables[id.module as usize].get(id.member)
@@ -1052,29 +1064,18 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     for (id, kind) in pending {
         use crate::runtime_abi::{ImportBody, RuntimeImport};
         let module = hdr.defs[id as usize].mod_id as usize;
-        let family = match kind {
-            PendingImport::ArrayGet => fnv1a(b"Option"),
-            PendingImport::MapPackage | PendingImport::PackageText => fnv1a(b"Result"),
-        };
-        let Some(family) = hdr.resolve_global(module, family) else { continue };
-        let ty = &hdr.defs[family as usize];
-        let constructor = |name, arity| {
-            let cid = hdr.mod_tables[ty.mod_id as usize].get(name)?;
-            let info = &hdr.defs[cid as usize];
-            (info.decl_idx == ty.decl_idx && info.is_ctor != 0 && info.arity == arity).then_some(cid)
-        };
         let import = match kind {
             PendingImport::ArrayGet => {
-                let Some(none) = constructor(fnv1a(b"None"), 0) else { continue };
-                let Some(some) = constructor(fnv1a(b"Some"), 1) else { continue };
+                let Some((none, some)) = hdr.option_constructors(module) else { continue };
                 RuntimeImport {
                     body: ImportBody::ArrayGet { none, some },
                     params: &[CT_PTR, CT_I64], result: CT_PTR,
                 }
             }
             PendingImport::MapPackage | PendingImport::PackageText => {
-                let Some(ok) = constructor(fnv1a(b"Ok"), 1) else { continue };
-                let Some(err) = constructor(fnv1a(b"Err"), 1) else { continue };
+                let Some(family) = hdr.resolve_global(module, fnv1a(b"Result")) else { continue };
+                let Some(ok) = hdr.constructor(family, fnv1a(b"Ok"), 1) else { continue };
+                let Some(err) = hdr.constructor(family, fnv1a(b"Err"), 1) else { continue };
                 if matches!(kind, PendingImport::PackageText) {
                     // Use the scalar validator from the String implementation.
                     // The native fast backend does not lower vector fragments.
@@ -1967,6 +1968,17 @@ impl<'a> BodyChecker<'a> {
                                     }
                                 }
                             }
+                            if hh == fnv1a(b"ioRead") && argc == 1 {
+                                if let Some(ctors) = self.hdr.option_constructors(self.mod_id as usize) {
+                                    let (size, _) = self.check_expr(args_rev[0], depth + 1);
+                                    let slot = self.alloc_anon_slot();
+                                    self.is_leaf = false;
+                                    let count = self.chunk.push(CORE_LOCAL, CT_I64, 0, slot.into(), 0);
+                                    let buffer = self.alloc_anon_slot();
+                                    let result = read_stdin(self.chunk, self.hdr, count, buffer, ctors);
+                                    return (self.chunk.push(CORE_LET, CT_PTR, slot, size, result), TID_ANY);
+                                }
+                            }
                             if let Some((rt_id, ra)) = lookup_rt_intrinsic(hh) {
                                 if argc == ra as usize {
                                     self.is_leaf = false;
@@ -2460,6 +2472,30 @@ fn range_fits(chunk: &mut LocalCoreChunk, index: u32, size: u32, len: u32) -> u3
     chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, fits, inside)
 }
 
+fn option_when(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, (none, some): (u32, u32), valid: u32, item: u32) -> u32 {
+    let yes = chunk.push(CORE_CTOR, CT_PTR, 1, hdr.defs[some as usize].ctor_tag as u32, some);
+    let found = chunk.push(CORE_APP, CT_PTR, 0, yes, item);
+    let missing = chunk.push(CORE_CTOR, CT_PTR, 0, hdr.defs[none as usize].ctor_tag as u32, none);
+    let (start, count) = chunk.push_extra(&[valid, found, missing]);
+    chunk.push(CORE_IF, CT_PTR, 0, start, count)
+}
+
+fn read_stdin(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, size: u32, slot: u16, ctors: (u32, u32)) -> u32 {
+    use crate::runtime_abi::{RT_IO_READ, RT_BUF_LEN, RT_TRAP};
+    let (args, count) = chunk.push_extra(&[size]);
+    let read = chunk.push(CORE_INTRINSIC, CT_PTR, RT_IO_READ, args, count);
+    let buf = chunk.push(CORE_LOCAL, CT_PTR, 0, slot.into(), 0);
+    let (start, count) = chunk.push_extra(&[buf]);
+    let len = chunk.push(CORE_INTRINSIC, CT_I64, RT_BUF_LEN, start, count);
+    let option = option_when(chunk, hdr, ctors, len, buf);
+    let result = chunk.push(CORE_LET, CT_PTR, slot, read, option);
+    let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
+    let valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_GE, size, zero);
+    let trap = chunk.push(CORE_INTRINSIC, CT_PTR, RT_TRAP, 0, 0);
+    let (start, count) = chunk.push_extra(&[valid, result, trap]);
+    chunk.push(CORE_IF, CT_PTR, 0, start, count)
+}
+
 fn zeroed_buffer(chunk: &mut LocalCoreChunk, size: u32) -> u32 {
     use crate::runtime_abi::{RT_BUF_NEW, RT_BUF_RESIZE_ZERO};
     let (start, count) = chunk.push_extra(&[size]);
@@ -2619,11 +2655,7 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
                 let (start, count) = chunk.push_extra(&[first, offset]);
                 let item = chunk.push(CORE_INTRINSIC, CT_I64, crate::runtime_abi::RT_BUF_GET_U64, start, count);
                 if let ArrayGet { none, some } = import.body {
-                    let yes = chunk.push(CORE_CTOR, CT_PTR, 1, hdr.defs[some as usize].ctor_tag as u32, some);
-                    let found = chunk.push(CORE_APP, CT_PTR, 0, yes, item);
-                    let missing = chunk.push(CORE_CTOR, CT_PTR, 0, hdr.defs[none as usize].ctor_tag as u32, none);
-                    let (start, count) = chunk.push_extra(&[valid, found, missing]);
-                    return chunk.push(CORE_IF, CT_PTR, 0, start, count);
+                    return option_when(chunk, hdr, (none, some), valid, item);
                 }
                 (valid, item)
             }

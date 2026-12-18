@@ -101,6 +101,16 @@ def main():
             if normal != fast:
                 raise RuntimeError(f"worker refusal differs: {normal!r} vs {fast!r}")
             print(f"worker diagnostics match for {expected.decode()}")
+        for compiler in (stage / "cinch", image):
+            # Require both real package admission and an active request loop.
+            worker = subprocess.run(
+                [compiler, "--serve-object", "--interfaces", stage / "base.cpk",
+                 "--objects", stage / "serve-base-objects.json"],
+                input=b"invalid\nquit\n", cwd=work, capture_output=True, timeout=15, check=True,
+            )
+            if worker.stdout != b'ready\n{"status":1}\n' or worker.stderr:
+                raise RuntimeError(f"{compiler} failed the worker protocol probe: {worker!r}")
+            print(f"{compiler.name} admitted the package, rejected invalid input and quit")
 
 
 if __name__ == "__main__":
