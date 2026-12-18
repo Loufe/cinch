@@ -6037,7 +6037,7 @@ impl<'a> Parser<'a> {
                 }
                 self.bump(); // `@`
                 if matches!(&cur, Term::Var(v) if v.name.text == "throw")
-                    && self.at(&Tok::LBrace) && matches!(self.peek_tok_at(1), Some(Tok::ConId(_)))
+                    && self.at(&Tok::LBrace) && self.starts_slash_con_path_at(1)
                 {
                     let span = cur.span();
                     cur = self.witnessed_throw(cur, span)?;

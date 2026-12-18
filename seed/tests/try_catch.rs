@@ -371,3 +371,9 @@ fn nested_tail_loops_keep_independent_trip_counts() {
     let source = common::cinch_corpus::source("try_catch", "nested_tail_loops_keep_independent_trip_counts");
     assert_eq!(run_program("nested-tail-traces", source), 7);
 }
+
+#[test]
+fn qualified_witnesses_use_the_imported_signature() {
+    let source = common::cinch_corpus::source("try_catch", "qualified_witnesses_use_the_imported_signature");
+    assert_eq!(run_program("qualified-witness", source), 7);
+}

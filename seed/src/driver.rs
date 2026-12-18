@@ -1993,7 +1993,8 @@ fn scan_source_tokens_inner(
             tok if (matches!(tok, lexer::Tok::Meta) || matches!(tok, lexer::Tok::VarId(s) if s == "throw"))
                 && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(lexer::Tok::At))
                 && matches!(tokens.get(i + 2).map(|t| &t.tok), Some(lexer::Tok::LBrace))
-                && matches!(tokens.get(i + 3).map(|t| &t.tok), Some(lexer::Tok::ConId(_))) =>
+                && (matches!(tokens.get(i + 3).map(|t| &t.tok), Some(lexer::Tok::ConId(_)))
+                    || matches!(tokens.get(i + 4).map(|t| &t.tok), Some(lexer::Tok::QualSlash))) =>
             {
                 let target = if let Some(&(block_idx, _)) = block_stack.last() {
                     &mut module_blocks[block_idx].derive_imports

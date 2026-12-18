@@ -1,29 +1,47 @@
 -- Lower witness syntax to applications of checked, rank-two visitors.
 import cinch/ast
-import cinch/parse/type (Ps, POk, PBad, is-punct-t)
+import cinch/parse/type (Ps, POk, PBad, is-punct-t, is-qual-slash-t)
 import text/lex (LToken, lt-token, TVar, TWord, TCon)
 import text/lex/token (Span)
+import text/scan (string-split-on)
+import text/show (nat-to-string)
 import data/list
 import data/bool
 import data/string
 import algebra/semigroup
 
-export witness-list, witness-value, witness-throw, witness-source
+export witness-list, witness-value, witness-throw, witness-source, witness-path, witness-suffix
 
+-- Match the seed's length-delimited helper names without changing the
+-- qualified reference used to resolve the signature itself.
+witness-suffix: String -> String
+witness-suffix sig = case string-split-on "/" sig of
+  [_] -> sig
+  parts -> "q" <> string-concat-all (map (\part -> nat-to-string (string-byte-length part) <> part) parts)
+
+witness-path: List LToken -> Ps String
+witness-path toks = case toks of
+  t : sep : rest | is-qual-slash-t (lt-token sep) ->
+    let segment = case lt-token t of TVar n -> n; TWord n -> n; TCon n -> n; _ -> "" in
+    if segment == "" then PBad else case witness-path rest of
+      POk path more -> POk (segment <> "/" <> path) more
+      PBad -> PBad
+  t : rest -> case lt-token t of TCon sig -> POk sig rest; _ -> PBad
+  [] -> PBad
+
+#[diverges]
 witness-list: List LToken -> List String -> Ps (List String)
-witness-list toks acc = case toks of
-  t : sep : rest -> case lt-token t of
-    TCon sig ->
-      if elem sig acc then PBad
-      else if is-punct-t (lt-token sep) "}" then POk (reverse (sig : acc)) rest
-      else if is-punct-t (lt-token sep) "," then witness-list rest (sig : acc)
-      else PBad
-    _ -> PBad
+witness-list toks acc = case witness-path toks of
+  POk sig (sep : rest) ->
+    if elem sig acc then PBad
+    else if is-punct-t (lt-token sep) "}" then POk (reverse (sig : acc)) rest
+    else if is-punct-t (lt-token sep) "," then witness-list rest (sig : acc)
+    else PBad
   _ -> PBad
 
 witness-pack: Span -> List String -> Expr
 witness-pack sp sigs =
-  let pack-one sig = EApp sp (EVar sp ("packTrace" <> sig)) (EVar sp "#witness-value") in
+  let pack-one sig = EApp sp (EVar sp ("packTrace" <> witness-suffix sig)) (EVar sp "#witness-value") in
   ELam sp [PVar sp "#witness-value"] (EList sp (expr-spine sp (map pack-one sigs)))
 
 witness-value: Span -> List String -> Expr -> Expr
@@ -38,7 +56,7 @@ witness-throw sp sigs raise value =
   in ECase sp value (EAlt sp (PVar sp "#witness-error") body (EAltsEnd sp))
 
 -- Keep a single extension for all occurrences of the same signature in
--- a module. Only TCon names can enter this generated syntax.
+-- a module. Only parsed constructor paths enter the generated syntax.
 witness-source: List Decl -> List LToken -> String
 witness-source ds tokens = case collect-signatures tokens [] of
   [] -> ""
@@ -72,12 +90,12 @@ add-signature acc sig = if elem sig acc then acc else sig : acc
 
 -- A consumer imports the visitor from the capturing module.
 signature-source: Bool -> String -> String
-signature-source explicit sig = string-concat-all [
-  if explicit then "export visitTrace" <> sig <> "\n" else "",
-  "extend cinchTraceSupport/Witness | TraceWitness", sig, " (forall r. (forall a. ", sig, " a => a -> r) -> r)\n",
-  "packTrace", sig, ": forall e. ", sig, " e => e -> cinchTraceSupport/Witness\n",
-  "packTrace", sig, " e = TraceWitness", sig, " (\\visit -> visit e)\n",
-  "visitTrace", sig, ": forall r. cinchTraceSupport/Trace -> (forall a. ", sig, " a => a -> r) -> cinchTraceList/List r\n",
-  "visitTrace", sig, " tr visit = cinchTraceQuery/visit-witnesses tr (\\w -> case w of\n",
-  "  TraceWitness", sig, " run -> cinchTraceOption/Some (run visit)\n",
+signature-source explicit sig = let suffix = witness-suffix sig in string-concat-all [
+  if explicit then "export visitTrace" <> suffix <> "\n" else "",
+  "extend cinchTraceSupport/Witness | TraceWitness", suffix, " (forall r. (forall a. ", sig, " a => a -> r) -> r)\n",
+  "packTrace", suffix, ": forall e. ", sig, " e => e -> cinchTraceSupport/Witness\n",
+  "packTrace", suffix, " e = TraceWitness", suffix, " (\\visit -> visit e)\n",
+  "visitTrace", suffix, ": forall r. cinchTraceSupport/Trace -> (forall a. ", sig, " a => a -> r) -> cinchTraceList/List r\n",
+  "visitTrace", suffix, " tr visit = cinchTraceQuery/visit-witnesses tr (\\w -> case w of\n",
+  "  TraceWitness", suffix, " run -> cinchTraceOption/Some (run visit)\n",
   "  _ -> cinchTraceOption/None)\n"]

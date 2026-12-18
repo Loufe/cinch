@@ -10,13 +10,22 @@ fn var(qualifier: Option<&str>, name: &str, span: Span) -> Term {
     })
 }
 
+// Keep short names stable. Lengths delimit path segments even when
+// aliases contain digits or underscores. The lower-case prefix cannot
+// collide with an unqualified signature (which starts with a capital).
+fn witness_suffix(sig: &str) -> String {
+    if !sig.contains('/') { return sig.to_owned(); }
+    let mut suffix = String::from("q");
+    for segment in sig.split('/') {
+        suffix.push_str(&segment.len().to_string());
+        suffix.push_str(segment);
+    }
+    suffix
+}
+
 impl Parser<'_> {
     fn witness_signature(&mut self) -> Result<String> {
-        let path = self.parse_con_path()?;
-        let [name] = path.segments.as_slice() else {
-            return Err(self.err("import the witness signature by name"));
-        };
-        Ok(name.text.to_string())
+        Ok(self.parse_con_path()?.parts().join("/"))
     }
 
     pub(super) fn witness_pack(&mut self, span: Span) -> Result<Term> {
@@ -30,7 +39,7 @@ impl Parser<'_> {
                 return Err(Error::at(span, format!("duplicate witness `{sig}`")));
             }
             items.push(Term::App(
-                Box::new(var(None, &format!("packTrace{sig}"), span)),
+                Box::new(var(None, &format!("packTrace{}", witness_suffix(&sig)), span)),
                 vec![var(None, "$witness-value", span)],
                 span,
             ));
@@ -86,7 +95,7 @@ impl Parser<'_> {
 
     pub(super) fn witness_query(&mut self, span: Span) -> Result<Term> {
         let sig = self.witness_signature()?;
-        Ok(var(None, &format!("visitTrace{sig}"), span))
+        Ok(var(None, &format!("visitTrace{}", witness_suffix(&sig)), span))
     }
 
     pub(super) fn add_witness_decls(&mut self, decls: &mut Vec<Decl>) -> Result<()> {
@@ -100,19 +109,20 @@ impl Parser<'_> {
         // The capturing module owns the constructor. An importing catch
         // uses the same visitor, without extending Witness a second time.
         let explicit = decls.iter().any(|d| matches!(d, Decl::Export(_)));
-        // Each substitution is exactly one parsed constructor identifier.
+        // Use the full parsed path in constraints and a single identifier in generated names.
         for sig in std::mem::take(&mut self.witness_signatures) {
+            let suffix = witness_suffix(&sig);
             if explicit {
-                source.push_str(&format!("export visitTrace{sig}\n"));
+                source.push_str(&format!("export visitTrace{suffix}\n"));
             }
             source.push_str(&format!(
                 r#"
-extend cinchTraceSupport/Witness | TraceWitness{sig} (forall r. (forall a. {sig} a => a -> r) -> r)
-packTrace{sig}: forall e. {sig} e => e -> cinchTraceSupport/Witness
-packTrace{sig} e = TraceWitness{sig} (\visit -> visit e)
-visitTrace{sig}: forall r. cinchTraceSupport/Trace -> (forall a. {sig} a => a -> r) -> cinchTraceList/List r
-visitTrace{sig} tr visit = cinchTraceQuery/visit-witnesses tr (\w -> case w of
-  TraceWitness{sig} run -> cinchTraceOption/Some (run visit)
+extend cinchTraceSupport/Witness | TraceWitness{suffix} (forall r. (forall a. {sig} a => a -> r) -> r)
+packTrace{suffix}: forall e. {sig} e => e -> cinchTraceSupport/Witness
+packTrace{suffix} e = TraceWitness{suffix} (\visit -> visit e)
+visitTrace{suffix}: forall r. cinchTraceSupport/Trace -> (forall a. {sig} a => a -> r) -> cinchTraceList/List r
+visitTrace{suffix} tr visit = cinchTraceQuery/visit-witnesses tr (\w -> case w of
+  TraceWitness{suffix} run -> cinchTraceOption/Some (run visit)
   _ -> cinchTraceOption/None)
 "#
             ));
