@@ -1814,8 +1814,9 @@ pub fn build_and_check_classes(
             }
         }
     }
-    // A polymorphic constructor still identifies the outer application
-    // of its result. Leave its open type arguments unspecified.
+    // A constructor supplies its outer type even when some arguments
+    // are open. Direct payloads also bind result parameters at each
+    // call site through the same sources used by generic functions.
     for def in &hdr.defs {
         if def.decl_tag != AST_DATA_CTOR { continue; }
         let ctor = def.root_node as usize;
@@ -1825,6 +1826,14 @@ pub fn build_and_check_classes(
         if ast.tag.get(ty) != Some(&AST_TY_APP) { continue; }
         if let Some(key) = slab.signature_type(&hdr.scopes[def.mod_id as usize], ast, tokens, ty, &mut records) {
             slab.signatures.allocate(def.def_id, def.arity as usize, key);
+            if let Some(fields) = hdr.variant_fields.get(&def.def_id) {
+                for (slot, field) in fields.iter().enumerate() {
+                    let &projections::Field::Parameter(i) = field else { continue };
+                    let Ok(param) = u16::try_from(i + 1) else { continue };
+                    slab.signatures.outputs.entry((def.def_id, param)).or_default()
+                        .push(signatures::Source { slot, path: Box::default() });
+                }
+            }
         }
     }
     slab.signatures.arguments.extend(records.arguments);
