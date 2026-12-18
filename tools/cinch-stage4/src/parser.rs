@@ -1905,6 +1905,12 @@ impl<'a> DeclParser<'a> {
                     if self.eat_punct(H_RPAREN) {
                         return self.chunk.push_node(AST_TY_TUPLE, 0, 0, 0, lp);
                     }
+                    // A dependent domain (x: T) still occupies one T slot.
+                    // Consuming only x would leave the colon in front of the
+                    // closing parenthesis and hide every subsequent arrow.
+                    if self.peek_kind() == TOK_VAR && self.peek_kind_at(1) == TOK_COLON {
+                        self.pos += 2;
+                    }
                     let first = self.parse_type_arrow();
                     if !self.is_punct(H_COMMA) {
                         let _ = self.eat_punct(H_RPAREN);

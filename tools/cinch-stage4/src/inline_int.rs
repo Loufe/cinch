@@ -71,8 +71,10 @@ impl Fragment<'_> {
     fn operand(&mut self, c: &mut LocalCoreChunk, width: u32) -> Option<u32> {
         let token = self.input.next()?;
         if token != b"%" {
-            let n = std::str::from_utf8(token).ok()?.parse::<u64>().ok()?;
-            let value = literal(c, n);
+            let negative = token == b"-";
+            let digits = if negative { self.input.next()? } else { token };
+            let n = std::str::from_utf8(digits).ok()?.parse::<u64>().ok()?;
+            let value = literal(c, if negative { n.wrapping_neg() } else { n });
             return Some(narrow(c, value, width));
         }
         let name = self.input.next()?;
@@ -92,6 +94,33 @@ impl Fragment<'_> {
 
     fn instruction(&mut self, c: &mut LocalCoreChunk) -> Option<(u32, u32)> {
         let op = self.input.next()?;
+        if op == b"call" {
+            let width = self.input.width()?;
+            for token in [b"@".as_slice(), b"llvm", b".", b"ctpop", b"."] {
+                self.input.expect(token)?;
+            }
+            if self.input.width()? != width { return None; }
+            self.input.expect(b"(")?;
+            if self.input.width()? != width { return None; }
+            let mut value = self.operand(c, width)?;
+            self.input.expect(b")")?;
+            // Sum adjacent groups of bits in parallel, doubling their
+            // width at each step. Bind intermediates once, as in LLVM SSA.
+            let mut bits = 1;
+            while bits < width {
+                let slot = u32::from(self.arity) + self.bindings.len() as u32;
+                self.bindings.push((b"", width, value));
+                let x = c.push(CORE_LOCAL, CT_I64, 0, slot, 0);
+                let shift = literal(c, bits.into());
+                let mask = literal(c, u64::MAX / ((1u64 << bits) + 1));
+                let shifted = c.push(CORE_PRIMOP, CT_I64, PRIM_SHR, x, shift);
+                let lo = c.push(CORE_PRIMOP, CT_I64, PRIM_BIT_AND, x, mask);
+                let hi = c.push(CORE_PRIMOP, CT_I64, PRIM_BIT_AND, shifted, mask);
+                value = c.push(CORE_PRIMOP, CT_I64, PRIM_ADD, lo, hi);
+                bits *= 2;
+            }
+            return Some((width, value));
+        }
         let cmp = op == b"icmp";
         let pred = if cmp { self.input.next()? } else { op };
         let width = self.input.width()?;
