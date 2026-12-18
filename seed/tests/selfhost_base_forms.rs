@@ -1,0 +1,44 @@
+//! Forms the base library's engine, store and net modules are written in,
+//! which the self-hosted compiler has to read when it compiles those
+//! modules from source: a foreign import of no parameters, a `Fin n`
+//! action parameter read by its pattern, and a container whose region
+//! parameter no constructor mentions.
+//!
+//! Every program runs through the selected frontend.
+
+mod common;
+
+use common::source_frontend::{check_sources, run_source};
+
+fn case(name: &str) -> &'static str {
+    common::cinch_corpus::source("selfhost_base_forms", name)
+}
+
+/// `name: [E] T` imports a C function of no arguments, run each time
+/// `name` is.
+#[test]
+fn a_foreign_import_of_no_parameters_runs() {
+    let code = run_source(case("a_foreign_import_of_no_parameters_runs"))
+        .unwrap_or_else(|error| panic!("a foreign import of no parameters does not build: {error}"));
+    assert_eq!(code, 0, "the import returned a different process each call, or none");
+}
+
+/// The model checker enumerates a `Fin 2` action parameter, and the
+/// action reads the index with `Fin i _`: both indices are tried, so the
+/// invariant that only holds while the second lamp stays dark is refused.
+#[test]
+fn a_fin_action_parameter_is_read_by_its_pattern() {
+    check_sources(case("a_fin_action_parameter_is_read_by_its_pattern"), "<test>")
+        .unwrap_or_else(|error| panic!("the machine does not step over its `Fin 2` parameter: {error}"));
+    let error = check_sources(case("a_fin_action_parameter_reaches_every_index"), "<test>")
+        .expect_err("the second index is never tried");
+    assert!(error.contains("temporal safety violation"), "the refusal names the violation: {error}");
+}
+
+/// `Deque r a` and `HashTable r k v` mention `r` in no constructor; an
+/// importer still applies them to a region.
+#[test]
+fn a_region_container_keeps_its_region_through_an_interface() {
+    check_sources(case("a_region_container_keeps_its_region_through_an_interface"), "<test>")
+        .unwrap_or_else(|error| panic!("the container's region parameter lost its kind: {error}"));
+}
