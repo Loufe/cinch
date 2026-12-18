@@ -17,7 +17,7 @@ fn checked_schemes_have_portable_definition_owned_syntax() {
     for line in report.lines() {
         let (name, scheme) = line.split_once('\t').expect("named type export");
         let body = match name {
-            "source-quantifier" => { assert!(scheme.starts_with("forall (a :: Type)."), "{scheme}"); "probe x = x" }
+            "source-quantifier" => { assert!(scheme.starts_with("forall (a: Type)."), "{scheme}"); "probe x = x" }
             "source-application" => { assert!(scheme.contains("A.Vec 0 a"), "{scheme}"); "probe x = x" }
             "nested-source-application" => { assert!(scheme.contains("A.Wrap (A.Vec 0 a)"), "{scheme}"); "probe x = x" }
             "argument-positions" => { assert!(scheme.contains("0 <= arg0") && scheme.contains("arg0 < arg1"), "{scheme}"); "probe x y = x" }
@@ -26,15 +26,26 @@ fn checked_schemes_have_portable_definition_owned_syntax() {
             "argument-name" => { assert!(scheme.contains("cinch-result <= limit"), "{scheme}"); "probe x = x" }
             "nat" | "polymorphic" | "dependent" | "refinement" | "nominal" => "probe x = x",
             "literal-proof" | "generic-proof" => "probe h = Yes h",
+            "qualified-proof-effects" | "qualified-region" => {
+                let domain = if name == "qualified-region" { "Unit" } else { "False" };
+                assert_eq!(scheme, format!("forall {{q0: Region}}. (d0: Io q0) => ({domain} -> [IO q0] Int)"));
+                continue;
+            }
             "proof-effects" => "probe h = 0",
             "region" => "probe u = 0",
             "scope" => "probe x = x",
             "task" => "probe u = probe u",
+            "qualified-source" => { assert_eq!(scheme, "m.A$2fB$2eC.$c3$a9$24$e2$86$92"); continue; }
+            "qualified-object" => { assert_eq!(scheme, "o.A$2fB$2eC.$c3$a9$24$e2$86$92"); continue; }
+            "qualified-roundtrip" | "raw-roundtrip" => { assert_eq!(scheme, "A/B.C.é$→"); continue; }
+            "invalid-scalar" | "split-scalar" | "extra-member" | "empty-member" => {
+                assert!(scheme.starts_with("ERROR:"), "{name}: {scheme}"); continue;
+            }
             "source-identity" => { assert_eq!(scheme, "A.Token"); continue; }
-            "escaped-identity" => { assert_eq!(scheme, "Cinch.Infer.Cinch.Infer.add-error"); continue; }
-            "spelling" => { assert_eq!(scheme, "i.Bootstrap$2eInfer$2eBootstrap$2eInfer$2eadd$2derror"); continue; }
-            "escaped-spelling" => { assert_eq!(scheme, "i.Data$2eSym$2e$24"); continue; }
-            "scalar-spelling" => { assert_eq!(scheme, "i.Data$2eSym$2e$e2$86$92"); continue; }
+            "escaped-identity" => { assert_eq!(scheme, "Bootstrap.Infer.Bootstrap.Infer.add-error"); continue; }
+            "spelling" => { assert_eq!(scheme, "i.cinch$2finfer$2eadd$2derror"); continue; }
+            "escaped-spelling" => { assert_eq!(scheme, "i.Data$2eSymbol$2e$24"); continue; }
+            "scalar-spelling" => { assert_eq!(scheme, "i.Data$2eSymbol$2e$e2$86$92"); continue; }
             "empty-spelling" => { assert_eq!(scheme, "i."); continue; }
             "byte-spelling" => {
                 let mut expected = String::from("i.");
@@ -72,7 +83,7 @@ fn checked_schemes_have_portable_definition_owned_syntax() {
                     "task" => common::cinch_corpus::source("bootstrap_export_types", "checked_schemes_have_portable_definition_owned_syntax_4"),
                     _ => unreachable!(),
                 },
-                "native-region-interface-oracle.cinch",
+                "Main.cinch",
             ).unwrap();
             let main = interfaces.iter().find(|i| i.module == "Main").unwrap();
             let reference = main.exports.values.iter().find(|v| v.name == "probe").unwrap()
@@ -81,12 +92,26 @@ fn checked_schemes_have_portable_definition_owned_syntax() {
             assert_eq!(compact(scheme), compact(&reference.scheme), "region interface contract");
             continue;
         }
-        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_export_types", "checked_schemes_have_portable_definition_owned_syntax_5"), &[("_n_scheme", &(scheme).to_string()), ("_n_body", &(body).to_string())]);
+        // Contracts use dotted identities. Native source uses slash-qualified
+        // names. Keep the forall terminator and the contract assertions intact.
+        let mut source_scheme = String::new();
+        let mut chars = scheme.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '.' && chars.peek().is_some_and(|c| c.is_alphabetic() || *c == '_') {
+                source_scheme.push('/');
+            } else {
+                source_scheme.push(c);
+            }
+        }
+        let source = common::cinch_corpus::fill(
+            &common::cinch_corpus::source("bootstrap_export_types", "checked_schemes_have_portable_definition_owned_syntax_5"),
+            &[("_n_scheme", &source_scheme), ("_n_body", body)],
+        );
         let checked = cinch::driver::check_sources(&source, "cinch-exported-type.cinch");
         assert!(checked.is_ok(), "Native readback {name}: {scheme}\n{checked:?}\nProject: {}", dir.display());
     }
     // Every row `Run.ExportType.cinch` writes, including the identity
     // escapes and the sigil identifiers.
-    assert_eq!(report.lines().count(), 35, "{report}");
+    assert_eq!(report.lines().count(), 45, "{report}");
     common::cleanup(&dir);
 }
