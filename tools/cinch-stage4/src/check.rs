@@ -908,7 +908,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     let mut field_indices = FlatHashMap::with_expected(total_fields + 32);
     let mut fn_def_ids = Vec::with_capacity(total_defs);
     let mut runtime_imports = std::collections::HashMap::new();
-    enum PendingImport { ArrayGet, MapPackage }
+    enum PendingImport { ArrayGet, MapPackage, PackageText }
     let mut pending = Vec::new();
 
     for mut mh in per_mod {
@@ -1000,6 +1000,8 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                         pending.push((d.def_id, PendingImport::ArrayGet));
                     } else if raw == b"\"cinch.runtime.mapPackageBytes\"" {
                         pending.push((d.def_id, PendingImport::MapPackage));
+                    } else if raw == b"\"cinch.runtime.packageText\"" {
+                        pending.push((d.def_id, PendingImport::PackageText));
                     }
                 }
             }
@@ -1049,7 +1051,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         let module = hdr.defs[id as usize].mod_id as usize;
         let family = match kind {
             PendingImport::ArrayGet => fnv1a(b"Option"),
-            PendingImport::MapPackage => fnv1a(b"Result"),
+            PendingImport::MapPackage | PendingImport::PackageText => fnv1a(b"Result"),
         };
         let Some(family) = hdr.resolve_global(module, family) else { continue };
         let ty = &hdr.defs[family as usize];
@@ -1067,12 +1069,25 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                     params: &[CT_PTR, CT_I64], result: CT_PTR,
                 }
             }
-            PendingImport::MapPackage => {
+            PendingImport::MapPackage | PendingImport::PackageText => {
                 let Some(ok) = constructor(fnv1a(b"Ok"), 1) else { continue };
                 let Some(err) = constructor(fnv1a(b"Err"), 1) else { continue };
-                RuntimeImport {
-                    body: ImportBody::MapPackage { ok, err },
-                    params: &[CT_I64, CT_I64], result: CT_PTR,
+                if matches!(kind, PendingImport::PackageText) {
+                    // Use the scalar validator from the String implementation.
+                    // The native fast backend does not lower vector fragments.
+                    let Some(string) = hdr.string_constructor else { continue };
+                    let owner = hdr.defs[string as usize].mod_id;
+                    let Some(validate) = hdr.mod_tables[owner as usize].get(fnv1a(b"validate-scalars")) else { continue };
+                    if hdr.defs[validate as usize].arity != 2 { continue; }
+                    RuntimeImport {
+                        body: ImportBody::PackageText { ok, err, string, validate },
+                        params: &[CT_PTR, CT_I64, CT_I64], result: CT_PTR,
+                    }
+                } else {
+                    RuntimeImport {
+                        body: ImportBody::MapPackage { ok, err },
+                        params: &[CT_I64, CT_I64], result: CT_PTR,
+                    }
                 }
             }
         };
@@ -2463,9 +2478,52 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
         if argc == 0 { return chunk.push(CORE_INTRINSIC, import.result, op, 0, 0); }
     }
     let first = chunk.extra[base as usize];
+    let wrap = |chunk: &mut LocalCoreChunk, id: u32, arg| {
+        let ctor = chunk.push(CORE_CTOR, CT_PTR, 1, hdr.defs[id as usize].ctor_tag as u32, id);
+        chunk.push(CORE_APP, CT_PTR, 0, ctor, arg)
+    };
     let (valid, value) = match import.body {
         Runtime(RT_CLI_ARGC) => return chunk.push(CORE_INTRINSIC, CT_I64, RT_CLI_ARGC, 0, 0),
         Runtime(RT_BUF_NEW) => return zeroed_buffer(chunk, first),
+        PackageText { ok, err, string, validate } => {
+            use crate::runtime_abi::RT_BUF_DATA;
+            let offset = chunk.extra[base as usize + 1];
+            let len = chunk.extra[base as usize + 2];
+            let total = chunk.push(CORE_INTRINSIC, CT_I64, RT_BUF_LEN, base, 1);
+            let inside = range_fits(chunk, offset, len, total);
+            let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
+            let data = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_DATA, base, 1);
+            let src = chunk.push(CORE_PRIMOP, CT_PTR, PRIM_ADD, data, offset);
+            // Zero capacity denotes an immutable view. Snapshot mutable
+            // owners so later writes cannot invalidate the checked String.
+            let (start, count) = chunk.push_extra(&[src, len, zero]);
+            let view = chunk.push(CORE_TUPLE, CT_PTR, 0, start, count);
+            let cap = chunk.push(CORE_PROJ, CT_I64, 0, first, 2);
+            let out = chunk.push(CORE_LOCAL, CT_PTR, 0, argc, 0);
+            let storage = zeroed_buffer(chunk, len);
+            let (start, count) = chunk.push_extra(&[out]);
+            let dst = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_DATA, start, count);
+            let copy = copy_bytes(chunk, [dst, src, len]);
+            let copied = chunk.push(CORE_LET, CT_PTR, argc as u16 + 1, copy, out);
+            let snapshot = chunk.push(CORE_LET, CT_PTR, argc as u16, storage, copied);
+            let mutable = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_NEQ, cap, zero);
+            let nonempty = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_NEQ, len, zero);
+            let detach = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, mutable, nonempty);
+            let (start, count) = chunk.push_extra(&[detach, snapshot, view]);
+            let bytes = chunk.push(CORE_IF, CT_PTR, 0, start, count);
+            let check = chunk.push(CORE_GLOBAL, CT_PTR, 0, validate, 0);
+            let partial = chunk.push(CORE_APP, CT_PTR, 0, check, out);
+            let valid = chunk.push(CORE_APP, CT_BOOL, 0, partial, zero);
+            let text = wrap(chunk, string, out);
+            let success = wrap(chunk, ok, text);
+            let invalid = chunk.push(CORE_LIT_INT, CT_I64, 0, 22, 0);
+            let failure = wrap(chunk, err, invalid);
+            let (start, count) = chunk.push_extra(&[valid, success, failure]);
+            let result = chunk.push(CORE_IF, CT_PTR, 0, start, count);
+            let checked = chunk.push(CORE_LET, CT_PTR, argc as u16, bytes, result);
+            let (start, count) = chunk.push_extra(&[inside, checked, failure]);
+            return chunk.push(CORE_IF, CT_PTR, 0, start, count);
+        }
         MapPackage { ok, err } => {
             // Validate before the native ABI narrows the file descriptor.
             let length = chunk.extra[base as usize + 1];
@@ -2485,10 +2543,8 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
             let word = chunk.push(CORE_LOCAL, CT_I64, 0, argc, 0);
             let failed = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_LT, word, zero);
             let code = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SUB, zero, word);
-            let error = chunk.push(CORE_CTOR, CT_PTR, 1, hdr.defs[err as usize].ctor_tag as u32, err);
-            let failure = chunk.push(CORE_APP, CT_PTR, 0, error, code);
-            let success = chunk.push(CORE_CTOR, CT_PTR, 1, hdr.defs[ok as usize].ctor_tag as u32, ok);
-            let mapped = chunk.push(CORE_APP, CT_PTR, 0, success, word);
+            let failure = wrap(chunk, err, code);
+            let mapped = wrap(chunk, ok, word);
             let (start, count) = chunk.push_extra(&[failed, failure, mapped]);
             let result = chunk.push(CORE_IF, CT_PTR, 0, start, count);
             return chunk.push(CORE_LET, CT_PTR, argc as u16, raw, result);
@@ -2677,7 +2733,7 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                         let import = hdr.runtime_imports[&def_id];
                         let root = lower_runtime_import(&mut chunk, &hdr, import);
                         let locals = match import.body {
-                            crate::runtime_abi::ImportBody::SlotsEnsureUnique => 2,
+                            crate::runtime_abi::ImportBody::SlotsEnsureUnique | crate::runtime_abi::ImportBody::PackageText { .. } => 2,
                             crate::runtime_abi::ImportBody::MapPackage { .. } => 1,
                             _ => u16::from(import.result == CT_UNIT),
                         };

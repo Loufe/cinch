@@ -277,6 +277,7 @@ pub(crate) enum ImportBody {
     ArrayLen,
     ArrayGet { none: u32, some: u32 },
     MapPackage { ok: u32, err: u32 },
+    PackageText { ok: u32, err: u32, string: u32, validate: u32 },
     IdentityWord,
     NonnegativeWord,
     Compare { signed: bool },

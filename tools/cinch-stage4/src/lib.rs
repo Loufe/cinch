@@ -2076,8 +2076,26 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
     #[test]
     fn mapped_input_preserves_bytes_and_checks_native_argument_ranges() {
         let exe = build_fixture("package_mapping");
+        run_with_file(exe, &[65, 0, 128, 255]);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn package_text_checks_utf8_bounds_and_mutable_ownership() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/stdlib");
+        let mut sources: Vec<_> = slab::discover_stdlib_modules(&root).unwrap().into_iter()
+            .map(|(name, path)| (name, std::fs::read_to_string(path).unwrap())).collect();
+        sources.push(("Main".to_owned(), stage4_fixture("package_text")));
+        let modules: Vec<_> = sources.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+        let exe = build_modules("package_text", &modules);
+        // ASCII, é, overlong NUL, surrogate, above U+10FFFF.
+        run_with_file(exe, &[65, 0xc3, 0xa9, 0xc0, 0x80, 0xed, 0xa0, 0x80, 0xf4, 0x90, 0x80, 0x80]);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn run_with_file(exe: std::path::PathBuf, bytes: &[u8]) {
         let file = exe.with_extension("bytes");
-        std::fs::write(&file, [65, 0, 128, 255]).unwrap();
+        std::fs::write(&file, bytes).unwrap();
         let status = std::process::Command::new(&exe)
             .stdin(std::fs::File::open(&file).unwrap())
             .status().unwrap();
