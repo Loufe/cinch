@@ -1,0 +1,79 @@
+-- Lower witness syntax to applications of checked, rank-two visitors.
+import cinch/ast
+import cinch/parse/type (Ps, POk, PBad, is-punct-t)
+import text/lex (LToken, lt-token, TVar, TWord, TCon)
+import text/lex/token (Span)
+import data/list
+import data/bool
+import data/string
+import algebra/semigroup
+
+export witness-list, witness-value, witness-throw, witness-source
+
+witness-list: List LToken -> List String -> Ps (List String)
+witness-list toks acc = case toks of
+  t : sep : rest -> case lt-token t of
+    TCon sig ->
+      if elem sig acc then PBad
+      else if is-punct-t (lt-token sep) "}" then POk (reverse (sig : acc)) rest
+      else if is-punct-t (lt-token sep) "," then witness-list rest (sig : acc)
+      else PBad
+    _ -> PBad
+  _ -> PBad
+
+witness-pack: Span -> List String -> Expr
+witness-pack sp sigs =
+  let pack-one sig = EApp sp (EVar sp ("packTrace" <> sig)) (EVar sp "#witness-value") in
+  ELam sp [PVar sp "#witness-value"] (EList sp (expr-spine sp (map pack-one sigs)))
+
+witness-value: Span -> List String -> Expr -> Expr
+witness-value sp sigs value =
+  EApp sp (EApp sp (EVar sp "cinchTraceSupport/witnessed") (witness-pack sp sigs)) value
+
+witness-throw: Span -> List String -> Expr -> Expr -> Expr
+witness-throw sp sigs raise value =
+  let err = EVar sp "#witness-error"
+      capture = EBind sp "#meta" (witness-value sp sigs err)
+      body = EDo sp (expr-spine sp [capture, EApp sp raise err])
+  in ECase sp value (EAlt sp (PVar sp "#witness-error") body (EAltsEnd sp))
+
+-- Keep a single extension for all occurrences of the same signature in
+-- a module. Only TCon names can enter this generated syntax.
+witness-source: List LToken -> String
+witness-source tokens = case collect-signatures tokens [] of
+  [] -> ""
+  names -> string-concat-all ([
+    "import effect/throw as cinchTraceSupport\n",
+    "import data/trace as cinchTraceQuery\n",
+    "import data/option as cinchTraceOption\n",
+    "import data/list as cinchTraceList\n"
+    ] <> map signature-source names)
+
+collect-signatures: List LToken -> List String -> List String
+collect-signatures toks acc = case toks of
+  t : rest -> case rest of
+    at : arg : more | is-punct-t (lt-token at) "@" ->
+      let name = case lt-token t of TVar n -> n; TWord n -> n; _ -> "" in
+      if (name == "throw" || name == "meta") && is-punct-t (lt-token arg) "{" then
+        case witness-list more [] of
+          POk sigs _ -> collect-signatures rest (foldl add-signature acc sigs)
+          PBad -> collect-signatures rest acc
+      else if name == "with-witness" then case lt-token arg of
+        TCon sig -> collect-signatures rest (add-signature acc sig)
+        _ -> collect-signatures rest acc
+      else collect-signatures rest acc
+    _ -> collect-signatures rest acc
+  [] -> acc
+
+add-signature: List String -> String -> List String
+add-signature acc sig = if elem sig acc then acc else sig : acc
+
+signature-source: String -> String
+signature-source sig = string-concat-all [
+  "extend cinchTraceSupport/Witness | TraceWitness", sig, " (forall r. (forall a. ", sig, " a => a -> r) -> r)\n",
+  "packTrace", sig, ": forall e. ", sig, " e => e -> cinchTraceSupport/Witness\n",
+  "packTrace", sig, " e = TraceWitness", sig, " (\\visit -> visit e)\n",
+  "visitTrace", sig, ": forall r. cinchTraceSupport/Trace -> (forall a. ", sig, " a => a -> r) -> cinchTraceList/List r\n",
+  "visitTrace", sig, " tr visit = cinchTraceQuery/visit-witnesses tr (\\w -> case w of\n",
+  "  TraceWitness", sig, " run -> cinchTraceOption/Some (run visit)\n",
+  "  _ -> cinchTraceOption/None)\n"]

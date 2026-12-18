@@ -881,6 +881,8 @@ enum ResolveMember {
     Sig((Name, Type)),
 }
 
+mod trace_witness;
+
 struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
@@ -889,6 +891,7 @@ struct Parser<'a> {
     stop_at_by: bool,
     stop_at_on: bool,
     island_ordinal: u64,
+    witness_signatures: std::collections::BTreeSet<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -902,6 +905,7 @@ impl<'a> Parser<'a> {
             stop_at_by: false,
             stop_at_on: false,
             island_ordinal: 0,
+            witness_signatures: Default::default(),
         }
     }
 
@@ -1145,6 +1149,7 @@ impl<'a> Parser<'a> {
         let decls = crate::ast::splice_sig_members(decls);
         let mut decls = Self::expand_axiom_decls(decls);
         Self::expand_trace_attributes(&mut decls);
+        self.add_witness_decls(&mut decls)?;
         let original_len = decls.len();
         for index in 0..original_len {
             if let Decl::Resolve(ladder) = &decls[index] {
@@ -1310,6 +1315,7 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::LBrace, "`{`")?;
         let inner_attrs = self.parse_inner_attr_list_impl(true)?;
         let saved_fixities = std::mem::take(&mut self.own_fixities);
+        let saved_witnesses = std::mem::take(&mut self.witness_signatures);
         let mut raw_decls = Vec::new();
         if !self.at(&Tok::RBrace) {
             loop {
@@ -1349,6 +1355,7 @@ impl<'a> Parser<'a> {
         self.own_fixities = saved_fixities;
         let mod_name = path.parts().join("/");
         let (imports, decls) = self.finish_module_decls(shapes::lower(raw_decls)?)?;
+        self.witness_signatures = saved_witnesses;
         Ok(Module {
             inner_attrs,
             attrs,
@@ -6029,7 +6036,16 @@ impl<'a> Parser<'a> {
                     cur = Term::App(Box::new(cur), std::mem::take(&mut args), span);
                 }
                 self.bump(); // `@`
-                if self.at(&Tok::LBrace) {
+                if matches!(&cur, Term::Var(v) if v.name.text == "throw")
+                    && self.at(&Tok::LBrace) && matches!(self.peek_tok_at(1), Some(Tok::ConId(_)))
+                {
+                    let span = cur.span();
+                    cur = self.witnessed_throw(cur, span)?;
+                } else if matches!(&cur, Term::Var(v) if v.name.text == "with-witness"
+                    && v.quals.last().is_some_and(|q| q.text == "trace"))
+                {
+                    cur = self.witness_query(cur.span())?;
+                } else if self.at(&Tok::LBrace) {
                     self.bump();
                     let mut supplies = Vec::new();
                     if !self.at(&Tok::RBrace) {
@@ -6947,7 +6963,14 @@ impl<'a> Parser<'a> {
         }
         if self.at(&Tok::Meta) && !self.starts_slash_path() {
             self.bump();
-            return Ok(Self::meta_statement(self.parse_term()?, span));
+            let value = if self.at(&Tok::At) && matches!(self.peek_tok_at(1), Some(Tok::LBrace)) {
+                self.bump();
+                let pack = self.witness_pack(span)?;
+                Self::witnessed(pack, self.parse_term()?, span)
+            } else {
+                self.parse_term()?
+            };
+            return Ok(Self::meta_statement(value, span));
         }
         if self.at_splice_slot("stmts") {
             let (sspan, body) = self.parse_splice_slot("stmts")?;

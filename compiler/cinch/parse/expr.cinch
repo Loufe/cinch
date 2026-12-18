@@ -1,5 +1,6 @@
 
 import cinch/ast
+import cinch/parse/witness (witness-list, witness-value, witness-throw)
 import cinch/report
 import text/lex (span-start, span-end, span-line, span-col, Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TTickName, TTickType, TWord, TPrimFrag, TPunct, TLArrowOpt, TOpticDot, TEOF, LToken, lt-virtual, lt-token)
 import text/lex/token (Span)
@@ -901,6 +902,16 @@ parse-postfix fuel value toks src fix =
           PBad -> PBad)
       other -> POk value toks)
       else if is-punct-t (lt-token t) "@" then (case rest of
+        brace : first : fields | is-punct-t (lt-token brace) "{" && (case value of EVar _ "throw" -> True; _ -> False) && (case lt-token first of TCon _ -> True; _ -> False) ->
+          (case witness-list (first : fields) [] of
+            POk sigs after -> case parse-atom-f (fuel - 1) after src fix of
+              POk arg more -> POk (witness-throw (expr-span value) sigs value arg) more
+              PBad -> PBad
+            PBad -> PBad)
+        sig : more | (case value of EVar _ "trace/with-witness" -> True; EVar _ "data/trace/with-witness" -> True; _ -> False) ->
+          (case lt-token sig of
+            TCon name -> POk (EVar (expr-span value) ("visitTrace" <> name)) more
+            _ -> PBad)
         brace : fields | is-punct-t (lt-token brace) "{" -> (case parse-record-expr-fields-f (fuel - 1) (expr-span value) (\at supplied -> ESupplied at value supplied) fields src fix [] of
           POk applied more -> parse-postfix (fuel - 1) applied more src fix
           PBad -> PBad)
@@ -1138,9 +1149,16 @@ parse-do-statement-list-f fuel toks src fix =
           PBad -> PBad)
         PBad -> PBad)
       else if is-word-t (lt-token token) "meta" && not (case rest of sl : _ -> is-qual-slash-t (lt-token sl); [] -> False) then
-        (case parse-expr-f (fuel - 1) rest src fix of
-          POk value tail -> POk [EBind (sp-of token) "#meta" value] tail
-          PBad -> PBad)
+        (case rest of
+          at : brace : fields | is-punct-t (lt-token at) "@" && is-punct-t (lt-token brace) "{" ->
+            (case witness-list fields [] of
+              POk sigs more -> case parse-expr-f (fuel - 1) more src fix of
+                POk value tail -> POk [EBind (sp-of token) "#meta" (witness-value (sp-of token) sigs value)] tail
+                PBad -> PBad
+              PBad -> PBad)
+          _ -> case parse-expr-f (fuel - 1) rest src fix of
+            POk value tail -> POk [EBind (sp-of token) "#meta" value] tail
+            PBad -> PBad)
       else if prim-word (lt-token token) == "using" then
         parse-do-using (fuel - 1) (sp-of token) rest src fix
       else (case parse-pat toks src of

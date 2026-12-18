@@ -264,3 +264,21 @@ fn deep_effectful_tail_loop_keeps_a_bounded_trace() {
     let source = common::cinch_corpus::source("try_catch", "deep_effectful_tail_loop_keeps_a_bounded_trace");
     assert_eq!(run_program("trace-tail-loop", source), 7);
 }
+
+#[test]
+fn explicit_witnesses_survive_throw_and_metadata() {
+    let source = common::cinch_corpus::source("try_catch", "explicit_witnesses_survive_throw_and_metadata");
+    assert_eq!(run_program("trace-witnesses", source), 7);
+}
+
+#[test]
+fn witness_requires_evidence_at_the_capture_site() {
+    let source = common::cinch_corpus::source("try_catch", "witness_requires_evidence_at_the_capture_site");
+    expect_err("trace-witness-missing", source, &["Retryable"]);
+}
+
+#[test]
+fn redaction_also_hides_witness_dictionaries() {
+    let source = common::cinch_corpus::source("try_catch", "redaction_also_hides_witness_dictionaries");
+    assert_eq!(run_program("trace-witness-redact", source), 7);
+}
