@@ -116,12 +116,6 @@ flags:
   --inline-model <threshold|benefit>  which site test the inliner uses: GHC's
               weighted-size-against-a-threshold, or Flambda 2's benefit
               against size (the default)
-  --emit-interface-optimisations  include unfoldings in the checked .cpk
-              package (emit-object does so by default)
-  --interface-optimisations <package>  read the package's unfoldings and
-              inline those units at this
-              program's call sites; the units are not emitted here, so link
-              the object the artifacts describe
   --no-stack-alloc  keep every allocation on the heap instead of building
               a non-escaping block in its activation's frame (the pass is
               on by default; with it off the IR is the pre-pass IR)
@@ -719,17 +713,6 @@ fn main() {
                     }
                 }
             }
-            "--interface-optimisations" => {
-                i += 1;
-                match rest.get(i) {
-                    Some(path) => opts.interface_optimisations = Some(PathBuf::from(path)),
-                    None => {
-                        eprintln!("cinch: --interface-optimisations needs a manifest path");
-                        exit(2);
-                    }
-                }
-            }
-            "--emit-interface-optimisations" => opts.emit_interface_optimisations = true,
             "--no-reclaim" => opts.no_reclaim = true,
             "--no-query-cache" => opts.no_query_cache = true,
             "--no-runtime-dispatch" => opts.no_runtime_dispatch = true,

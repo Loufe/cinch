@@ -430,7 +430,9 @@ pub fn for_module_in(
 ) -> Optimisation {
     let mut out = Optimisation::new(iface.module.clone(), iface.dependency_key(crate::interface::LoweringScope::Whole));
     let prefix = format!("{}.", iface.module);
-    let defined: HashSet<&str> = program.fns.iter().map(|f| f.id.0.as_str()).collect();
+    let mut defined: HashSet<&str> = program.fns.iter().map(|f| f.id.0.as_str()).collect();
+    defined.extend(program.prims.iter().map(|p| p.unit.as_str()));
+    defined.extend(program.imported_units.keys().map(String::as_str));
     for f in &program.fns {
         let explicit_inline = matches!(
             f.hints.inline,
@@ -473,7 +475,11 @@ impl<'a> ModuleBodyIndex<'a> {
         program: &'a crate::core::Program,
         class: &BTreeSet<String>,
     ) -> Self {
-        let mut defined = HashSet::with_capacity(program.fns.len());
+        let mut defined = HashSet::with_capacity(
+            program.fns.len() + program.prims.len() + program.imported_units.len(),
+        );
+        defined.extend(program.prims.iter().map(|p| p.unit.as_str()));
+        defined.extend(program.imported_units.keys().map(String::as_str));
         let mut candidates = HashMap::<&str, Vec<&FnDef>>::new();
         for function in &program.fns {
             let name = function.id.0.as_str();

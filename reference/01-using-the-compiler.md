@@ -118,8 +118,6 @@ These flags control optimization and memory-lowering passes when compiling or ru
 | `--stack-frame-limit <bytes>` | Maximum frame bytes reserved per unit for stack allocation (default `16384`). |
 | `--escape-report` | Print the per-class escape census after stack allocation (same as `CINCH_ESCAPE_REPORT=1`). |
 | `--no-reclaim` | Omit reference-counting operations (leak-everything baseline; same as `CINCH_RECLAIM=0`). |
-| `--emit-interface-optimisations` | Include unfoldings in the `.cpk` package (default for `emit-object`). |
-| `--interface-optimisations <pkg>` | Inline unfoldings from a separately built package at call sites. |
 
 Unrecognized words are not rejected as unknown flags: before the entry file they become the entry path, and after the entry file they pass through as program arguments. A recognized flag missing its value exits `2`.
 

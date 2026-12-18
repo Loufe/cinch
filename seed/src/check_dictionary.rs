@@ -146,11 +146,6 @@ struct ActiveGoalStack {
 
 impl ActiveGoalStack {
     #[inline(always)]
-    fn is_empty(&self) -> bool {
-        self.keys_lo.is_empty()
-    }
-
-    #[inline(always)]
     fn push(&mut self, key: GoalKey128, goal: ClassApp) {
         self.keys_lo.push(key.lo);
         self.keys_hi.push(key.hi);
