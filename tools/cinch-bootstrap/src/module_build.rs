@@ -732,6 +732,11 @@ struct ServeObjectPool {
     state: Mutex<ServePoolState>,
 }
 
+enum ServedOutput<'a> {
+    Layer { package: &'a Path, roots: Option<&'a Path> },
+    Client { publish_interfaces: bool },
+}
+
 impl ServeObjectPool {
     fn new(config: Arc<Config>) -> Result<Arc<Self>, String> {
         let disabled = std::env::var("CINCH_SERVE_OBJECT")
@@ -788,6 +793,61 @@ impl ServeObjectPool {
             ServeWorker::spawn(&self.config, &self.objects_config)
         } else {
             Ok(None)
+        }
+    }
+
+    fn request(
+        &self,
+        name: &str,
+        source: &Path,
+        ir: &Path,
+        output: ServedOutput<'_>,
+        dependencies: &[String],
+        built: &BTreeMap<String, Arc<Built>>,
+    ) -> Result<Option<i32>, String> {
+        let Some(mut worker) = self.checkout()? else {
+            return Ok(None);
+        };
+        let layers = array(dependencies.iter().map(|dep| {
+            let layer = &built[dep];
+            let dir = layer.external_dir.clone()
+                .unwrap_or_else(|| self.config.out.join("modules").join(module_dir_name(dep)));
+            json::obj([
+                ("cpk", s(path_str(&dir.join("layer.cpk")))),
+                ("delta", s(path_str(&dir.join("delta.json")))),
+                ("key", s(&layer.layer_sha256)),
+            ])
+        }));
+        let mut fields = vec![
+            ("name", s(name)),
+            ("source", s(path_str(source))),
+            ("ir", s(path_str(ir))),
+            ("layers", layers),
+        ];
+        match output {
+            ServedOutput::Layer { package, roots } => {
+                fields.push(("abi", s(path_str(package))));
+                fields.push(("roots", s(roots.map(path_str).unwrap_or_default())));
+            }
+            ServedOutput::Client { publish_interfaces } => {
+                fields.push(("client", s(if publish_interfaces { "interfaces" } else { "ir" })));
+            }
+        }
+        let request = pack_interfaces::canonical(&json::obj(fields));
+        match worker.run_request(&request) {
+            Ok(code) => {
+                self.checkin(worker);
+                // A worker rejecting the protocol returns bad-args before
+                // parsing the source. Never retry a compilation refusal.
+                if code == PIPELINE_BAD_ARGS && matches!(output, ServedOutput::Client { .. }) {
+                    return Ok(None);
+                }
+                Ok(Some(code))
+            }
+            Err(_) => {
+                self.record_dead(worker);
+                Ok(None)
+            }
         }
     }
 
@@ -1260,6 +1320,8 @@ enum Front {
     Refused(String),
 }
 
+const PIPELINE_BAD_ARGS: i32 = 1;
+
 /// The compiler's status for a module that checked and published its
 /// package but calls library variants the library object lacks
 /// (`pipeline-roots-requested`).
@@ -1469,40 +1531,14 @@ fn build_one(
     };
 
     let started = Instant::now();
-    let served = if let Some(mut worker) = serve_pool.checkout()? {
-        let layers_json = array(config.graph.closure[module].iter().map(|dep| {
-            let dep_dir = built[dep].external_dir.clone()
-                .unwrap_or_else(|| config.out.join("modules").join(module_dir_name(dep)));
-            json::obj([
-                ("cpk", s(path_str(&dep_dir.join("layer.cpk")))),
-                ("delta", s(path_str(&dep_dir.join("delta.json")))),
-                ("key", s(&built[dep].layer_sha256)),
-            ])
-        }));
-        let req = json::obj([
-            ("name", s(&source)),
-            ("source", s(path_str(&source_path))),
-            ("ir", s(path_str(&local_ir))),
-            ("abi", s(path_str(&packed))),
-            (
-                "roots",
-                s(requests_path.as_ref().map(|p| path_str(p)).unwrap_or_default()),
-            ),
-            ("layers", layers_json),
-        ]);
-        match worker.run_request(&pack_interfaces::canonical(&req)) {
-            Ok(code) => {
-                serve_pool.checkin(worker);
-                Some(code)
-            }
-            Err(_) => {
-                serve_pool.record_dead(worker);
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let served = serve_pool.request(
+        &source,
+        &source_path,
+        &local_ir,
+        ServedOutput::Layer { package: &packed, roots: requests_path.as_deref() },
+        &config.graph.closure[module],
+        built,
+    )?;
 
     let (delta, usage, requested) = if let Some(code) = served {
         if code != 0 && code != ROOTS_REQUESTED {
@@ -2366,29 +2402,57 @@ impl Builder {
                 remove(&link_stamp)?;
                 remove(&front_stamp)?;
                 io(fs::write(directory.join("Main.cinch"), main_source))?;
-                provider(c, &directory, &modules, &self.built)?;
-                let mode = if c.publish_interfaces {
-                    "--emit-ir-with-interfaces"
-                } else {
-                    "--emit-ir-only"
-                };
-                let mut argv = vec![
-                    path_str(&c.compiler),
-                    mode.into(),
-                ];
-                if let Some(ref triple) = c.target_triple {
-                    argv.extend(["--target".into(), triple.clone()]);
+                // The entry is a client of every compiled layer. Reuse the
+                // worker's decoded contracts instead of packing the graph
+                // into a temporary provider and immediately decoding it.
+                remove(&main_ll)?;
+                remove(&directory.join("main.ll.diagnostics"))?;
+                if c.publish_interfaces {
+                    remove(&main_cpk)?;
+                    remove(&directory.join("main.ll.manifest.json"))?;
                 }
-                argv.extend([
-                    "--interfaces".into(),
-                    path_str(&directory.join("provider.cpk")),
-                    "--objects".into(),
-                    path_str(&directory.join("objects.json")),
-                    "Main.cinch".into(),
-                    "main.ll".into(),
-                ]);
-                let (code, log, f_usage) = capture_measured(&argv, &directory, Some(&c.env))?;
-                merge_usage(&mut self.frontend_usage, &f_usage);
+                // Without layers a worker preserves the original base order.
+                // Publishing a graph still requires provider's sorted order.
+                let served = if c.keep || (c.publish_interfaces && modules.is_empty()) {
+                    None
+                } else {
+                    self.serve_pool.request(
+                        "Main.cinch",
+                        &directory.join("Main.cinch"),
+                        &main_ll,
+                        ServedOutput::Client { publish_interfaces: c.publish_interfaces },
+                        &modules,
+                        &self.built,
+                    )?
+                };
+                let (code, log) = if let Some(code) = served {
+                    (code, String::new())
+                } else {
+                    provider(c, &directory, &modules, &self.built)?;
+                    let mode = if c.publish_interfaces {
+                        "--emit-ir-with-interfaces"
+                    } else {
+                        "--emit-ir-only"
+                    };
+                    let mut argv = vec![path_str(&c.compiler), mode.into()];
+                    if let Some(ref triple) = c.target_triple {
+                        argv.extend(["--target".into(), triple.clone()]);
+                    }
+                    argv.extend([
+                        "--interfaces".into(),
+                        path_str(&directory.join("provider.cpk")),
+                        "--objects".into(),
+                        path_str(&directory.join("objects.json")),
+                        "Main.cinch".into(),
+                        "main.ll".into(),
+                    ]);
+                    let (code, log, f_usage) = capture_measured(&argv, &directory, Some(&c.env))?;
+                    merge_usage(&mut self.frontend_usage, &f_usage);
+                    (code, log)
+                };
+                println!("entry frontend: {} in {:.2} s",
+                    if served.is_some() { "resident" } else { "standalone" },
+                    started.elapsed().as_secs_f64());
                 if code != 0 {
                     let diagnostics =
                         fs::read_to_string(directory.join("main.ll.diagnostics")).unwrap_or(log);
@@ -2408,7 +2472,13 @@ impl Builder {
             }
             // Main consumes the completed rows and deltas, never the module
             // object files. Only the link key and linker need those files.
+            let pending = self.objects_pending;
+            let wait_started = Instant::now();
             self.finish_objects()?;
+            if pending > 0 {
+                println!("entry: drained {pending} object results in {:.2} s",
+                    wait_started.elapsed().as_secs_f64());
+            }
             let c = &self.config;
             let link_key = hash(&array([
                 s(io(sha256::file_hash(&c.base.runtime))?),
@@ -2711,15 +2781,14 @@ pub fn run_pass(
         link_usage: sys::ProcUsage::default(),
         cache,
     };
-    let run_res = builder.run();
-    let serve_usage = builder.serve_pool.shutdown();
-    merge_usage(&mut builder.frontend_usage, &serve_usage);
-    run_res?;
     let executable = opts
         .output_bin
         .clone()
         .unwrap_or_else(|| pass_out.join("cinch"));
-    let (main_ll_sha256, main_row) = builder.link(&executable)?;
+    let result = builder.run().and_then(|()| builder.link(&executable));
+    let serve_usage = builder.serve_pool.shutdown();
+    merge_usage(&mut builder.frontend_usage, &serve_usage);
+    let (main_ll_sha256, main_row) = result?;
     if opts.publish_interfaces {
         let mut all_rows: Vec<Row> = builder
             .built
