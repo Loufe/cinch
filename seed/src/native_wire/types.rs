@@ -115,6 +115,19 @@ impl Encoder<'_> {
                 node("TProj", [inner, local(&field.text)?.into()])
             }
             Type::Splice(term, _) => node("TSplice", [self.splice_expression(term)?]),
+            // Checked quotation splices retain the expected nominal type.
+            // Reuse its resolved identity so importing aliases cannot change
+            // the annotation. Only a closed, unapplied type fits one TCon.
+            Type::Elaborated(s, span) if self.world_locals.is_some() => {
+                let crate::types::Ty::Adt(id, args) = &s.ty else {
+                    return Err(err("unsupported generated annotation"));
+                };
+                if !args.is_empty() || !id.contains('.') || **s != crate::types::Scheme::mono(s.ty.clone()) {
+                    return Err(err("unsupported polymorphic generated annotation"));
+                }
+                self.at(*span);
+                node("TCon", ["T".into(), crate::interface::interface_global(id).into()])
+            }
             Type::Named(..) | Type::Elaborated(..) | Type::IndexOperand(..) | Type::IndexAnnotated(..)
             | Type::SpliceConstraint(..) => {
                 return Err(err("unsupported native source type"))

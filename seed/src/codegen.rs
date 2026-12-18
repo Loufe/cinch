@@ -1778,6 +1778,10 @@ fn emit_module_cow(
     }
     for mut u in units {
         let primitive = primitive_symbols.contains(&u.name);
+        // A downstream specialization can introduce a runtime ISA check
+        // after LLVM has optimized away every use in this package. Keep
+        // these helpers in the object, coalescing copies at final link.
+        let exported_check = object && primitive && u.name.starts_with("__cinch.cpu_has_isa_");
         // A unit's tail worker (`name#tail`) is defined, and private, with
         // its unit: a private copy named by symbol covers its worker too.
         let owner = u.name.strip_suffix("#tail").unwrap_or(&u.name).to_string();
@@ -1815,7 +1819,7 @@ fn emit_module_cow(
                 // Calls within the recursive group bind in this link image.
                 // Its entry points stay externally visible in a static object.
                 Some("dso_local")
-            } else if odr(&owner) {
+            } else if exported_check || odr(&owner) {
                 Some("weak_odr")
             } else {
                 (object && primitive).then_some("linkonce_odr")
@@ -1837,7 +1841,7 @@ fn emit_module_cow(
             // that belongs to this module.
             out.push_str(&format!(
                 "define {}i64 @{}() {{\nentry:\n  ret i64 ptrtoint (ptr {} to i64)\n}}\n",
-                if primitive { "linkonce_odr " } else if odr(&u.name) { "weak_odr " } else { "" },
+                if exported_check || odr(&u.name) { "weak_odr " } else if primitive { "linkonce_odr " } else { "" },
                 quote(&format!("{}.object-closure", u.name)),
                 static_payload(&format!("{}.clo", u.name), reg.closure_desc(&u.name))
             ));

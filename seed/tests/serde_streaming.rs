@@ -198,3 +198,11 @@ fn translated_cause_survives_partial_rethrow_but_not_recovery() {
     );
     assert_eq!(run_program("serde-translated", source), 7);
 }
+
+#[test]
+fn registry_preserves_identity_without_source() {
+    let library =
+        common::cinch_corpus::source("serde_streaming", "registry_preserves_identity_without_source");
+    let app = common::cinch_corpus::source("serde_streaming", "registry_preserves_identity_without_source_2");
+    assert_eq!(common::run_package_client("reports", library, app), 7);
+}

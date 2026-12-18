@@ -43597,7 +43597,13 @@ fn check_program_multi_full_prepared_core(
         let mut clauses = Vec::new();
         for &index in &groups.world_groups {
             for (ordinal, &pos) in groups.groups[index].iter().enumerate() {
-                clauses.push((ordinal, Arc::clone(&c.top_eqs[pos].2)));
+                // Imported rules materialize the value signature and body
+                // together. A second DWorld body would be collected before
+                // that signature and would duplicate the rule's equation.
+                let eq = &c.top_eqs[pos].2;
+                if !c.meta_state.derived_names.contains(&(module.clone(), eq.name.text.clone())) {
+                    clauses.push((ordinal, Arc::clone(eq)));
+                }
             }
         }
         world_clauses.insert(module.clone(), clauses);
