@@ -88,7 +88,7 @@ def main() -> None:
                         'interface_sha256': digest(interface), 'proposal': str(destination.relative_to(ROOT)),
                         'proposal_sha256': digest(destination), 'roles': roles, 'unchanged_private_types': private,
                         'source_mutable_imports': re.findall(r'^  import (Data\.Mutable[^\s(]*)', original, re.M)})
-    patch = ROOT / 'tooling/mutable-container-nominal-region-proposal.patch'
+    patch = OUTPUT / 'mutable-container-nominal-region-proposal.patch'
     patch.write_text(''.join(patches))
     result = {'kind': 'static-declaration-only-mutable-container-Region-migration', 'compiler_invoked': False,
               'source_or_historical_interface_modified': False, 'production_promoted': False,

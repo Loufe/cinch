@@ -32,7 +32,7 @@ fn esc(s: &str) -> String {
 /// Readable, collision-free Haddock-style anchor for a declaration.
 pub fn decl_anchor(kind: &str, name: &str) -> String {
     let prefix = match kind {
-        "data" | "record" | "codata" | "type" => "t",
+        "data" | "record" | "codata" | "type" | "shape" | "effects" => "t",
         "signature" => "c",
         "constructor" => "k",
         "field" => "f",
@@ -528,7 +528,7 @@ fn render_module_page(
 
     for decl in &module.declarations {
         match decl.kind.as_str() {
-            "data" | "record" | "codata" | "type" => types.push(decl),
+            "data" | "record" | "codata" | "type" | "shape" | "effects" => types.push(decl),
             "signature" => signatures.push(decl),
             "instance" => instances.push(decl),
             "fixity" => fixities.push(decl),
@@ -850,7 +850,7 @@ pub fn generate_html_site(
                 .entry(decl.name.clone())
                 .or_insert_with(|| href.clone());
 
-            if matches!(decl.kind.as_str(), "data" | "record" | "codata" | "type" | "signature") {
+            if matches!(decl.kind.as_str(), "data" | "record" | "codata" | "type" | "shape" | "effects" | "signature") {
                 type_targets.insert(decl.id.clone(), (href.clone(), decl.id.clone()));
                 type_targets
                     .entry(decl.name.clone())
@@ -1151,7 +1151,7 @@ const SEARCH_JS: &str = r#"
       const mlc = e.module.toLowerCase();
       if (inc.length && !inc.some(m => mlc.includes(m))) continue;
       if (exc.some(m => mlc.startsWith(m))) continue;
-      if (kinds.length && !kinds.some(k => e.kind.toLowerCase() === k || (k === 'type' && /data|record|codata|type/.test(e.kind)))) continue;
+      if (kinds.length && !kinds.some(k => e.kind.toLowerCase() === k || (k === 'type' && /data|record|codata|type|shape|effects/.test(e.kind)))) continue;
 
       let score = null;
       if (!q) score = 500;

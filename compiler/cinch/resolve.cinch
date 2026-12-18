@@ -1,5 +1,8 @@
 
 import cinch/ast
+import cinch/resolve/slots (lower-slots)
+import cinch/parse/shapes (carrier-name)
+import cinch/resolve/shapes (resolve-shapes, structural-contracts)
 import cinch/export-type (export-global)
 import cinch/nominal (stage-quotation-module, interface-global, global-data-bool-not)
 import cinch/builtin (builtin-declarations, finite-index-declaration, vector-declaration, box-declaration, unbox-declarations, represent-class-declaration)
@@ -382,8 +385,12 @@ rename-expr visible locals e = case e of
   -- The payload is already resolved in its authenticated defining scope.
   EClosedMutationQuote sp owner original operand -> (e, [])
   ERecord s name fields ->
-    if name == "Bisim" then case rename-expr visible locals fields of
-      (renamed, more) -> (ERecord s "Bisim" renamed, more)
+    if name == "" then case rename-expr visible locals fields of
+      (renamed, more) -> case resolve-use s True visible [] (carrier-name fields) of
+        (candidate, []) -> (ERecord s ("#anon:" <> candidate) renamed, more)
+        _ -> (ERecord s "" renamed, more)
+    else if name == "Bisim" then case rename-expr visible locals fields of
+      (renamed, more) -> (ERecord s name renamed, more)
     else case resolve-use s True visible [] name of
       (symbol, errors) -> case rename-expr visible locals fields of
         (renamed, more) -> (ERecord s symbol renamed, errors <> more)
@@ -495,6 +502,8 @@ rename-expr visible locals e = case e of
       (rhs, more) -> (EGuarded s condition rhs, errors <> more)
   EForget s atoms x -> case rename-expr visible locals x of
     (value, errors) -> (EForget s (type-arg-spine s (map (rename-predicate visible locals) (type-args-of atoms))) value, errors)
+  ETypeApp s x ty -> case rename-expr visible locals x of
+    (renamed, errors) -> (ETypeApp s renamed (rename-type visible locals ty), errors)
   EAnn s x ty -> case rename-expr visible (annotation-type-locals ty <> locals) x of
     (renamed, errors) -> (EAnn s renamed (rename-type visible locals ty), errors)
   EArg s first rest -> case rename-expr visible locals first of
@@ -818,6 +827,8 @@ rename-decl home visible declarations methods d = case d of
   -- real gap is a surface form the parser does not accept yet.
   DWrapperLayout s name repr label -> ([DWrapperLayout s (global-name home name) repr label], [])
   DCapability s name -> ([DCapability s (global-name home name)], [])
+  DTypeSlots s name ps values ->
+    ([DTypeSlots s (global-name home name) (rename-params visible [] ps) (rename-type visible (parameter-names ps) values)], [])
   DDataMult s name mult -> ([DDataMult s (global-name home name) mult], [])
   DOpaqueData s name ctors -> ([DOpaqueData s (global-name home name) (map (global-name home) ctors)], [])
   DUnpackFields s name fields -> ([DUnpackFields s (global-name home name) fields], [])
@@ -846,6 +857,7 @@ rename-decl home visible declarations methods d = case d of
     Err message -> ([], fail s message)
     Ok value -> (case rename-mutator-selectors s visible (mutate-attr-mutators value) of
       (selectors, errors) -> ([DMutateAttr s (global-name home name) (Ok (MkMutateAttrSpec (mutate-attr-kind value) selectors))], errors)))
+  DSource sp "#structural" _ -> ([], [])
   DSource sp "#nested-parent" _ -> ([], [])
   DSource sp "#native-proof-roots" metadata -> ([DSource sp "#native-proof-roots" metadata], [])
   DSource sp "#mutation-targets" metadata -> case context-field "helper" metadata of
@@ -1215,17 +1227,19 @@ resolve-context-with prepared p available base checked = case p of
       Some (PreparedDeclarations externals records indexed headers known scopes) -> known
       None -> reference-index (map (\r -> (r: LoadedInterface).name) available)) in
     case validate-modules sources imported modules hash-map-empty of
-      [] -> case (module-order modules imported, prepared) of
+      [] -> let (sorted, stuck) = module-order modules imported
+                ready = resolve-shapes available sorted
+            in case ((ready, stuck), prepared) of
         ((ordered, blocked), Some (PreparedDeclarations externals records indexed headers known scopes)) ->
           -- Lexical lookup reaches package scopes only through an import
           -- or Prelude. The ordered resolution result needs source rows
           -- alone, since the package declarations already have a separate index.
-          finish-resolution p sp modules sources prepared
+          finish-resolution p sp ordered sources prepared
             (resolve-ordered sources ordered blocked [] scopes base [] checked) [] base
         ((ordered, blocked), None) ->
-          let targets = import-target-index modules (reference-index ["prelude", "prelude"]) in
+          let targets = import-target-index ordered (reference-index ["prelude", "prelude"]) in
           case interface-contexts targets available of
-            (interfaces, headers) -> finish-resolution p sp modules sources prepared
+            (interfaces, headers) -> finish-resolution p sp ordered sources prepared
               (resolve-ordered sources ordered blocked (reverse interfaces) (scope-index interfaces hash-map-empty) base [] checked)
               headers base
       errors -> (p, errors, False)
@@ -1279,7 +1293,9 @@ finish-resolution p sp modules sources prepared resolution headers base = case r
           retained = case (prepared, errors) of
             (Some package, []) -> True
             other -> False
-        in (Program sp ([Module sp "Main" (decl-spine sp (contexts <> final-body))]), errors, retained)
+        in case lower-slots final-body of
+          (expanded, slot-errors) ->
+            (Program sp [Module sp "Main" (decl-spine sp (contexts <> expanded))], errors <> slot-errors, retained)
   (done, indexed, errors) -> (p, errors, False)
 
 resolution-declarations: Option PreparedDeclarations -> List Scoped -> List Scoped -> (List (List String) -> List Decl, List String, HashMap String Bool)
@@ -1336,11 +1352,11 @@ source-contexts available all-scopes scopes prelude records base = case scopes o
       (JObj "module" (JStr name)
         (JObj "source_start" (JNum (nat-to-int begin))
           (JObj "source_end" (JNum (nat-to-int finish))
-            (JObj "mutation_scope" (surface-json bindings)
+            (JObj "structural_aliases" (structural-contracts declarations) (JObj "mutation_scope" (surface-json bindings)
               (JObj "exports" (export-surface-json (export-exposure declarations) (select-phase False surface))
                 (JObj "declarations" (symbols-json body)
                   (JObj "imports" (strings-json (module-imports name declarations prelude base surface body))
-                    (JObj "fixities" (fixity-json (indexed-exported-fixities name available (surface-names surface))) JObjEnd)))))))))) : (source-contexts available all-scopes rest prelude records base)
+                    (JObj "fixities" (fixity-json (indexed-exported-fixities name available (surface-names surface))) JObjEnd))))))))))) : (source-contexts available all-scopes rest prelude records base)
 
 -- What each exported name was written with. `T (..)` marks the name
 -- full; a plain `export T` marks it abstract. A name absent from the

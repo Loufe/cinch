@@ -1,4 +1,5 @@
 
+import cinch/type/reduction (reduce-tree)
 import cinch/report (Diagnostic)
 import text/lex/token (Span)
 import cinch/document
@@ -236,7 +237,6 @@ fresh-meta k original =
     let checked = validate-kind-indices (Span 0 0 1 1) k original
     in if store-error-count checked > store-error-count original then (UError, checked)
     else fresh-meta-checked k checked
-
 fresh-meta-checked: Kind -> Store -> (UType, Store)
 fresh-meta-checked k st =
   let
@@ -320,6 +320,7 @@ needs-normalize has-fams st ty = case ty of
   UTuple xs -> needs-normalize has-fams st xs
   USigma _ _ domain body -> needs-normalize has-fams st domain || needs-normalize has-fams st body
   UForall _ body -> needs-normalize has-fams st body
+  UQual _ _ -> True  -- A solved carrier can occur only in a requirement.
   UArg x rest -> needs-normalize has-fams st x || needs-normalize has-fams st rest
   other -> False
 normalize: Store -> UType -> UType
@@ -382,7 +383,7 @@ normalize-with fuel st ty = case ty of
       fams ->
         if fuel > 0 then
           (case reduce-nullary-family-map (st.type-family-map) fams name of
-            Some reduced -> normalize-with (fuel - 1) st reduced
+            Some reduced -> resume-family fuel st ty reduced
             None -> if kind-is-ground k then ty else normalized-variable st ty)
         else if kind-is-ground k then ty else normalized-variable st ty
   UBound id name k -> if kind-is-ground k then ty else normalized-variable st ty
@@ -391,24 +392,9 @@ normalize-with fuel st ty = case ty of
   UPi id name domain row result -> UPi id name (normalize-with fuel st domain) (normalize-with fuel st row) (normalize-with fuel st result)
   UApp f x ->
     let applied = type-application (normalize-with fuel st f) (normalize-with fuel st x) in
-    if fuel > 0 then
-      case st.type-families of
-        [] ->
-          if is-promoted-fn-head applied then
-            (case reduce-promoted-app (st.promoted) applied of
-              Some reduced -> if same-shape reduced applied then applied else normalize-with (fuel - 1) st reduced
-              None -> applied)
-          else applied
-        fams ->
-          (case reduce-type-family-app-map (st.type-family-map) fams applied of
-            Some reduced -> normalize-with (fuel - 1) st reduced
-            None ->
-              if is-promoted-fn-head applied then
-                (case reduce-promoted-app (st.promoted) applied of
-                  Some reduced -> if same-shape reduced applied then applied else normalize-with (fuel - 1) st reduced
-                  None -> applied)
-              else applied)
-    else applied
+    if fuel == 0 || (case st.type-families of [] -> not (is-promoted-fn-head applied); other -> False) then applied else case family-step st applied of
+      Some reduced -> resume-family fuel st applied reduced
+      None -> applied
   UFun a b -> UFun (normalize-with fuel st a) (normalize-with fuel st b)
   UFunEff a row b -> UFunEff (normalize-with fuel st a) (normalize-with fuel st row) (normalize-with fuel st b)
   UUsageArrow usage arrow -> UUsageArrow usage (normalize-with fuel st arrow)
@@ -423,6 +409,18 @@ normalize-with fuel st ty = case ty of
   UVia inner inst -> UVia (normalize-with fuel st inner) inst
   UArg x rest -> UArg (normalize-with fuel st x) (normalize-with fuel st rest)
   other -> ty
+family-step: Store -> UType -> Option UType
+family-step st ty = case ty of
+  UCon name k -> case reduce-nullary-family-map (st.type-family-map) (st.type-families) name of
+    Some result -> Some result
+    None -> if kind-is-ground k then None else let var = normalized-variable st ty in if same-shape var ty then None else Some var
+  other -> case reduce-type-family-app-map (st.type-family-map) (st.type-families) ty of
+    Some result -> Some result
+    None -> if is-promoted-fn-head ty then reduce-promoted-app (st.promoted) ty else None
+#[diverges]
+resume-family: Nat -> Store -> UType -> UType -> UType
+resume-family fuel st request rhs =
+  if fuel == 0 then request else reduce-tree same-shape (family-step st) make-index-math (\n t -> normalize-with n st t) (fuel - 1) request rhs
 normalize-uquals: Nat -> Store -> UQuals -> UQuals
 normalize-uquals fuel st qs = case qs of
   UQEnd -> UQEnd

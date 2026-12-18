@@ -27,6 +27,7 @@ pub mod coretext;
 pub mod discr_tree;
 pub mod doc_html;
 pub mod doc_search;
+mod surface;
 pub mod grind;
 pub mod highlight;
 pub mod core;

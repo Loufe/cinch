@@ -37,7 +37,7 @@ import text/parse (ParseOutcome, Parsed, Failed)
 import text/scan (string-starts-with, string-ends-with, string-drop, string-take, string-index-of)
 import text/show (nat-to-string)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (map, reverse, find, any)
+import data/list (map, reverse, find, any, elem)
 import data/machine (max-bound-u64, wrapping-i64-to-u64, wrapping-add-u64)
 import data/nat (checked-nat-to-i64)
 import data/string (string-to-bytes, string-length)
@@ -468,7 +468,49 @@ apply-exprs sp head args = case args of
 
 -- Main entry for Phase R1: transform `Represent` instances in `ds`.
 prepare-represent-decls: List Decl -> (List Decl, List ReprSpec, List Diagnostic)
-prepare-represent-decls ds = prepare-repr-loop ds ds [] [] [] []
+prepare-represent-decls ds = case prepare-repr-loop ds ds [] [] [] [] of
+  (out, specs, errors) ->
+    let edges = carrier-edges specs hash-map-empty in
+    (out, specs, errors <> check-carriers specs edges hash-map-empty)
+
+-- Represent conversions are directed. A named instance can start a path
+-- explicitly, but cannot supply an implicit edge in somebody else's path.
+carrier-edges: List ReprSpec -> HashMap String String -> HashMap String String
+carrier-edges specs edges = case specs of
+  [] -> edges
+  rspec : rest ->
+    let key = rspec.repr-target-key in
+    carrier-edges rest (if rspec.repr-implicit && key /= "" then
+      hash-map-insert key (repr-ast-type-key (rspec.repr-carrier-ast)) edges else edges)
+
+-- Each implicit target has a unique successor. A pending entry is a back
+-- edge. Finished paths share the terminal carrier of their common suffix.
+#[diverges]
+carrier-end: String -> HashMap String String -> HashMap String (Option String) -> (Option String, HashMap String (Option String))
+carrier-end key edges answers = case hash-map-lookup key answers of
+  Some known -> (known, answers)
+  None -> case hash-map-lookup key edges of
+    None -> (Some key, answers)
+    Some next -> case carrier-end next edges (hash-map-insert key None answers) of
+      (out, done) -> (out, hash-map-insert key out done)
+
+-- Named overrides can return to their own target in the middle of
+-- an implicit path. Keep the shadowed traversal out of the shared table.
+selected-end: ReprSpec -> String -> HashMap String String -> HashMap String (Option String) -> (Option String, HashMap String (Option String))
+selected-end rspec carrier edges answers =
+  if rspec.repr-implicit then carrier-end carrier edges answers
+  else case carrier-end carrier edges (hash-map-insert (rspec.repr-target-key) None hash-map-empty) of
+    (out, local-answers) -> (out, answers)
+
+check-carriers: List ReprSpec -> HashMap String String -> HashMap String (Option String) -> List Diagnostic
+check-carriers specs edges answers = case specs of
+  [] -> []
+  rspec : rest ->
+    let carrier = repr-ast-type-key (rspec.repr-carrier-ast)
+        target = rspec.repr-target-key in
+    case selected-end rspec carrier edges answers of
+      (Some end, done) | target == "" || (target /= end && target /= carrier) -> check-carriers rest edges done
+      other -> [repr-err (rspec.repr-span) ("cyclic `Represent` chain involving " <> readable-symbol-name target <> " and " <> readable-symbol-name carrier)]
 
 prepare-repr-loop: List Decl -> List Decl -> List (String, String) -> List Decl -> List ReprSpec -> List Diagnostic -> (List Decl, List ReprSpec, List Diagnostic)
 prepare-repr-loop all rem seen-impls out-ds specs errs = case rem of
@@ -1290,6 +1332,36 @@ implicit-lr-scope lrs = case lrs of
     if lr.lr-spec.repr-implicit then (lr.lr-spec.repr-target-key, lr) : (implicit-lr-scope rest)
     else implicit-lr-scope rest
 
+-- Keep the direct representation for each conversion. Only the terminal
+-- carrier describes the runtime layout, including its RC operations.
+#[diverges]
+carrier-path: List LowerRepr -> List (String, LowerRepr) -> List String -> UType -> List LowerRepr
+carrier-path lrs scope seen ty = case active-lr-for lrs scope ty of
+  None -> []
+  Some lr ->
+    let name = lr.lr-spec.repr-id in
+    if elem name seen then [] else lr : carrier-path lrs scope (name : seen) (lr.lr-carrier-ty)
+
+last-carrier: UType -> List LowerRepr -> UType
+last-carrier ty path = case path of
+  [] -> ty
+  lr : rest -> last-carrier (lr.lr-carrier-ty) rest
+
+-- Helpers are checked against the declared carrier. Specialize a copy for
+-- a represented carrier under this scope, retaining the original helper for
+-- materialization. The same specialization table serves all call sites.
+#[diverges]
+carrier-helper: List (String, LowerRepr) -> LowerRepr -> String -> LowerState -> (String, UType, LowerState)
+carrier-helper scope lr name ls =
+  let ty = lr.lr-carrier-ty
+      path = carrier-path (ls.ls-all-lrs) scope [lr.lr-spec.repr-id] ty in
+  case path of
+    [] -> (name, ty, ls)
+    _ : _ -> case find-def name (ls.ls-orig-defs) of
+      None -> (name, ty, ls)
+      Some d -> case ensure-poly-spec scope d [] ls of
+        (specialized, done) -> (specialized, last-carrier ty path, done)
+
 -- Replace active target types (and `UVia`) with their carrier `UType`.
 rewrite-uquals: List LowerRepr -> List (String, LowerRepr) -> UQuals -> UQuals
 rewrite-uquals all-lrs scope qs = case qs of
@@ -1298,7 +1370,7 @@ rewrite-uquals all-lrs scope qs = case qs of
 
 rewrite-utype: List LowerRepr -> List (String, LowerRepr) -> UType -> UType
 rewrite-utype all-lrs scope ty = case active-lr-for all-lrs scope ty of
-  Some lr -> lr.lr-carrier-ty
+  Some lr -> last-carrier (lr.lr-carrier-ty) (carrier-path all-lrs scope [lr.lr-spec.repr-id] (lr.lr-carrier-ty))
   None -> case ty of
     UApp f x -> UApp (rewrite-utype all-lrs scope f) (rewrite-utype all-lrs scope x)
     UFun a b -> UFun (rewrite-utype all-lrs scope a) (rewrite-utype all-lrs scope b)
@@ -1476,7 +1548,8 @@ lower-term unit scope term ls =
     CUse sp ty name role actuals | role == "constructor" ->
       case active-lr-for lrs scope ty of
         Some lr -> case find-ctor-by-orig name (lr.lr-spec.repr-ctors) of
-          Some c -> (CUse sp (lr.lr-carrier-ty) (c.ctor-builder-id) "value" [], ls)
+          Some c -> case carrier-helper scope lr (c.ctor-builder-id) ls of
+            (builder, out, next) -> (CUse sp out builder "value" [], next)
           None -> (CUse sp (rewrite-utype lrs scope ty) name role (map (rewrite-utype lrs scope) actuals), ls)
         None -> (CUse sp (rewrite-utype lrs scope ty) name role (map (rewrite-utype lrs scope) actuals), ls)
 
@@ -1491,11 +1564,12 @@ lower-term unit scope term ls =
       let ret-ty1 = rewrite-utype lrs scope ret-ty in
       case active-lr-for lrs scope scrut-orig-ty of
         Some lr | alts-match-repr-ctors alts (lr.lr-spec.repr-ctors) ->
-          let view-call = CApply sp (lr.lr-view-adt-ty)
-                (CUse sp (UFun (lr.lr-carrier-ty) (lr.lr-view-adt-ty)) (lr.lr-spec.repr-view-fn-id) "value" [])
-                scrut1 in
-          let (alts1, ls2) = lower-view-alts unit scope lr alts ls1 in
-          (CCase sp ret-ty1 view-call alts1, ls2)
+          case carrier-helper scope lr (lr.lr-spec.repr-view-fn-id) ls1 of
+            (view-id, input, next) ->
+              let view-call = CApply sp (lr.lr-view-adt-ty)
+                    (CUse sp (UFun input (lr.lr-view-adt-ty)) view-id "value" []) scrut1
+                  (alts1, ls2) = lower-view-alts unit scope lr alts next in
+              (CCase sp ret-ty1 view-call alts1, ls2)
         other ->
           let (alts1, ls2) = lower-alts unit scope alts ls1 in
           (CCase sp ret-ty1 scrut1 alts1, ls2)
@@ -1667,8 +1741,10 @@ lower-app-spine unit scope term ls =
       case active-lr-for lrs scope final-ret-ty of
         Some lr -> case find-ctor-by-orig cname (lr.lr-spec.repr-ctors) of
           Some c | list-length lowered-args == list-length (c.ctor-carrier-fields) ->
-            let bty = build-core-fun-type (map (\e -> case e of (_, _, a) -> core-type a) lowered-args) (lr.lr-carrier-ty) in
-            (build-typed-apps sp (CUse sp bty (c.ctor-builder-id) "value" []) lowered-args (lr.lr-carrier-ty), ls1)
+            case carrier-helper scope lr (c.ctor-builder-id) ls1 of
+              (builder, out, next) ->
+                let bty = build-core-fun-type (map (\e -> case e of (_, _, a) -> core-type a) lowered-args) out in
+                (build-typed-apps sp (CUse sp bty builder "value" []) lowered-args out, next)
           other ->
             (rebuild-rewritten-apps lrs scope (CUse sp (rewrite-utype lrs scope hty) cname "constructor" (map (rewrite-utype lrs scope) actuals)) lowered-args, ls1)
         None ->
@@ -1746,12 +1822,7 @@ lower-tier3-boundary: List LowerRepr -> List (String, LowerRepr) -> Span -> Core
 lower-tier3-boundary lrs scope sp head hty raw-arg-tys final-ret-ty lowered-args =
   let wrapped-args = wrap-boundary-args False lrs scope raw-arg-tys lowered-args
       call = build-typed-apps sp head wrapped-args final-ret-ty
-  in case active-lr-for lrs scope final-ret-ty of
-    Some lr ->
-      CApply sp (lr.lr-carrier-ty)
-        (CUse sp (UFun (lr.lr-target-ty) (lr.lr-carrier-ty)) (lr.lr-spec.repr-inject-id) "value" [])
-        call
-    None -> call
+  in inject-path sp (carrier-path lrs scope [] final-ret-ty) call
 
 -- Tier 3 boundary for a Rank-2 `CPolyElim` / polymorphic `CLocal`:
 -- wrap outgoing represented args with `_repr_from` (O(1) lazy 1-step
@@ -1761,24 +1832,30 @@ lower-tier3-rank2: List LowerRepr -> List (String, LowerRepr) -> Span -> CoreTer
 lower-tier3-rank2 lrs scope sp elim poly-uninst raw-arg-tys final-ret-ty lowered-args =
   let wrapped-args = wrap-boundary-args True lrs scope raw-arg-tys lowered-args
       call = build-typed-apps sp elim wrapped-args final-ret-ty
-  in case active-lr-for lrs scope final-ret-ty of
-    Some lr ->
-      CApply sp (lr.lr-carrier-ty)
-        (CUse sp (UFun (lr.lr-target-ty) (lr.lr-carrier-ty)) (lr.lr-spec.repr-inject-id) "value" [])
-        call
-    None -> call
+  in inject-path sp (carrier-path lrs scope [] final-ret-ty) call
+
+-- The boundary receives the nominal value. Reconstruct from the inside
+-- out and apply injections in the opposite order on the way back.
+inject-path: Span -> List LowerRepr -> CoreTerm -> CoreTerm
+inject-path sp path value = case path of
+  [] -> value
+  lr : rest ->
+    let f = CUse sp (UFun (lr.lr-target-ty) (lr.lr-carrier-ty)) (lr.lr-spec.repr-inject-id) "value" [] in
+    inject-path sp rest (CApply sp (lr.lr-carrier-ty) f value)
+
+materialize-path: Bool -> Span -> List LowerRepr -> CoreTerm -> CoreTerm
+materialize-path lazy-proxy sp path value = case path of
+  [] -> value
+  lr : rest ->
+    let fn-id = if lazy-proxy then lr.lr-spec.repr-from-carrier-id else lr.lr-spec.repr-materialize-id
+        f = CUse sp (UFun (lr.lr-carrier-ty) (lr.lr-target-ty)) fn-id "value" [] in
+    CApply sp (lr.lr-target-ty) f (materialize-path lazy-proxy sp rest value)
 
 wrap-boundary-args: Bool -> List LowerRepr -> List (String, LowerRepr) -> List UType -> List (Span, UType, CoreTerm) -> List (Span, UType, CoreTerm)
 wrap-boundary-args lazy-proxy lrs scope raw-tys args = case (raw-tys, args) of
   (rty : rrest, (sp, aty, a) : arest) ->
-    let a-wrapped = case active-lr-for lrs scope rty of
-          Some lr ->
-            let fn-id = if lazy-proxy then lr.lr-spec.repr-from-carrier-id else lr.lr-spec.repr-materialize-id in
-            CApply sp (lr.lr-target-ty)
-              (CUse sp (UFun (lr.lr-carrier-ty) (lr.lr-target-ty)) fn-id "value" [])
-              a
-          None -> a in
-    (sp, aty, a-wrapped) : (wrap-boundary-args lazy-proxy lrs scope rrest arest)
+    let wrapped = materialize-path lazy-proxy sp (carrier-path lrs scope [] rty) a in
+    (sp, aty, wrapped) : (wrap-boundary-args lazy-proxy lrs scope rrest arest)
   other -> args
 
 -- Tier 2: Demand-driven polymorphic specialization!

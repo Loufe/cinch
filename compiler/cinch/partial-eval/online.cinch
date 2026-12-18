@@ -1,11 +1,16 @@
 
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEGiven, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPConstructor, CPDone, CPField, CPInt, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofRef, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-type)
 import cinch/core/grind/simplex (core-alternative-covers)
-import cinch/type/syntax (KType, UCon, UFun, UType)
-import cinch/type (arrow-shape, mono, scheme-params, scheme-requirements)
+import cinch/type/syntax (KType, Quant, UCon, UFun, URigid, UType)
+import cinch/type/subst (same-shape, substitute-rigid-types)
+import text/scan (string-contains)
+import cinch/core/ops (CoreClause, CoreDefinition, map-term-types)
+import cinch/instance (dictionary-method-symbol)
+import cinch/partial-eval/env (pe-var-pats)
+import cinch/type (substitute-bound, arrow-shape, mono, scheme-params, scheme-requirements)
 import cinch/ownership (term-uses-id)
 import data/hash-map (HashMap, hash-map-insert, hash-map-lookup)
-import data/list (all, list-length)
+import data/list (all, list-length, map, zip)
 import data/nat (nat-to-int)
 import data/int (int-from-i64, checked-int-to-i64)
 import data/char (char-code)
@@ -29,7 +34,7 @@ import cinch/partial-eval/env (pe-fold-divrem-machine-op, pe-fold-prim, pe-gvn-a
 import cinch/partial-eval/env (pe-invert-cmp-op, pe-is-cinch-prim-unsigned, pe-is-from-list-list, pe-is-wild-marker, pe-max-vals-id)
 import cinch/partial-eval/env (pe-mk-cinch-prim2, pe-shift-term, pe-term-is-keepalive, pe-unwrap-not, pe-wild-marker)
 
-export pe-pat-fields-list, pe-term, pe-wrap-lets
+export pe-static-view, pe-restore-call, pe-pat-fields-list, pe-term, pe-wrap-lets
 
 pe-branch-gvn-call: Span -> HashMap Nat CoreTerm -> CoreTerm -> List CoreTerm -> HashMap String CoreTerm -> HashMap String CoreTerm -> (HashMap String CoreTerm, HashMap String CoreTerm)
 pe-branch-gvn-call sp env head args y0 n0 = case args of
@@ -873,6 +878,18 @@ pe-term tables env fuel term =
         CLet lsp lty lid lname lsc lrhs lbody | not (pe-has-usage-arrow lty) && not (term-uses-id lid alts) ->
           pe-term tables env (fuel - 1) (CLet lsp ty lid lname lsc lrhs (CCase sp ty lbody alts))
         other -> pe-case-after-scrut tables env (fuel - 1) sp ty s alts)
+    CLet sp ty id name sc (CQualIntro at carrier givens partial) body | pe-view-prefix tables partial ->
+      -- Keep the type binders with the captured prefix. Each elimination
+      -- chooses its own closed record type and static view instance.
+      let template = CPolyIntro at carrier (map (\q -> (q: Quant).id) (scheme-params sc)) (CQualIntro at carrier givens partial)
+          scope = PeEnv { ..env, vals = hash-map-insert id template env.vals, max-val-id = pe-max-nat (id + 1) env.max-val-id }
+          result = pe-term tables scope (fuel - 1) body
+      in if term-uses-id id result then CLet sp ty id name sc (CQualIntro at carrier givens partial) result else result
+    CLet sp ty id "#argument-function" sc rhs body | pe-view-prefix tables rhs || pe-view-elimination env rhs ->
+      let prefix = pe-term tables env (fuel - 1) rhs in
+      case (if pe-view-prefix tables prefix then pe-restore-call id prefix body else None) of
+        Some call -> pe-term tables env (fuel - 1) call
+        None -> CLet sp ty id "#argument-function" sc prefix (pe-term tables env (fuel - 1) body)
     CLet sp ty id name sc rhs body ->
       let r0 = pe-term tables env (fuel - 1) rhs in
       let is-mono = (case (scheme-params sc, scheme-requirements sc) of ([], []) -> True; other -> False) in
@@ -961,6 +978,12 @@ pe-term tables env fuel term =
     CPolyIntro sp ty ids body -> CPolyIntro sp ty ids (pe-term tables env (fuel - 1) body)
     CPolyElim sp ty body args -> CPolyElim sp ty (pe-term tables env (fuel - 1) body) args
     CQualIntro sp ty givens body -> CQualIntro sp ty givens (pe-term tables env (fuel - 1) body)
+    CQualElim sp ty (CLocal _ _ id _ actuals) evs | pe-types-closed actuals -> case hash-map-lookup id env.vals of
+      Some (CPolyIntro _ _ ids (CQualIntro _ _ givens prefix)) | list-length ids == list-length actuals ->
+        case view-evidence givens evs (map-term-types (substitute-bound (zip ids actuals)) prefix) of
+          Some applied -> applied
+          None -> term
+      _ -> term
     CQualElim sp ty body evs -> CQualElim sp ty (pe-term tables env (fuel - 1) body) evs
     CHandler sp ty ret ops -> CHandler sp ty (pe-term tables env (fuel - 1) ret) (pe-handler-ops tables env (fuel - 1) ops)
     CHandle sp ty lbl res body h -> CHandle sp ty lbl res (pe-term tables env (fuel - 1) body) (pe-term tables env (fuel - 1) h)
@@ -976,6 +999,75 @@ pe-bind-factory-args sp off params args body = case (params, args) of
     let inner = pe-bind-factory-args sp off ps arest body in
     CLet sp (core-type inner) (pid + off) pname (mono pty) a inner
   other -> body
+
+-- Record literals retain lets for their initializers. Rejoin a split
+-- application only when the prefix is a value, occurs once and cannot
+-- capture an initializer's local. The initializers keep their order.
+pe-view-elimination: PeEnv -> CoreTerm -> Bool
+pe-view-elimination env term = case term of
+  CQualElim _ _ (CLocal _ _ id _ _) _ -> case hash-map-lookup id env.vals of
+    Some (CPolyIntro _ _ _ (CQualIntro _ _ _ _)) -> True
+    _ -> False
+  _ -> False
+
+pe-view-prefix: PeTables -> CoreTerm -> Bool
+pe-view-prefix tables rhs = case pe-spine rhs [] of
+  (CQualifiedUse _ _ name "value" _ _, saved) -> case hash-map-lookup name tables.views of
+    Some d -> case d.clauses of
+      [CoreClause _ pats _] -> list-length saved < list-length pats && all (pe-is-pure-value-with tables.ctors tables.arities) saved
+      _ -> False
+    _ -> False
+  _ -> False
+
+pe-restore-call: Nat -> CoreTerm -> CoreTerm -> Option CoreTerm
+pe-restore-call id rhs body = case body of
+  CLet sp ty key name sc arg tail | key /= id ->
+    if term-uses-id id arg then
+      (if term-uses-id id tail then None else case pe-restore-call id rhs arg of
+        Some value -> Some (CLet sp ty key name sc value tail)
+        None -> None)
+    else if term-uses-id key rhs then None else case pe-restore-call id rhs tail of
+      Some inner -> Some (CLet sp ty key name sc arg inner)
+      None -> None
+  CApply sp ty f arg ->
+    if term-uses-id id arg then
+      (if term-uses-id id f then None else case pe-restore-call id rhs arg of
+        Some value -> Some (CApply sp ty f value)
+        None -> None)
+    else case pe-restore-call id rhs f of
+      Some fun -> Some (CApply sp ty fun arg)
+      None -> None
+  CLocal _ _ key _ [] | id == key -> Some rhs
+  _ -> None
+
+view-substitution: List (Nat, UType) -> List UType -> Option (List (Nat, UType))
+view-substitution openings actuals = case (openings, actuals) of
+  ([], []) -> Some []
+  ((_, URigid id _ _ _) : rest, ty : more) -> case view-substitution rest more of
+    Some pairs -> Some ((id, ty) : pairs)
+    _ -> None
+  _ -> None
+
+view-evidence: List CoreGiven -> List CoreEvidence -> CoreTerm -> Option CoreTerm
+view-evidence givens evidence body = case (givens, evidence) of
+  ([], []) -> Some body
+  (given : rest, CEInstance s ty factory args (CEArgumentsEnd at) : more) ->
+    let ev = CEInstance s ty factory args (CEArgumentsEnd at)
+    in view-evidence rest more (pe-subst-given-term given.symbol (CUse s ty factory "implicit-instance" args) ev body)
+  _ -> None
+
+pe-static-view: Span -> Nat -> CoreDefinition -> List UType -> List CoreEvidence -> List CoreTerm -> Option CoreTerm
+pe-static-view sp off d actuals evidence args = case d.clauses of
+  [CoreClause _ pats body] | list-length args == list-length pats && pe-types-closed actuals ->
+    case (pe-var-pats pats, view-substitution d.openings actuals) of
+      (Some params, Some pairs) ->
+        let subst = substitute-rigid-types pairs
+            concrete = map (\(id, name, ty) -> (id, name, subst ty)) params
+        in case view-evidence d.givens evidence (map-term-types subst body) of
+          Some result -> Some (pe-bind-factory-args sp off concrete args (pe-shift-term off result))
+          None -> None
+      _ -> None
+  _ -> None
 
 pe-resolve-partial-head: PeTables -> PeEnv -> CoreTerm -> Option CoreTerm
 pe-resolve-partial-head tables env head = case head of
@@ -998,6 +1090,9 @@ pe-app tables env fuel sp ty row-opt f x =
   -- carry their own `CApplyEff`, while pure continuations such as specialized
   -- `SeqResult.bind`/`SeqOption.bind` eliminate dead yield checks).
   case f2 of
+    -- A literal already has the carrier type. Its generated read adapter
+    -- projects every field in order and reconstructs precisely that value.
+    CMethod _ _ _ owner 0 _ [CEInstance _ _ _ _ (CEArgumentsEnd _)] | string-contains ".View$24" owner && same-shape ty (core-type x2) -> x2
     CLambda lsp lty (CPVar psp pty pid pname) lbody | not (pe-has-usage-arrow lty) ->
       pe-term tables env fuel (CLet sp ty pid pname (mono pty) x2 lbody)
     CLambda lsp lty (CPWild psp pty) lbody | not (pe-has-usage-arrow lty) && pe-discardable-with (tables.ctors) (tables.arities) x2 ->
@@ -1062,6 +1157,40 @@ pe-app tables env fuel sp ty row-opt f x =
                                   unfolded = pe-bind-factory-args sp off fparams args shifted
                               in pe-term tables env (fuel - 8) unfolded
                             other4 -> rebuilt)
+        -- A monomorphic reader takes its own instance as the sole given.
+        -- Inline it so a projection can consume the fields directly without
+        -- constructing a temporary shape around an existing nominal record.
+        (CMethod _ _ _ owner 0 _ [CEInstance at vt factory [] (CEArgumentsEnd e)], [raw]) | fuel > 8 && string-contains ".View$24" owner ->
+          case hash-map-lookup (dictionary-method-symbol factory 0) tables.views of
+            Some d ->
+              let off = pe-max-nat (pe-term-max-id rebuilt + 1) (pe-env-max-id env + 1)
+                  ev = CEInstance at vt factory [] (CEArgumentsEnd e)
+              in case pe-static-view sp off d [] [ev] [raw] of
+                Some unfolded -> pe-term tables env (fuel - 8) unfolded
+                None -> rebuilt
+            None -> rebuilt
+        -- Checked unary class, no factory parameters or subdictionaries.
+        -- Require the instantiated helper to have the exact method type,
+        -- including its effect row. Reuse the original argument spine.
+        (CMethod _ method-ty _ _ idx (_carrier : remaining) [CEInstance _ _ factory [] (CEArgumentsEnd _)], args) | fuel > 8 && pe-types-closed remaining ->
+          case hash-map-lookup (dictionary-method-symbol factory idx) tables.delegates of
+            Some d -> (case (d.clauses, view-substitution d.openings remaining) of
+              ([CoreClause _ pats body], Some pairs) | list-length pats == list-length args ->
+                let (callee, _) = pe-spine body []
+                    target = map-term-types (substitute-rigid-types pairs) callee
+                in if same-shape (core-type target) method-ty then
+                  (case pe-rebuild-spine sp target args of
+                    Some unfolded -> pe-term tables env (fuel - 8) unfolded
+                    None -> rebuilt)
+                  else rebuilt
+              _ -> rebuilt)
+            None -> rebuilt
+        (CQualifiedUse _ _ name "value" actuals evidence, args) | fuel > 8 ->
+          case hash-map-lookup name tables.views of
+            Some d -> case pe-static-view sp (pe-max-nat (pe-term-max-id rebuilt + 1) (pe-env-max-id env + 1)) d actuals evidence args of
+              Some unfolded -> pe-term tables env (fuel - 8) unfolded
+              None -> rebuilt
+            None -> rebuilt
         (head, args) ->
           -- 2a-list. `FromList_List.from-list xs = xs` is the identity on
           -- `List`; eliminating it removes list-literal wrapper calls and

@@ -670,11 +670,14 @@ impl Checker {
         expected_ty: Option<&Ty>,
         span: ast::Span,
     ) -> Result<(ECore, Ty)> {
-        let Some(path) = con else {
-            return Err(Error::at(
-                span,
-                "record update syntax requires the record constructor name before `{ ..base, ... }`",
-            ));
+        let (base_core, base_ty) = self.infer(env, spread_expr)?;
+        let inferred;
+        let path = match con {
+            Some(path) => path,
+            None => {
+                inferred = self.anonymous_record_path(Some(&base_ty), span)?;
+                &inferred
+            }
         };
         let parts = path.parts();
         let v = match self.resolve_con(path, span) {
@@ -747,7 +750,6 @@ impl Checker {
                 }
             }
         }
-        let (base_core, base_ty) = self.infer(env, spread_expr)?;
         let (core, res_ty) =
             self.apply_field_update_tree(env, &v, &info, base_core, &base_ty, &tree, expected_ty, span)?;
         Ok((core, res_ty))

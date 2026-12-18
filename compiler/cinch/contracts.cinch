@@ -14,7 +14,7 @@ import cinch/nominal (global-stage-name-operation, global-stage-name-to-sym-oper
 import cinch/report (Diagnostic)
 
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (sort-by, elem, foldr, map, any, concat-map, filter-map, list-length)
+import data/list (filter, sort-by, elem, foldr, map, any, concat-map, filter-map, list-length)
 import data/nat (nat-from-int)
 import cinch/document
 import text/lex/token (Span)
@@ -176,6 +176,11 @@ index-externals: List Decl -> List Decl -> Nat -> List (Nat, Decl) -> HashMap St
 index-externals original declarations position kept index = case declarations of
   [] -> PreparedExternals original (reverse kept) index (position / 4)
   declaration : rest -> case declaration of
+    -- An operation can be the sole reference to its declaring effect.
+    -- Keep candidate slot tables until materialization sees the full
+    -- reference index. Retain each table at its original position once.
+    DExternal _ _ "type" _ metadata | (case field "kind" metadata of JStr "effect" -> True; _ -> False) ->
+      index-externals original rest (position + 1) ((position, declaration) : kept) index
     DExternal sp name category syntax metadata ->
       let earlier = (case hash-map-lookup name index of Some prior -> prior; None -> []) in
       index-externals original rest (position + 1) kept (hash-map-insert name ((position, declaration) : earlier) index)
@@ -242,10 +247,39 @@ core-value-abi-references refs =
       ]
   else []
 
+specialization-roots: List Decl -> List String
+specialization-roots ds = concat-map (\d -> case d of
+  DSource _ "#native-proof-roots" doc -> root-symbols (field "specialize" doc)
+  _ -> []) ds
+root-symbols: Json -> List String
+root-symbols rows = case rows of
+  JArr (JStr name) rest -> name : root-symbols rest
+  _ -> []
+
+-- Leave ordinary public calls at their ABI unless the caller asked for
+-- the body. Private helpers still travel with the requested definition.
+external-values: List Decl -> HashMap String Bool -> HashMap String Bool
+external-values ds acc = case ds of
+  [] -> acc
+  DExternal _ name "value" _ _ : rest -> external-values rest (hash-map-insert name True acc)
+  _ : rest -> external-values rest acc
+
 materialize-externals: HashMap String Bool -> List Decl -> List (String, String) -> (List Decl, List Diagnostic)
 materialize-externals refs ds seen =
   let references = reference-index-from (core-value-abi-references refs) refs in
-  case native-expansion (\name -> referenced name references) declaration-reference ds [] of
+  -- Preserve the normal mutation closure when the source needs one.
+  -- Otherwise admit only supported requests and their defining dependencies.
+  let used = \name -> referenced name references in
+  let expansion = case specialization-roots ds of
+        [] -> native-expansion used declaration-reference ds []
+        _ | native-root-requested used ds -> native-expansion used declaration-reference ds []
+        roots ->
+          let external = external-values ds hash-map-empty
+              needed = \d -> filter (\name -> not (referenced name external) || elem name roots) (declaration-reference d)
+          in case native-proof-expansion-partition (\d -> d) used needed ds roots of
+            Err errors -> Err errors
+            Ok (added, kept, _, dependencies, changed) -> Ok (added <> kept, declaration-references added <> dependencies, changed)
+  in case expansion of
   Err errors -> (ds, errors)
   Ok (expanded, dependencies, changed) ->
     let (extra-sigs, sig-errs) = if changed then synthesize-missing-native-sigs expanded else ([], []) in
@@ -336,6 +370,22 @@ materialize-externals-from references seen ds = materialize-externals-from-mode 
 materialize-externals-from-mode: Bool -> HashMap String Bool -> HashMap String (List String) -> List Decl -> (List Decl, List Diagnostic)
 materialize-externals-from-mode native references seen ds = case materialize-external-origins native references seen 0 ds of
   (materialized, extension, errors) -> (materialized, errors)
+-- An inferred effect row need never mention the effect type in source.
+-- Its operation still needs the defining label and slot table. Private
+-- operations occupy slots but their empty public names create no edges.
+operation-used: HashMap String Bool -> String -> Json -> Bool
+operation-used refs owner fields = case fields of
+  JArr (JStr op) rest ->
+    (op /= "" && referenced (interface-global (owner <> "." <> op)) refs)
+      || operation-used refs owner rest
+  _ -> False
+
+effect-needed: HashMap String Bool -> String -> Json -> Bool
+effect-needed refs kind metadata =
+  if kind /= "type" then False else case (field "kind" metadata, field "identity" metadata) of
+    (JStr "effect", JStr identity) -> operation-used refs (nominal-owner identity) (field "fields" metadata)
+    _ -> False
+
 -- Prefix rows originate in NativeMutation's actual additions. A retained
 -- deferred header becomes an extension only at its actual activation below.
 materialize-external-origins: Bool -> HashMap String Bool -> HashMap String (List String) -> Nat -> List Decl -> (List Decl, List Decl, List Diagnostic)
@@ -349,7 +399,7 @@ materialize-external-origins native references seen fresh ds = case ds of
       DExternal s name kind scheme metadata ->
         if kind == "native-contract" then native-materialized-output (fresh /= 0) d [] (materialize-external-origins native references seen next rest)
         else if seen-entry name kind seen then materialize-external-origins native references seen next rest
-        else if not (referenced name references) then
+        else if not (referenced name references || effect-needed references kind metadata) then
           if native then native-materialized-output (fresh /= 0) (defer-external d) [] (materialize-external-origins native references seen next rest)
           else materialize-external-origins native references seen next rest
         else if kind == "stage-primitive" && (name == global-stage-str-nat || name == global-stage-str-append || name == global-stage-nat-str || name == global-stage-str-len) then
@@ -471,6 +521,7 @@ type-references ty = case ty of
   TProj s base field -> type-references base
   TInfix s op a b -> type-references a <> type-references b
   TRefined s p t -> type-references p <> type-references t
+  TNamed _ name fields _ -> name : type-references fields
   TApp s f args -> type-references f <> type-references args
   TFun s a b -> type-references a <> type-references b
   TFunEff s a row b -> type-references a <> type-references row <> type-references b
@@ -547,6 +598,7 @@ expr-references e = case e of
   ECase s value alts -> expr-references value <> expr-references alts
   EGuarded s guard body -> expr-references guard <> expr-references body
   EForget s atoms body -> type-references atoms <> expr-references body
+  ETypeApp _ body ty -> expr-references body <> type-references ty
   EAnn s body ty -> expr-references body <> type-references ty
   EWith s bs body -> expr-references bs <> expr-references body
   EWithRepr s ty inst body -> inst : (type-references ty <> expr-references body)
@@ -765,6 +817,7 @@ declaration-reference d = case d of
   DClass s name params members -> param-references params <> declaration-references (decls-of members)
   DFun s name clauses -> clause-references clauses
   DOpaque s name params kind -> param-references params <> type-references kind
+  DTypeSlots _ _ params defaults -> param-references params <> type-references defaults
   DData s name params ctors -> param-references params <> ctor-references ctors
   DTypeFamily s name params rk closed eqs -> param-references params <> (case rk of None -> []; Some k -> type-references k) <> type-family-eq-references eqs
   DTypeInstance s fam args rhs -> fam : (type-references args <> type-references rhs)

@@ -53,9 +53,9 @@ module Main where
 
 def source_cases() -> list[dict]:
     """Keep original controls byte-identical and give unsupported value shapes explicit refusal observations."""
-    fixture = bootstrap.ROOT / 'seed/tests/fixtures'
-    nested = (fixture / 'native-scalar-nested-abi.cinch').read_text()
-    sequenced = (fixture / 'native-scalar-sequenced-abi.cinch').read_text()
+    fixture = bootstrap.ROOT / 'seed/tests/cinch/bootstrap_parse'
+    nested = (fixture / 'stdlib-byte-view-nested-abi-repro.cinch').read_text()
+    sequenced = (fixture / 'stdlib-byte-view-nested-abi-sequenced.cinch').read_text()
     cases = [{'name': 'original-nested', 'source': nested, 'accepted': True, 'baseline_accepted': False},
              {'name': 'original-sequenced', 'source': sequenced, 'accepted': True, 'baseline_accepted': True}]
     for flag, byte, empty in [(True, 1, False), (False, 128, False), (True, 255, False), (False, 1, True)]:

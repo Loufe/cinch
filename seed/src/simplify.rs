@@ -2278,7 +2278,7 @@ fn invert_cmp(op: CmpOp) -> CmpOp {
     }
 }
 
-fn swap_cmp(op: CmpOp) -> CmpOp {
+pub(crate) fn swap_cmp(op: CmpOp) -> CmpOp {
     match op {
         CmpOp::Eq => CmpOp::Eq,
         CmpOp::Ne => CmpOp::Ne,
@@ -3509,7 +3509,7 @@ fn parse_fixed_scalar_token(s: &str) -> Option<Scalar> {
 /// Map canonical pure total `Prim.Machine.<op>-<scalar>` globals to their
 /// equivalent `PrimOp`. Trapping (`raw-sdiv`, `raw-srem`, `raw-udiv`,
 /// `raw-urem`) and overflow-flag (`ov-*`) operations are deliberately excluded.
-fn prim_machine_global_op(name: &str) -> Option<PrimOp> {
+pub(crate) fn prim_machine_global_op(name: &str) -> Option<PrimOp> {
     let rest = name.strip_prefix("prim/machine.")?;
     if let Some((from_s, to_s)) = rest.split_once("-to-") {
         let (mode, clean_from) = if let Some(f) = from_s.strip_prefix("wrapping-") {
@@ -4798,6 +4798,11 @@ fn body_ends_in_known_ctor(mut e: &Core, tables: &Tables) -> bool {
     }
 }
 
+mod closed_loop;
+mod accumulator;
+mod simulation;
+pub(crate) mod pipeline;
+
 fn case_of_case(
     e: &mut Core,
     classes: &HashMap<LocalId, Class>,
@@ -5610,6 +5615,8 @@ fn static_field(e: &Core) -> bool {
 /// and its budget.
 #[derive(Default)]
 struct SpecState {
+    workers: HashSet<crate::core::InternedStr>,
+    callbacks: HashSet<crate::core::InternedStr>,
     copies: HashMap<(String, usize, String), String>,
     per_callee: HashMap<String, usize>,
     made: usize,
@@ -5799,6 +5806,22 @@ fn arg_shape(
 /// - `Bool`: tested by `If`, `Case`, or a boolean primitive.
 /// - `Int`: scrutinized by `Case` or used in a machine primitive (`Cmp`, `Arith`, `Bit`, `Shift`, `Neg`).
 fn interesting_param(e: &Core, p: LocalId, unit: &str, position: usize, kind: ShapeKind, tables: &Tables) -> bool {
+    // A constructor known only at entry buys a peeled iteration and
+    // leaves a second loop for the changing case. Keep one uniform loop.
+    if kind == ShapeKind::Ctor {
+        let mut pending = vec![e];
+        while let Some(node) = pending.pop() {
+            if let Core::App(head, args) = node {
+                if matches!(&**head, Core::Global(g, _) if g.0 == unit)
+                    && !matches!(args.get(position), Some(Core::Var(x)) if *x == p)
+                {
+                    return false;
+                }
+                pending.push(head);
+            }
+            pending.extend(child_slots_imm(node));
+        }
+    }
     let mut aliases: HashSet<LocalId> = HashSet::new();
     aliases.insert(p);
     let mut stack = vec![e];
@@ -5877,22 +5900,71 @@ fn interesting_param(e: &Core, p: LocalId, unit: &str, position: usize, kind: Sh
     false
 }
 
+/// Replace parameter pi by k fresh slots, preserving facts only about
+/// surviving parameters. Shared by product unpacking and callback erasure.
+fn replace_parameter_meta(f: &FnDef, pi: usize, k: usize) -> crate::core::FnMeta {
+    let arity = f.params.len();
+    let map_idx = |old: usize| -> Option<usize> {
+        if old < pi {
+            Some(old)
+        } else if old > pi {
+            Some(old + k - 1)
+        } else {
+            None
+        }
+    };
+    crate::core::FnMeta {
+        linear: f.meta.linear.iter().filter_map(|(i, m)| map_idx(*i).map(|j| (j, *m))).collect(),
+        unique_params: f.meta.unique_params.iter().filter_map(|i| map_idx(*i)).collect(),
+        immortal_params: f.meta.immortal_params.iter().filter_map(|i| map_idx(*i)).collect(),
+        pure_arrows: f.meta.pure_arrows.iter().filter_map(|i| map_idx(*i)).collect(),
+        dicts: f.meta.dicts.iter().filter_map(|(i, c)| map_idx(*i).map(|j| (j, c.clone()))).collect(),
+        pure: f.meta.pure,
+        prim_body: false,
+        ev_noinline: f.meta.ev_noinline,
+        ev_continuation: f.meta.ev_continuation,
+        no_evidence_yield: f.meta.no_evidence_yield,
+        contract: crate::core::FnContract {
+            params: {
+                let mut ps = Vec::with_capacity(arity - 1 + k);
+                for j in 0..arity {
+                    if j == pi {
+                        for _ in 0..k {
+                            ps.push(crate::core::ParamContract::default());
+                        }
+                    } else {
+                        ps.push(f.meta.contract.params.get(j).cloned().unwrap_or_default());
+                    }
+                }
+                ps
+            },
+            ..f.meta.contract.clone()
+        },
+        param_refinements: f
+            .meta
+            .param_refinements
+            .iter()
+            .filter_map(|(i, p)| map_idx(*i).map(|j| (j, p.clone())))
+            .collect(),
+    }
+}
+
 /// Redirect self-calls that pass parameter `position` through unchanged to
 /// the copy, with the copy's own free-part parameters.
 #[crate::grows_stack]
-fn redirect_self_calls(e: &mut Core, unit: &str, arity: usize, position: usize, p: LocalId, copy: &GlobalId, free: &[Core]) {
+fn redirect_self_calls(e: &mut Core, unit: &str, arity: usize, position: usize, p: LocalId, copy: &GlobalId, free: &[Core], erase: bool) {
     if let Core::App(head, args) = e {
         if args.len() == arity && matches!(&**head, Core::Global(g, _) if g.0 == unit) && matches!(args.get(position), Some(Core::Var(x)) if *x == p) {
             let Core::Global(_, classes) = &**head else { unreachable!() };
             let classes = classes.clone();
-            args[position] = Core::Unit;
+            if erase { args.remove(position); } else { args[position] = Core::Unit; }
             args.extend(free.iter().cloned());
             **head = Core::Global(copy.clone(), classes);
         }
-        redirect_self_calls(head, unit, arity, position, p, copy, free);
+        redirect_self_calls(head, unit, arity, position, p, copy, free, erase);
     }
     for child in child_slots(e) {
-        redirect_self_calls(child, unit, arity, position, p, copy, free);
+        redirect_self_calls(child, unit, arity, position, p, copy, free, erase);
     }
 }
 
@@ -6205,12 +6277,12 @@ fn split_func_branches_in(
 /// that passes a known static shape (function, closure, constructor/record,
 /// boolean, or integer) where the unit inspects/calls/branches on that
 /// parameter calls a memoized specialized copy of the callee.
-fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut Fresh, specs: &mut SpecState, t: &mut Ticks) {
+fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut Fresh, specs: &mut SpecState, t: &mut Ticks, callbacks_only: bool) {
     let shapes: HashMap<String, (Vec<Class>, Vec<Class>)> =
         program.fns.iter().map(|f| (f.id.0.to_string(), (f.repr.params.clone(), f.repr.fields.clone()))).collect();
     // First split bounded `if` expressions carrying `ShapeKind::Func` shapes so
     // each branch exposes its static closure/record shape to specialization.
-    {
+    if !callbacks_only {
         let mut split_budget: usize = 16;
         let make_split_cand = |f: &FnDef| -> Option<(String, SplitCand)> {
             if !(f.prim.is_none()
@@ -6306,6 +6378,9 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
     let mut new_fns: Vec<FnDef> = Vec::new();
     let mut redirects: Vec<(usize, String, usize, String, String)> = Vec::new();
     for (ui, callee, i, shape) in sites {
+        if callbacks_only && (shape.kind != ShapeKind::Func || !specs.workers.contains(callee.as_str())) {
+            continue;
+        }
         let key = (callee.clone(), i, shape.key.clone());
         let caller_base = spec_base(&program.fns[ui].id.0).to_string();
         let callee_base = spec_base(&callee).to_string();
@@ -6338,7 +6413,26 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 CURRENT.with(|c| c.borrow_mut().clone_from(&callee));
                 rename_binders(&mut body, &mut renames, fresh);
                 let frees: Vec<Core> = (0..shape.free.len()).map(|j| Core::Var(LocalId(n + j))).collect();
-                redirect_self_calls(&mut body, &callee, n, i, LocalId(i), &copy_id, &frees);
+                // Specializing the consumer can discharge the last yield
+                // guard before a producer unpacked by case becomes visible.
+                // Keep tracking its worker through that second clone.
+                if shape.kind == ShapeKind::Func && (def.meta.ev_noinline || specs.workers.contains(&def.id.0) || matches!(shape.template, Core::Global(..))) {
+                    specs.workers.insert(copy_id.0);
+                    if let Core::Global(id, _) = &shape.template {
+                        specs.callbacks.insert(id.0);
+                    }
+                }
+                let mut continuations = Vec::new();
+                if def.meta.ev_noinline && shape.kind == ShapeKind::Func && callee == callee_base {
+                    let mut budget = 128;
+                    closed_loop::rejoin_continuations(&mut body, &candidates, fresh, &mut continuations, &mut budget);
+                }
+                // Only saturated calls are redirected. A closed callback has
+                // no dynamic fields, and dropping it leaves evaluation of all
+                // remaining operands in order. Never turn a function into a CAF.
+                let erase = shape.kind == ShapeKind::Func && shape.free.is_empty()
+                    && n > 1 && i >= def.repr.dictionary_values.len();
+                redirect_self_calls(&mut body, &callee, n, i, LocalId(i), &copy_id, &frees, erase);
                 let bound = fresh.local();
                 subst(&mut body, LocalId(i), &Core::Var(bound));
                 let class = def.repr.params.get(i).copied().unwrap_or(Class::Obj);
@@ -6346,24 +6440,45 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 let mut copy = def.clone();
                 copy.id = copy_id.clone();
                 copy.body = body;
-                for j in 0..shape.free.len() { copy.params.push(format!("v{}", n + j)); }
-                copy.repr.params[i] = Class::Raw;
-                copy.repr.params.extend(shape.classes.iter().copied());
-                if let Some(c) = copy.meta.contract.params.get_mut(i) {
-                    *c = Default::default();
+                if erase {
+                    copy.params.remove(i);
+                    copy.repr.params.remove(i);
+                    if i < copy.repr.value_params.len() {
+                        copy.repr.value_params.remove(i);
+                    }
+                    copy.meta = replace_parameter_meta(def, i, 0);
+                    // The old slot is dead after substitution. Shift low to
+                    // high so a replacement is never substituted again.
+                    for j in i + 1..n {
+                        subst(&mut copy.body, LocalId(j), &Core::Var(LocalId(j - 1)));
+                    }
+                } else {
+                    for j in 0..shape.free.len() { copy.params.push(format!("v{}", n + j)); }
+                    copy.repr.params[i] = Class::Raw;
+                    copy.repr.params.extend(shape.classes.iter().copied());
+                    if let Some(c) = copy.meta.contract.params.get_mut(i) {
+                        *c = Default::default();
+                    }
+                    if copy.meta.contract.params.len() == n {
+                        copy.meta.contract.params.resize_with(copy.params.len(), Default::default);
+                    }
+                    copy.meta.linear.retain(|(k, _)| *k != i);
+                    copy.meta.unique_params.retain(|k| *k != i);
+                    copy.meta.immortal_params.retain(|k| *k != i);
+                    copy.meta.dicts.retain(|(k, _)| *k != i);
+                    copy.meta.pure_arrows.retain(|k| *k != i);
                 }
-                if copy.meta.contract.params.len() == n {
-                    copy.meta.contract.params.resize_with(copy.params.len(), Default::default);
-                }
-                copy.meta.linear.retain(|(k, _)| *k != i);
-                copy.meta.unique_params.retain(|k| *k != i);
-                copy.meta.immortal_params.retain(|k| *k != i);
-                copy.meta.dicts.retain(|(k, _)| *k != i);
-                copy.meta.pure_arrows.retain(|k| *k != i);
                 if let Some(projection) = fresh.projection.as_deref_mut() {
-                    for j in 0..n { if j != i { renames.insert(LocalId(j), LocalId(j)); } }
+                    for j in 0..n {
+                        if j != i {
+                            renames.insert(LocalId(j), LocalId(if erase && j > i { j - 1 } else { j }));
+                        }
+                    }
                     renames.insert(LocalId(i), bound);
                     projection.project_unit(&def.id, &copy.id, copy.params.len(), &renames);
+                    for (id, locals) in continuations {
+                        projection.copy_locals(&id, &copy.id, &locals);
+                    }
                     if matches!(shape.kind, ShapeKind::Int | ShapeKind::Bool) {
                         projection.mark_dead_scalar_parameter(&copy, i, bound);
                     }
@@ -6386,8 +6501,7 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
         }
         redirects.push((ui, callee, i, shape.key, name));
     }
-    // Rewrite the sites: the specialised position takes `()`, and the free
-    // parts follow the original arguments.
+    // The target arity records whether a closed callback slot was erased.
     for (ui, callee, i, key, name) in redirects {
         let f = &mut program.fns[ui];
         let mut body = std::mem::replace(&mut f.body, Core::Unit);
@@ -6488,7 +6602,12 @@ fn rewrite_sites(
                         return;
                     }
                 } else {
-                    args[i] = Core::Unit;
+                    if tables.arity.get(name) == Some(&(args.len() - 1)) {
+                        debug_assert!(shape.free.is_empty());
+                        args.remove(i);
+                    } else {
+                        args[i] = Core::Unit;
+                    }
                     args.extend(shape.free);
                     **head = Core::Global(GlobalId(name.to_string().into()), classes);
                     t.fire(Rule::SpecialiseArgument);
@@ -7491,6 +7610,7 @@ pub(crate) fn simplify_with_foreign_and_projection(
     tables.extend(foreign);
     let mut ticks = Ticks::default();
     let mut fresh = Fresh { local: max_local(program), join: max_join(program), projection, unit: None };
+    pipeline::specialize(program, foreign, &mut tables, &mut fresh);
     // The growth bound is per unit: each has an allowance of its own (a
     // quarter of its size, with a floor for small bodies), spent across
     // every pass. A copy is code the linker and the instruction cache pay
@@ -7531,7 +7651,13 @@ pub(crate) fn simplify_with_foreign_and_projection(
         }
         log_simp(iter, "spec_static", program.fns.len());
         if opts.specialise_arguments {
-            specialise_arguments(program, &mut tables, &mut fresh, &mut specs, &mut ticks);
+            specialise_arguments(program, &mut tables, &mut fresh, &mut specs, &mut ticks, false);
+            // Each round fixes one argument. Close a second known callback
+            // before lambda-set lowering merges distinct consumers of a
+            // shared producer into a dispatcher. Keep the same clone budget.
+            if iter == 0 && !specs.workers.is_empty() {
+                specialise_arguments(program, &mut tables, &mut fresh, &mut specs, &mut ticks, true);
+            }
         }
         log_simp(iter, "specialise_args", program.fns.len());
         if opts.inline {
@@ -7604,6 +7730,15 @@ pub(crate) fn simplify_with_foreign_and_projection(
         log_simp(iter, "devirt", program.fns.len());
         if strip_dead_ev_checks(program, foreign) {
             ticks.changed = true;
+            // Removing a capture arm also removes YieldExtend. Recompute
+            // the recursive component before fusing the callback, while
+            // its checked effect row still describes the whole call.
+            if !specs.workers.is_empty() {
+                strip_dead_ev_checks(program, foreign);
+            }
+        }
+        if opts.inline && opts.specialise_arguments {
+            closed_loop::consume_callbacks(program, &specs, &tables, &mut fresh, &mut ticks);
         }
         log_simp(iter, "strip_ev", program.fns.len());
         report.iterations += 1;
@@ -7614,6 +7749,10 @@ pub(crate) fn simplify_with_foreign_and_projection(
     // The computed-argument fold, after the last inlining decision.
     if opts.late_known_constructor && !opts.known_constructor_computed {
         late_known_constructor(program, &tables, &mut fresh, &mut ticks);
+    }
+    if opts.inline && opts.specialise_arguments {
+        closed_loop::guard_tails(program, &mut fresh);
+        accumulator::lower(program, &mut fresh);
     }
     if let Some(projection) = fresh.projection.as_deref_mut() { projection.retain_program(program); }
     report.ticks = ticks.ticks;
@@ -9856,47 +9995,7 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
             }
         }
 
-        let map_idx = |old: usize| -> Option<usize> {
-            if old < pi {
-                Some(old)
-            } else if old > pi {
-                Some(old + k - 1)
-            } else {
-                None
-            }
-        };
-        let mut ww_meta = crate::core::FnMeta {
-            linear: f.meta.linear.iter().filter_map(|(i, m)| map_idx(*i).map(|j| (j, *m))).collect(),
-            unique_params: f.meta.unique_params.iter().filter_map(|i| map_idx(*i)).collect(),
-            immortal_params: f.meta.immortal_params.iter().filter_map(|i| map_idx(*i)).collect(),
-            pure_arrows: f.meta.pure_arrows.iter().filter_map(|i| map_idx(*i)).collect(),
-            dicts: f.meta.dicts.iter().filter_map(|(i, c)| map_idx(*i).map(|j| (j, c.clone()))).collect(),
-            pure: f.meta.pure,
-            prim_body: false,
-            ev_noinline: f.meta.ev_noinline,
-            contract: crate::core::FnContract {
-                params: {
-                    let mut ps = Vec::with_capacity(arity - 1 + k);
-                    for j in 0..arity {
-                        if j == pi {
-                            for _ in 0..k {
-                                ps.push(crate::core::ParamContract::default());
-                            }
-                        } else {
-                            ps.push(f.meta.contract.params.get(j).cloned().unwrap_or_default());
-                        }
-                    }
-                    ps
-                },
-                ..f.meta.contract.clone()
-            },
-            param_refinements: f
-                .meta
-                .param_refinements
-                .iter()
-                .filter_map(|(i, p)| map_idx(*i).map(|j| (j, p.clone())))
-                .collect(),
-        };
+        let mut ww_meta = replace_parameter_meta(f, pi, k);
         // Avoid stale narrow widths on the newly unpacked parameters.
         for pc in &mut ww_meta.contract.params {
             pc.narrow = None;
@@ -10297,6 +10396,13 @@ fn strip_dead_ev_checks(program: &mut Program, foreign: &[FnDef]) -> bool {
         if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
             continue;
         }
+        // A checked non-yielding callback may call opaque library
+        // functions. Their bodies are unavailable with a prebuilt base,
+        // but the checked effect row still bounds this call. Retain the
+        // conservative graph walk for handlers and open rows.
+        if f.meta.no_evidence_yield && !core_has_ev_or_bubble(&f.body) {
+            continue;
+        }
         let mut direct = false;
         let mut callees = Vec::new();
         collect_yield_info(&f.body, &defined, &mut direct, &mut callees);
@@ -10475,6 +10581,16 @@ fn strip_yield_guards_in(
     }
 
     if let Core::Let(r, _, rhs, body) = e {
+        if let Some(success) = closed_loop::fallthrough(*r, body) {
+            if !expr_may_yield(rhs, may_yield, defined) {
+                if matches!(success, Core::Var(v) if v == r) {
+                    *e = std::mem::replace(rhs.as_mut(), Core::Unit);
+                } else {
+                    *body = Box::new(success.clone());
+                }
+                return true;
+            }
+        }
         let can_strip = matches!(
             body.as_ref(),
             Core::If(cond, then_b, _)

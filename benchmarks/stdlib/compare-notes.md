@@ -85,7 +85,7 @@ ordered early exit. No speculative ISA dependency was added.
 
 The one subsequent library edit removes an empty EOF line. The exact pre-edit
 source is `compare-pre-normalization-source.json`; the one-line patch is
-`compare-eof-normalization.patch`; both hashes are retained in
+[`compare-eof-normalization.patch`](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/compare-eof-normalization.patch); both hashes are retained in
 `compare-normalization-2026-11-16.json`. Final-source representative I8, complete
 F32 NaN/payload matrix and all 107 default policies passed on cad70 and Native,
 with 12 further zero-leak ordinary/poison executions, recorded in

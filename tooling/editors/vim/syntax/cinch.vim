@@ -20,7 +20,7 @@ syntax keyword cinchMachine state init actions fair strong_fair fair_each
 syntax keyword cinchModifier erased own
 syntax keyword cinchReturn return resume
 " Contextual words (ordinary identifiers elsewhere).
-syntax keyword cinchContextual unsafe when uses immarg family into
+syntax keyword cinchContextual shape effects unsafe when uses immarg family into
       \ llvm wasm asm clr jvm
 syntax keyword cinchTodo contained TODO FIXME XXX NOTE
 

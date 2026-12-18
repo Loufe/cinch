@@ -26,6 +26,7 @@ The complete reference manual in 31 chapters: CLI commands, lexical and expressi
 | If you need to… | Open |
 | --- | --- |
 | Build, run, cross-compile, or inspect Core/IR | [Using the compiler](reference/01-using-the-compiler.md) |
+| Read named slots, shapes and partial applications | [Reading a signature with braces](reference/00-guide.md#reading-a-signature-with-braces) |
 | Check syntax, precedence, or type rules | [Expressions and patterns](reference/03-expressions-and-patterns.md), [Types and kinds](reference/04-types-and-kinds.md) |
 | Discharge a refinement or proof obligation | [Refinements](reference/06-refinements.md), [Dependent types and proofs](reference/08-dependent-types-and-proofs.md) |
 | Work with effects, tasks, or memory limits | [Effects and capabilities](reference/09-effects-and-capabilities.md), [Ownership and memory](reference/10-ownership-and-memory.md), [Concurrency and runtime](reference/13-concurrency-and-runtime.md) |

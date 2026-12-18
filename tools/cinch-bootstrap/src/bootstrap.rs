@@ -84,7 +84,7 @@ pub struct BootstrapContext {
     pub override_library_lock: Option<Json>,
     pub override_seed_runtime: Option<PathBuf>,
     pub override_build_seed: Option<PathBuf>,
-    pub override_seed_inputs: Option<(Json, Vec<u8>)>,
+    pub override_seed_inputs: Option<Json>,
     pub override_seed_sources: Option<BTreeMap<String, Vec<u8>>>,
 }
 
@@ -298,7 +298,7 @@ impl BootstrapContext {
         run_subprocess_measured(command, cwd, log, append, env_extra)
     }
 
-    pub fn seed_inputs(&self) -> Result<(Json, Vec<u8>), String> {
+    pub fn seed_inputs(&self) -> Result<Json, String> {
         if let Some(ref over) = self.override_seed_inputs {
             return Ok(over.clone());
         }
@@ -306,17 +306,10 @@ impl BootstrapContext {
         if lock.get_i64("schema") != Some(1) {
             return Err("unsupported or missing compiler/pins/stage0.lock.json".into());
         }
-        let patch_rel = lock
-            .get_str("patch")
-            .ok_or("stage0 lock missing patch field")?;
-        let patch = fs::read(self.root.join(patch_rel))
-            .map_err(|e| format!("read {}: {e}", patch_rel))?;
-        if Some(sha256::digest(&patch).as_str()) != lock.get_str("patch_sha256") {
-            return Err(
-                "the stage-0 patch differs from its lock; update the seed intentionally".into(),
-            );
+        if lock.get("patch").is_some() || lock.get("patch_sha256").is_some() {
+            return Err("stage-0 lock must identify an unmodified seed revision".into());
         }
-        Ok((lock, patch))
+        Ok(lock)
     }
 
     pub fn library_provider_lock(&self) -> Result<Json, String> {
@@ -380,7 +373,7 @@ impl BootstrapContext {
         if let Some(ref over) = self.override_build_seed {
             return Ok(over.clone());
         }
-        let (lock, patch) = self.seed_inputs()?;
+        let lock = self.seed_inputs()?;
         let inputs = json::obj([
             ("protocol", Json::Int(PROTOCOL as i128)),
             ("host", self.host.clone()),
@@ -399,28 +392,6 @@ impl BootstrapContext {
             fs::create_dir_all(&temporary)
                 .map_err(|e| format!("create {}: {e}", temporary.display()))?;
             crate::tar::extract_safe(&archive, &temporary)?;
-            let mut child = Command::new("patch")
-                .args(["--batch", "-p1"])
-                .current_dir(&temporary)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("spawn patch: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&patch);
-            }
-            let out = child
-                .wait_with_output()
-                .map_err(|e| format!("wait patch: {e}"))?;
-            if !out.status.success() {
-                let mut msg = out.stdout;
-                msg.extend_from_slice(&out.stderr);
-                return Err(format!(
-                    "could not apply the pinned seed patch: {}",
-                    String::from_utf8_lossy(&msg)
-                ));
-            }
             fs::rename(&temporary, &snapshot)
                 .map_err(|e| format!("rename {} -> {}: {e}", temporary.display(), snapshot.display()))?;
         }
@@ -488,7 +459,7 @@ impl BootstrapContext {
         if let Some(ref over) = self.override_seed_runtime {
             return Ok((over.clone(), None));
         }
-        let (lock, _) = self.seed_inputs()?;
+        let lock = self.seed_inputs()?;
         let snapshot_id = sha256::digest(lock.to_python_default().as_bytes());
         let snapshot = self.build.join("seed-sources").join(snapshot_id);
         let expected_sha = lock.get_str("source_sha256").unwrap_or("");
@@ -609,7 +580,7 @@ impl BootstrapContext {
     }
 
     pub(crate) fn current_pin_keys(&self) -> (Option<(String, String)>, Option<(String, String)>) {
-        let stage0_keys = self.seed_inputs().ok().map(|(lock, _)| {
+        let stage0_keys = self.seed_inputs().ok().map(|lock| {
             let snapshot_id = sha256::digest(lock.to_python_default().as_bytes());
             let inputs = json::obj([
                 ("protocol", Json::Int(PROTOCOL as i128)),
@@ -688,7 +659,7 @@ impl BootstrapContext {
             );
             // Only hydrate stage0 if local stage0 is missing or stale for the current pin.
             let local_stage0 = self.build.join("stage0");
-            let stage0_inputs = self.seed_inputs().ok().map(|(lock, _)| {
+            let stage0_inputs = self.seed_inputs().ok().map(|lock| {
                 json::obj([
                     ("protocol", Json::Int(PROTOCOL as i128)),
                     ("host", self.host.clone()),
@@ -761,7 +732,7 @@ impl BootstrapContext {
                 pins.join("seed-sources").join(&snapshot_id),
             );
             let local_stage0 = self.build.join("stage0");
-            if let Ok((lock, _)) = self.seed_inputs() {
+            if let Ok(lock) = self.seed_inputs() {
                 let inputs = json::obj([
                     ("protocol", Json::Int(PROTOCOL as i128)),
                     ("host", self.host.clone()),
@@ -966,12 +937,13 @@ impl BootstrapContext {
     }
 
     pub fn pgo_workload(&self) -> Result<(PathBuf, String), String> {
-        let data = pgo::workload_source(&self.root)?;
-        let workload = sha256::digest(&data);
+        let (data, workload) = pgo::workload_source(&self.root)?;
+        // A shared cache must never send the trainer into another checkout.
+        let manifest_id = sha256::digest(&data);
         let path = self
             .pgo_dir()
             .join("workload")
-            .join(format!("toolkit-{workload}.cinch"));
+            .join(format!("toolkit-{manifest_id}.cinch"));
         if !path.is_file() {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)
@@ -2047,6 +2019,7 @@ impl BootstrapContext {
                 clang: clang.clone(),
                 clang_flags: gen_flags,
                 output_bin: Some(instrumented.clone()),
+                prebuilt_stage: None,
                 extra_roots: extra_roots.clone(),
                 compare_modules: None,
                 compare_main_ir: None,
@@ -2119,6 +2092,7 @@ impl BootstrapContext {
                 clang: clang.clone(),
                 clang_flags: use_fl,
                 output_bin: Some(exe.clone()),
+                prebuilt_stage: None,
                 extra_roots,
                 compare_modules,
                 compare_main_ir,
@@ -2780,7 +2754,7 @@ impl BootstrapContext {
                 status = "stale sources".into();
             } else if status == "built"
                 && stage == 0
-                && inputs.get("seed") != Some(&self.seed_inputs()?.0)
+                && inputs.get("seed") != Some(&self.seed_inputs()?)
             {
                 status = "stale seed".into();
             } else if status == "built"

@@ -7,7 +7,7 @@
 //! zero `clang`/`ld64`, and zero codesign subprocesses!
 
 use crate::ast_slab::{AST_DECL_ATTR, AST_DECL_VAL_DEF, AST_DECL_VAL_SIG};
-use crate::check::check_and_lower_all;
+use crate::classes::check_for_codegen;
 use crate::cpu_lex::lex_and_split_cpu;
 use crate::ir_slab::lower_and_analyze_ir_with_src;
 use crate::parser::{fnv1a, parse_all_decls_parallel};
@@ -148,7 +148,7 @@ fn run_fast_tests_on_slab(
         return Err(format!("parse failed with {} error(s)", ast.error_count));
     }
     let tests = discover_tests(slab.bytes.as_slice(), &tok, &ast, filter);
-    let (hdr, core) = check_and_lower_all(slab, &tok, &ast);
+    let (hdr, core) = check_for_codegen(slab, &tok, &ast);
     let ir = lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
 
     let mut results = Vec::with_capacity(tests.len());
@@ -266,7 +266,7 @@ pub fn eval_meta_fn_jit(src: &str, fn_name: &str, args: &[i64]) -> Result<i64, S
     if ast.error_count > 0 {
         return Err(format!("meta parse failed with {} error(s)", ast.error_count));
     }
-    let (hdr, core) = check_and_lower_all(&slab, &tok, &ast);
+    let (hdr, core) = check_for_codegen(&slab, &tok, &ast);
     let ir = lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
     let target_h = fnv1a(fn_name.as_bytes());
 

@@ -35,6 +35,8 @@
 , repository ? "https://github.com/iand675/cinch.git"
 , fetchPinned ? (rev: builtins.fetchGit { url = repository; inherit rev; allRefs = true; })
 , llvmPackages ? pkgs.llvmPackages_20
+  # Optional, explicit input to a full incremental build. No ambient host cache.
+, previous ? null
 , jobs ? 4
 }:
 
@@ -63,7 +65,12 @@ let
     (lib.fileset.maybeMissing (src + "/seed/runtime/build.rs"))
     (lib.fileset.maybeMissing (src + "/seed/runtime/abi_source_manifest.rs"))
   ];
-  bootstrapSourceFiles = [ (crateSources "cinch-bootstrap") ] ++ runtimeSourceFiles;
+  # Integration tests do not participate in cargo build, the pins or the ladder.
+  bootstrapSourceFiles = [
+    (src + "/tools/cinch-bootstrap/Cargo.toml")
+    (src + "/tools/cinch-bootstrap/Cargo.lock")
+    (src + "/tools/cinch-bootstrap/src")
+  ] ++ runtimeSourceFiles;
   # Runtime admission captures this same native input closure, even when only
   # the selfhosted compiler is being built. Never admit a partial input set.
   nativeSeedSourceFiles = [
@@ -231,12 +238,9 @@ let
       src = tree;
       sourceRoot = "source/${seedDir}";
       cargoLock.lockFile = tree + "/${seedDir}/Cargo.lock";
-      nativeBuildInputs = [ pkgs.tree-sitter pkgs.nodejs pkgs.patch ];
+      nativeBuildInputs = [ pkgs.tree-sitter pkgs.nodejs ];
       postUnpack = ''
         chmod -R u+w source
-        ${lib.optionalString (lock ? patch) ''
-          patch --batch -p1 -d source -i ${src + "/${lock.patch}"}
-        ''}
       '';
       buildPhase = ''
         runHook preBuild
@@ -303,7 +307,7 @@ let
   );
 
   tools = [
-    cinch-bootstrap-tools pkgs.cargo pkgs.rustc pkgs.patch pkgs.gnutar
+    cinch-bootstrap-tools pkgs.cargo pkgs.rustc pkgs.gnutar
     llvmPackages.clang llvmPackages.llvm llvmPackages.bintools
   ];
 
@@ -320,7 +324,7 @@ let
   # Only what the pins and their driver read.
   pinSourceFiles = bootstrapSourceFiles ++ [
     (src + "/compiler/pins/stage0.lock.json") (src + "/compiler/pins/library-provider.lock.json")
-    (src + "/compiler/pins/library-object-roots.json") (src + "/compiler/seed")
+    (src + "/compiler/pins/library-object-roots.json")
     (src + "/compiler/cinch/runtime-abi.cinch")
   ];
   pinSources = select pinSourceFiles;
@@ -348,7 +352,7 @@ let
     (lib.fileset.maybeMissing (src + "/compiler/pins/module-object-roots.json"))
     (lib.fileset.fileFilter
       (file: lib.hasSuffix ".cinch" file.name)
-      (src + "/compiler"))
+      (src + "/compiler/cinch"))
     (src + "/compiler/programs/Run.Pipeline.cinch")
     (src + "/examples/compiler/fib.cinch")
   ]);
@@ -363,9 +367,30 @@ let
     buildPhase = ''
       ${environment}
       export CINCH_BOOTSTRAP_BUILD=$out
-      mkdir -p $out
+      # Keep the content-addressed native objects and the matching profile.
+      # Never carry forward stage receipts, binaries or frontend results.
+      export CINCH_SHARED_CACHE="$TMPDIR/cache"
+      mkdir -p "$out" "$CINCH_SHARED_CACHE"
+      ${lib.optionalString (previous != null) ''
+        cp -R ${previous}/reuse/. "$CINCH_SHARED_CACHE/"
+        # Advisory roots avoid a second frontend walk to rediscover the
+        # same specializations. The driver prunes obsolete requests.
+        if test -f ${previous}/stage2/discovered-roots.json; then
+          cp ${previous}/stage2/discovered-roots.json "$CINCH_SHARED_CACHE/module-roots.json"
+        fi
+        chmod -R u+w "$CINCH_SHARED_CACHE"
+        # Hits are touched by ObjectCache. Omit unused inherited objects.
+        touch "$TMPDIR/before"
+        touch -t 200001010000 "$CINCH_SHARED_CACHE"/shard-cache/*.o
+      ''}
       cinch-bootstrap hydrate --from ${pins}
       cinch-bootstrap check -j ${toString jobs}
+      ${lib.optionalString (previous != null) ''
+        find "$CINCH_SHARED_CACHE/shard-cache" -name '*.o' ! -newer "$TMPDIR/before" -delete
+      ''}
+      mkdir -p "$out/reuse/pgo"
+      cp "$CINCH_SHARED_CACHE"/pgo/*-cinch.{json,profdata} "$out/reuse/pgo/"
+      mv "$CINCH_SHARED_CACHE/shard-cache" "$out/reuse/"
     '';
     installPhase = ''
       rm -rf $out/cargo $out/library-cargo $out/library-runtime $out/.lock \
@@ -375,6 +400,7 @@ let
   };
 in
 {
+  cinch-clang = llvmPackages.clang;
   inherit cinch-bootstrap-tools cinch-gates-bench cinch-tooling cinch-stdlib-bench cinch-malleable
     cinch-unicode-tools cinch-base32-bench cinch-llvm-daemon cinch-llvm-daemon-native
     stdTool seed-compiler provider-compiler pins ladder;

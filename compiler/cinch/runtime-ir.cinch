@@ -45,7 +45,7 @@ import cinch/soa/table (any-flag, or-flag-lists)
 import cinch/runtime-ir/llvm (class-owner, class-vector, constructor-supported, data-descriptor, description-escaped, description-field, has-strict-values, is-immortal-enum-type, library-monomorphic-instance, repr-param-count, same-classes, storage-fields, val-code, wide-code)
 import cinch/runtime-ir/foreign (program-frame-borrows)
 import cinch/runtime-ir/ownership (builtin-known, constructor-call-context, is-string-type, native-classes, symbol-for-dictionary, typed-arguments, typed-call, typed-values)
-import cinch/runtime-ir/array (call-fastcc, class-llvm, class-method-slots, default-own, external-param-types, pattern-types, program-consumed-params, value-field-types, value-types)
+import cinch/runtime-ir/array (dictionary-map, call-fastcc, class-llvm, class-method-slots, default-own, external-param-types, pattern-types, program-consumed-params, value-field-types, value-types)
 import cinch/runtime-ir/alloc (closure, demand-worker, request-demand)
 import cinch/runtime-ir/tail (worker)
 import cinch/runtime-ir/workers (workers)
@@ -450,13 +450,30 @@ library-method-family-facts w descriptions = case descriptions of
     Ok public -> JArr (JObj "class" (JStr public)
       (JObj "declared_methods" (JNum (nat-to-int (list-length (description.methods))))
         (JObj "slots" (library-method-slot-facts (class-method-slots w description)) JObjEnd))) (library-method-family-facts w rest)
+-- A closed factory can be exported even when its polymorphic methods
+-- have no individually callable object units. Use the same physical
+-- layout as dictionary-worker-planned, including representation variants.
+library-factory-facts: Writer -> List CoreInstance -> Json
+library-factory-facts w instances = case instances of
+  [] -> JObjEnd
+  inst : rest ->
+    let more = library-factory-facts w rest in
+    if not (library-monomorphic-instance inst) then more else
+      case (export-global (inst.name), class-owner (scheme-body (inst.scheme))) of
+        (Ok identity, Some owner) -> case (export-global owner, find-class owner ((writer-program w).classes)) of
+          (Ok public, Some description) -> case dictionary-map inst (class-method-slots w description) w of
+            Some fields -> JObj identity (JObj "class" (JStr public) (JObj "context_arity" (JNum 0)
+              (JObj "fields" (library-classes fields) (JObj "methods" JArrEnd JObjEnd)))) more
+            None -> more
+          other -> more
+        other -> more
 library-object-facts: Writer -> Json
 library-object-facts w = case w of
   Writer next globals code errors (LayoutPlan names) context blk ->
     let datas = program-data (writer-program w) in
     let dictionary-demand = (case context of RuntimeContext info bounds rigids (WorkerQueue pending keys emitted scope serial unit-mode) inlining -> emitted) in
-    JObj "method_families" (library-method-family-facts w ((writer-program w).classes)) (JObj "unpublished_dictionaries" (JBool dictionary-demand)
-      (JObj "constructors" (library-constructor-layout-facts names datas) JObjEnd))
+    JObj "dictionaries" (library-factory-facts w ((writer-program w).instances)) (JObj "method_families" (library-method-family-facts w ((writer-program w).classes)) (JObj "unpublished_dictionaries" (JBool dictionary-demand)
+      (JObj "constructors" (library-constructor-layout-facts names datas) JObjEnd)))
 
 -- The alias in each root is a physical symbol chosen by the caller from
 -- checked export identities. The pipeline owns that source-name authority.
@@ -1202,6 +1219,24 @@ bench-worker-roots bs defs =
       r3 = add-if (need-bencher || need-c1) "effect/benchmark.bench-harness-emit-one" r2
   in add-if need-cl "effect/benchmark.bench-harness-emit-list" r3
 
+-- Calls emitted directly by the harness bypass worker dependency discovery.
+-- Declare only helpers supplied by the library, with their public word ABI.
+bench-library-declarations: List DiscoveredBench -> List CoreDefinition -> String -> String
+bench-library-declarations benches defs globals =
+  let (_, bencher, single, suite) = benches-need-kind benches
+      declare-helper = \needed name args ->
+        let sym = cat ["@\"", name, "\""] in
+        if not needed || string-contains sym globals then ""
+        else case find-core-name-by-display name defs of
+          Some _ -> ""
+          None -> cat ["declare i64 ", sym, "(", args, ")\n"]
+  in cat [
+    declare-helper bencher "effect/benchmark.bench-harness-make-bencher" "i64, i64, i64, i64, i64, i64, i64",
+    declare-helper (single || suite) "effect/benchmark.bench-harness-make-criterion" "i64, i64, i64, i64, i64",
+    declare-helper (bencher || single) "effect/benchmark.bench-harness-emit-one" "i64",
+    declare-helper suite "effect/benchmark.bench-harness-emit-list" "i64"
+  ]
+
 bench-harness-globals-ir: Bool -> Bool -> Bool -> String
 bench-harness-globals-ir wasm32 need-clock-decl reclaim =
   let drop-line = \v -> if reclaim then cat ["  call void @cinch.typed.rc.drop(i64 ", v, ")\n"] else "" in
@@ -1460,7 +1495,7 @@ bench-call-block b defs _reclaim =
         "  %q_", idx, " = load i64, ptr @cinch.bench.quick, align 8\n",
         "  %arg_", idx, " = call i64 ", mk-sym, "(i64 ", string-from-u64 tpk, ", i64 ", string-from-u64 tpv, ", i64 %w_", idx, ", i64 %m_", idx, ", i64 %s_", idx, ", i64 %r_", idx, ", i64 %q_", idx, ")\n",
         call-user,
-        "  %exit_", idx, " = call i64 ", emit-sym, "(i64 0, i64 %out_", idx, ")\n",
+        "  %exit_", idx, " = call i64 ", emit-sym, "(i64 %out_", idx, ")\n",
         "  ret i64 %exit_", idx, "\n"
       ]
     BKCriterionOne ->
@@ -1482,7 +1517,7 @@ bench-call-block b defs _reclaim =
         "  %q_", idx, " = load i64, ptr @cinch.bench.quick, align 8\n",
         "  %arg_", idx, " = call i64 ", mk-sym, "(i64 %w_", idx, ", i64 %m_", idx, ", i64 %s_", idx, ", i64 %r_", idx, ", i64 %q_", idx, ")\n",
         call-user,
-        "  %exit_", idx, " = call i64 ", emit-sym, "(i64 0, i64 %out_", idx, ")\n",
+        "  %exit_", idx, " = call i64 ", emit-sym, "(i64 %out_", idx, ")\n",
         "  ret i64 %exit_", idx, "\n"
       ]
     BKCriterionList ->
@@ -1504,7 +1539,7 @@ bench-call-block b defs _reclaim =
         "  %q_", idx, " = load i64, ptr @cinch.bench.quick, align 8\n",
         "  %arg_", idx, " = call i64 ", mk-sym, "(i64 %w_", idx, ", i64 %m_", idx, ", i64 %s_", idx, ", i64 %r_", idx, ", i64 %q_", idx, ")\n",
         call-user,
-        "  %exit_", idx, " = call i64 ", emit-sym, "(i64 0, i64 %out_", idx, ")\n",
+        "  %exit_", idx, " = call i64 ", emit-sym, "(i64 %out_", idx, ")\n",
         "  ret i64 %exit_", idx, "\n"
       ]
 
@@ -1609,7 +1644,7 @@ emit-runtime-bench-harness-for-profile-tuned tuning profile inlining debug recla
             Writer next globals code [] layouts context blk ->
               let rendered-globals = render-globals globals
                   need-clock-decl = not (string-contains "@cinch_clock_monotonic_ns(" rendered-globals)
-              in Ok (assemble-ir-module header (declarations-counting-vp-arch (caps.caps-arch) debug reclaim concurrent has-vp) (par-preamble info definitions) rendered-globals (apply-entry-with-linkage wasm "") code (bench-harness-entry wasm need-clock-decl benches definitions reclaim), benches)
+              in Ok (assemble-ir-module header (declarations-counting-vp-arch (caps.caps-arch) debug reclaim concurrent has-vp) (par-preamble info definitions) rendered-globals (apply-entry-with-linkage wasm "") code (bench-library-declarations benches definitions rendered-globals <> bench-harness-entry wasm need-clock-decl benches definitions reclaim), benches)
             Writer next globals code errors layouts context blk -> Err errors
 
 -- This extracts only the exact residual LLVM identifier emitted on this

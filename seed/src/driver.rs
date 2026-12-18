@@ -2291,6 +2291,17 @@ fn implicit_rule_imports(decl: &crate::ast::Decl, out: &mut Vec<String>) {
     }
 }
 
+fn decode_imported_header(iface: &crate::interface::Iface) -> std::result::Result<Option<crate::ast::Module>, String> {
+    let (Some(table), Some(provenance)) = (iface.exports.extra.get("native_module"), iface.provenance.as_ref()) else {
+        return Ok(None);
+    };
+    let parent = match iface.exports.extra.get("parent_module") {
+        Some(crate::interface::JsonValue::Str(parent)) => Some(parent.clone()),
+        _ => None,
+    };
+    crate::native_wire::decode_module(table, provenance, parent).map(|header| Some(header.module))
+}
+
 /// Admit the package objects' interfaces for checking (design/
 /// interface-checking.md section 4.2) and rebuild each module's headers.
 /// A package this compiler did not build, one built for another target
@@ -2335,16 +2346,11 @@ fn import_package_interfaces(objects: &[PathBuf], profile: &crate::core::TargetP
                     iface.module, value.name, value.scheme
                 )));
             }
-            let (Some(table), Some(provenance)) = (iface.exports.extra.get("native_module"), iface.provenance.as_ref()) else {
-                return Err(refuse(format!("module {} carries no declaration table", iface.module)));
-            };
-            let parent = match iface.exports.extra.get("parent_module") {
-                Some(crate::interface::JsonValue::Str(parent)) => Some(parent.clone()),
-                _ => None,
-            };
-            let header = crate::native_wire::decode_module(table, provenance, parent).map_err(refuse)?;
+            let header = decode_imported_header(&iface).map_err(refuse)?.ok_or_else(|| {
+                refuse(format!("module {} carries no declaration table", iface.module))
+            })?;
             iface.admit_seals().map_err(refuse)?;
-            imported.headers.insert(iface.module.clone(), header.module);
+            imported.headers.insert(iface.module.clone(), header);
             if let Some(first) = imported.ifaces.insert(iface.module.clone(), iface) {
                 return Err(refuse(format!("multiple package objects provide module {}", first.module)));
             }
@@ -5757,6 +5763,21 @@ fn parse_family_and_user(
     let mut hashes = HashMap::new();
     let mut files = HashMap::new();
     let mut extra_stdlib_modules: Vec<crate::ast::Module> = Vec::new();
+
+    // A caller of check_sources_with can supply already checked packages.
+    // Reconstruct their headers just as the project driver does. Interface
+    // metadata alone cannot supply ordinary import bindings.
+    let mut supplied = scx.imported.values().collect::<Vec<_>>();
+    supplied.sort_by_key(|iface| &iface.module);
+    for iface in supplied {
+        let Some(header) = decode_imported_header(iface).map_err(Error::plain)? else { continue };
+        let table = exported_fixity_table(iface)?;
+        fixities.insert(iface.module.clone(), table.clone());
+        exported_fixities.insert(iface.module.clone(), table);
+        hashes.insert(iface.module.clone(), iface.source_hash.clone());
+        files.insert(iface.module.clone(), iface.module.clone());
+        extra_stdlib_modules.push(header);
+    }
 
     // Load any non-prelude `cinch/stdlib` modules imported by `user_src`
     // (and their transitive non-prelude stdlib closure) on demand in
@@ -9945,6 +9966,12 @@ fn driver_with_profile_opts_impl(
         program.imported_lss = imported_lss;
         program.imported_units = imported_units;
         program.imported_dictionaries = package_dictionaries(&opts.package_objects)?;
+        for object in &opts.package_objects {
+            let abi = read_package_execution_shared(object)?;
+            if let Some(rows) = abi.get("method_families") {
+                crate::specialize::import_families(&mut program, rows)?;
+            }
+        }
         program.external_modules = ext_list;
     }
     // The instantiations the linked package objects demand: copies of
@@ -9972,7 +9999,7 @@ fn driver_with_profile_opts_impl(
     // that can demand an instantiation keeps it: one checking dependencies
     // from their interfaces, one lowering below `whole` scope, and a final
     // link whose packages demand some.
-    let instantiator = (!package_templates.is_empty()
+    let mut instantiator = (!package_templates.is_empty()
         && mode != Mode::Check
         && (active_base.is_some() || opts.dependency_checking == DependencyChecking::Interface
             || lowering_scope != crate::interface::LoweringScope::Whole
@@ -10000,7 +10027,15 @@ fn driver_with_profile_opts_impl(
         Ok(crate::instantiate::Instantiator::new(source, package_templates, contracts))
     })
     .transpose()?;
-    if let Some(inst) = &instantiator {
+    if let Some(inst) = &mut instantiator {
+        crate::specialize::plan_linked_families(&mut program, &inst.templates, &package_demands);
+        inst.source.imported_families = program.imported_families.clone();
+        if lowering_scope == crate::interface::LoweringScope::Whole
+            && matches!(mode, Mode::Build | Mode::Run | Mode::EmitIr)
+            && proof_attachment.is_none() && foreign.is_empty()
+        {
+            inst.expose_callbacks(&mut program);
+        }
         crate::instantiate::bind_dictionary_slots(&mut program, &inst.templates);
     }
     // Core dumps (design/core-output.md section 2): the checked program

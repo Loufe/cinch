@@ -130,6 +130,7 @@ Common kind diagnostics:
 | Form | Meaning |
 | --- | --- |
 | `forall a. ...` | Implicit specified type variable (bound by positional `@T`). |
+| `forall b {..}. ...` | Choose `b` with `@T` and infer all remaining free variables. [Partially explicit quantification](#partially-explicit-quantification) |
 | `forall {a}. ...` | Implicit inferred variable (skipped by positional `@T`, set via `@{a = T}`). |
 | `forall (n: Nat). ...` | Implicit index variable usable in types and dependent binders. |
 | `forall (e: Row). ...` | Implicit effect-row variable. |
@@ -235,6 +236,98 @@ main = case area (Rect 2 3) of
 ```
 
 Empty types omit constructors (`data Empty`), unit-like types use `data Marker = {}` or `data Marker | Marker`, and coinductive streams use `codata Stream a = { head: a, tail: Stream a }`. Attach `deriving (Eq, Show)` either on the header or after the body.
+
+## Named type parameters
+
+A `data` declaration or transparent `type` alias can name its parameters in
+one `@{…}` block. Each slot binds a type variable in the body. The second
+block in `Change` declares the fields stored at runtime. A slot without an
+annotation has kind `Type`. Write other kinds explicitly, as in
+`@{ input, output, error = String, region: Region }`.
+
+<!-- cinch:run exit=42 -->
+```cinch
+data Change @{ before: Type, after: Type = before } = {
+  old: before,
+  new: after,
+}
+type Update @{ item: Type = Int } = Change { before = item }
+
+latest: Change { after, .. } -> after
+latest change = change.new
+
+keep: Change { ..pair } -> Change { ..pair }
+keep change = change
+
+answer: Update {} -> Int
+answer change = latest (keep change)
+
+main: Int
+main = answer (Change { old = 0, new = 42 })
+```
+
+- A closed application fills omitted slots in declaration order. For example,
+  `Change { before = Int }` means `Change Int Int`. An explicit argument
+  overrides the default, so `Change { after = Bool, before = Int }` means
+  `Change Int Bool`. Each argument can be a complete type expression.
+- Only a slot of kind `Type` can have a default. The compiler checks it in
+  the defining module, where it may refer to earlier slots. A missing
+  required slot is an error. Use `T {}` to request every default.
+- In a function signature, `after` abbreviates `after = after`. A final
+  `..` quantifies every omitted slot, including slots with defaults.
+  Each occurrence introduces independent variables. Repeating `..pair`
+  within a signature shares them by label, even across different types
+  with different parameter orders. The remaining labels and kinds must
+  agree. Explicit `forall` still binds the variables you write. Positional
+  `@T` skips the inferred remainder variables.
+- An application with braces supplies all parameters at once. Positional
+  applications still follow declaration order, and a bare constructor
+  retains its original kind. Named arguments add no runtime fields.
+
+When two applications of the same type disagree, the diagnostic names
+the type and lists the differing slots in declaration order. For example,
+a mismatch in two of four slots reads as follows.
+
+```text
+type mismatch: Engine
+  slot input expected String, found Bool
+  slot log expected Bool, found String
+  2 other slots agree
+```
+
+A named remainder also introduces projections throughout that signature.
+In the following example `e.input` has the type of the engine’s input slot.
+The order of the argument and the engine is immaterial. A projection must
+refer to a slot captured by that remainder.
+
+<!-- cinch:run exit=42 -->
+```cinch
+data Engine @{ input, output, error = String } = { apply: input -> output, err: error }
+start: e.input -> Engine { ..e } -> e.output
+start arg engine = engine.apply arg
+engine: Engine { input = Bool, output = Int }
+engine = Engine { apply = (\b -> if b then 42 else 0), err = "" }
+main: Int
+main = start True engine
+```
+
+## Partially explicit quantification
+
+End a `forall` with `{..}` to infer the remaining free variables. Only the
+specified parameters take visible type arguments. Here `@Int` instantiates
+`b`, and the first argument determines `a`. Without `{..}`, an explicit
+`forall` requires all free variables to be bound.
+
+<!-- cinch:run exit=42 -->
+```cinch
+choose: forall b {..}. a -> b -> b
+choose x y = y
+main: Int
+main = choose @Int True 42
+```
+
+See the [SQL examples](../design/named-type-parameters-proposal.md) for
+signatures that preserve a backend's configuration across several types.
 
 ## Multiplicity-annotated data
 

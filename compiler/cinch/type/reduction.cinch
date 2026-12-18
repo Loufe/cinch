@@ -1,0 +1,76 @@
+-- Per-normalization table. An open request is reusable only in this immutable
+-- store, and only with the very same slots. The matching callback preserves
+-- the order and apartness checks of the family declaration.
+import cinch/type/syntax (UApp, UArg, UCon, UFun, UFunEff, UIndexMath, UProofFun, UUsageArrow, UVia, UTuple, UType, type-application, type-text)
+import data/hash-map (HashMap, hash-map-empty, hash-map-lookup, hash-map-insert)
+export reduce-tree
+
+data Reduction
+  | Evaluating: UType -> Reduction
+  | Reduced: UType -> Nat -> UType -> Reduction
+
+data Rules = {
+  matches: UType -> UType -> Bool,
+  step: UType -> Option UType,
+  arithmetic: String -> UType -> UType -> UType,
+  leaf: Nat -> UType -> UType,
+}
+data Answers = {
+  entries: HashMap String Reduction,
+  blocked: Bool,
+}
+
+reduce-tree: (UType -> UType -> Bool) -> (UType -> Option UType) -> (String -> UType -> UType -> UType) -> (Nat -> UType -> UType) -> Nat -> UType -> UType -> UType
+reduce-tree matches step arithmetic leaf fuel request rhs =
+  let table = Answers (hash-map-insert (type-text request) (Evaluating request) hash-map-empty) False in
+  case walk (Rules matches step arithmetic leaf) fuel rhs table of
+    (value, done) -> if done.blocked then request else value
+
+-- Normalize arguments first, threading answers through sibling branches.
+-- A cycle or exhausted path retains the unreduced request. Partial answers
+-- cannot become normal forms in another branch.
+#[diverges]
+walk: Rules -> Nat -> UType -> Answers -> (UType, Answers)
+walk rules fuel ty table = if table.blocked then (ty, table) else case ty of
+  UCon _ _ -> follow rules fuel ty table
+  UApp f x -> case children rules fuel f x table of
+    (a, b, next) -> follow rules fuel (type-application a b) next
+  UFun a b -> case children rules fuel a b table of
+    (x, y, next) -> (UFun x y, next)
+  UIndexMath op a b -> case children rules fuel a b table of
+    (x, y, next) -> ((rules.arithmetic) op x y, next)
+  UFunEff a row b -> case children rules fuel a row table of
+    (x, r, next) -> case walk rules fuel b next of
+      (y, done) -> (UFunEff x r y, done)
+  UProofFun a row b -> case children rules fuel a row table of
+    (x, r, next) -> case walk rules fuel b next of
+      (y, done) -> (UProofFun x r y, done)
+  UUsageArrow usage arrow -> case walk rules fuel arrow table of
+    (x, next) -> (UUsageArrow usage x, next)
+  UVia inner inst -> case walk rules fuel inner table of
+    (x, next) -> (UVia x inst, next)
+  UTuple fields -> case walk rules fuel fields table of
+    (out, next) -> (UTuple out, next)
+  UArg a b -> case children rules fuel a b table of
+    (x, y, next) -> (UArg x y, next)
+  other -> ((rules.leaf) fuel ty, table)
+
+#[diverges]
+children: Rules -> Nat -> UType -> UType -> Answers -> (UType, UType, Answers)
+children rules fuel a b table = case walk rules fuel a table of
+  (x, next) -> case walk rules fuel b next of
+    (y, done) -> (x, y, done)
+
+#[diverges]
+follow: Rules -> Nat -> UType -> Answers -> (UType, Answers)
+follow rules fuel ty table =
+  let key = type-text ty in
+  case hash-map-lookup key (table.entries) of
+    Some (Evaluating old) | (rules.matches) old ty -> (ty, Answers (table.entries) True)
+    Some (Reduced old budget result) | budget <= fuel && (rules.matches) old ty -> (result, table)
+    other -> case (rules.step) ty of
+      None -> (ty, table)
+      Some rhs -> if fuel == 0 then (ty, Answers (table.entries) True) else
+        let active = Answers (hash-map-insert key (Evaluating ty) (table.entries)) (table.blocked) in
+        case walk rules (fuel - 1) rhs active of
+          (out, done) -> (out, Answers (hash-map-insert key (Reduced ty fuel out) (done.entries)) (done.blocked))

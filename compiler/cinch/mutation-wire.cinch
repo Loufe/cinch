@@ -62,6 +62,12 @@ native-declaration-document globals declaration = case declaration-document decl
 -- identity without changing constructor, method-slot or clause order.
 native-syntax: Json -> Json
 native-syntax syntax = case syntax of
+  -- The portable family decoder verifies the public fallback identity
+  -- before resolving it. Native modules store their other globals encoded.
+  JArr (JStr tag) (JArr (JStr fallback) (JArr (JStr candidate) (JArr fields JArrEnd)))
+      | tag == "EFamilyCon" || tag == "PFamilyCon" ->
+    let identity = case raw-interface-global fallback of Some name -> name; None -> fallback
+    in array [JStr tag, JStr identity, JStr candidate, native-syntax fields]
   JArr (JStr "EApp") (JArr (JArr (JStr "EVar") (JArr (JStr "b.decide") JArrEnd)) (JArr input JArrEnd)) ->
     array [JStr "EApp", array [JStr "EVar", JStr "b.decide"], native-decision-argument input]
   JArr (JStr tag) (JArr (JStr name) (JArr arguments JArrEnd)) | tag == "ECon" ->
@@ -204,6 +210,9 @@ declaration-document-f: Nat -> Decl -> Option Json
 declaration-document-f fuel declaration =
   if fuel == 0 then None
   else case declaration of
+    -- Recursive definitions must be rechecked under the same explicit
+    -- termination declaration as the provider. Never infer it on import.
+    DInlineHint _ name (Ok "diverges") -> Some (array [JStr "DInlineHint", JStr name, JStr "diverges"])
     DSig sp name ty -> Some (array [JStr "DSig", JStr name, source-identity-type ty])
     DMethod sp label name ty -> Some (array [JStr "DMethod", JStr label, JStr name, source-identity-type ty])
     DFun sp name clauses -> Some (array [JStr "DFun", JStr name, source-clauses-document clauses])
@@ -271,6 +280,8 @@ decode-schema2-declarations sp globals syntax = case syntax of
   other -> []
 decode-declaration: Span -> (String -> Option String) -> Json -> Option Decl
 decode-declaration sp globals syntax = case syntax of
+  JArr (JStr "DInlineHint") (JArr (JStr name) (JArr (JStr "diverges") JArrEnd)) ->
+    (case globals name of Some identity -> Some (DInlineHint sp identity (Ok "diverges")); None -> None)
   JArr (JStr "DAttributed") (JArr _ (JArr inner JArrEnd)) -> decode-declaration sp globals inner
   JArr (JStr "DPrim") (JArr (JStr name) (JArr ty (JArr specification (JArr bodies JArrEnd)))) ->
     (case (globals name, default-type sp (portable-type-reference globals) ty, primitive-optional-expression sp globals specification, decode-primitive-bodies sp globals bodies) of
@@ -343,6 +354,7 @@ declaration-owned home declaration = case declaration of
   DClass sp name params members -> owned-name home name && class-members-owned home name members
   DInstance sp flag name params subject members -> owned-name home name && members-owned home members
   DData sp name params ctors -> owned-name home name && fields-owned home ctors
+  DInlineHint _ name (Ok "diverges") -> owned-name home name
   DMutateAttr sp name specification -> owned-name home name
   other -> case decl-name declaration of Some name -> owned-name home name; None -> False
 owned-name: String -> String -> Bool

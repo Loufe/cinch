@@ -4372,6 +4372,15 @@ pub struct FnMeta {
     /// effect-evidence lowering (rather than a user `#[inline(never)]` hint),
     /// so simplification may clear it once all evidence ops are eliminated.
     pub ev_noinline: bool,
+    /// Local evidence lowering outlined this unit as the continuation of
+    /// a possibly suspending call. Imported units stay conservative.
+    #[serde(skip)]
+    pub ev_continuation: bool,
+    /// The checked performed row is closed and contains only effects
+    /// that cannot suspend through the evidence-passing ABI. Unlike
+    /// purity this includes ordinary IO. Unknown metadata stays conservative.
+    #[serde(default)]
+    pub no_evidence_yield: bool,
     /// The LLVM contract surface's facts about the definition (the
     /// effect-derived function attributes, the usage-derived parameter
     /// attributes, and the P20 assertions code generation re-states).
@@ -4395,6 +4404,8 @@ impl Default for FnMeta {
             pure: true,
             prim_body: false,
             ev_noinline: false,
+            ev_continuation: false,
+            no_evidence_yield: false,
             contract: FnContract::default(),
             param_refinements: Vec::new(),
         }
@@ -5172,6 +5183,8 @@ pub struct Program {
     /// only by its header: code generation builds or reads the dictionary
     /// from these rows instead of the method units' definitions.
     pub imported_dictionaries: std::collections::BTreeMap<String, ImportedDictionaryAbi>,
+    /// Fixed dictionary prefixes read by separately compiled projections.
+    pub imported_families: std::collections::BTreeMap<String, crate::specialize::MethodFamily>,
     /// Module names owned by external `.cpk` package objects in this build:
     /// `lambda_set` treats units in these modules as external boundaries fed by
     /// `imported_lss` rather than peeking at their checked bodies.
@@ -5374,6 +5387,7 @@ impl Program {
             imported_lss: Default::default(),
             imported_units: Default::default(),
             imported_dictionaries: Default::default(),
+            imported_families: Default::default(),
             external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),
@@ -5435,6 +5449,7 @@ impl Program {
             imported_lss: self.imported_lss.clone(),
             imported_units: self.imported_units.clone(),
             imported_dictionaries: self.imported_dictionaries.clone(),
+            imported_families: self.imported_families.clone(),
             external_modules: self.external_modules.clone(),
             lent_entries: self.lent_entries.clone(),
             private_modules: self.private_modules.clone(),
@@ -7297,7 +7312,7 @@ pub fn condition_context(build: &BuildProfiles, context: BuildContext) -> &Targe
 /// Structural equality of core terms (pattern matching needs it for a
 /// repeated pattern variable).
 #[crate::grows_stack]
-fn core_eq(a: &Core, b: &Core) -> bool {
+pub(crate) fn core_eq(a: &Core, b: &Core) -> bool {
     match (a, b) {
         (Core::Int(x), Core::Int(y)) => x == y,
         (Core::Wide(x), Core::Wide(y)) => x == y,
@@ -11295,6 +11310,7 @@ pub(crate) fn optimize_with_projection_owned(mut program: Program, profile: &Tar
     // Public hand-built Core enters without checker provenance. Validate it
     // before driving can erase a malformed, unreferenced constructor.
     let checked_builtin_constructors = crate::codegen::check_builtin_constructors(&program)?;
+    crate::simplify::pipeline::prepare(&mut program, projection.as_deref_mut());
     let pure = build_purity(&program);
     let mut def_index: HashMap<String, usize> = HashMap::with_capacity(program.fns.len());
     let mut def_sizes: HashMap<String, usize> = HashMap::with_capacity(program.fns.len());
@@ -12461,6 +12477,7 @@ mod tests {
             imported_lss: Default::default(),
             imported_units: Default::default(),
             imported_dictionaries: Default::default(),
+            imported_families: Default::default(),
             external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),
@@ -12541,6 +12558,7 @@ mod tests {
             imported_lss: Default::default(),
             imported_units: Default::default(),
             imported_dictionaries: Default::default(),
+            imported_families: Default::default(),
             external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),

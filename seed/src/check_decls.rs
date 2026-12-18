@@ -5293,6 +5293,7 @@ impl Checker {
     fn collect_region_label_args(&self, ty: &ast::Type, out: &mut std::collections::BTreeSet<String>) {
         use ast::Type as T;
         match ty {
+            T::Named(app, _) => for (_, ty) in &app.fields { self.collect_region_label_args(ty, out); },
             T::Comp(row, inner, _) => {
                 for (idx, (path, args)) in row.labels.iter().enumerate() {
                     if let Some(Some(label_ty)) = row.label_tys.get(idx) {
@@ -6299,6 +6300,12 @@ impl Checker {
     #[crate::grows_stack]
     fn collect_ast_type_con_paths(ty: &ast::Type, out: &mut Vec<ast::ConPath>) {
         match ty {
+            ast::Type::Named(app, _) => {
+                out.push(app.head.clone());
+                for (_, arg) in &app.fields {
+                    Self::collect_ast_type_con_paths(arg, out);
+                }
+            }
             ast::Type::Con(p, _) => out.push(p.clone()),
             ast::Type::App(f, a, _) => {
                 Self::collect_ast_type_con_paths(f, out);
@@ -7119,6 +7126,16 @@ fn rewrite_rec_captures(
     }
 }
 
+fn has_slot_header(d: &ast::Decl) -> bool {
+    match d {
+        ast::Decl::Attributed { inner, .. } => has_slot_header(inner),
+        ast::Decl::ValueSig { ty, .. } => matches!(ty, ast::Type::Forall(ps, _, _) if ps.iter().any(|p| p.name.text == "..")),
+        ast::Decl::Data(data) => data.params.first().is_some_and(|p| p.slot.is_some()),
+        ast::Decl::TypeAlias(alias) => alias.params.first().is_some_and(|p| p.slot.is_some()),
+        _ => false,
+    }
+}
+
 struct CollectedModuleState<'a> {
     module: &'a ast::Module,
     flat: Vec<(Vec<ast::Attribute>, ast::Decl)>,
@@ -7147,6 +7164,10 @@ impl Checker {
         }
         self.collect_module_pass2_heads(&state)?;
         self.collect_module_pass2_param_kinds(&state)?;
+        if !self.slot_contracts.is_empty() || state.flat.iter().any(|(_, d)| has_slot_header(d)) {
+            self.check_slot_defaults(&state)?;
+            self.lower_slot_uses(&mut state)?;
+        }
         self.check_type_alias_cycles()?;
         self.expand_pending_type_aliases(true)?;
         self.collect_module_pass2(&mut state)?;
@@ -10175,6 +10196,7 @@ impl Checker {
                         },
                     );
                     let inherited: Vec<ast::TypeBinder> = eff.params.iter().map(|p| ast::TypeBinder {
+                        slot: None,
                         name: p.clone(),
                         ann: None,
                         specificity: ast::Specificity::Specified,
@@ -14862,6 +14884,8 @@ impl Checker {
         &self,
         ret_ty: &Ty,
         scheme: &Scheme,
+        domains: &[Ty],
+        mults: &[Mult],
         span: ast::Span,
         name: &str,
     ) -> Result<()> {
@@ -14884,7 +14908,13 @@ impl Checker {
                         matches!(a, Ty::Param(q) if base(q) == base(p))
                     })
             });
-            if !has_nonempty {
+            // A strict, unrestricted argument of exactly this rigid
+            // type is itself a witness. No projection from a container
+            // or evaluation of a suspended computation is justified.
+            let witnessed = domains.iter().zip(mults).any(|(ty, mult)| {
+                *mult == Mult::Many && matches!(self.uni.zonk(ty), Ty::Param(q) if &q == p)
+            });
+            if !has_nonempty && !witnessed {
                 return Err(Error::at(
                     span,
                     format!(
@@ -19152,6 +19182,10 @@ impl Checker {
             self.stage_definition_scopes.insert(id.0.to_string(), (scheme.clone(), Scheme::mono(Ty::Unit)));
         }
         let saved_tparams = std::mem::take(&mut self.body_tparams);
+        // Folding a literal can check an imported method on demand. Restore
+        // the enclosing definition's representation parameters before lowering
+        // resumes (e.g. FromList_List.from-list inside a polymorphic record).
+        let saved_cur_tparams = std::mem::take(&mut self.cur_tparams);
         let saved_regions = self.caller_regions.len();
         // The instance searches this check performs are the declaration's
         // dependencies (design/compilation-speed.md section 3): a negative
@@ -19189,6 +19223,7 @@ impl Checker {
         self.current_declaration = saved_declaration;
         self.caller_regions.truncate(saved_regions);
         self.body_tparams = saved_tparams;
+        self.cur_tparams = saved_cur_tparams;
         self.code_quantifiers = saved;
         self.body_annotation_scope = saved_annotations;
         self.concurrent_params = saved_concurrent_params;
@@ -19953,7 +19988,9 @@ impl Checker {
             }
         }
         self.check_usage()?;
-        meta.pure = erased_suffix.is_some() || self.uni.resolve_row(&performed).is_pure();
+        let performed_row = self.uni.resolve_row(&performed);
+        meta.pure = erased_suffix.is_some() || performed_row.is_pure();
+        meta.no_evidence_yield = erased_suffix.is_none() && !row_can_yield(&performed_row);
         // P20: the safety assertions are verified at the definition
         // (attribute annotations specification section 10; decision
         // D112): a violation is a compile error naming the attribute,
@@ -20004,7 +20041,7 @@ impl Checker {
             let is_diverges = self.diverges_defs.contains(id.0.as_str());
             let mut local_has_unguarded = false;
             if is_diverges {
-                self.check_diverges_nonempty(&rest, &scheme, eqs[0].span, name)?;
+                self.check_diverges_nonempty(&rest, &scheme, &param_domains, &mults, eqs[0].span, name)?;
                 local_has_unguarded = self.local_rec_has_unguarded_cycle(
                     id,
                     name,
@@ -40441,6 +40478,16 @@ impl Checker {
                 ]));
             }
         }
+        let slots: std::collections::BTreeMap<_,_> = surface.iter().filter_map(|(_, d)| {
+            let key = (d.module.clone(), d.name.clone());
+            self.slot_contracts.get(&key).map(|row| (key, row.clone()))
+        }).collect();
+        if !slots.is_empty() {
+            iface.exports.extra.insert("type_slots".into(), JsonValue::Arr(slots.into_values().collect()));
+        }
+        if let Some(rows) = self.structural_aliases.get(module) {
+            iface.exports.extra.insert("structural_aliases".into(), JsonValue::Arr(rows.clone()));
+        }
         if !exported_type_aliases.is_empty() {
             iface
                 .exports
@@ -42039,6 +42086,11 @@ fn check_program_multi_full_prepared_core(
         let views = target_views(modules_buf.as_slice(), resolve_profile)?;
         modules_buf = ModuleSlice::Owned(views);
     }
+    let (expanded, structural_aliases) = crate::parser::shapes::prepare(modules_buf.as_slice(), &scx.imported)?;
+    if let Some(ready) = expanded { modules_buf = ModuleSlice::Owned(ready); }
+    if let Some(expanded) = crate::parser::shapes::imported_views(modules_buf.as_slice(), &scx.imported) {
+        modules_buf = ModuleSlice::Owned(expanded);
+    }
     let already_isolated = IN_ISOLATED_CHECK.with(|flag| flag.get());
     let (compile_fail_cases, mutation_targets) = if !already_isolated {
         if crate::mutate::any_compile_fail_attr(modules_buf.as_slice()) {
@@ -42126,6 +42178,7 @@ fn check_program_multi_full_prepared_core(
     }
     let editor_enabled = reference_sink.is_some();
     let apply_program = |c: &mut Checker| -> Result<()> {
+        c.structural_aliases = structural_aliases.clone();
         c.entry_modules = scx.entry_modules.iter().cloned().collect();
         c.allow_world_root_scope = scx.is_root_target;
         c.jpl_user_modules = modules.iter().map(|m| m.name.text.clone()).collect();
@@ -42431,6 +42484,16 @@ fn check_program_multi_full_prepared_core(
             c.collect_module_pass2_param_kinds(&states[idx])
                 .map_err(|e| in_named_module(&c.module_files, &mname, e))?;
         }
+        for iface in scx.imported.values() { c.import_slot_contracts(iface)?; }
+        if c.interface_binders.values().any(|ps| ps.first().is_some_and(|p| p.slot.is_some()))
+            || states.iter().any(|s| s.flat.iter().any(|(_, d)| has_slot_header(d))) {
+            for &idx in &post_surface_order {
+                let state = &mut states[idx];
+                c.check_slot_defaults(state)
+                    .and_then(|_| c.lower_slot_uses(state))
+                    .map_err(|e| in_named_module(&c.module_files, &state.module.name.text, e))?;
+            }
+        }
         c.check_type_alias_cycles()?;
         c.expand_pending_type_aliases(true)?;
         // Step 4: Convert type declaration bodies (ctors, fields, obs,
@@ -42716,7 +42779,7 @@ fn check_program_multi_full_prepared_core(
                     c.set_scope(&module);
                     let resolve = |kind: ast::RefKind, parts: &[&str]| native_reference(&c, kind, parts);
                     let (written_len, unsupported, headers, provenance) = crate::native_wire::encode_decls_to_writer(
-                        source,
+                        c.positional_source(source)?.as_ref(),
                         &module,
                         &resolve,
                         &mut spill_file,
@@ -43041,7 +43104,7 @@ fn check_program_multi_full_prepared_core(
             spilled_jobs.push((module, source.span, source_hash, off, len, unsupported, headers, provenance, bindings));
         } else {
             let resolve = |kind: ast::RefKind, parts: &[&str]| native_reference(&c, kind, parts);
-            let (table, provenance) = crate::native_wire::encode(source, module, source_hash, &bindings, &resolve)
+            let (table, provenance) = crate::native_wire::encode(c.positional_source(source)?.as_ref(), module, source_hash, &bindings, &resolve)
                 .map_err(|message| Error::at(source.span, format!("native interface table for {module}: {message}")))?;
             publish(&c, module, provenance_file(&c, scx, module), table, provenance, None)?;
         }
@@ -44594,6 +44657,9 @@ impl Checker {
                 }
             };
             for n in names {
+                // Structural evidence is addressed through owner-specific
+                // compiler imports. Equal labels in two APIs never clash.
+                if crate::parser::shapes::generated_name(&n) { continue; }
                 let origin = || {
                     self.surface_def(&v.target, &n).unwrap_or_else(|| {
                         // A name with no surface entry yet (a generated
@@ -61741,6 +61807,15 @@ mod draft_03_m1_2c_tests {
         // Unbounded negative `#[decreases(x)]` on `Int` without `x >= 0` must fail!
         let bad_neg = crate::cinch_corpus::source("src_check_decls", "default_total_and_decreases_verification_5");
         assert!(check_d03_m12c(bad_neg).is_err(), "unbounded Int measure without >= 0 must fail");
+    }
+
+    #[test]
+    fn diverging_result_requires_an_actual_inhabitant() {
+        let direct = crate::cinch_corpus::source("src_check_decls", "diverges_witness");
+        check_d03_m12c(direct).unwrap();
+        let hidden = crate::cinch_corpus::source("src_check_decls", "diverges_no_witness");
+        let err = check_d03_m12c(hidden).unwrap_err().message;
+        assert!(err.contains("Nonempty"), "{err}");
     }
 
     #[test]

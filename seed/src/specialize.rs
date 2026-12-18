@@ -92,6 +92,54 @@ pub struct MethodFamily {
     pub slots: Vec<MethodSlot>,
 }
 
+/// A linked function can index a dictionary supplied by this compilation.
+/// Its offsets are part of the ABI. Multiple providers must agree on every
+/// shared offset, and the longer compatible prefix subsumes the shorter.
+pub(crate) fn import_families(program: &mut Program, rows: &serde_json::Value) -> crate::Result<()> {
+    use serde_json::Value;
+    let invalid = || crate::Error::plain("malformed package method family");
+    let number = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(invalid);
+    for row in rows.as_array().ok_or_else(invalid)? {
+        let class = row["class"].as_str().ok_or_else(invalid)?;
+        let declared_methods = number(&row["declared_methods"])?;
+        let mut slots = Vec::new();
+        let mut seen = BTreeSet::new();
+        for entry in row["slots"].as_array().ok_or_else(invalid)? {
+            let logical = number(&entry["logical"])?;
+            let physical = number(&entry["physical"])?;
+            let own = crate::repr::parse_classes(entry["own"].as_str().ok_or_else(invalid)?, false)
+                .ok_or_else(invalid)?;
+            if logical >= declared_methods || physical != slots.len()
+                || (physical < declared_methods && logical != physical)
+                || !seen.insert((logical, own.clone())) {
+                return Err(invalid());
+            }
+            slots.push(MethodSlot { logical, physical, own });
+        }
+        if slots.len() < declared_methods || slots.iter().any(|slot|
+            slot.own.len() != slots[slot.logical].own.len()) {
+            return Err(invalid());
+        }
+        for inst in program.instances.iter().filter(|i| i.class == class) {
+            if inst.method_count != declared_methods || slots[..declared_methods].iter().any(|slot|
+                slot.own.len() != inst.own.get(slot.logical).copied().unwrap_or(0)) {
+                return Err(crate::Error::plain(format!("dictionary shape mismatch for {class}")));
+            }
+        }
+        if let Some(previous) = program.imported_families.get(class) {
+            if previous.declared_methods != declared_methods ||
+                previous.slots.iter().zip(&slots).any(|(a, b)| a != b) {
+                return Err(crate::Error::plain(format!("incompatible dictionary layouts for {class}")));
+            }
+            if previous.slots.len() >= slots.len() { continue; }
+        }
+        program.imported_families.insert(class.to_owned(), MethodFamily {
+            class: class.to_owned(), declared_methods, slots,
+        });
+    }
+    Ok(())
+}
+
 /// Read a bounded list of demanded variants, not a Cartesian expansion.
 pub fn parse_object_roots(text: &str) -> crate::Result<Vec<ObjectRoot>> {
     use crate::interface::parse_json;
@@ -197,10 +245,17 @@ enum Item {
     Inst(String, Vector),
 }
 
-// Keys retain the published order by logical slot, then representation.
+// Values record physical order, which can differ from key order.
 type MethodSlots = BTreeMap<(usize, Vector), usize>;
 
+fn physical_order(slots: &MethodSlots) -> impl Iterator<Item = &(usize, Vector)> {
+    let mut entries: Vec<_> = slots.iter().collect();
+    entries.sort_unstable_by_key(|(_, offset)| **offset);
+    entries.into_iter().map(|(key, _)| key)
+}
+
 struct Cx<'a> {
+    prefixes: &'a BTreeMap<String, MethodFamily>,
     fns: HashMap<&'a str, &'a FnDef>,
     insts: HashMap<&'a str, &'a InstanceDef>,
     /// Generic units a foreign boundary names: kept under their own name.
@@ -222,6 +277,17 @@ struct Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
+    fn require_prefixes(&mut self) {
+        for family in self.prefixes.values() {
+            for slot in &family.slots {
+                if !slot.own.is_empty() {
+                    self.own.entry(family.class.clone()).or_default()
+                        .entry(slot.logical).or_default().insert(slot.own.clone());
+                }
+            }
+        }
+    }
+
     fn own_vectors(&self, class: &str, method: usize) -> Option<&BTreeSet<Vector>> {
         self.own.get(class)?.get(&method)
     }
@@ -408,19 +474,56 @@ impl<'a> Cx<'a> {
     /// The own vector a method slot holds when it is the declared slot.
     fn declared_own(&self, inst: &InstanceDef, i: usize) -> Vector {
         let k = inst.own.get(i).copied().unwrap_or(0);
+        if let Some(prefix) = self.prefixes.get(&inst.class) {
+            return prefix.slots[i].own.clone();
+        }
         match self.own_vectors(&inst.class, i).and_then(|s| s.first()) {
             Some(o) if k > 0 => o.clone(),
             _ => vec![Class::Obj; k],
         }
     }
 
-    /// The appended slots of a class, in order: (method, own vector).
-    fn extras(&self, class: &str) -> impl Iterator<Item = (usize, &Vector)> {
-        self.own.get(class).into_iter().flat_map(|methods| {
-            methods.iter().flat_map(|(&method, vectors)| {
-                vectors.iter().skip(1).map(move |own| (method, own))
-            })
-        })
+    /// Append local demands after the provider's layout. Sorting the
+    /// union would silently renumber existing projections.
+    fn extras(&self, class: &str) -> std::vec::IntoIter<(usize, &Vector)> {
+        let prefix = self.prefixes.get(class);
+        let mut result = Vec::new();
+        if let Some(family) = prefix {
+            for slot in &family.slots[family.declared_methods..] {
+                result.push((slot.logical, &slot.own));
+            }
+        }
+        for (&method, vectors) in self.own.get(class).into_iter().flatten() {
+            for own in vectors {
+                let present = match prefix {
+                    Some(family) => family.slots.iter().any(|s| s.logical == method && s.own == *own),
+                    None => Some(own) == vectors.first(),
+                };
+                if !present { result.push((method, own)); }
+            }
+        }
+        result.into_iter()
+    }
+
+    fn family(&self, inst: &InstanceDef) -> MethodFamily {
+        let mut slots: Vec<_> = (0..inst.method_count).map(|i|
+            MethodSlot { logical: i, physical: i, own: self.declared_own(inst, i) }).collect();
+        slots.extend(self.extras(&inst.class).enumerate().map(|(index, (logical, own))|
+            MethodSlot { logical, physical: inst.method_count + index, own: own.clone() }));
+        MethodFamily { class: inst.class.clone(), declared_methods: inst.method_count, slots }
+    }
+
+    fn method_slots(&self) -> HashMap<&str, MethodSlots> {
+        let mut slots = HashMap::new();
+        for class in self.own.keys() {
+            let declared = self.prefixes.get(class).map(|p| p.declared_methods).or_else(||
+                self.by_class.get(class)?.iter().next().map(|(id, _)| self.insts[id.as_str()].method_count));
+            if let Some(count) = declared {
+                slots.insert(class.as_str(), self.extras(class).enumerate()
+                    .map(|(offset, (i, own))| ((i, own.clone()), count + offset)).collect());
+            }
+        }
+        slots
     }
 
     fn method_name(&self, m: &GlobalId, v: &[Class]) -> GlobalId {
@@ -795,9 +898,9 @@ pub fn specialize(program: &Program, report: &mut OptReport) -> Program {
     specialize_with_roots(program, report, &[], None, None)
 }
 
-fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[ObjectRoot],
-    families: Option<&mut Vec<MethodFamily>>, mut origins: Option<&mut CollectorOrigins>) -> Program {
+fn collector(program: &Program) -> Cx<'_> {
     let mut cx = Cx {
+        prefixes: &program.imported_families,
         fns: program.fns.iter().map(|f| (f.id.0.as_str(), f)).collect(),
         insts: program.instances.iter().map(|i| (i.id.0.as_str(), i)).collect(),
         pinned: {
@@ -831,6 +934,45 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
         work: Vec::new(),
         unrecorded: 0,
     };
+    cx.require_prefixes();
+    cx
+}
+
+/// Collect only representation demands across object boundaries. The
+/// checked templates stay in the instantiator, never in the caller's
+/// optimizer. A separately built projection and its dictionary must
+/// agree even if they are the only users of a particular vector.
+pub(crate) fn plan_linked_families(program: &mut Program, templates: &[FnDef], demands: &BTreeSet<(String, Vector)>) {
+    let mut cx = collector(program);
+    for f in templates {
+        cx.fns.entry(f.id.0.as_str()).or_insert(f);
+    }
+    for (unit, classes) in demands {
+        if cx.generic(unit).is_some() { cx.reach_unit(unit, classes.clone()); }
+    }
+    for f in &program.fns {
+        if cx.generic(&f.id.0).is_none() {
+            cx.scan(&f.body);
+        }
+    }
+    cx.drain();
+    cx.fill_defaults();
+    let mut planned = Vec::new();
+    let mut seen = BTreeSet::new();
+    for inst in &program.instances {
+        if cx.own.contains_key(&inst.class) && seen.insert(&inst.class) {
+            planned.push(cx.family(inst));
+        }
+    }
+    drop(cx);
+    for family in planned {
+        program.imported_families.insert(family.class.clone(), family);
+    }
+}
+
+fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[ObjectRoot],
+    families: Option<&mut Vec<MethodFamily>>, mut origins: Option<&mut CollectorOrigins>) -> Program {
+    let mut cx = collector(program);
     for root in roots {
         match root {
             ObjectRoot::Unit { symbol, classes } => {
@@ -855,22 +997,12 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
     cx.drain();
     cx.fill_defaults();
 
-    let mut slots: HashMap<&str, MethodSlots> = HashMap::new();
-    for (class, dicts) in &cx.by_class {
-        if let Some((id, _)) = dicts.iter().next() {
-            let declared = cx.insts[id.as_str()].method_count;
-            let extras = cx.extras(class).enumerate().map(|(offset, (logical, own))| {
-                ((logical, own.clone()), declared + offset)
-            }).collect();
-            slots.insert(class, extras);
-        }
-    }
-
     // Both unit lists are rebuilt below from the collector's decisions, so
     // the skeleton avoids copying every body only to drop it.
     let mut out = program.skeleton();
     let mut unit_demands = std::mem::take(&mut cx.units);
     let mut constructor_demands = std::mem::take(&mut cx.ctors);
+    let slots = cx.method_slots();
     for f in &program.fns {
         if cx.generic(&f.id.0).is_some() {
             for v in unit_demands.remove(f.id.0.as_str()).unwrap_or_default() {
@@ -969,7 +1101,7 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
                 })
                 .collect();
             if let Some(extras) = slots.get(inst.class.as_str()) {
-                for (i, o) in extras.keys() {
+                for (i, o) in physical_order(extras) {
                     let mut v = iv.clone();
                     v.extend(o.iter().copied());
                     methods.push(cx.method_name(&inst.methods[*i], &v));
@@ -1004,11 +1136,7 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
         let emitted: BTreeSet<_> = out.instances.iter().map(|i| &i.class).chain(rooted).collect();
         for class in emitted {
             let inst = defining[class.as_str()];
-            let mut entries: Vec<_> = (0..inst.method_count).map(|i|
-                MethodSlot { logical: i, physical: i, own: cx.declared_own(inst, i) }).collect();
-            entries.extend(cx.extras(class).enumerate().map(|(index, (logical, own))|
-                MethodSlot { logical, physical: inst.method_count + index, own: own.clone() }));
-            families.push(MethodFamily { class: class.clone(), declared_methods: inst.method_count, slots: entries });
+            families.push(cx.family(inst));
         }
     }
     if let Some(origins) = origins.as_deref_mut() {
@@ -1121,40 +1249,7 @@ pub fn optimize_with_foreign(
 /// during multiversioning and simplification.
 fn specialize_with_roots_owned(mut program: Program, report: &mut OptReport) -> Program {
     let (rename_info, mut unit_demands, mut constructor_demands, new_instances, unrecorded) = {
-        let mut cx = Cx {
-            fns: program.fns.iter().map(|f| (f.id.0.as_str(), f)).collect(),
-            insts: program.instances.iter().map(|i| (i.id.0.as_str(), i)).collect(),
-            pinned: {
-                let mut set: HashSet<&str> = program.foreigns.values().map(|p| p.unit.as_str()).collect();
-                if let crate::core::GlobalAllocatorPlan::Custom { alloc_fn, free_fn, realloc_fn } =
-                    &program.global_allocator
-                {
-                    set.insert(alloc_fn.as_str());
-                    set.insert(free_fn.as_str());
-                    if let Some(rf) = realloc_fn {
-                        set.insert(rf.as_str());
-                    }
-                }
-                set
-            },
-            poly_niche_ctors: program.poly_niche_ctors.keys().map(|s| s.as_str()).collect(),
-            units: BTreeMap::new(),
-            inst_copies: BTreeMap::new(),
-            by_class: BTreeMap::new(),
-            own: BTreeMap::new(),
-            ctors: BTreeMap::new(),
-            siblings: {
-                let mut by_type: HashMap<&str, Vec<&str>> = HashMap::new();
-                for f in program.fns.iter().filter(|f| f.ctor.is_some()) {
-                    if let Some(d) = f.repr.data.as_deref() {
-                        by_type.entry(d).or_default().push(f.id.0.as_str());
-                    }
-                }
-                by_type
-            },
-            work: Vec::new(),
-            unrecorded: 0,
-        };
+        let mut cx = collector(&program);
         for f in &program.fns {
             if cx.generic(&f.id.0).is_none() {
                 cx.scan(&f.body);
@@ -1163,18 +1258,7 @@ fn specialize_with_roots_owned(mut program: Program, report: &mut OptReport) -> 
         cx.drain();
         cx.fill_defaults();
 
-        let mut slots: HashMap<&str, MethodSlots> = HashMap::new();
-        for (class, dicts) in &cx.by_class {
-            if let Some((id, _)) = dicts.iter().next() {
-                let declared = cx.insts[id.as_str()].method_count;
-                let extras = cx
-                    .extras(class)
-                    .enumerate()
-                    .map(|(offset, (logical, own))| ((logical, own.clone()), declared + offset))
-                    .collect();
-                slots.insert(class, extras);
-            }
-        }
+        let slots = cx.method_slots();
 
         let mut new_instances = Vec::new();
         for inst in &program.instances {
@@ -1193,7 +1277,7 @@ fn specialize_with_roots_owned(mut program: Program, report: &mut OptReport) -> 
                     })
                     .collect();
                 if let Some(extras) = slots.get(inst.class.as_str()) {
-                    for (i, o) in extras.keys() {
+                    for (i, o) in physical_order(extras) {
                         let mut v = iv.clone();
                         v.extend(o.iter().copied());
                         methods.push(cx.method_name(&inst.methods[*i], &v));
@@ -1459,4 +1543,34 @@ fn optimize_with_foreign_impl(
     crate::multiversion::apply_with_projection(&mut out, profile, origins.as_deref_mut().map(|o| &mut o.projection));
     crate::simplify::simplify_with_foreign_and_projection(&mut out, foreign, simplifier, &mut report.simplify, origins.as_deref_mut().map(|o| &mut o.projection));
     Ok((out, report))
+}
+
+#[cfg(test)]
+mod dictionary_layout_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn projections_keep_provider_offsets_when_local_vectors_sort_first() {
+        let mut program = Program::from_functions(Vec::new());
+        let provider = json!([{"class":"Example", "declared_methods":2, "slots":[
+            {"logical":0, "physical":0, "own":"T"},
+            {"logical":1, "physical":1, "own":"O"},
+            {"logical":1, "physical":2, "own":"T"}
+        ]}]);
+        import_families(&mut program, &provider).unwrap();
+        let mut cx = collector(&program);
+        cx.own.get_mut("Example").unwrap().get_mut(&0).unwrap().insert(vec![Class::Raw]);
+        let slots = cx.method_slots();
+        let order: Vec<_> = physical_order(&slots["Example"]).cloned().collect();
+        assert_eq!(order, [(1, vec![Class::TObj]), (0, vec![Class::Raw])]);
+        drop(slots);
+        drop(cx);
+        let mut conflict = provider.clone();
+        conflict[0]["slots"][0]["own"] = json!("R");
+        assert!(import_families(&mut program, &conflict).is_err());
+        let mut sparse = provider;
+        sparse[0]["slots"][2]["physical"] = json!(4);
+        assert!(import_families(&mut program, &sparse).is_err());
+    }
 }

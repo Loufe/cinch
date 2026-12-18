@@ -6,7 +6,7 @@ import cinch/ast (Module, Decl, TypeExpr, TypeParam, Expr, EVar, module-decls, D
 import cinch/elaboration (Elaboration, elaboration-bindings, elaboration-core, elaboration-data, elaboration-effects, elaboration-classes, elaboration-instances, elaboration-declarations, elaboration-law-observations, elaboration-rewrite-assumptions, elaboration-proof-todos, elaboration-repr-assumptions, TemporalRow, elaboration-type-families, elaboration-data-families, elaboration-promoted-ctors, elaboration-data-param-kinds, elaboration-promoted-fns, PromotedDataKind, PDKType, PDKNat, PDKString, PDKList, PDKTuple, PDKData, PDKArg, PDKEnd, PromotedCtorInfo, DataFamilyInfo, CheckedBinding, checked-name, checked-scheme, checked-role, checked-foreign-plan, checked-c-export, checked-intrinsic-symbol, scalar-promise-matches, portable-default-export-table, portable-default-export-lookup)
 import cinch/elaboration (elaboration-typed-contracts-representable)
 import cinch/logical (specification-names)
-import cinch/core/syntax (CoreEffect, CoreData, DataLayout, core-data-name, core-data-constructors, core-constructor-fields)
+import cinch/core/syntax (CoreEffect, CoreOperation, CoreData, DataLayout, core-data-name, core-data-constructors, core-constructor-fields)
 import cinch/core/ops (CoreDefinition)
 import cinch/typing/context (task-source-forwarder, task-forwarder-type)
 import cinch/instance
@@ -15,6 +15,7 @@ import cinch/type/subst (same-shape)
 import cinch/type (scheme-body)
 import cinch/promote (PromotedFn, promoted-fn-json)
 import cinch/export-type
+import cinch/export/slots (public-slot-contracts)
 import cinch/foreign (ForeignPlan, foreign-document, foreign-primitive-assumptions, foreign-trust-contract, foreign-primitive-selection, foreign-primitive-proof, foreign-primitive-cache-entries)
 import cinch/prim-verify/types (prim-proof-fact-to-json)
 import cinch/export-nominal
@@ -61,10 +62,19 @@ guarded-instance-name: String -> List Decl -> Bool
 guarded-instance-name name ds = any (\d -> case d of DInstance sp flag symbol params head members -> symbol == name; other -> False) ds
 indexed-data: String -> ExportIndex -> Option CoreData
 indexed-data name index = hash-map-lookup name (index.datas)
--- Source effect labels belong to the handler table. The public interface
--- exposes their operations as values with display-only schemes.
-declared-effect: String -> List CoreEffect -> Bool
-declared-effect symbol effects = any (\declaration -> symbol == declaration.effect-name) effects
+-- Public labels need their own type row even when no exported value
+-- uses the effect. The importer assigns operation slots in declaration
+-- order. A private operation keeps its slot but exposes no binding.
+effect-type-row: String -> CoreEffect -> Json -> Result String Json
+effect-type-row name eff surface = case core-effect-identity eff of
+  None -> Err source-effect-contract
+  Some identity -> case effect-nominal identity eff of
+    Err error -> Err error
+    Ok nominal ->
+      let fields = map (\op -> let label = diagnostic-member-name ((op: CoreOperation).operation-name) in
+            if public-spelling label surface then label else "") (eff.effect-operations)
+      in Ok (set-field "fields" (strings fields) (abstract-type-row name "full" nominal))
+
 -- Constructors and erased equation methods have their own checked
 -- tables. Neither needs an ordinary value row.
 exports: Elaboration -> ExportIndex -> List LoadedInterface -> Json -> Json -> Result String (Json, Json)
@@ -91,8 +101,12 @@ exports-with-share typed index interfaces share-usage surface rows = let referen
               Some row -> Ok (values, insert-row "name" (set-field "name" (JStr name) row) types)
               None -> if constructor-present symbol (elaboration-data typed) then Ok (values, types)
                 else case indexed-binding symbol index of
-                  None -> if equation-method-present symbol (elaboration-classes typed) || declared-effect symbol (elaboration-effects typed) || guarded-instance-name symbol (index.guarded) || promoted-ctor-present symbol (elaboration-promoted-ctors typed) then Ok (values, types)
-                    else Err (string-concat "export has no retained checked declaration: " name)
+                  None -> case find (\eff -> symbol == eff.effect-name) (elaboration-effects typed) of
+                    Some eff -> case effect-type-row name eff surface of
+                      Ok actual -> Ok (values, insert-row "name" actual types)
+                      Err error -> Err error
+                    None -> if equation-method-present symbol (elaboration-classes typed) || guarded-instance-name symbol (index.guarded) || promoted-ctor-present symbol (elaboration-promoted-ctors typed) then Ok (values, types)
+                      else Err (string-concat "export has no retained checked declaration: " name)
                   -- Methods and instance factories have their own contract tables.
                   Some binding -> let role = checked-role binding in
                     if role == "method" || role == "instance" || role == "implicit-instance" then Ok (values, types)
@@ -415,11 +429,15 @@ document typed layout-index hints context source-hash dependencies values types 
   let pp-rows = source-prim-proof-rows context (elaboration-bindings typed) JArrEnd in
   let base-exports = JObj "values" values (JObj "types" types (JObj "signatures" signatures
         (JObj "instances" instances (JObj "foreign" foreign-rows (JObj "fixities" (sort-rows "op" (public-fixities (field "exports" context) (field "fixities" context))) JObjEnd))))) in
-  let full-exports = attach-optional-field "type_families" tf-rows
+  let base-exports-with-aliases = case field "structural_aliases" context of
+        JArr entry rest -> JObj "structural_aliases" (JArr entry rest) base-exports
+        _ -> base-exports in
+  let slot-rows = public-slot-contracts (field "exports" context) (elaboration-declarations typed) in
+  let full-exports = attach-optional-field "type_slots" slot-rows (attach-optional-field "type_families" tf-rows
         (attach-optional-field "data_families" df-rows
           (attach-optional-field "promoted_ctors" pc-rows
             (attach-optional-field "data_param_kinds" pk-rows
-              (attach-optional-field "promoted_fns" pf-rows base-exports)))) in
+              (attach-optional-field "promoted_fns" pf-rows base-exports-with-aliases))))) in
   let contract-rows = module-contract-facts mod-name typed.temporal
       assertion-rows = module-assertion-rows-indexed mod-name values hints
       upgrade-rows = module-upgrade-rows mod-name (elaboration-declarations typed) (elaboration-data typed)

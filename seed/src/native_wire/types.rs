@@ -112,7 +112,7 @@ impl Encoder<'_> {
                 node("TProj", [inner, local(&field.text)?.into()])
             }
             Type::Splice(term, _) => node("TSplice", [self.splice_expression(term)?]),
-            Type::Elaborated(..) | Type::IndexOperand(..) | Type::IndexAnnotated(..)
+            Type::Named(..) | Type::Elaborated(..) | Type::IndexOperand(..) | Type::IndexAnnotated(..)
             | Type::SpliceConstraint(..) => {
                 return Err(err("unsupported native source type"))
             }
@@ -437,7 +437,7 @@ impl<'a> Decoder<'a> {
             let name = self.name(label)?;
             let specificity = if boolean(flag)? { ast::Specificity::Inferred } else { ast::Specificity::Specified };
             let ann = match kind { J::Null => None, ty => Some(self.ty(ty)?) };
-            Ok(ast::TypeBinder { name, ann, specificity })
+            Ok(ast::TypeBinder { slot: None, name, ann, specificity })
         }).collect()
     }
 }

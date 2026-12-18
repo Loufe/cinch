@@ -542,6 +542,19 @@ fn foreign_export_is_defined_only_by_the_linked_package() {
 }
 
 #[test]
+fn named_slot_defaults_keep_their_defining_scope_without_source() {
+    let (dir, object) = linked_with(
+        common::cinch_corpus::source("interface_differential", "named_slot_defaults"),
+        common::cinch_corpus::source("interface_differential", "named_slot_defaults_library"),
+    );
+    let expected = linked_outputs(dir.path(), &object, "source", "module");
+    std::fs::remove_file(dir.path().join("vendor/acme/util/0.1.0/text/util.cinch")).unwrap();
+    let actual = linked_outputs(dir.path(), &object, "interface", "module");
+    assert_same(&expected, &actual);
+    assert_eq!(actual.iter().find(|(k, _)| k == "run status").unwrap().1, b"Some(42)");
+}
+
+#[test]
 fn a_generator_evaluates_the_packages_private_helpers_without_source() {
     let (dir, object) = linked_with(common::cinch_corpus::source("interface_differential", "a_generator_evaluates_the_packages_private_helpers_without_source"), common::cinch_corpus::source("interface_differential", "a_generator_evaluates_the_packages_private_helpers_without_source_2"));
     let expected = linked_outputs(dir.path(), &object, "source", "module");

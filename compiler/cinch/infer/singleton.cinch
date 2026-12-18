@@ -26,7 +26,7 @@ import cinch/instance
 import cinch/global
 import cinch/export-type (export-global, diagnostic-member-name)
 import cinch/typing/context (task-free, task-pattern-ids)
-import cinch/dictionary (resolve-inventory-term)
+import cinch/dictionary (defer-method-search, resolve-inventory-term)
 import cinch/nominal (global-data-core-cons, global-data-core-list, global-data-core-nil, global-data-core-result)
 import cinch/document
 import text/lex (span-line, span-col)
@@ -722,7 +722,7 @@ term-has-needed term = case term of
 
 -- | Generalize only a pure syntactic value, preserving all variables of a single evaluated mutable allocation.
 strict-value-scheme: Bool -> Nat -> List CheckedBinding -> CoreTerm -> Store -> (Scheme, List (Nat, UType))
-strict-value-scheme eligible level env value st = if eligible && strict-value-pure value st && not (term-has-needed value) then
+strict-value-scheme eligible level env value st = if (eligible || (case value of CQualIntro _ _ _ _ -> True; _ -> False)) && strict-value-pure value st && not (term-has-needed value) then
   generalize-with level (\u -> env-metas env st) (core-type value) st
   else (mono (normalize st (core-type value)), [])
 -- An evaluated RHS is monomorphic. Its unsolved dictionaries can depend
@@ -1249,8 +1249,17 @@ law-domain-fields fields = case fields of
   other -> type-text fields
 
 discharge-call: List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> Store -> (CoreTerm, Store)
-discharge-call classes sp env input before = case resolve-inventory-term True classes (env-inventory env) (env-givens env) input before of
-  (term, st) -> discharge-checked-call sp env term st
+discharge-call classes sp env input before =
+  let inventory = env-inventory env
+      scope = env-givens env
+      delayed = case input of
+        CMethod _ _ _ _ _ _ _ -> defer-method-search inventory scope input before
+        CApply _ _ f x -> dictionary-free-operand x && defer-method-search inventory scope f before
+        CApplyEff _ _ _ f x -> dictionary-free-operand x && defer-method-search inventory scope f before
+        other -> False
+  in if delayed then discharge-checked-call sp env input before else
+    case resolve-inventory-term True classes inventory scope input before of
+      (term, st) -> discharge-checked-call sp env term st
 -- The deferred resolver would return these leaves unchanged. Keep the
 -- property across discharges so each parent need not revisit the child's
 -- whole subtree. Unknown forms still take the resolver.

@@ -15,6 +15,7 @@ Architecture and design documents for the Cinch language, compilers (`seed/` and
 ## Architecture index
 
 ### Language & type system
+- [**Named type parameters and defaults**](named-type-parameters-proposal.md) — Record syntax for type arguments, default types and polymorphic SQL signatures.
 - [**Type system & dependent core**](type-system.md) — Stratified universes, dependent functions/pairs, indexed families, mutual data groups and SCC positivity, refinement types and implication/linear solvers, IEEE float refinements, Rank-N polymorphism, codata/guardedness, and proof automation.
 - [**Ownership, reclamation & allocators**](ownership-and-reclamation.md) — Usage multiplicities (`%0`/`%1`/`%aff`/`%many`), regions and borrows (`Ref`/`Mut`), Perceus precise reference counting, self-describing block headers (ABI 10), stack allocation of non-escaping blocks, arenas, and proven allocation budgets.
 - [**Linear resources, borrow elision, Perceus bypass & structured exceptions**](linear-resources-and-exceptions-proposal.md) — Type-level multiplicities (`data %1`/`%aff`), `Managed a` / `Owned a` external reclamation, region-elided `Ref`/`Mut` borrows, Perceus RC & `cinch_mark_mt` elision, `using` cleanup over mockable `#[direct]` effects + `Throw`, paired `try ... catch` traces with format-agnostic `Serde`, coherent `resolve instance` ladders, relative `WrapFn` DAGs, and strict `let`/`where` purity.
@@ -22,6 +23,7 @@ Architecture and design documents for the Cinch language, compilers (`seed/` and
 - [**Surface syntax & attributes**](surface-and-attributes.md) — AST attribute annotations (`#[...]`) and surface ergonomics (`letrec`, tail calls, identifiers).
 
 ### Compiler, IR & code generation
+- [**Loop specialization**](loop-specialization.md) — Recursive entry invariants, effect order and a proposal for checking generated workers.
 - [**Layouts, optimization & code generation**](layouts-and-codegen.md) — Representation classes (`Raw`, `Obj`, `TObj`, `Wide`), narrow boundary crossings, unboxed `I128`/`U128`, CPS-to-direct compilation (`tailcc`, contification, call-pattern specialization, constructed product results), inlining, inline target IR (`prim`), LLVM contract attributes, debug/unwind info, and JIT/supercompilation.
 - [**Textual Core format**](core-output.md) — Annotated, verifiable textual Core IR (`cinch core emit|verify|diff`), stage mappings, editor support, and normative Core text grammar.
 - [**Compilation modes & tradeoffs**](compilation-modes.md) — Direct Native fast SoA mode (`RAGreedy`, in-process Mach-O/ELF64 linker, APFS `clonefile`/reflink patching), `MAP_JIT`, `LoweringScope` modular incremental builds, LLVM `--opt-level 2|3` + PGO release mode, and verification invariants across modes.

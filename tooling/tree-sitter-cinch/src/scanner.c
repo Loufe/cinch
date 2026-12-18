@@ -132,6 +132,8 @@ enum TokenType {
   KW_HIDING,
   KW_VIA,
   KW_FAMILY,
+  KW_SHAPE,
+  KW_EFFECTS,
   KW_INTO,
   KW_ON,
   KW_LLVM,
@@ -445,6 +447,7 @@ static const struct WordSym CONTEXTUAL_WORDS[] = {
     {"attr", KW_ATTR},           {"rule", KW_RULE},
     {"lint", KW_LINT},           {"test", KW_TEST},
     {"deriving", KW_DERIVING},   {"hiding", KW_HIDING},
+    {"shape", KW_SHAPE},         {"effects", KW_EFFECTS},
     {"via", KW_VIA},             {"family", KW_FAMILY},
     {"into", KW_INTO},           {"on", KW_ON},
     {"llvm", KW_LLVM},           {"wasm", KW_WASM},
@@ -1052,6 +1055,11 @@ static int word_symbol(const bool *valid, const char *word,
   int ctx = lookup_word(CONTEXTUAL_WORDS, word);
   if (ctx >= 0) {
     switch (ctx) {
+    case KW_SHAPE:
+    case KW_EFFECTS:
+      if (valid[ctx] && next && next->kind == KIND_WORD &&
+          next->word[0] >= 'A' && next->word[0] <= 'Z') return ctx;
+      break;
     case KW_HANDLER:
       /* `handler Eff` in atom position: only where a term can start and a
          constructor follows. */

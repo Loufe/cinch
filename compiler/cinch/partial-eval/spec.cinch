@@ -2,6 +2,7 @@
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEGiven, CEInstance, CENeeded, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CStructData, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEvidence, CorePattern, CoreTerm, DataLayout, UnboxedData, UnpackedRecord, ValueData, core-data-layout, core-data-name, core-effects, core-type)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/source-emission (SourceEmissionRequest, source-emission-transform, source-emission-specialize)
+import cinch/instance (CoreInstance)
 import cinch/type/syntax (UApp, UCon, UFun, UFunEff, UType, mapped)
 import cinch/type/pretty (fresh-id)
 import cinch/type (arrow-shape, mono, scheme-body, scheme-params, scheme-requirements)
@@ -15,8 +16,10 @@ import cinch/partial-eval/domain (pe-arg-list, pe-arg-spine, pe-base, pe-discard
 import cinch/partial-eval/domain (pe-is-pure-row, pe-is-true, pe-max-nat, pe-max-per-callee, pe-max-shape-depth, pe-max-shape-free)
 import cinch/partial-eval/domain (pe-max-spec-nodes, pe-max-total-clones, pe-named, pe-pats-max-id, pe-rebuild-spine, pe-span, pe-spine)
 import cinch/partial-eval/domain (pe-term-max-id, pe-term-nodes, pe-type-closed, pe-type-tag, pe-types-closed, pe-unit-ty)
-import cinch/partial-eval/env (PeTables, pe-build-tables, pe-empty-env, pe-env-resolve, pe-term-simple-for-inline)
-import cinch/partial-eval/online (pe-term, pe-wrap-lets)
+import cinch/partial-eval/env (PeTables, pe-build-method-tables, pe-build-tables, pe-empty-env, pe-env-resolve, pe-mentions-global, pe-term-simple-for-inline)
+import cinch/partial-eval/pipeline (adapter-candidate, fuse-pipeline, open-packet)
+import cinch/partial-eval/closed-loop (loop-candidate, close-loop, consume-callback, propagate-aliases)
+import cinch/partial-eval/online (pe-static-view, pe-restore-call, pe-term, pe-wrap-lets)
 import cinch/parallel (chunk-list, flatten-lists)
 
 export PeCloneInfo (..), PeSpecState (..), pe-all-var-or-wild, pe-all-word-types, pe-defs-max-id, pe-empty-spec-state
@@ -451,15 +454,28 @@ pe-pat-var-at idx ps = case ps of
     (case first of CPVar sp ty id name -> Some (sp, ty, id, name); other -> None)
     else pe-pat-var-at (idx - 1) rest
 
-pe-replace-pat-at: Nat -> CorePattern -> List CorePattern -> List CorePattern
-pe-replace-pat-at idx repl ps = case ps of
-  [] -> []
-  first : rest -> if idx == 0 then repl : rest else first : (pe-replace-pat-at (idx - 1) repl rest)
+-- Only saturated calls are redirected. A closed callback in a pure,
+-- non-final arrow contributes neither effects nor environment words.
+-- Keep Unit on an effectful arrow, the last arrow, or a hoisted call.
+pe-omit-slot: Nat -> Nat -> UType -> Bool
+pe-omit-slot pos arity ty =
+  if pos + 1 >= arity then False else case arrow-shape (pe-base ty) of
+    UFun dom res -> if pos > 0 then pe-omit-slot (pos - 1) (arity - 1) res
+      else (case arrow-shape (pe-base dom) of
+        UFun _ _ -> True
+        UFunEff _ _ _ -> True
+        _ -> False)
+    _ -> False
 
-pe-replace-arg-at: Nat -> CoreTerm -> List CoreTerm -> List CoreTerm
-pe-replace-arg-at idx repl xs = case xs of
+pe-clone-slots: forall a. Nat -> UType -> Bool -> a -> List a -> List a
+pe-clone-slots pos ty closed placeholder xs =
+  let omit = closed && pe-omit-slot pos (list-length xs) ty in
+  pe-set-slot pos (if omit then [] else [placeholder]) xs
+
+pe-set-slot: forall a. Nat -> List a -> List a -> List a
+pe-set-slot idx repl xs = case xs of
   [] -> []
-  first : rest -> if idx == 0 then repl : rest else first : (pe-replace-arg-at (idx - 1) repl rest)
+  first : rest -> if idx == 0 then repl <> rest else first : (pe-set-slot (idx - 1) repl rest)
 
 pe-free-patterns: List UType -> List Nat -> List CorePattern
 pe-free-patterns tys ids = case (tys, ids) of
@@ -472,20 +488,20 @@ pe-free-locals tys ids = case (tys, ids) of
   other -> []
 
 -- Rewrite the arrow telescope of a specialized clone:
--- replace domain `pos` with `Unit` and append `free-tys` after `arity` params.
+-- use the same slot decision as the patterns, caller and back edge.
 #[diverges]
-pe-rewrite-arrow: Nat -> Nat -> Nat -> List UType -> UType -> Option UType
-pe-rewrite-arrow idx pos arity free-tys ty =
+pe-rewrite-arrow: Bool -> Nat -> Nat -> Nat -> List UType -> UType -> Option UType
+pe-rewrite-arrow omit idx pos arity free-tys ty =
   if idx == arity then Some (pe-prepend-arrows free-tys ty)
   else case arrow-shape (pe-base ty) of
     UFun dom res ->
       let d2 = if idx == pos then pe-unit-ty else dom in
-      (case pe-rewrite-arrow (idx + 1) pos arity free-tys res of
-        Some r2 -> Some (UFun d2 r2)
+      (case pe-rewrite-arrow omit (idx + 1) pos arity free-tys res of
+        Some r2 -> Some (if omit && idx == pos then r2 else UFun d2 r2)
         None -> None)
     UFunEff dom row res ->
       let d2 = if idx == pos then pe-unit-ty else dom in
-      (case pe-rewrite-arrow (idx + 1) pos arity free-tys res of
+      (case pe-rewrite-arrow omit (idx + 1) pos arity free-tys res of
         Some r2 -> Some (UFunEff d2 row r2)
         None -> None)
     other -> None
@@ -559,7 +575,7 @@ pe-redirect-self-app callee arity pos pid clone-name clone-ty free-vars term =
       let args2 = pe-redirect-self-list callee arity pos pid clone-name clone-ty free-vars args in
       (case pe-arg-at pos args2 of
         Some a | pe-is-var pid a ->
-          let new-args = pe-replace-arg-at pos (CUnit pe-span pe-unit-ty) args2 <> free-vars in
+          let new-args = pe-clone-slots pos uty (list-length free-vars == 0) (CUnit pe-span pe-unit-ty) args2 <> free-vars in
           (case pe-rebuild-spine usp (CUse usp clone-ty clone-name "value" []) new-args of
             Some redirected -> redirected
             None -> term)
@@ -619,8 +635,27 @@ pe-index-eligible: List CoreDefinition -> HashMap String CoreDefinition -> HashM
 pe-index-eligible defs acc = case defs of
   [] -> acc
   d : rest ->
-    let next = if pe-spec-eligible d then hash-map-insert (d.name) d acc else acc in
+    let adapters = if adapter-candidate d then hash-map-insert ("#adapter:" <> d.name) d acc else acc
+        next = if pe-spec-eligible d then hash-map-insert (d.name) d acc
+          else if loop-candidate d then hash-map-insert ("#loop:" <> d.name) d adapters
+          else adapters in
     pe-index-eligible rest next
+
+-- A literal used as a changing loop counter specializes only the first
+-- iteration, leaving a call to the original worker on the back edge.
+#[diverges]
+pe-changing-tail: String -> Nat -> Nat -> CoreTerm -> Bool
+pe-changing-tail name pos pid term =
+  let go = pe-changing-tail name pos pid in
+  case term of
+    CLet _ _ _ _ _ _ b -> go b
+    CIf _ _ _ y n -> go y || go n
+    CCase _ _ _ arms -> go arms
+    CAlternative _ _ b rest -> go b || go rest
+    _ -> case pe-spine term [] of
+      (CUse _ _ callee "value" _, args) | callee == name ->
+        (case pe-arg-at pos args of Some arg -> not (pe-is-var pid arg); None -> False)
+      _ -> False
 
 pe-find-best-arg: PeTables -> HashMap Nat CoreTerm -> String -> CoreDefinition -> List CoreTerm -> Nat -> Nat -> Option (Nat, PeShape) -> PeSpecState -> Option (Nat, PeShape)
 pe-find-best-arg tables env caller-name callee-def args idx base-id best st = case args of
@@ -635,7 +670,8 @@ pe-find-best-arg tables env caller-name callee-def args idx base-id best st = ca
                     let key = (callee-def.name) <> "#" <> nat-to-string idx <> "#" <> shape.key in
                     let memoized = case hash-map-lookup key (st.memo) of Some _ -> True; None -> False in
                     let same-fn = pe-base-name caller-name == pe-base-name (callee-def.name)
-                        blocked = not memoized && same-fn && (shape.kind == 1 || shape.kind == 3)
+                        blocked = not memoized && ((same-fn && (shape.kind == 1 || shape.kind == 3))
+                          || (shape.kind == 3 && pe-changing-tail callee-def.name idx pid body))
                     in if blocked then best
                     else if not memoized && not (pe-interesting-param body pid (callee-def.name) idx (shape.kind)) then best
                     else (case best of
@@ -646,8 +682,8 @@ pe-find-best-arg tables env caller-name callee-def args idx base-id best st = ca
           other -> best in
     pe-find-best-arg tables env caller-name callee-def rest (idx + 1) base-id next-best st
 
-pe-get-or-make-clone: PeTables -> CoreDefinition -> Nat -> PeShape -> PeSpecState -> (PeSpecState, Option PeCloneInfo)
-pe-get-or-make-clone tables def pos shape st =
+pe-get-or-make-clone: PeTables -> HashMap String CoreDefinition -> CoreDefinition -> Nat -> PeShape -> PeSpecState -> (PeSpecState, Option PeCloneInfo)
+pe-get-or-make-clone tables eligible def pos shape st =
   let callee = def.name
       key = callee <> "#" <> nat-to-string pos <> "#" <> shape.key
   in case hash-map-lookup key (st.memo) of
@@ -659,14 +695,28 @@ pe-get-or-make-clone tables def pos shape st =
       else case def.clauses of
         [CoreClause csp pats body] ->
           let arity = list-length pats in
-          (case (pe-pat-var-at pos pats, pe-rewrite-arrow 0 pos arity (shape.free-tys) (scheme-body (def.scheme))) of
+          (case (pe-pat-var-at pos pats, pe-rewrite-arrow (list-length shape.free-tys == 0 && pe-omit-slot pos arity (scheme-body def.scheme)) 0 pos arity (shape.free-tys) (scheme-body def.scheme)) of
             (Some (psp, pty, pid, pname), Some new-ty) ->
               let cname = callee <> "$pe" <> nat-to-string (st.made) in
-              let new-pats = pe-replace-pat-at pos (CPWild psp pe-unit-ty) pats <> pe-free-patterns (shape.free-tys) (shape.free-ids) in
+              let new-pats = pe-clone-slots pos (scheme-body def.scheme) (list-length shape.free-tys == 0) (CPWild psp pe-unit-ty) pats <> pe-free-patterns (shape.free-tys) (shape.free-ids) in
               let free-vars = pe-free-locals (shape.free-tys) (shape.free-ids) in
               let redirected = pe-redirect-self callee arity pos pid cname new-ty free-vars body in
               let wrapped = CLet csp (core-type redirected) pid pname (mono pty) (shape.template) redirected in
-              let simplified = pe-dce-term tables (pe-term tables pe-empty-env 512 wrapped) in
+              let reduced = pe-dce-term tables (pe-term tables pe-empty-env 512 wrapped) in
+              let simplified = case shape.template of
+                    CUse _ _ name "value" [] | (case hash-map-lookup ("#loop:" <> base-callee) eligible of Some _ -> True; None -> False) ->
+                      (case hash-map-lookup name eligible of
+                        Some cb -> case cb.clauses of
+                          [CoreClause _ _ rhs] | pe-term-nodes rhs <= 48 && pe-term-simple-for-inline rhs ->
+                            let offset = pe-max-nat (pe-term-max-id reduced) (pe-pats-max-id new-pats) + 1
+                                fused = consume-callback cb offset reduced
+                            in if pe-term-nodes fused > pe-max-spec-nodes || not (pe-term-simple-for-inline fused) then reduced
+                            else case pe-freshen-term (pe-max-nat offset (pe-term-max-id fused + 1)) [] fused of
+                              (fresh, _) -> pe-dce-term tables (propagate-aliases hash-map-empty fresh)
+                          _ -> reduced
+                        None -> reduced)
+                    _ -> reduced
+              in
               let clone-def = CoreDefinition (def.s) cname (mono new-ty) [] [] [] [CoreClause csp new-pats simplified] in
               let info = PeCloneInfo cname new-ty in
               let next-st = PeSpecState
@@ -887,6 +937,11 @@ pe-find-splittable-if-arg tables env def args idx = case args of
 #[diverges]
 pe-spec-term: PeTables -> HashMap String CoreDefinition -> String -> HashMap Nat CoreTerm -> PeSpecState -> CoreTerm -> (PeSpecState, CoreTerm)
 pe-spec-term tables eligible caller env st term = case term of
+  -- Specialize calls in place under the same prompt. Do not propagate
+  -- caller aliases across it or rewrite the handler's resumption clauses.
+  CHandle sp ty label residual body h ->
+    case pe-spec-term tables eligible caller hash-map-empty st body of
+      (next, inner) -> (next, CHandle sp ty label residual inner h)
   CLet sp ty id name sc rhs body ->
     case pe-spec-term tables eligible caller env st rhs of
       (st1, r1) ->
@@ -926,9 +981,11 @@ pe-spec-term tables eligible caller env st term = case term of
         (st2, t1) -> case pe-spec-term tables eligible caller env st2 f of
           (st3, f1) -> (st3, CIf sp ty c1 t1 f1)
   CCase sp ty v alts ->
-    case pe-spec-term tables eligible caller env st v of
-      (st1, v1) -> case pe-spec-alts tables eligible caller env st1 alts of
-        (st2, alts1) -> (st2, CCase sp ty v1 alts1)
+    case pe-fuse-packet tables eligible st v alts of
+      Some result -> result
+      None -> case pe-spec-term tables eligible caller env st v of
+        (st1, v1) -> case pe-spec-alts tables eligible caller env st1 alts of
+          (st2, alts1) -> (st2, CCase sp ty v1 alts1)
   CLambda sp ty p body ->
     case pe-spec-term tables eligible caller env st body of
       (st1, b1) -> (st1, CLambda sp ty p b1)
@@ -958,62 +1015,241 @@ pe-spec-term tables eligible caller env st term = case term of
   CDischarge sp ty ev fl b -> case pe-spec-term tables eligible caller env st b of (st1, b1) -> (st1, CDischarge sp ty ev fl b1)
   other -> (st, term)
 
+-- Closing evidence and specializing the static arguments are independent.
+-- Already monomorphic calls can use the same transformation directly.
+pe-fused-call: PeTables -> HashMap String CoreDefinition -> PeSpecState -> Span -> CoreDefinition -> CoreDefinition -> List CoreTerm -> Nat -> Option (PeSpecState, CoreTerm)
+pe-fused-call tables eligible st sp original closed args count =
+  case fuse-pipeline eligible closed (original.name <> "$worker" <> nat-to-string st.made) st.next-id args of
+    Some (worker, inputs) -> case worker.clauses of
+      [CoreClause loc ps rhs] ->
+        let body = pe-dce-term tables (pe-term tables pe-empty-env 512 rhs) in
+        case pe-freshen-term (pe-max-nat st.next-id (pe-pats-max-id ps + 1)) [] body of
+          (fresh, nid) ->
+            let name = worker.name
+                fused = CoreDefinition worker.s name worker.scheme [] [] [] [CoreClause loc ps fresh]
+            in case pe-rebuild-spine sp (CUse sp (scheme-body worker.scheme) name "value" []) inputs of
+              Some call -> Some (PeSpecState st.memo (hash-map-insert original.name (count + 1) st.per-callee)
+                (st.made + 1) (fused : st.clones) nid
+                (source-emission-transform "close-loop" original fused [] [] st.source-request), call)
+              None -> None
+      _ -> None
+    None -> None
+
+pe-plain-loop: PeTables -> HashMap String CoreDefinition -> PeSpecState -> Span -> String -> List CoreTerm -> Option (PeSpecState, CoreTerm)
+pe-plain-loop tables eligible st sp name args =
+  if st.made >= pe-max-total-clones || not (any (\a -> case a of CApply _ _ _ _ -> True; _ -> False) args) then None
+  else case hash-map-lookup name eligible of
+    Some d ->
+      let count = case hash-map-lookup name st.per-callee of Some n -> n; None -> 0
+      in if count >= pe-max-per-callee then None else pe-fused-call tables eligible st sp d d args count
+    None -> None
+
+pe-closed-target: HashMap String CoreDefinition -> PeSpecState -> UType -> String -> List UType -> List CoreEvidence -> List CoreTerm -> Option (CoreDefinition, CoreDefinition, Nat)
+pe-closed-target eligible st ty name actuals evidence args =
+  let target = name <> "$pe" <> nat-to-string st.made
+      count = case hash-map-lookup name st.per-callee of Some n -> n; None -> 0
+  in if st.made >= pe-max-total-clones || count >= pe-max-per-callee then None
+  else case hash-map-lookup ("#loop:" <> name) eligible of
+    None -> None
+    Some d -> case close-loop d target ty actuals evidence (list-length args) of
+      Some closed | pe-spec-eligible closed -> Some (d, closed, count)
+      _ -> None
+
+-- Speculate only up to the validated worker. On failure, specialize the
+-- original case normally, without committing any field substitutions.
+pe-fuse-packet: PeTables -> HashMap String CoreDefinition -> PeSpecState -> CoreTerm -> CoreTerm -> Option (PeSpecState, CoreTerm)
+pe-fuse-packet tables eligible st value arms = case open-packet eligible st.next-id value arms of
+  Some term | pe-term-nodes term <= 192 -> pe-fuse-inside tables eligible st term
+  _ -> None
+
+-- Replace one validated subterm in place. Rebuild the surrounding
+-- applications and strict lets without commuting any evaluations.
+#[diverges]
+pe-fuse-inside: PeTables -> HashMap String CoreDefinition -> PeSpecState -> CoreTerm -> Option (PeSpecState, CoreTerm)
+pe-fuse-inside tables eligible st term =
+  let go = pe-fuse-inside tables eligible st in
+  case pe-fuse-root tables eligible st term of
+    Some result -> Some result
+    None -> case term of
+      CLambda sp ty pat body -> case go body of
+        Some (next, x) -> Some (next, CLambda sp ty pat x)
+        None -> None
+      CPrimitive sp ty op args -> case go args of
+        Some (next, xs) -> Some (next, CPrimitive sp ty op xs)
+        None -> None
+      CArgument sp x rest -> case go x of
+        Some (next, y) -> Some (next, CArgument sp y rest)
+        None -> case go rest of
+          Some (next, xs) -> Some (next, CArgument sp x xs)
+          None -> None
+      CCase sp ty value arms -> case go value of
+        Some (next, x) -> Some (next, CCase sp ty x arms)
+        None -> None
+      CHandle sp ty label residual body h -> case go body of
+        Some (next, x) -> Some (next, CHandle sp ty label residual x h)
+        None -> None
+      CApply sp ty f x -> case go f of
+        Some (next, g) -> Some (next, CApply sp ty g x)
+        None -> case go x of
+          Some (next, y) -> Some (next, CApply sp ty f y)
+          None -> None
+      CApplyEff sp ty row f x -> case go f of
+        Some (next, g) -> Some (next, CApplyEff sp ty row g x)
+        None -> case go x of
+          Some (next, y) -> Some (next, CApplyEff sp ty row f y)
+          None -> None
+      CLet sp ty id name sc rhs body -> case go rhs of
+        Some (next, r) -> Some (next, CLet sp ty id name sc r body)
+        None -> case go body of
+          Some (next, b) -> Some (next, CLet sp ty id name sc rhs b)
+          None -> None
+      _ -> None
+
+pe-fuse-root: PeTables -> HashMap String CoreDefinition -> PeSpecState -> CoreTerm -> Option (PeSpecState, CoreTerm)
+pe-fuse-root tables eligible st term = case pe-spine term [] of
+    (CUse sp _ name "value" [], args) -> pe-plain-loop tables eligible st sp name args
+    (CUse sp ty name "value" actuals, args) | pe-types-closed actuals ->
+      (case pe-closed-target eligible st ty name actuals [] args of
+        Some (d, closed, count) -> pe-fused-call tables eligible st sp d closed args count
+        None -> None)
+    (CQualifiedUse sp ty name "value" actuals evidence, args) | pe-types-closed actuals ->
+      (case pe-closed-target eligible st ty name actuals evidence args of
+        Some (d, closed, count) -> pe-fused-call tables eligible st sp d closed args count
+        None -> None)
+    _ -> None
+
+#[diverges]
+pe-close-call: PeTables -> HashMap String CoreDefinition -> String -> HashMap Nat CoreTerm -> PeSpecState -> CoreTerm -> Span -> UType -> String -> List UType -> List CoreEvidence -> List CoreTerm -> (PeSpecState, CoreTerm)
+pe-close-call tables eligible caller env st term sp ty name actuals evidence args =
+  case pe-closed-target eligible st ty name actuals evidence args of
+    None -> pe-spec-children tables eligible caller env st term
+    Some (d, closed, count) ->
+      let target = closed.name
+      in (case pe-fused-call tables eligible st sp d closed args count of
+          Some result -> result
+          None ->
+            (case pe-rebuild-spine sp (CUse sp ty target "value" []) args of
+              Some call ->
+                let next = PeSpecState st.memo (hash-map-insert name (count + 1) st.per-callee)
+                      (st.made + 1) (closed : st.clones) st.next-id
+                      (source-emission-transform "close-loop" d closed [] [] st.source-request)
+                in pe-spec-app tables (hash-map-insert target closed eligible) caller env next call
+              None -> (st, term)))
+
+-- An immediately called continuation can be put back at its unique
+-- application. Keep all other arguments in their original strict lets.
+-- pe-restore-call refuses multiple occurrences and capture.
+pe-restore-lambdas: Nat -> CoreTerm -> CoreTerm
+pe-restore-lambdas count term = if count == 0 then term else case term of
+  CLet sp ty id name sc rhs body ->
+    let rest = pe-restore-lambdas (count - 1) body in
+    case rhs of
+      CLambda _ t _ _ | not (pe-has-usage-arrow t) -> case pe-restore-call id rhs rest of
+        Some result -> result
+        None -> CLet sp ty id name sc rhs rest
+      _ -> CLet sp ty id name sc rhs rest
+  _ -> term
+
+pe-known-parameter: Nat -> List CorePattern -> List CoreTerm -> Bool
+pe-known-parameter key pats args = case (pats, args) of
+  (CPVar _ _ id _ : ps, arg : rest) ->
+    if id /= key then pe-known-parameter key ps rest else case pe-spine arg [] of
+      (CLambda _ ty _ _, []) -> not (pe-has-usage-arrow ty)
+      -- Lambda lifting represents a capturing callback by a global
+      -- applied to its environment. Its strict binding remains intact.
+      (CUse _ ty _ "value" tys, _) -> pe-types-closed tys && not (pe-has-usage-arrow ty)
+      _ -> False
+  _ -> False
+
+-- A small polymorphic function that returns a call to one of its
+-- parameters. Open it at a saturated use with a known callback. Unlike
+-- a recursive specialization this introduces no new global definition.
+pe-open-callback: PeTables -> HashMap String CoreDefinition -> Nat -> Span -> String -> List UType -> List CoreTerm -> Option CoreTerm
+pe-open-callback tables eligible off sp name actuals args =
+  case hash-map-lookup ("#adapter:" <> name) eligible of
+    Some d -> case d.clauses of
+      [CoreClause _ pats body] | list-length pats == list-length args && pe-term-nodes body <= 24 && not (pe-mentions-global name body) && pe-is-pure-row (core-effects body) ->
+        (case pe-spine body [] of
+          (CLocal _ _ id _ [], _ : _) | pe-known-parameter id pats args -> case pe-static-view sp off d actuals [] args of
+            Some view -> Some (pe-term tables pe-empty-env 96 (pe-restore-lambdas (list-length args) view))
+            None -> None
+          _ -> None)
+      _ -> None
+    None -> None
+
 #[diverges]
 pe-spec-app: PeTables -> HashMap String CoreDefinition -> String -> HashMap Nat CoreTerm -> PeSpecState -> CoreTerm -> (PeSpecState, CoreTerm)
 pe-spec-app tables eligible caller env st term =
   case pe-spine term [] of
+    (CQualifiedUse sp ty name "value" actuals evidence, args)
+      | pe-types-closed actuals && any (\arg -> case pe-spine arg [] of (CUse _ _ _ "value" _, _) -> True; _ -> False) args ->
+      pe-close-call tables eligible caller env st term sp ty name actuals evidence args
+    (CUse sp ty name "value" actuals, args)
+      | list-length actuals > 0 && pe-types-closed actuals && any (\arg -> case pe-spine arg [] of (CUse _ _ _ "value" _, _) -> True; (CLambda _ _ _ _, []) -> True; _ -> False) args ->
+      (case pe-open-callback tables eligible st.next-id sp name actuals args of
+        Some result -> (PeSpecState st.memo st.per-callee st.made st.clones (pe-max-nat st.next-id (pe-term-max-id result + 1)) st.source-request, result)
+        None -> if any (\arg -> case pe-spine arg [] of (CUse _ _ _ "value" _, _) -> True; _ -> False) args
+          then pe-close-call tables eligible caller env st term sp ty name actuals [] args
+          else pe-spec-children tables eligible caller env st term)
     (CUse usp uty gname "value" [], args) ->
-      case pe-spec-list tables eligible caller env st args of
-        (st1, args1) ->
-          (case hash-map-lookup gname eligible of
-            Some def ->
-              (case def.clauses of
-                [CoreClause _ pats body] | list-length pats == list-length args1 ->
-                  let base-id = pe-max-nat (pe-pats-max-id pats) (pe-term-max-id body) in
-                  (case pe-find-best-arg tables env caller def args1 0 base-id None st1 of
-                    Some (pos, shape) ->
-                      (case pe-get-or-make-clone tables def pos shape st1 of
-                        (st2, Some (PeCloneInfo cname cty)) ->
-                          let needs-hoist = not (pe-all-capture-vals (shape.free))
-                                && not (pe-all-capture-vals (pe-drop-terms (pos + 1) args1)) in
-                          let head-use = CUse usp cty cname "value" [] in
-                          if needs-hoist then
-                            (case pe-build-hoisted-call usp (st2.next-id) pos head-use args1 (shape.free) of
-                              Some (rewritten, nid2) ->
-                                let st3 = PeSpecState (st2.memo) (st2.per-callee) (st2.made) (st2.clones) nid2 (st2.source-request) in
-                                (st3, rewritten)
-                              None -> (st2, term))
-                          else
-                            let new-args = pe-replace-arg-at pos (CUnit pe-span pe-unit-ty) args1 <> shape.free in
-                            (case pe-rebuild-spine usp head-use new-args of
-                              Some rewritten -> (st2, rewritten)
-                              None -> (st2, term))
-                        (st2, None) ->
-                          (case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st2, r); None -> (st2, term)))
-                    None ->
-                      -- Direct call-arg `CIf` with `Func`-shaped branches:
-                      -- hoist preceding/following non-trivial args and split.
-                      (case pe-find-splittable-if-arg tables env def args1 0 of
-                        Some (pos, isp, ity, cond, yes, no) | not (pe-has-usage-arrow (core-type term)) ->
-                          let prefix = pe-take-terms pos args1
-                              suffix = pe-drop-terms (pos + 1) args1
-                          in if pe-all-capture-vals suffix then
-                            case pe-hoist-arg-list usp (st1.next-id) prefix of
-                              (b1, p-vars, nid1) ->
-                                let head-use = CUse usp uty gname "value" [] in
-                                (case (pe-rebuild-spine usp head-use (p-vars <> [yes] <> suffix), pe-rebuild-spine usp head-use (p-vars <> [no] <> suffix)) of
-                                  (Some call-y, Some call-n) ->
-                                    let st2 = PeSpecState (st1.memo) (st1.per-callee) (st1.made) (st1.clones) nid1 (st1.source-request)
-                                        split = pe-wrap-lets usp b1 (CIf usp (core-type term) cond call-y call-n)
-                                    in pe-spec-term tables eligible caller env st2 split
-                                  other2 -> case pe-rebuild-spine usp head-use args1 of Some r -> (st1, r); None -> (st1, term))
-                          else
-                            (case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
-                        other2 ->
-                          (case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))))
-                other -> case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
-            None -> case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
-    other -> case term of
+      (case pe-plain-loop tables eligible st usp gname args of
+        Some result -> result
+        None ->
+          case pe-spec-list tables eligible caller env st args of
+            (st1, args1) ->
+              (case hash-map-lookup gname eligible of
+                Some def ->
+                  (case def.clauses of
+                    [CoreClause _ pats body] | list-length pats == list-length args1 ->
+                      let base-id = pe-max-nat (pe-pats-max-id pats) (pe-term-max-id body) in
+                      (case pe-find-best-arg tables env caller def args1 0 base-id None st1 of
+                        Some (pos, shape) ->
+                          (case pe-get-or-make-clone tables eligible def pos shape st1 of
+                            (st2, Some (PeCloneInfo cname cty)) ->
+                              let needs-hoist = not (pe-all-capture-vals (shape.free))
+                                    && not (pe-all-capture-vals (pe-drop-terms (pos + 1) args1)) in
+                              let head-use = CUse usp cty cname "value" [] in
+                              if needs-hoist then
+                                (case pe-build-hoisted-call usp (st2.next-id) pos head-use args1 (shape.free) of
+                                  Some (rewritten, nid2) ->
+                                    let st3 = PeSpecState (st2.memo) (st2.per-callee) (st2.made) (st2.clones) nid2 (st2.source-request) in
+                                    (st3, rewritten)
+                                  None -> (st2, term))
+                              else
+                                let new-args = pe-clone-slots pos (scheme-body def.scheme) (list-length shape.free == 0) (CUnit pe-span pe-unit-ty) args1 <> shape.free in
+                                (case pe-rebuild-spine usp head-use new-args of
+                                  Some rewritten -> (st2, rewritten)
+                                  None -> (st2, term))
+                            (st2, None) ->
+                              (case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st2, r); None -> (st2, term)))
+                        None ->
+                          -- Direct call-arg `CIf` with `Func`-shaped branches:
+                          -- hoist preceding/following non-trivial args and split.
+                          (case pe-find-splittable-if-arg tables env def args1 0 of
+                            Some (pos, isp, ity, cond, yes, no) | not (pe-has-usage-arrow (core-type term)) ->
+                              let prefix = pe-take-terms pos args1
+                                  suffix = pe-drop-terms (pos + 1) args1
+                              in if pe-all-capture-vals suffix then
+                                case pe-hoist-arg-list usp (st1.next-id) prefix of
+                                  (b1, p-vars, nid1) ->
+                                    let head-use = CUse usp uty gname "value" [] in
+                                    (case (pe-rebuild-spine usp head-use (p-vars <> [yes] <> suffix), pe-rebuild-spine usp head-use (p-vars <> [no] <> suffix)) of
+                                      (Some call-y, Some call-n) ->
+                                        let st2 = PeSpecState (st1.memo) (st1.per-callee) (st1.made) (st1.clones) nid1 (st1.source-request)
+                                            split = pe-wrap-lets usp b1 (CIf usp (core-type term) cond call-y call-n)
+                                        in pe-spec-term tables eligible caller env st2 split
+                                      other2 -> case pe-rebuild-spine usp head-use args1 of Some r -> (st1, r); None -> (st1, term))
+                              else
+                                (case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
+                            other2 ->
+                              (case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))))
+                    other -> case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
+                None -> case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term)))
+    other -> pe-spec-children tables eligible caller env st term
+
+#[diverges]
+pe-spec-children: PeTables -> HashMap String CoreDefinition -> String -> HashMap Nat CoreTerm -> PeSpecState -> CoreTerm -> (PeSpecState, CoreTerm)
+pe-spec-children tables eligible caller env st term = case term of
       CApply sp ty f x ->
         case pe-spec-term tables eligible caller env st f of
           (st1, f1) -> case pe-spec-term tables eligible caller env st1 x of
@@ -1079,9 +1315,9 @@ pe-spec-defs tables eligible st defs = case defs of
         case pe-spec-defs tables eligible st1 rest of
           (st2, more) -> (pe-note-rewrite "partial-call-rewrite" d d1 st2, d1 : more)
 
-pe-specialize-round: List CoreData -> PeSpecState -> List CoreDefinition -> (PeSpecState, List CoreDefinition)
-pe-specialize-round datas init-st defs =
-  let tables = pe-build-tables datas defs in
+pe-specialize-round: List CoreInstance -> List CoreData -> PeSpecState -> List CoreDefinition -> (PeSpecState, List CoreDefinition)
+pe-specialize-round instances datas init-st defs =
+  let tables = pe-build-method-tables instances datas defs in
   case init-st.source-request of
     None -> pe-specialize-online-round datas init-st (pe-online-defs tables defs)
     Some request -> case pe-online-defs-with-source tables defs (init-st.source-request) of

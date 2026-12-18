@@ -97,6 +97,48 @@ impl Instantiator {
         seen.into_iter().map(|name| by_id[name]).collect()
     }
 
+    /// Expose a bounded set of checked templates at whole-program scope.
+    /// The caller can then propagate known callbacks through a static
+    /// method just as it does through an ordinary polymorphic function.
+    pub fn expose_callbacks(&self, program: &mut Program) {
+        use crate::core::GlobalId;
+        use std::collections::HashMap;
+        #[crate::grows_stack]
+        fn visit(e: &Core, methods: &HashMap<GlobalId, &[GlobalId]>, roots: &mut BTreeSet<String>) {
+            if let Core::App(head, args) = e {
+                if args.iter().any(|a| matches!(a, Core::Global(..) | Core::Lam { .. })) {
+                    let target = match &**head {
+                        Core::Global(id, _) => Some(id),
+                        Core::DictProj(dict, slot, _, _) => match &**dict {
+                            Core::InstDict(id, sub, _) if sub.is_empty() =>
+                                methods.get(id).and_then(|fields| fields.get(*slot)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(id) = target { roots.insert(id.0.to_string()); }
+                }
+                visit(head, methods, roots);
+            }
+            for child in crate::core::child_slots_imm(e) { visit(child, methods, roots); }
+        }
+        let methods = program.instances.iter().map(|i| (i.id, i.methods.as_slice())).collect();
+        let mut roots = BTreeSet::new();
+        for f in &program.fns { visit(&f.body, &methods, &mut roots); }
+        let mut present: HashSet<_> = program.fns.iter().map(|f| f.id).collect();
+        let mut budget = 64;
+        for root in roots.iter().filter(|name| self.has_template(name)).take(32) {
+            let bodies = self.closure(root);
+            if bodies.len() > budget { continue; }
+            for f in bodies {
+                if present.insert(f.id) {
+                    program.fns.push(f.clone());
+                    budget -= 1;
+                }
+            }
+        }
+    }
+
     /// The content key of the instantiation object for `demand`.
     pub fn key(&self, demand: &Demand, profile: &crate::core::TargetProfile, opts: &DriverOptions) -> String {
         let mut h = Sha256::new();
@@ -108,6 +150,11 @@ impl Instantiator {
         line(crate::base_artifact::COMPILER_IDENTITY.clone());
         line(crate::base_artifact::BASE_DIGEST.clone());
         line(format!("profile={profile:?}"));
+        // A projection embeds the physical offset even when the source
+        // contract and the logical method number have not changed.
+        for family in self.source.imported_families.values() {
+            line(format!("dictionary={family:?}"));
+        }
         line(format!("opt_level={:?}\nsimplifier={:?}", opts.opt_level, opts.simplifier()));
         line(format!("unit={}\nclasses={}", demand.0, crate::repr::letters(&demand.1)));
         let closure = self.closure(&demand.0);
@@ -126,6 +173,7 @@ impl Instantiator {
                 template.ctor,
                 crate::repr::letters(&template.repr.fields),
             ));
+            line(format!("captures={:?}", template.repr.dictionary_values));
             referenced_units(&template.body, &mut called);
         }
         // The contracts of the package modules the templates call into: a

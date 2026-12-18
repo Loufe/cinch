@@ -461,6 +461,29 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                             }
                         }
                     }
+                    AST_DECL_INSTANCE => {
+                        // Give each method equation its own private Core function.
+                        // A method name belongs to its signature in lexical lookup.
+                        let root = m.root_node as usize;
+                        let start = ast.data_a[root] as usize;
+                        for &child in &ast.extra[start..start + ast.data_b[root] as usize] {
+                            let n = child as usize;
+                            if ast.tag.get(n) != Some(&AST_DECL_VAL_DEF) || ast.data_b[n] == NO_NODE { continue; }
+                            let patterns = ast.data_a[n] as usize;
+                            let arity = ast.data_b.get(patterns).copied().unwrap_or(0);
+                            let name_tok = ast.tok[n];
+                            if arity == 0 && ast.tag.get(ast.data_b[n] as usize) == Some(&AST_EXPR_VAR) {
+                                continue; // direct forwarding already has a global target
+                            }
+                            defs.push(GlobalDefInfo {
+                                def_id: defs.len() as u32,
+                                mod_id: m_idx as u32, decl_idx: d_idx, name_tok,
+                                name_hash: 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(child as u64 + 1),
+                                scheme_ty: TID_ANY, body_node: ast.data_b[n], root_node: child,
+                                arity: arity as u16, ctor_tag: 0, decl_tag: AST_DECL_INSTANCE, is_ctor: 0,
+                            });
+                        }
+                    }
                     AST_DECL_SIGNATURE | AST_DECL_EFFECT => {
                         let r = m.root_node as usize;
                         if r < ast.tag.len() {
@@ -612,10 +635,10 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             if d.scheme_ty >= 8 && d.scheme_ty != NO_TYPE {
                 d.scheme_ty += ty_base;
             }
-            if global_syms.get(d.name_hash).is_none() {
+            if d.decl_tag != AST_DECL_INSTANCE && global_syms.get(d.name_hash).is_none() {
                 global_syms.insert(d.name_hash, d.def_id);
             }
-            if d.decl_tag == AST_DECL_VAL_DEF || d.decl_tag == AST_DECL_COREC || d.decl_tag == AST_DECL_PRIM {
+            if matches!(d.decl_tag, AST_DECL_VAL_DEF | AST_DECL_COREC | AST_DECL_PRIM | AST_DECL_INSTANCE) {
                 fn_def_ids.push(d.def_id);
             }
             defs.push(d);
@@ -1055,7 +1078,7 @@ impl<'a> BodyChecker<'a> {
                     return (c, ty);
                 }
                 let fv = self.cells.fresh_var();
-                let c = self.chunk.push(CORE_CTOR, CT_PTR, 0, h as u32, 0);
+                let c = self.chunk.push(CORE_CTOR, CT_PTR, 0, h as u32, NO_NODE);
                 (c, fv)
             }
             AST_EXPR_QUAL => {

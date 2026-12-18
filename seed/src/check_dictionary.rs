@@ -1,5 +1,6 @@
 // Dictionary selection with an explicit inference store, reusable by index checks.
 // Each resolver owns its inference store; term elaboration commits it explicitly.
+#[derive(Clone)]
 struct DictionaryTransfer {
     instance: usize,
     obligs: Vec<PropOblig>,
@@ -7,6 +8,486 @@ struct DictionaryTransfer {
     wanted: ClassApp,
     subdicts: Vec<(String, Vec<Ty>)>,
     span: ast::Span,
+}
+
+/// 128-bit structural fingerprint for alpha-canonicalized goals and scopes.
+/// Computed by streaming dual-lane FNV-1a / SplitMix64 mixing with zero heap allocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct GoalKey128 {
+    lo: u64,
+    hi: u64,
+}
+
+impl GoalKey128 {
+    #[inline(always)]
+    fn combine(scope: GoalKey128, goal: GoalKey128) -> Self {
+        let mut lo = scope.lo.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ goal.lo;
+        let mut hi = scope.hi.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ goal.hi;
+        lo ^= hi.rotate_left(29);
+        lo = lo.wrapping_mul(0x94d0_49bb_1331_11eb);
+        hi ^= lo.rotate_right(31);
+        hi = hi.wrapping_mul(0x1000_0000_01b3);
+        Self { lo, hi }
+    }
+}
+
+/// Zero-allocation dual-lane 128-bit streaming hasher.
+/// Implements `push`, `push_str`, and `std::fmt::Write` so `CanonState`
+/// hashes arbitrary canonical types/rows/indices/props without allocating a `String`.
+struct GoalHasher128 {
+    lo: u64,
+    hi: u64,
+}
+
+impl GoalHasher128 {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            lo: 0xcbf2_9ce4_8422_2325,
+            hi: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    #[inline(always)]
+    fn mix_byte(&mut self, b: u8) {
+        self.lo = (self.lo ^ (b as u64)).wrapping_mul(0x1000_0000_01b3);
+        self.hi = (self.hi.rotate_left(7) ^ (b as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+
+    #[inline(always)]
+    fn mix_u64(&mut self, v: u64) {
+        self.lo = (self.lo ^ v).wrapping_mul(0x1000_0000_01b3);
+        self.hi = (self.hi.rotate_left(13) ^ v.wrapping_mul(0x94d0_49bb_1331_11eb))
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+
+    #[inline(always)]
+    fn push(&mut self, c: char) {
+        if c.is_ascii() {
+            self.mix_byte(c as u8);
+        } else {
+            self.mix_u64(c as u64);
+        }
+    }
+
+    #[inline(always)]
+    fn push_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i + 8 <= bytes.len() {
+            let chunk = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+            self.mix_u64(chunk);
+            i += 8;
+        }
+        while i < bytes.len() {
+            self.mix_byte(bytes[i]);
+            i += 1;
+        }
+        self.mix_byte(0xff);
+    }
+
+    #[inline(always)]
+    fn finish(mut self) -> GoalKey128 {
+        self.lo ^= self.lo >> 33;
+        self.lo = self.lo.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        self.lo ^= self.lo >> 33;
+        self.hi ^= self.hi >> 30;
+        self.hi = self.hi.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        self.hi ^= self.hi >> 27;
+        GoalKey128 {
+            lo: self.lo,
+            hi: self.hi,
+        }
+    }
+}
+
+impl std::fmt::Write for GoalHasher128 {
+    #[inline(always)]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn write_char(&mut self, c: char) -> std::fmt::Result {
+        self.push(c);
+        Ok(())
+    }
+}
+
+trait ScopeBinderKey {
+    fn feed_binder_hash(&self, h: &mut GoalHasher128);
+}
+
+impl ScopeBinderKey for LocalId {
+    #[inline(always)]
+    fn feed_binder_hash(&self, h: &mut GoalHasher128) {
+        h.mix_byte(b'L');
+        h.mix_u64(self.0 as u64);
+    }
+}
+
+impl ScopeBinderKey for IndexDictionaryBinding {
+    #[inline(always)]
+    fn feed_binder_hash(&self, h: &mut GoalHasher128) {
+        h.mix_byte(b'I');
+        let _ = std::fmt::Write::write_fmt(h, format_args!("{:?}", self.0));
+    }
+}
+
+/// Flat Structure-of-Arrays (SoA) active goal stack for SIMD-accelerated immediate cycle detection.
+/// Cold `ClassApp` values are kept in a separate column and formatted only if a cycle is actually hit.
+#[derive(Default)]
+struct ActiveGoalStack {
+    keys_lo: Vec<u64>,
+    keys_hi: Vec<u64>,
+    goals: Vec<ClassApp>,
+}
+
+impl ActiveGoalStack {
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.keys_lo.is_empty()
+    }
+
+    #[inline(always)]
+    fn push(&mut self, key: GoalKey128, goal: ClassApp) {
+        self.keys_lo.push(key.lo);
+        self.keys_hi.push(key.hi);
+        self.goals.push(goal);
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) {
+        self.keys_lo.pop();
+        self.keys_hi.pop();
+        self.goals.pop();
+    }
+
+    /// SIMD-accelerated search over contiguous `keys_lo` column (NEON 2x u64 on ARM64).
+    #[inline]
+    fn position(&self, key: GoalKey128) -> Option<usize> {
+        let len = self.keys_lo.len();
+        let mut i = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use core::arch::aarch64::{vceqq_u64, vdupq_n_u64, vld1q_u64, vmaxvq_u32, vreinterpretq_u32_u64};
+            let needle = vdupq_n_u64(key.lo);
+            let ptr = self.keys_lo.as_ptr();
+            while i + 2 <= len {
+                let v = vld1q_u64(ptr.add(i));
+                let cmp = vceqq_u64(v, needle);
+                if vmaxvq_u32(vreinterpretq_u32_u64(cmp)) != 0 {
+                    if *self.keys_lo.get_unchecked(i) == key.lo && *self.keys_hi.get_unchecked(i) == key.hi {
+                        return Some(i);
+                    }
+                    if *self.keys_lo.get_unchecked(i + 1) == key.lo && *self.keys_hi.get_unchecked(i + 1) == key.hi {
+                        return Some(i + 1);
+                    }
+                }
+                i += 2;
+            }
+        }
+        while i < len {
+            if self.keys_lo[i] == key.lo && self.keys_hi[i] == key.hi {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+// Slot order is first occurrence in the canonical goal. The substitution
+// and every type in evidence/transfer payloads use the same namespace.
+#[derive(Clone)]
+struct OpenAnswer {
+    slots: Vec<MetaId>,
+    values: Vec<Ty>,
+}
+
+fn map_answer_types<B>(
+    expr: &mut DictExpr<B>,
+    transfers: &mut [DictionaryTransfer],
+    span: ast::Span,
+    f: &mut impl FnMut(&Ty) -> Option<Ty>,
+) -> Option<()> {
+    match expr {
+        DictExpr::Instance(_, children, args) => {
+            for arg in args { *arg = f(arg)?; }
+            for child in children { map_answer_types(child, &mut [], span, f)?; }
+        }
+        DictExpr::Field(record, _, at) => {
+            *record = f(record)?;
+            *at = span;
+        }
+        DictExpr::Marker | DictExpr::Binder(_) => {}
+        DictExpr::Getter(_) => return None,
+    }
+    for t in transfers {
+        // Proof obligations can mention private inference variables.
+        if !t.obligs.is_empty() { return None; }
+        for arg in &mut t.wanted.args { *arg = f(arg)?; }
+        for (_, args) in &mut t.subdicts {
+            for arg in args { *arg = f(arg)?; }
+        }
+    }
+    Some(())
+}
+
+#[derive(Clone)]
+enum DictTableOutcome<B> {
+    Solved {
+        answer: Option<OpenAnswer>,
+        expr: DictExpr<B>,
+        transfers: Vec<DictionaryTransfer>,
+        searches: Vec<(String, String)>,
+    },
+    Failed {
+        message: String,
+        searches: Vec<(String, String)>,
+        cycle_root: Option<GoalKey128>,
+    },
+}
+
+const CTRL_EMPTY: u8 = 0x00;
+
+#[inline(always)]
+fn h2_tag(hi: u64) -> u8 {
+    0x80 | ((hi >> 57) as u8)
+}
+
+/// 16-way SIMD control-byte match (ARM64 NEON / x86-64 SSE2 / portable fallback).
+/// Caller guarantees `ptr` has at least 16 readable bytes (guaranteed by `ctrl`'s 16-byte mirror tail).
+#[inline(always)]
+unsafe fn match_ctrl_16(ptr: *const u8, needle: u8) -> u16 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vaddv_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vget_high_u8, vget_low_u8, vld1q_u8,
+        };
+        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let group = vld1q_u8(ptr);
+        let cmp = vceqq_u8(group, vdupq_n_u8(needle));
+        let masked = vandq_u8(cmp, vld1q_u8(WEIGHTS.as_ptr()));
+        let lo = vaddv_u8(vget_low_u8(masked)) as u16;
+        let hi = vaddv_u8(vget_high_u8(masked)) as u16;
+        return lo | (hi << 8);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8, __m128i};
+        let group = _mm_loadu_si128(ptr as *const __m128i);
+        let cmp = _mm_cmpeq_epi8(group, _mm_set1_epi8(needle as i8));
+        return _mm_movemask_epi8(cmp) as u16;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let mut mask = 0u16;
+        for lane in 0..16 {
+            if *ptr.add(lane) == needle {
+                mask |= 1u16 << lane;
+            }
+        }
+        mask
+    }
+}
+
+type DictTable<B = LocalId> = GoalIndex<DictTableOutcome<B>>;
+
+/// Flat Structure-of-Arrays (SoA) SwissTable-style dictionary resolution table.
+/// Uses 16-way SIMD control-byte probing over parallel `ctrl`, `keys_lo`, `keys_hi`, and `val_idx`
+/// columns, indexing dense `outcomes` without heap-allocated `String` keys.
+struct GoalIndex<T> {
+    ctrl: Vec<u8>,
+    keys_lo: Vec<u64>,
+    keys_hi: Vec<u64>,
+    val_idx: Vec<u32>,
+    outcomes: Vec<T>,
+    mask: usize,
+    hits: usize,
+}
+
+impl<T> Default for GoalIndex<T> {
+    fn default() -> Self {
+        Self {
+            ctrl: Vec::new(),
+            keys_lo: Vec::new(),
+            keys_hi: Vec::new(),
+            val_idx: Vec::new(),
+            outcomes: Vec::new(),
+            mask: 0,
+            hits: 0,
+        }
+    }
+}
+
+impl<T> GoalIndex<T> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.outcomes.len()
+    }
+
+    fn clear(&mut self) {
+        self.ctrl.fill(CTRL_EMPTY);
+        self.outcomes.clear();
+        self.hits = 0;
+    }
+
+    fn reserve_for_insert(&mut self) {
+        let cap = if self.mask == 0 { 0 } else { self.mask + 1 };
+        if cap == 0 || (self.outcomes.len() + 1) * 8 >= cap * 7 {
+            let new_cap = (cap * 2).max(32);
+            self.rehash(new_cap);
+        }
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        debug_assert!(new_cap.is_power_of_two() && new_cap >= 16);
+        let new_mask = new_cap - 1;
+        let mut new_ctrl = vec![CTRL_EMPTY; new_cap + 16];
+        let mut new_lo = vec![0u64; new_cap];
+        let mut new_hi = vec![0u64; new_cap];
+        let mut new_val = vec![u32::MAX; new_cap];
+
+        let old_cap = if self.mask == 0 { 0 } else { self.mask + 1 };
+        for i in 0..old_cap {
+            let tag = self.ctrl[i];
+            if tag == CTRL_EMPTY {
+                continue;
+            }
+            let lo = self.keys_lo[i];
+            let hi = self.keys_hi[i];
+            let v = self.val_idx[i];
+            let mut pos = (lo as usize) & new_mask;
+            loop {
+                let empty_mask = unsafe { match_ctrl_16(new_ctrl.as_ptr().add(pos), CTRL_EMPTY) };
+                if empty_mask != 0 {
+                    let slot = (pos + empty_mask.trailing_zeros() as usize) & new_mask;
+                    new_ctrl[slot] = tag;
+                    if slot < 16 {
+                        new_ctrl[new_cap + slot] = tag;
+                    }
+                    new_lo[slot] = lo;
+                    new_hi[slot] = hi;
+                    new_val[slot] = v;
+                    break;
+                }
+                pos = (pos + 16) & new_mask;
+            }
+        }
+
+        self.ctrl = new_ctrl;
+        self.keys_lo = new_lo;
+        self.keys_hi = new_hi;
+        self.val_idx = new_val;
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    fn get(&self, key: GoalKey128) -> Option<&T> {
+        if self.mask == 0 {
+            return None;
+        }
+        let tag = h2_tag(key.hi);
+        let mut pos = (key.lo as usize) & self.mask;
+        loop {
+            let mut match_mask = unsafe { match_ctrl_16(self.ctrl.as_ptr().add(pos), tag) };
+            while match_mask != 0 {
+                let lane = match_mask.trailing_zeros() as usize;
+                let slot = (pos + lane) & self.mask;
+                if unsafe {
+                    *self.keys_lo.get_unchecked(slot) == key.lo
+                        && *self.keys_hi.get_unchecked(slot) == key.hi
+                } {
+                    let idx = unsafe { *self.val_idx.get_unchecked(slot) } as usize;
+                    return self.outcomes.get(idx);
+                }
+                match_mask &= match_mask - 1;
+            }
+            let empty_mask = unsafe { match_ctrl_16(self.ctrl.as_ptr().add(pos), CTRL_EMPTY) };
+            if empty_mask != 0 {
+                return None;
+            }
+            pos = (pos + 16) & self.mask;
+        }
+    }
+
+    fn insert(&mut self, key: GoalKey128, outcome: T) {
+        self.reserve_for_insert();
+        let tag = h2_tag(key.hi);
+        let cap = self.mask + 1;
+        let mut pos = (key.lo as usize) & self.mask;
+        loop {
+            let mut match_mask = unsafe { match_ctrl_16(self.ctrl.as_ptr().add(pos), tag) };
+            while match_mask != 0 {
+                let lane = match_mask.trailing_zeros() as usize;
+                let slot = (pos + lane) & self.mask;
+                if self.keys_lo[slot] == key.lo && self.keys_hi[slot] == key.hi {
+                    let idx = self.val_idx[slot] as usize;
+                    self.outcomes[idx] = outcome;
+                    return;
+                }
+                match_mask &= match_mask - 1;
+            }
+            let empty_mask = unsafe { match_ctrl_16(self.ctrl.as_ptr().add(pos), CTRL_EMPTY) };
+            if empty_mask != 0 {
+                let slot = (pos + empty_mask.trailing_zeros() as usize) & self.mask;
+                let idx = self.outcomes.len() as u32;
+                self.outcomes.push(outcome);
+                self.ctrl[slot] = tag;
+                if slot < 16 {
+                    self.ctrl[cap + slot] = tag;
+                }
+                self.keys_lo[slot] = key.lo;
+                self.keys_hi[slot] = key.hi;
+                self.val_idx[slot] = idx;
+                return;
+            }
+            pos = (pos + 16) & self.mask;
+        }
+    }
+}
+
+#[derive(Default)]
+struct CheckerDictTable {
+    instance_count: usize,
+    type_count: usize,
+    type_alias_count: usize,
+    self_instance: Option<usize>,
+    collecting_declarations: bool,
+    provisional_declarations: bool,
+    cur_mod_params_len: usize,
+    current_module: String,
+    active_reprs_hash: u64,
+    table: DictTable<LocalId>,
+}
+
+struct InternalSolveErr {
+    error: Error,
+    cycle_root: Option<GoalKey128>,
+}
+
+impl InternalSolveErr {
+    fn plain(error: Error) -> Self {
+        Self {
+            error,
+            cycle_root: None,
+        }
+    }
+
+    fn cycle(error: Error, root: GoalKey128) -> Self {
+        Self {
+            error,
+            cycle_root: Some(root),
+        }
+    }
+}
+
+impl From<Error> for InternalSolveErr {
+    fn from(error: Error) -> Self {
+        Self::plain(error)
+    }
 }
 
 enum ResolverUni<'a> {
@@ -68,13 +549,634 @@ impl ResolverUni<'_> {
     fn set_defer_stuck_families(&mut self, enabled: bool) { self.with_mut(|u| u.set_defer_stuck_families(enabled)); }
 }
 
-struct DictionaryResolver<'a> {
+/// Tabled typeclass/dictionary resolver following Selsam, Ullrich, and de Moura,
+/// "Tabled Typeclass Resolution" (2020, arXiv:2001.04301):
+/// - Maintains an active-goal stack (`active`) of alpha-canonicalized goals for
+///   immediate cycle detection (`A -> B -> A`) instead of exhausting depth bounds.
+/// - Tables ground results and reusable open answers by scope and canonical
+///   goal. Open failures and ambiguous trials must be retried after improvement.
+struct DictionaryResolver<'a, B = LocalId> {
     checker: &'a Checker,
     uni: ResolverUni<'a>,
     transfers: Vec<DictionaryTransfer>,
+    table: DictTable<B>,
+    active: ActiveGoalStack,
+    searches: Vec<(String, String)>,
 }
 
-impl DictionaryResolver<'_> {
+/// A coherent instance head can produce at most one answer. A suspended
+/// generator owns no unifier snapshot. Its consumers keep their original
+/// evidence slots and resume against the caller's current substitution.
+/// This table lives for one binding or one selected instance, never across
+/// speculative rollbacks. Lexical and literal-dependent requests retry
+/// independently, as their key would need the surrounding environment too.
+#[derive(Default)]
+struct WaitingGoals {
+    generators: HashMap<GoalKey128, Vec<usize>>,
+}
+
+impl WaitingGoals {
+    fn key(uni: &ResolverUni<'_>, goal: &ClassApp) -> Option<GoalKey128> {
+        let current = uni.zonk_class(goal);
+        let mut state = CanonState::new(uni);
+        let mut hash = GoalHasher128::new();
+        state.write_class_app(&current, &mut hash);
+        (!state.is_ground && !state.flexible_region && !state.metas.is_empty()
+            && state.metas.iter().all(|&(tag, _)| tag == b't')).then(|| hash.finish())
+    }
+
+    // A variant has one producer. Retain the consumers separately, since
+    // different caller slots can become concrete at different times.
+    fn attach(&mut self, uni: &ResolverUni<'_>, goal: &ClassApp, slot: usize) -> bool {
+        if self.generators.is_empty() { return false; }
+        let Some(key) = Self::key(uni, goal) else { return false };
+        let Some(consumers) = self.generators.get_mut(&key) else { return false };
+        consumers.push(slot);
+        true
+    }
+
+    fn suspend(&mut self, uni: &ResolverUni<'_>, goal: &ClassApp, slot: usize) -> bool {
+        let Some(key) = Self::key(uni, goal) else { return false };
+        self.generators.entry(key).or_default().push(slot);
+        true
+    }
+
+    // Only improved consumers re-enter search. Sort by source position
+    // so hash iteration cannot affect instance selection or diagnostics.
+    fn wake<'a>(&mut self, uni: &ResolverUni<'_>, goal: impl Fn(usize) -> &'a ClassApp, ready: &mut Vec<usize>) {
+        self.generators.retain(|key, consumers| {
+            consumers.retain(|&slot| {
+                if Self::key(uni, goal(slot)) == Some(*key) { return true; }
+                ready.push(slot);
+                false
+            });
+            !consumers.is_empty()
+        });
+        ready.sort_unstable();
+    }
+
+    fn drain(&mut self, pending: &mut Vec<usize>) {
+        for (_, consumers) in self.generators.drain() { pending.extend(consumers); }
+        pending.sort_unstable();
+    }
+
+}
+
+struct CanonState<'a> {
+    uni: &'a ResolverUni<'a>,
+    /// Compact flat list of `(tag_byte, meta_id)` — zero allocation for ground goals!
+    metas: Vec<(u8, usize)>,
+    is_ground: bool,
+    flexible_region: bool,
+}
+
+impl<'a> CanonState<'a> {
+    fn new(uni: &'a ResolverUni<'a>) -> Self {
+        Self {
+            uni,
+            metas: Vec::new(),
+            is_ground: true,
+            flexible_region: false,
+        }
+    }
+
+    fn intern_meta(&mut self, tag: &str, id: usize) -> usize {
+        self.is_ground = false;
+        let tb = tag.as_bytes().first().copied().unwrap_or(0);
+        if let Some(slot) = self.metas.iter().position(|&(t, m)| t == tb && m == id) {
+            slot
+        } else {
+            let slot = self.metas.len();
+            self.metas.push((tb, id));
+            slot
+        }
+    }
+
+    fn check_region(&mut self, r: &crate::intern::Interned, out: &mut GoalHasher128) {
+        let resolved = self.uni.with_ref(|u| u.resolve_region(*r));
+        if self.uni.with_ref(|u| u.is_flex_region(resolved)) {
+            self.is_ground = false;
+            self.flexible_region = true;
+        }
+        out.push_str(resolved.as_str());
+    }
+
+    #[crate::grows_stack]
+    fn write_row(&mut self, row: &EffRow, out: &mut GoalHasher128) {
+        let rz = self.uni.zonk_row(row);
+        out.push('{');
+        for (i, l) in rz.labels.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(l.head.as_str());
+            if let Some(arg) = &l.arg {
+                out.push('(');
+                self.check_region(arg, out);
+                out.push(')');
+            }
+            if let Some(ty) = &l.ty_arg {
+                out.push('[');
+                self.write_ty(ty, out);
+                out.push(']');
+            }
+        }
+        out.push('|');
+        match &rz.tail {
+            RowTail::Closed => out.push('.'),
+            RowTail::Rigid(name) => {
+                out.push('R');
+                out.push_str(name.as_str());
+            }
+            RowTail::Meta(m) => {
+                let slot = self.intern_meta("row", m.0);
+                let _ = std::fmt::Write::write_fmt(out, format_args!("?r{slot}"));
+            }
+        }
+        out.push('}');
+    }
+
+    #[crate::grows_stack]
+    fn write_idx(&mut self, term: &ITerm, out: &mut GoalHasher128) {
+        let tz = self.uni.with_ref(|u| u.resolve_idx(term));
+        match &tz {
+            ITerm::Var(v) => {
+                out.push_str("V(");
+                out.push_str(v.as_str());
+                out.push(')');
+            }
+            ITerm::LocalValue(id) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("LV({})", id.0));
+            }
+            ITerm::Evidence(ev) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("EV({ev:?})"));
+            }
+            ITerm::Num(n) => {
+                out.push_str("N(");
+                out.push_str(n.as_str());
+                out.push(')');
+            }
+            ITerm::Fn(f) => {
+                out.push_str("Fn(");
+                out.push_str(f.as_str());
+                out.push(')');
+            }
+            ITerm::Inst(inst) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Inst({:?}", inst.head));
+                for t in inst.embedded_types() {
+                    out.push(',');
+                    self.write_ty(&t, out);
+                }
+                for t in inst.terms() {
+                    out.push(',');
+                    self.write_idx(t, out);
+                }
+                out.push(')');
+            }
+            ITerm::Lam(x, body) => {
+                out.push_str("ILam(");
+                out.push_str(x.as_str());
+                out.push(',');
+                self.write_idx(body, out);
+                out.push(')');
+            }
+            ITerm::App(f, args) => {
+                out.push_str("IApp(");
+                self.write_idx(f, out);
+                for a in args {
+                    out.push(',');
+                    self.write_idx(a, out);
+                }
+                out.push(')');
+            }
+            ITerm::Bin(op, a, b) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("IBin({op:?},"));
+                self.write_idx(a, out);
+                out.push(',');
+                self.write_idx(b, out);
+                out.push(')');
+            }
+            ITerm::TyFamily(f, args) => {
+                out.push_str("ITF(");
+                out.push_str(f.as_str());
+                for a in args {
+                    out.push(',');
+                    self.write_ty(a, out);
+                }
+                out.push(')');
+            }
+            ITerm::Proj(b, f) => {
+                out.push_str("IProj(");
+                self.write_idx(b, out);
+                out.push(',');
+                out.push_str(f.as_str());
+                out.push(')');
+            }
+            ITerm::Force(x) => {
+                out.push_str("IForce(");
+                self.write_idx(x, out);
+                out.push(')');
+            }
+            ITerm::Delay(x) => {
+                out.push_str("IDelay(");
+                self.write_idx(x, out);
+                out.push(')');
+            }
+            ITerm::Codata(n, fs) => {
+                out.push_str("ICodata(");
+                out.push_str(n.as_str());
+                for (k, v) in fs {
+                    out.push(',');
+                    out.push_str(k.as_str());
+                    out.push('=');
+                    self.write_idx(v, out);
+                }
+                out.push(')');
+            }
+            ITerm::MVar(m) => {
+                let slot = self.intern_meta("idx", *m);
+                let _ = std::fmt::Write::write_fmt(out, format_args!("?i{slot}"));
+            }
+        }
+    }
+
+    #[crate::grows_stack]
+    fn write_prop(&mut self, prop: &PTerm, out: &mut GoalHasher128) {
+        let pz = self.uni.resolve_prop(prop);
+        match &pz {
+            PTerm::Lit(b) => out.push_str(if *b { "PTrue" } else { "PFalse" }),
+            PTerm::Cmp(op, a, b) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("PCmp({op:?},"));
+                self.write_idx(a, out);
+                out.push(',');
+                self.write_idx(b, out);
+                out.push(')');
+            }
+            PTerm::Eq(a, b) => {
+                out.push_str("PEq(");
+                self.write_idx(a, out);
+                out.push(',');
+                self.write_idx(b, out);
+                out.push(')');
+            }
+            PTerm::Bisim(ty, a, b) => {
+                out.push_str("PBisim(");
+                self.write_ty(ty, out);
+                out.push(',');
+                self.write_idx(a, out);
+                out.push(',');
+                self.write_idx(b, out);
+                out.push(')');
+            }
+            PTerm::Not(p) => {
+                out.push_str("PNot(");
+                self.write_prop(p, out);
+                out.push(')');
+            }
+            PTerm::And(a, b) => {
+                out.push_str("PAnd(");
+                self.write_prop(a, out);
+                out.push(',');
+                self.write_prop(b, out);
+                out.push(')');
+            }
+            PTerm::Or(a, b) => {
+                out.push_str("POr(");
+                self.write_prop(a, out);
+                out.push(',');
+                self.write_prop(b, out);
+                out.push(')');
+            }
+            PTerm::Implies(a, b) => {
+                out.push_str("PImp(");
+                self.write_prop(a, out);
+                out.push(',');
+                self.write_prop(b, out);
+                out.push(')');
+            }
+            PTerm::Iff(a, b) => {
+                out.push_str("PIff(");
+                self.write_prop(a, out);
+                out.push(',');
+                self.write_prop(b, out);
+                out.push(')');
+            }
+            PTerm::Forall(x, ty, body) => {
+                out.push_str("PAll(");
+                out.push_str(x);
+                out.push(':');
+                self.write_ty(ty, out);
+                out.push(',');
+                self.write_prop(body, out);
+                out.push(')');
+            }
+            PTerm::Exists(x, ty, body) => {
+                out.push_str("PEx(");
+                out.push_str(x);
+                out.push(':');
+                self.write_ty(ty, out);
+                out.push(',');
+                self.write_prop(body, out);
+                out.push(')');
+            }
+            PTerm::App(f, args) => {
+                out.push_str("PApp(");
+                out.push_str(f);
+                for a in args {
+                    out.push(',');
+                    self.write_idx(a, out);
+                }
+                out.push(')');
+            }
+            PTerm::Pred(p, a) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("PPred({p:?},"));
+                self.write_idx(a, out);
+                out.push(')');
+            }
+            PTerm::Var(v) => {
+                out.push_str("PV(");
+                out.push_str(v);
+                out.push(')');
+            }
+            PTerm::MVar(m) => {
+                let slot = self.intern_meta("prp", *m);
+                let _ = std::fmt::Write::write_fmt(out, format_args!("?p{slot}"));
+            }
+        }
+    }
+
+    #[crate::grows_stack]
+    fn write_ty(&mut self, ty: &Ty, out: &mut GoalHasher128) {
+        let tz = self.uni.zonk(ty);
+        match &tz {
+            Ty::Int => out.push_str("Int"),
+            Ty::Nat => out.push_str("Nat"),
+            Ty::Bool => out.push_str("Bool"),
+            Ty::Unit => out.push_str("Unit"),
+            Ty::Bytes => out.push_str("Bytes"),
+            Ty::Sym => out.push_str("Sym"),
+            Ty::Prim(s) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Prim({s:?})"));
+            }
+            Ty::Param(p) => {
+                out.push_str("Param(");
+                out.push_str(p.as_str());
+                out.push(')');
+            }
+            Ty::Region(r) => {
+                out.push_str("Reg(");
+                self.check_region(r, out);
+                out.push(')');
+            }
+            Ty::Meta(m) => {
+                let slot = self.intern_meta("ty", m.0);
+                let _ = std::fmt::Write::write_fmt(out, format_args!("?t{slot}"));
+            }
+            Ty::Adt(n, args) => {
+                out.push_str("Adt(");
+                out.push_str(n.as_str());
+                for a in args {
+                    out.push(',');
+                    self.write_ty(a, out);
+                }
+                out.push(')');
+            }
+            Ty::Tuple(args) => {
+                out.push_str("Tup(");
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    self.write_ty(a, out);
+                }
+                out.push(')');
+            }
+            Ty::Fun(a, m, eff, b) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Fun({m:?},"));
+                self.write_ty(a, out);
+                out.push(',');
+                self.write_row(eff, out);
+                out.push(',');
+                self.write_ty(b, out);
+                out.push(')');
+            }
+            Ty::Thunk { eff, inner } => {
+                out.push_str("Thunk(");
+                self.write_row(eff, out);
+                out.push(',');
+                self.write_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Row(eff) => {
+                out.push_str("Row(");
+                self.write_row(eff, out);
+                out.push(')');
+            }
+            Ty::Later { clock, inner } => {
+                out.push_str("Later(");
+                if let Some(c) = clock {
+                    self.check_region(c, out);
+                }
+                out.push(',');
+                self.write_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Lazy { eff, region, inner } => {
+                out.push_str("Lazy(");
+                self.write_row(eff, out);
+                out.push(',');
+                self.check_region(region, out);
+                out.push(',');
+                self.write_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Ref(r, inner) => {
+                out.push_str("Ref(");
+                self.check_region(r, out);
+                out.push(',');
+                self.write_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Mut(r, inner) => {
+                out.push_str("Mut(");
+                self.check_region(r, out);
+                out.push(',');
+                self.write_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Handler {
+                label,
+                input,
+                output,
+                eff,
+                resumption,
+            } => {
+                let _ = std::fmt::Write::write_fmt(
+                    out,
+                    format_args!("Handler({},{resumption:?},", label.head),
+                );
+                if let Some(arg) = &label.arg {
+                    self.check_region(arg, out);
+                }
+                out.push(',');
+                if let Some(ty) = &label.ty_arg {
+                    self.write_ty(ty, out);
+                }
+                out.push(',');
+                self.write_ty(input, out);
+                out.push(',');
+                self.write_ty(output, out);
+                out.push(',');
+                self.write_row(eff, out);
+                out.push(')');
+            }
+            Ty::Sort(s) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Sort({s:?})"));
+            }
+            Ty::Idx(term) => {
+                out.push_str("Idx(");
+                self.write_idx(term, out);
+                out.push(')');
+            }
+            Ty::Prp(prop) => {
+                out.push_str("Prp(");
+                self.write_prop(prop, out);
+                out.push(')');
+            }
+            Ty::Pi {
+                var,
+                dom,
+                mult,
+                eff,
+                cod,
+            } => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Pi({var},{mult:?},"));
+                self.write_ty(dom, out);
+                out.push(',');
+                self.write_row(eff, out);
+                out.push(',');
+                self.write_ty(cod, out);
+                out.push(')');
+            }
+            Ty::Sigma { var, dom, cod } => {
+                out.push_str("Sig(");
+                out.push_str(var.as_str());
+                out.push(',');
+                self.write_ty(dom, out);
+                out.push(',');
+                self.write_ty(cod, out);
+                out.push(')');
+            }
+            Ty::Ptr { role, pointee } => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Ptr({role:?},"));
+                self.write_ty(pointee, out);
+                out.push(')');
+            }
+            Ty::App(f, args) => {
+                out.push_str("App(");
+                self.write_ty(f, out);
+                for a in args {
+                    out.push(',');
+                    self.write_ty(a, out);
+                }
+                out.push(')');
+            }
+            Ty::Former(f) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Former({f:?})"));
+            }
+            Ty::Forall(scheme) => {
+                let _ = std::fmt::Write::write_fmt(
+                    out,
+                    format_args!(
+                        "Forall({:?},{:?},{:?},{:?},",
+                        scheme.params, scheme.row_params, scheme.region_params, scheme.ctx
+                    ),
+                );
+                self.write_ty(&scheme.ty, out);
+                out.push(')');
+            }
+            Ty::Qual(ctx, body) => {
+                out.push_str("Qual(");
+                for (_, c) in ctx {
+                    self.write_class_app(c, out);
+                    out.push(';');
+                }
+                self.write_ty(body, out);
+                out.push(')');
+            }
+            Ty::Via(inner, inst) => {
+                out.push_str("Via(");
+                self.write_ty(inner, out);
+                out.push(',');
+                out.push_str(inst.as_str());
+                out.push(')');
+            }
+        }
+    }
+
+    fn write_class_app(&mut self, wanted: &ClassApp, out: &mut GoalHasher128) {
+        out.push_str(wanted.class.as_str());
+        out.push('[');
+        for (i, a) in wanted.args.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            self.write_ty(a, out);
+        }
+        out.push(']');
+    }
+}
+
+fn canon_class_app(uni: &ResolverUni<'_>, wanted: &ClassApp) -> (GoalKey128, bool) {
+    let mut state = CanonState::new(uni);
+    let mut out = GoalHasher128::new();
+    state.write_class_app(wanted, &mut out);
+    (out.finish(), state.is_ground)
+}
+
+fn scope_cache_key<B: ScopeBinderKey>(uni: &ResolverUni<'_>, scope: &[(B, ClassApp)]) -> Option<GoalKey128> {
+    if scope.is_empty() {
+        return Some(GoalKey128::default());
+    }
+    let mut out = GoalHasher128::new();
+    for (i, (b, c)) in scope.iter().enumerate() {
+        if i > 0 {
+            out.push(';');
+        }
+        b.feed_binder_hash(&mut out);
+        out.push(':');
+        let cz = uni.zonk_class(c);
+        let (ckey, ground) = canon_class_app(uni, &cz);
+        if !ground { return None; }
+        out.mix_u64(ckey.lo);
+        out.mix_u64(ckey.hi);
+    }
+    Some(out.finish())
+}
+
+impl<'a, B> DictionaryResolver<'a, B> {
+    fn new(checker: &'a Checker, uni: ResolverUni<'a>) -> Self {
+        Self::with_table(checker, uni, DictTable::default())
+    }
+
+    fn with_table(checker: &'a Checker, uni: ResolverUni<'a>, table: DictTable<B>) -> Self {
+        Self {
+            checker,
+            uni,
+            transfers: Vec::new(),
+            table,
+            active: ActiveGoalStack::default(),
+            searches: Vec::new(),
+        }
+    }
+
+    fn record_search(&mut self, class: &str, head: &str) {
+        self.searches.push((class.to_string(), head.to_string()));
+        self.checker.record_instance_search(class, head);
+    }
+}
+
+impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
     fn literal_metas(&self) -> Vec<EitherMeta> {
         let mut result = Vec::new();
         for pending in &self.checker.literal_pends {
@@ -96,7 +1198,7 @@ impl DictionaryResolver<'_> {
         result
     }
 
-    fn lexical<B: Clone>(&mut self, wanted: &ClassApp, scope: &[(B, ClassApp)]) -> Option<DictExpr<B>> {
+    fn lexical(&mut self, wanted: &ClassApp, scope: &[(B, ClassApp)]) -> Option<DictExpr<B>> {
         let wanted_z = self.uni.zonk_class(wanted);
         for (local, binder) in scope.iter().rev() {
             let binder_z = self.uni.zonk_class(binder);
@@ -116,13 +1218,37 @@ impl DictionaryResolver<'_> {
         None
     }
 
-    fn solve<B: Clone + From<LocalId>>(
+    fn solve(
         &mut self,
         wanted: &ClassApp,
         scope: &[(B, ClassApp)],
         depth: usize,
         span: ast::Span,
     ) -> Result<SolveOutcome<B>> {
+        let outcome = self.solve_core(wanted, scope, depth, span).map_err(|e| e.error)?;
+        if !matches!(outcome, Ambiguous) || !scope.is_empty() {
+            return Ok(outcome);
+        }
+        let trial = self.uni.snapshot();
+        if check_dictionary_answers::improve(self.checker, &mut self.uni, std::slice::from_ref(wanted), &mut self.searches) {
+            let checked = self.solve_core(wanted, scope, depth, span);
+            if matches!(checked, Ok(Solved(_))) {
+                self.uni.commit(trial);
+                return checked.map_err(|e| e.error);
+            }
+        }
+        self.uni.rollback_to(trial);
+        Ok(Ambiguous)
+    }
+
+    #[crate::grows_stack]
+    fn solve_core(
+        &mut self,
+        wanted: &ClassApp,
+        scope: &[(B, ClassApp)],
+        depth: usize,
+        span: ast::Span,
+    ) -> std::result::Result<SolveOutcome<B>, InternalSolveErr> {
         let saved_defer = self.uni.defer_stuck_families();
         self.uni.set_defer_stuck_families(false);
         let res = self.solve_inner(wanted, scope, depth, span);
@@ -136,7 +1262,7 @@ impl DictionaryResolver<'_> {
     /// field, whose type `a` takes; any other type needs a `HasField`
     /// constraint in scope. A record's evidence is never guessed from the
     /// field name, so records may share field names freely.
-    fn solve_has_field<B: Clone>(
+    fn solve_has_field(
         &mut self,
         wanted: &ClassApp,
         scope: &[(B, ClassApp)],
@@ -211,25 +1337,29 @@ impl DictionaryResolver<'_> {
         }
     }
 
-    fn solve_inner<B: Clone + From<LocalId>>(
+    fn solve_inner(
         &mut self,
         wanted: &ClassApp,
         scope: &[(B, ClassApp)],
         depth: usize,
         span: ast::Span,
-    ) -> Result<SolveOutcome<B>> {
-        if depth > 64 {
-            return Err(Error::at(
+    ) -> std::result::Result<SolveOutcome<B>, InternalSolveErr> {
+        let wanted_z = self.uni.zonk_class(wanted);
+        // Long finite proofs can outlive the shallow path. Cycle checking
+        // below is still mandatory. Limit term growth and unsupported kinds.
+        if depth > 64 && !check_dictionary_answers::bounded(&self.uni, &wanted_z) {
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 "dictionary resolution too deep (recursive instance?)",
-            ));
+            )));
         }
-        let wanted_z = self.uni.zonk_class(wanted);
-        if wanted_z.class == "HasField" {
-            return self.solve_has_field(&wanted_z, scope, span);
+        if wanted_z.class == "HasField" && !matches!(wanted_z.args.get(1), Some(Ty::Adt(..))) {
+            return self.solve_has_field(&wanted_z, scope, span).map_err(InternalSolveErr::plain);
         }
         // The same lexical matcher serves term calls and law telescopes.
-        if let Some(dictionary) = self.lexical(&wanted_z, scope) { return Ok(Solved(dictionary)); }
+        if wanted_z.class != "HasField" {
+            if let Some(dictionary) = self.lexical(&wanted_z, scope) { return Ok(Solved(dictionary)); }
+        }
         // Runtime and user lexical capabilities are lexical evidence only:
         // there are no global instances (decision D21).
         if self.checker.is_capability(&wanted_z.class) {
@@ -238,11 +1368,176 @@ impl DictionaryResolver<'_> {
             } else {
                 "supply one lexically with `with (cap = ...) in` or `f @{cap = ...}`, or take it in a constraint"
             };
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("no {} capability in scope; {}", wanted_z, hint),
+            )));
+        }
+
+        let mut canonical = CanonState::new(&self.uni);
+        let mut hash = GoalHasher128::new();
+        canonical.write_class_app(&wanted_z, &mut hash);
+        let goal_key = hash.finish();
+        let is_ground = canonical.is_ground;
+        if let Some(pos) = self.active.position(goal_key) {
+            let chain: String = self.active.goals[pos..]
+                .iter()
+                .map(|g| crate::diagnostic!("{}", g))
+                .chain(std::iter::once(crate::diagnostic!("{}", wanted_z)))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            return Err(InternalSolveErr::cycle(
+                Error::at(
+                    span,
+                    format!("recursive instance cycle in dictionary resolution: {chain}"),
+                ),
+                goal_key,
             ));
         }
+
+        let slots = if !is_ground && !canonical.flexible_region && scope.is_empty() {
+            let literals = self.literal_metas();
+            canonical.metas.iter().map(|&(tag, id)| {
+                (tag == b't' && !literals.contains(&EitherMeta::Type(MetaId(id)))).then_some(MetaId(id))
+            }).collect::<Option<Vec<_>>>().filter(|v| !v.is_empty())
+        } else { None };
+        let scope_key = if (is_ground || slots.is_some()) && !self.checker.provisional_declarations {
+            scope_cache_key(&self.uni, scope)
+        } else { None };
+        let table_key = if let Some(scope_key) = scope_key {
+            let k = if scope.is_empty() {
+                goal_key
+            } else {
+                GoalKey128::combine(scope_key, goal_key)
+            };
+            if let Some(entry) = self.table.get(k).cloned() {
+                match entry {
+                    DictTableOutcome::Solved { answer, mut expr, mut transfers, searches } => {
+                        let replayed = match (answer, &slots) {
+                            (None, None) => {
+                                if let DictExpr::Field(_, _, at) = &mut expr { *at = span; }
+                                true
+                            }
+                            (Some(answer), Some(ids)) if ids.len() == answer.slots.len() => {
+                                // Never zonk old slot IDs in the caller's store. They may
+                                // already name unrelated types after a rollback.
+                                let rename: HashMap<_, _> = answer.slots.into_iter()
+                                    .zip(ids.iter().copied().map(Ty::Meta)).collect();
+                                let empty = Unifier::new();
+                                let snapshot = self.uni.snapshot();
+                                let ok = ids.iter().zip(&answer.values).all(|(&id, value)| {
+                                    self.uni.unify(&Ty::Meta(id), &empty.subst_metas(value, &rename)).is_ok()
+                                }) && map_answer_types(&mut expr, &mut transfers, span,
+                                    &mut |ty| Some(empty.subst_metas(ty, &rename))).is_some();
+                                if ok { self.uni.commit(snapshot); } else { self.uni.rollback_to(snapshot); }
+                                ok
+                            }
+                            _ => false,
+                        };
+                        if replayed {
+                            self.table.hits += 1;
+                            for (c, h) in &searches { self.record_search(c, h); }
+                            for mut t in transfers {
+                                t.span = span;
+                                self.transfers.push(t);
+                            }
+                            return Ok(Solved(expr));
+                        }
+                    }
+                    DictTableOutcome::Failed {
+                        message,
+                        searches,
+                        cycle_root,
+                    } => {
+                        if cycle_root.is_none() || cycle_root == Some(goal_key) {
+                            self.table.hits += 1;
+                            for (c, h) in &searches {
+                                self.record_search(c, h);
+                            }
+                            return Err(InternalSolveErr::plain(Error::at(span, message)));
+                        }
+                    }
+                }
+            }
+            Some(k)
+        } else {
+            None
+        };
+
+        self.active.push(goal_key, wanted_z.clone());
+        let transfers_start = self.transfers.len();
+        let searches_start = self.searches.len();
+        let res = self.solve_uncached(&wanted_z, scope, depth, span);
+        self.active.pop();
+
+        match res {
+            Ok(Solved(expr)) => {
+                if let Some(k) = table_key {
+                    let mut saved = expr.clone();
+                    let mut transfers = self.transfers[transfers_start..].to_vec();
+                    let answer = slots.and_then(|slots| {
+                        let mut freeze = |ty: &Ty| {
+                            let ty = self.uni.zonk(ty);
+                            let mut state = CanonState::new(&self.uni);
+                            state.write_ty(&ty, &mut GoalHasher128::new());
+                            let portable = state.is_ground || (!state.flexible_region && !state.metas.is_empty() &&
+                                state.metas.iter().all(|&(tag, id)| tag == b't' && slots.contains(&MetaId(id))));
+                            portable.then_some(ty)
+                        };
+                        let values = slots.iter().map(|&id| freeze(&Ty::Meta(id))).collect::<Option<Vec<_>>>()?;
+                        map_answer_types(&mut saved, &mut transfers, span, &mut freeze)?;
+                        Some(OpenAnswer { slots, values })
+                    });
+                    if is_ground || answer.is_some() {
+                        self.table.insert(k, DictTableOutcome::Solved {
+                            answer,
+                            expr: saved,
+                            transfers,
+                            searches: self.searches[searches_start..].to_vec(),
+                        });
+                    }
+                }
+                Ok(Solved(expr))
+            }
+            Ok(Ambiguous) => {
+                self.transfers.truncate(transfers_start);
+                self.searches.truncate(searches_start);
+                Ok(Ambiguous)
+            }
+            Err(mut err) => {
+                self.transfers.truncate(transfers_start);
+                let self_contained_cycle = err.cycle_root == Some(goal_key);
+                if self_contained_cycle {
+                    err.cycle_root = None;
+                }
+                if let Some(k) = table_key {
+                    if is_ground && err.cycle_root.is_none() && !err.error.message.starts_with("dictionary resolution too deep") {
+                        self.table.insert(
+                            k,
+                            DictTableOutcome::Failed {
+                                message: err.error.message.clone(),
+                                searches: self.searches[searches_start..].to_vec(),
+                                cycle_root: None,
+                            },
+                        );
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn solve_uncached(
+        &mut self,
+        wanted_z: &ClassApp,
+        scope: &[(B, ClassApp)],
+        depth: usize,
+        span: ast::Span,
+    ) -> std::result::Result<SolveOutcome<B>, InternalSolveErr> {
+        if wanted_z.class == "HasField" {
+            return self.solve_has_field(wanted_z, scope, span).map_err(InternalSolveErr::plain);
+        }
+        let wanted = wanted_z;
         let class = wanted_z.class.clone();
         // The `Copy` class is compiler-known with structural instances
         // (ownership and usage design, section 3); there are no user
@@ -256,19 +1551,19 @@ impl DictionaryResolver<'_> {
                 return if self.checker.copy_structural(t, scope, &mut Vec::new()) {
                     Ok(Solved(DictExpr::Marker))
                 } else {
-                    Err(Error::at(
+                    Err(InternalSolveErr::plain(Error::at(
                         span,
                         crate::diagnostic!(
                             "no Copy evidence for {} (copying needs a Copy type or a `Copy a =>` constraint)",
                             t
                         ),
-                    ))
+                    )))
                 };
             }
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("Copy expects exactly one type argument, got {}", wanted_z),
-            ));
+            )));
         }
         if class == "Share" {
             if let [t] = wanted_z.args.as_slice() {
@@ -278,19 +1573,19 @@ impl DictionaryResolver<'_> {
                 return if self.checker.share_structural(t, scope, &mut Vec::new()) {
                     Ok(Solved(DictExpr::Marker))
                 } else {
-                    Err(Error::at(
+                    Err(InternalSolveErr::plain(Error::at(
                         span,
                         crate::diagnostic!(
                             "no Share evidence for {} (sharing across concurrent/abandoned workers requires a Share type or a `Share a =>` constraint)",
                             t
                         ),
-                    ))
+                    )))
                 };
             }
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("Share expects exactly one type argument, got {}", wanted_z),
-            ));
+            )));
         }
         // `Nonempty a` is compiler-known with structural instances: a type
         // is inhabited when one of its constructors has every field
@@ -304,19 +1599,19 @@ impl DictionaryResolver<'_> {
                 return if !self.checker.type_is_uninhabited(t, &mut std::collections::HashSet::new()) {
                     Ok(Solved(DictExpr::Marker))
                 } else {
-                    Err(Error::at(
+                    Err(InternalSolveErr::plain(Error::at(
                         span,
                         crate::diagnostic!(
                             "no Nonempty evidence for {} (a `#[diverges]` return type must be provably inhabited)",
                             t
                         ),
-                    ))
+                    )))
                 };
             }
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("Nonempty expects exactly one type argument, got {}", wanted_z),
-            ));
+            )));
         }
         if class == "Kernel" {
             if let [t] = wanted_z.args.as_slice() {
@@ -325,16 +1620,16 @@ impl DictionaryResolver<'_> {
                 }
                 return match self.checker.kernel_structural(t, scope) {
                     Ok(()) => Ok(Solved(DictExpr::Marker)),
-                    Err(reason) => Err(Error::at(
+                    Err(reason) => Err(InternalSolveErr::plain(Error::at(
                         span,
                         crate::diagnostic!("no Kernel evidence for {}: {}", t, reason),
-                    )),
+                    ))),
                 };
             }
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("Kernel expects exactly one type argument, got {}", wanted_z),
-            ));
+            )));
         }
         if class == "Boxed" {
             if let [t] = wanted_z.args.as_slice() {
@@ -343,16 +1638,16 @@ impl DictionaryResolver<'_> {
                 }
                 return match self.checker.boxed_structural(t, scope) {
                     Ok(()) => Ok(Solved(DictExpr::Marker)),
-                    Err(reason) => Err(Error::at(
+                    Err(reason) => Err(InternalSolveErr::plain(Error::at(
                         span,
                         crate::diagnostic!("no Boxed evidence for {}: {}", t, reason),
-                    )),
+                    ))),
                 };
             }
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("Boxed expects exactly one type argument, got {}", wanted_z),
-            ));
+            )));
         }
         if matches!(class.as_str(), "Direct" | "Concurrent" | "ParSafe") {
             if let [r] = wanted_z.args.as_slice() {
@@ -378,16 +1673,16 @@ impl DictionaryResolver<'_> {
                 };
                 return match res {
                     Ok(()) => Ok(Solved(DictExpr::Marker)),
-                    Err(reason) => Err(Error::at(
+                    Err(reason) => Err(InternalSolveErr::plain(Error::at(
                         span,
                         crate::diagnostic!("no {} evidence for {}: {}", class, r, reason),
-                    )),
+                    ))),
                 };
             }
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("{} expects exactly one row argument, got {}", class, wanted_z),
-            ));
+            )));
         }
         if class == "Is" {
             if let [have, need] = wanted_z.args.as_slice() {
@@ -430,26 +1725,26 @@ impl DictionaryResolver<'_> {
                         .get(&(span.line(), span.col()))
                     {
                         if let Some(weak) = facts.iter().rfind(|f| !Checker::optic_is_subkind(f.new_kind, n)) {
-                            return Err(Error::at(
+                            return Err(InternalSolveErr::plain(Error::at(
                                 weak.span,
                                 format!(
                                     "optic has kind `{have_disp}`, not `{need_disp}`: `{}` ({})",
                                     weak.seg_text, weak.reason
                                 ),
-                            ));
+                            )));
                         }
                     }
-                    return Err(Error::at(
+                    return Err(InternalSolveErr::plain(Error::at(
                         span,
                         format!(
                             "optic has kind `{have_disp}`, which cannot be used as `{need_disp}`"
                         ),
-                    ));
+                    )));
                 }
-                return Err(Error::at(
+                return Err(InternalSolveErr::plain(Error::at(
                     span,
                     crate::diagnostic!("optic kind `{}` does not satisfy `{}`", have_z, need_z),
-                ));
+                )));
             }
         }
         // Collection literals default their container when nothing else
@@ -476,6 +1771,7 @@ impl DictionaryResolver<'_> {
         let wanted_z = self.uni.zonk_class(wanted);
         let wanted_app = Ty::Adt(class.clone().into(), wanted_z.args.clone());
         let mut matches: Vec<MatchCand> = Vec::new();
+        let mut open_rule = false;
         // Candidate trials run inside `outer`. Every trial is rolled back
         // after its candidate is measured, so between trials the store only
         // gains the candidates' fresh instance parameters. The counters
@@ -495,7 +1791,7 @@ impl DictionaryResolver<'_> {
             .map(|t| self.uni.zonk(t).to_string())
             .and_then(|t| crate::driver::query::head_symbol(&t))
             .unwrap_or_else(|| "*".to_string());
-        self.checker.record_instance_search(&class, &bucket_head);
+        self.record_search(&class, &bucket_head);
         if let Some(idxs) = self.checker.resolution_class_indices(&class) {
             for &i in idxs {
                 if !self.checker.resolution_instances()[i].implicit && Some(i) != self.checker.self_instance
@@ -603,6 +1899,11 @@ impl DictionaryResolver<'_> {
                     sub.insert(p.clone(), t);
                 }
                 if !determined {
+                    // A premise may still determine a private parameter.
+                    // Keep the open goal suspended instead of committing
+                    // a competing nullary head before the join runs.
+                    open_rule |= !inst.ctx.is_empty()
+                        && inst.ctx.iter().all(|c| matches!(c, InstCtx::Dict(..)));
                     self.uni.rollback_to(trial);
                     continue;
                 }
@@ -632,6 +1933,13 @@ impl DictionaryResolver<'_> {
                     generic_head: !prop_params.is_empty() || !inst.prop_params.is_empty(),
                 });
             }
+        }
+        if open_rule && scope.is_empty()
+            && check_dictionary_answers::eligible(self.checker, &self.uni)
+            && WaitingGoals::key(&self.uni, &wanted_z).is_some()
+        {
+            self.uni.rollback_to(outer);
+            return Ok(Ambiguous);
         }
         if matches.is_empty() {
             if class == "Compose" {
@@ -667,28 +1975,28 @@ impl DictionaryResolver<'_> {
                                                 || self.uni.unify(b1_out, t2_out).is_err()
                                             {
                                                 self.uni.commit(outer);
-                                                return Err(Error::at(
+                                                return Err(InternalSolveErr::plain(Error::at(
                                                     span,
                                                     format!(
                                                         "cannot compose incompatible optics `{}` and `{}`",
                                                         self.uni.zonk(f_arg),
                                                         self.uni.zonk(g_arg),
                                                     ),
-                                                ));
+                                                )));
                                             }
                                         }
                                         self.uni.commit(outer);
                                         return Ok(Solved(DictExpr::Marker));
                                     }
                                     self.uni.commit(outer);
-                                    return Err(Error::at(
+                                    return Err(InternalSolveErr::plain(Error::at(
                                         span,
                                         format!(
                                             "cannot compose {} optic with {} optic",
                                             Checker::optic_display_kind(n1),
                                             Checker::optic_display_kind(n2),
                                         ),
-                                    ));
+                                    )));
                                 }
                             }
                         }
@@ -698,25 +2006,25 @@ impl DictionaryResolver<'_> {
                             {
                                 if let Err(msg) = self.uni.unify_rows(fe, &EffRow::pure()) {
                                     self.uni.rollback_to(outer);
-                                    return Err(Error::at(span, msg));
+                                    return Err(InternalSolveErr::plain(Error::at(span, msg)));
                                 }
                                 if let Err(msg) = crate::types::unify_mults(*fm, Mult::Many) {
                                     self.uni.rollback_to(outer);
-                                    return Err(Error::at(span, msg));
+                                    return Err(InternalSolveErr::plain(Error::at(span, msg)));
                                 }
                                 if self.uni.unify(s, t).is_err()
                                     || self.uni.unify(a, b).is_err()
                                     || self.uni.unify(a, ga).is_err()
                                 {
                                     self.uni.rollback_to(outer);
-                                    return Err(Error::at(
+                                    return Err(InternalSolveErr::plain(Error::at(
                                         span,
                                         crate::diagnostic!(
                                             "cannot compose incompatible optics `{}` and `{}`",
                                             self.uni.zonk(f_arg),
                                             self.uni.zonk(g_arg),
                                         ),
-                                    ));
+                                    )));
                                 }
                                 let k1z = self.uni.zonk(k1);
                                 if !self.uni.free_metas(&k1z).is_empty() {
@@ -726,13 +2034,13 @@ impl DictionaryResolver<'_> {
                                 if let Some(n1) = Checker::optic_kind_name(&k1z) {
                                     if Checker::optic_join_kind(n1, "K_Getter").is_none() {
                                         self.uni.commit(outer);
-                                        return Err(Error::at(
+                                        return Err(InternalSolveErr::plain(Error::at(
                                             span,
                                             format!(
                                                 "cannot compose {} optic with plain function (Getter)",
                                                 Checker::optic_display_kind(n1),
                                             ),
-                                        ));
+                                        )));
                                     }
                                 }
                                 self.uni.commit(outer);
@@ -742,15 +2050,15 @@ impl DictionaryResolver<'_> {
                         (Ty::Fun(_, m1, e1, res1), Ty::Fun(arg2, m2, e2, _)) => {
                             if let Err(msg) = self.uni.unify_rows(e1, e2) {
                                 self.uni.rollback_to(outer);
-                                return Err(Error::at(span, msg));
+                                return Err(InternalSolveErr::plain(Error::at(span, msg)));
                             }
                             if let Err(msg) = crate::types::unify_mults(*m1, Mult::Many) {
                                 self.uni.rollback_to(outer);
-                                return Err(Error::at(span, msg));
+                                return Err(InternalSolveErr::plain(Error::at(span, msg)));
                             }
                             if let Err(msg) = crate::types::unify_mults(*m2, Mult::Many) {
                                 self.uni.rollback_to(outer);
-                                return Err(Error::at(span, msg));
+                                return Err(InternalSolveErr::plain(Error::at(span, msg)));
                             }
                             if self.uni.unify(res1, arg2).is_ok() {
                                 self.uni.commit(outer);
@@ -762,14 +2070,24 @@ impl DictionaryResolver<'_> {
                 }
             }
             self.uni.commit(outer);
-            return Err(Error::at(
+            if let Some(labels) = wanted_z.class.rsplit('.').next().and_then(|c| c.strip_prefix("View$")) {
+                if let Some((record, types)) = wanted_z.args.split_first() {
+                    let fields = labels.split('$').zip(types)
+                        .map(|(name, ty)| format!("{name}: {ty}")).collect::<Vec<_>>().join(", ");
+                    return Err(InternalSolveErr::plain(Error::at(
+                        span,
+                        format!("shape mismatch: {record} must expose {{ {fields} }}"),
+                    )));
+                }
+            }
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!(
                     "no instance for {}{}",
                     wanted_z,
                     self.uni.with_ref(|u| undetermined_hint(u, &wanted_z))
                 ),
-            ));
+            )));
         }
         // Most-specific lattice resolution (refinement types design,
         // "instance heads at refinements"): among the candidates whose
@@ -820,13 +2138,13 @@ impl DictionaryResolver<'_> {
                 None => &wanted_z,
             };
             self.uni.commit(outer);
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!(
                     "coherence: instances `{}` (head {}) and `{}` (head {}) are incomparable constrained instances, and both match this refinement ({}) (the coherence rule: a use at a common refinement needs one most-specific instance; state one head with a predicate implying the other)",
                     a.name, a.target, b.name, b.target, point
                 ),
-            ));
+            )));
         } else {
             // One strongest class: a stated head beats the generic
             // transfer (most-specific, like typeclass instance selection);
@@ -946,6 +2264,7 @@ impl DictionaryResolver<'_> {
         let mut obligs: Vec<PropOblig> = Vec::new();
         let mut container: Option<GlobalId> = None;
         let mut subdicts: Vec<(String, Vec<Ty>)> = Vec::new();
+        let mut premises = Vec::new();
         for item in &ctx {
             let c = match item {
                 InstCtx::Dict(_, c) => Checker::subst_class_namespaces_rows(
@@ -969,52 +2288,98 @@ impl DictionaryResolver<'_> {
                     continue;
                 }
             };
-            let outcome = match self.solve(&c, scope, depth + 1, span) {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    self.uni.commit(selection);
-                    return Err(error);
-                }
-            };
-            match outcome {
-                Solved(d) => {
-                    // A sub-dictionary is applied inside the
-                    // outer instance's methods, never at a call
-                    // the caller sees: an instance whose methods
-                    // carry obligations over their own arguments
-                    // cannot serve one.
-                    if let DictExpr::Instance(id, _, _) = &d {
-                        if let Some(si) = self
-                            .checker
-                            .resolution_instances()
-                            .iter()
-                            .find(|i| i.base_id == *id && !i.method_obligs.is_empty())
-                        {
-                            let cz = self.uni.zonk_class(&c);
-                            self.uni.commit(selection);
-                            return Err(Error::at(
-                                span,
-                                Checker::method_oblig_refusal(si, &cz),
-                            ));
+            premises.push(c);
+        }
+        let mut answers: Vec<Option<DictExpr<B>>> = (0..premises.len()).map(|_| None).collect();
+        let mut pending: Vec<_> = (0..premises.len()).collect();
+        let mut waiting = WaitingGoals::default();
+        let share = scope.is_empty() && lits.is_empty() && !self.checker.provisional_declarations;
+        // A later premise can fix an earlier argument. Keep the selected
+        // head alive while that work proceeds, preserving evidence order
+        // independently of the order in which answers become available.
+        while !pending.is_empty() {
+            let mut progress = false;
+            let mut stalled = Vec::new();
+            let mut cycle = None;
+            for slot in pending {
+                let c = &premises[slot];
+                if share && waiting.attach(&self.uni, c, slot) { continue; }
+                let trial = self.uni.snapshot();
+                match self.solve_core(c, scope, depth + 1, span) {
+                    Ok(Solved(answer)) => {
+                        self.uni.commit(trial);
+                        answers[slot] = Some(answer);
+                        progress = true;
+                    }
+                    Ok(Ambiguous) => {
+                        self.uni.rollback_to(trial);
+                        if !share || !waiting.suspend(&self.uni, c, slot) {
+                            stalled.push(slot);
                         }
                     }
-                    // The generic transfer's rep-identity
-                    // dictionary is the container's: the same-class
-                    // sub-dictionary names its owner for the law
-                    // rows.
-                    if container.is_none() && c.class == class {
-                        if let DictExpr::Instance(id, _, _) = &d {
-                            container = Some(id.clone());
-                        }
+                    Err(error) if error.cycle_root.is_some() && share && WaitingGoals::key(&self.uni, c).is_some() => {
+                        self.uni.rollback_to(trial);
+                        cycle.get_or_insert(error);
+                        stalled.push(slot);
                     }
-                    subdicts.push((c.class.clone(), c.args.clone()));
-                    subs.push(d);
-                }
-                Ambiguous => {
-                    self.uni.rollback_to(selection);
-                    return Ok(Ambiguous);
+                    Err(error) => {
+                        self.uni.rollback_to(trial);
+                        self.uni.rollback_to(selection);
+                        return Err(error);
+                    }
                 }
             }
+            waiting.wake(&self.uni, |slot| &premises[slot], &mut stalled);
+            if !progress || (stalled.is_empty() && !waiting.generators.is_empty()) {
+                waiting.drain(&mut stalled);
+                if share && !stalled.is_empty() {
+                    let goals: Vec<_> = stalled.iter().map(|&i| premises[i].clone()).collect();
+                    if check_dictionary_answers::improve(self.checker, &mut self.uni, &goals, &mut self.searches) {
+                        pending = stalled;
+                        continue;
+                    }
+                }
+                self.uni.rollback_to(selection);
+                return match cycle {
+                    Some(error) => Err(error),
+                    None => Ok(Ambiguous),
+                };
+            }
+            pending = stalled;
+        }
+        for (c, answer) in premises.into_iter().zip(answers) {
+            let d = answer.expect("all prerequisite consumers resumed");
+            // A sub-dictionary is applied inside the
+            // outer instance's methods, never at a call
+            // the caller sees: an instance whose methods
+            // carry obligations over their own arguments
+            // cannot serve one.
+            if let DictExpr::Instance(id, _, _) = &d {
+                if let Some(si) = self
+                    .checker
+                    .resolution_instances()
+                    .iter()
+                    .find(|i| i.base_id == *id && !i.method_obligs.is_empty())
+                {
+                    let cz = self.uni.zonk_class(&c);
+                    self.uni.rollback_to(selection);
+                    return Err(InternalSolveErr::plain(Error::at(
+                        span,
+                        Checker::method_oblig_refusal(si, &cz),
+                    )));
+                }
+            }
+            // The generic transfer's rep-identity
+            // dictionary is the container's: the same-class
+            // sub-dictionary names its owner for the law
+            // rows.
+            if container.is_none() && c.class == class {
+                if let DictExpr::Instance(id, _, _) = &d {
+                    container = Some(id.clone());
+                }
+            }
+            subdicts.push((c.class.clone(), c.args.clone()));
+            subs.push(d);
         }
         self.uni.commit(selection);
         let inst_info = self.checker.resolution_instances()[idx].clone();
@@ -1034,5 +2399,456 @@ impl DictionaryResolver<'_> {
             .map(|p| sub.get(p).cloned().unwrap_or(Ty::Unit))
             .collect();
         Ok(Solved(DictExpr::Instance(base_id, subs, tys)))
+    }
+}
+
+#[cfg(test)]
+mod tabled_dict_tests {
+    use super::*;
+
+    fn mk_instance(
+        module: &str,
+        name: &str,
+        params: Vec<&str>,
+        ctx_classes: Vec<ClassApp>,
+        target: ClassApp,
+    ) -> InstanceInfo {
+        InstanceInfo {
+            module: module.to_string(),
+            name: name.to_string(),
+            base_id: GlobalId(format!("{module}.{name}").into()),
+            base: false,
+            implicit: true,
+            params: params.into_iter().map(String::from).collect(),
+            val_params: Vec::new(),
+            prop_params: Vec::new(),
+            row_params: Vec::new(),
+            region_params: Vec::new(),
+            ctx: ctx_classes
+                .into_iter()
+                .enumerate()
+                .map(|(i, c)| InstCtx::Dict(format!("d{i}"), c))
+                .collect(),
+            target,
+            method_obligs: Vec::new(),
+            method_contracts: Vec::new(),
+        }
+    }
+
+    fn register_inst(checker: &mut Checker, inst: InstanceInfo) {
+        let idx = checker.instance_list.len();
+        let class = inst.target.class.to_string();
+        let name = inst.name.clone();
+        checker.instance_list.push(inst);
+        checker.instances.entry(class).or_default().push(idx);
+        checker.instances_by_name.entry(name).or_default().push(idx);
+    }
+
+    fn unary(class: &str, ty: Ty) -> ClassApp {
+        ClassApp { class: class.into(), args: vec![ty] }
+    }
+
+    #[test]
+    fn mutually_recursive_generators_drain_more_than_4096_jobs() {
+        let mut checker = Checker::new();
+        let value = |n: usize| Ty::Adt(format!("Node{n}").into(), Vec::new());
+        let a = Ty::Param("a".into());
+        for (lhs, rhs) in [("Path", "Reach"), ("Reach", "Path")] {
+            register_inst(&mut checker, mk_instance("M", lhs, vec!["a"],
+                vec![unary(rhs, a.clone())], unary(lhs, a.clone())));
+        }
+        // Every base fact triggers both subscribers, then the duplicate
+        // answer must stop propagating around the cycle.
+        for n in 0..1200 {
+            register_inst(&mut checker, mk_instance("M", &format!("Base{n}"),
+                vec![], vec![], unary("Reach", value(n))));
+        }
+        register_inst(&mut checker, mk_instance("M", "Only", vec![], vec![], unary("End", value(0))));
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let x = uni.fresh();
+        let goals = [unary("Path", x.clone()), unary("End", x.clone())];
+        let before = uni.snapshot();
+        let mut searches = Vec::new();
+        assert!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut searches));
+        assert_eq!(uni.zonk(&x), value(0));
+        assert_eq!(searches.iter().filter(|(name, _)| name == "Reach").count(), 1);
+        uni.rollback_to(before);
+        register_inst(&mut checker, mk_instance("M", "Also", vec![], vec![], unary("End", value(1199))));
+        assert!(!check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut Vec::new()));
+        assert_eq!(uni.zonk(&x), x);
+    }
+
+    #[test]
+    fn large_fact_join_exhausts_both_domains_before_choosing() {
+        let mut checker = Checker::new();
+        let value = |n: usize| Ty::Adt(format!("Value{n}").into(), Vec::new());
+        // More successful head trials than the recursive worklist budget.
+        // The last fact in A is the first in B. Adding a final match must
+        // invalidate the unique solution without leaking its substitution.
+        for (class, start) in [("A", 0), ("B", 2048)] {
+            for n in start..=start + 2048 {
+                let name = format!("{class}{n}");
+                register_inst(&mut checker, mk_instance("M", &name, vec![], vec![], unary(class, value(n))));
+            }
+        }
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let x = uni.fresh();
+        let goals = [unary("A", x.clone()), unary("B", x.clone())];
+        let before = uni.snapshot();
+        let mut searches = Vec::new();
+        assert!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut searches));
+        assert_eq!(uni.zonk(&x), value(2048));
+        assert_eq!(searches.len(), 2);
+        uni.rollback_to(before);
+        register_inst(&mut checker, mk_instance("M", "Late", vec![], vec![], unary("B", value(0))));
+        assert!(!check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut Vec::new()));
+        assert_eq!(uni.zonk(&x), x);
+    }
+
+    #[test]
+    fn independent_sibling_goals_do_not_consume_recursion_depth() {
+        let mut checker = Checker::new();
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let mut goals = Vec::new();
+        for n in 0..96 {
+            let name = format!("C{n}");
+            register_inst(&mut checker, mk_instance("M", &name, vec![], vec![], unary(&name, Ty::Int)));
+            goals.push(unary(&name, uni.fresh()));
+        }
+        assert!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut Vec::new()));
+        assert!(goals.iter().all(|goal| uni.zonk(&goal.args[0]) == Ty::Int));
+    }
+
+    #[test]
+    fn finite_domains_join_in_the_callers_slot_order() {
+        let mut checker = Checker::new();
+        let pair = |class: &str, x, y| ClassApp { class: class.into(), args: vec![x, y] };
+        for (class, x, y) in [("A", Ty::Int, Ty::Bool), ("B", Ty::Bool, Ty::Int),
+                              ("A", Ty::Nat, Ty::Int), ("B", Ty::Nat, Ty::Int)] {
+            let name = format!("{class}{}", checker.instance_list.len());
+            register_inst(&mut checker, mk_instance("M", &name, vec![], vec![], pair(class, x, y)));
+        }
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let (x, y) = (uni.fresh(), uni.fresh());
+        let goals = [pair("A", x.clone(), y.clone()), pair("B", y.clone(), x.clone())];
+        let mut searches = Vec::new();
+        assert!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut searches));
+        assert_eq!(uni.zonk(&x), Ty::Int);
+        assert_eq!(uni.zonk(&y), Ty::Bool);
+        assert_eq!(searches.len(), 2);
+    }
+
+    #[test]
+    fn one_generator_serves_independent_slots_and_replays_earlier_answers() {
+        let mut checker = Checker::new();
+        for (name, ty) in [("A", Ty::Int), ("B", Ty::Bool)] {
+            register_inst(&mut checker, mk_instance("M", name, vec![], vec![], unary("Choose", ty)));
+        }
+        let pair = |x, y| ClassApp { class: "Pair".into(), args: vec![x, y] };
+        register_inst(&mut checker, mk_instance("M", "Only", vec![], vec![], pair(Ty::Int, Ty::Bool)));
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let x = uni.fresh();
+        let y = uni.fresh();
+        let goals = [unary("Choose", x.clone()), unary("Choose", y.clone()), pair(x.clone(), y.clone())];
+        let mut searches = Vec::new();
+        assert!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut searches));
+        assert_eq!(uni.zonk(&x), Ty::Int);
+        assert_eq!(uni.zonk(&y), Ty::Bool);
+        assert_eq!(searches.iter().filter(|(c, _)| c == "Choose").count(), 1);
+    }
+
+    #[test]
+    fn generic_answers_freshen_shared_variables_for_every_delivery() {
+        let mut checker = Checker::new();
+        let same = |x, y| ClassApp { class: "Same".into(), args: vec![x, y] };
+        let a = Ty::Param("a".into());
+        register_inst(&mut checker, mk_instance("M", "Refl", vec!["a"], vec![], same(a.clone(), a)));
+        register_inst(&mut checker, mk_instance("M", "First", vec![], vec![], unary("First", Ty::Int)));
+        register_inst(&mut checker, mk_instance("M", "Next", vec![], vec![], unary("Next", Ty::Bool)));
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let (x, y, z, w) = (uni.fresh(), uni.fresh(), uni.fresh(), uni.fresh());
+        let goals = [same(x.clone(), y.clone()), same(z.clone(), w.clone()),
+            unary("First", x), unary("Next", z)];
+        let mut searches = Vec::new();
+        assert!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut searches));
+        assert_eq!(uni.zonk(&y), Ty::Int);
+        assert_eq!(uni.zonk(&w), Ty::Bool);
+        assert_eq!(searches.iter().filter(|(c, _)| c == "Same").count(), 1);
+    }
+
+    #[test]
+    fn recursive_subscription_reaches_a_fixed_point_or_discards_the_prefix() {
+        let step = |t| Ty::Adt("Step".into(), vec![t]);
+        for bounded in [false, true] {
+            let mut checker = Checker::new();
+            let a = Ty::Param("a".into());
+            let mut ctx = vec![unary("Reach", a.clone())];
+            if bounded {
+                register_inst(&mut checker, mk_instance("M", "Stop", vec![], vec![], unary("Stop", Ty::Int)));
+                ctx.push(unary("Stop", a.clone()));
+            }
+            register_inst(&mut checker, mk_instance("M", "Start", vec![], vec![], unary("Reach", Ty::Int)));
+            register_inst(&mut checker, mk_instance("M", "Grow", vec!["a"], ctx, unary("Reach", step(a))));
+            register_inst(&mut checker, mk_instance("M", "Limit", vec![], vec![], unary("Limit", step(Ty::Int))));
+            let mut uni = ResolverUni::Owned(Unifier::new());
+            let x = uni.fresh();
+            let goals = [unary("Reach", x.clone()), unary("Limit", x.clone())];
+            let mut searches = Vec::new();
+            assert_eq!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut searches), bounded);
+            assert_eq!(searches.iter().filter(|(c, _)| c == "Reach").count(), 1);
+            assert_eq!(uni.zonk(&x), if bounded { step(Ty::Int) } else { x });
+        }
+    }
+
+    #[test]
+    fn no_guess_on_a_tie_or_a_missing_answer_and_no_named_instances() {
+        let mut checker = Checker::new();
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let x = uni.fresh();
+        let goals = [unary("Choice", x.clone())];
+        let mut named = mk_instance("M", "Named", vec![], vec![], unary("Choice", Ty::Nat));
+        named.implicit = false;
+        register_inst(&mut checker, named);
+        assert!(!check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut Vec::new()));
+        assert_eq!(uni.zonk(&x), x);
+        for (name, ty) in [("A", Ty::Int), ("B", Ty::Bool)] {
+            register_inst(&mut checker, mk_instance("M", name, vec![], vec![], unary("Choice", ty)));
+        }
+        assert!(!check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut Vec::new()));
+        assert_eq!(uni.zonk(&x), x);
+    }
+
+    #[test]
+    fn alpha_canonicalization_normalizes_metas_and_preserves_ground_distinctions() {
+        let mut raw_uni = Unifier::new();
+        let m1 = raw_uni.fresh();
+        let m2 = raw_uni.fresh();
+        let uni = ResolverUni::Owned(raw_uni);
+
+        let a = ClassApp {
+            class: "Eq".into(),
+            args: vec![Ty::Adt("Pair".into(), vec![m1.clone(), m2.clone()])],
+        };
+        let b = ClassApp {
+            class: "Eq".into(),
+            args: vec![Ty::Adt("Pair".into(), vec![m2.clone(), m1.clone()])],
+        };
+        let c = ClassApp {
+            class: "Eq".into(),
+            args: vec![Ty::Adt("Pair".into(), vec![m1.clone(), m1])],
+        };
+        let g = ClassApp {
+            class: "Eq".into(),
+            args: vec![Ty::Adt("Pair".into(), vec![Ty::Int, Ty::Int])],
+        };
+
+        let (ka, ga) = canon_class_app(&uni, &a);
+        let (kb, gb) = canon_class_app(&uni, &b);
+        let (kc, gc) = canon_class_app(&uni, &c);
+        let (kg, gg) = canon_class_app(&uni, &g);
+
+        assert!(!ga && !gb && !gc && gg);
+        assert_eq!(ka, kb, "distinct metas in same order alpha-normalize identically");
+        assert_ne!(ka, kc, "repeated meta differs from distinct metas");
+        assert_ne!(ka, kg);
+    }
+
+    #[test]
+    fn open_answer_replays_bindings_and_transfers_after_rollback() {
+        let mut checker = Checker::new();
+        let goal = |ty| ClassApp { class: "Determined".into(), args: vec![Ty::Int, ty] };
+        register_inst(&mut checker, mk_instance("M", "DeterminedInt", vec![], vec![], goal(Ty::Bool)));
+        let mut r = DictionaryResolver::<LocalId>::new(&checker, ResolverUni::Owned(Unifier::new()));
+        let snapshot = r.uni.snapshot();
+        let first = r.uni.fresh();
+        assert!(matches!(r.solve(&goal(first), &[], 0, ast::Span::new(1, 1)), Ok(Solved(_))));
+        r.uni.rollback_to(snapshot);
+        let unrelated = r.uni.fresh();
+        r.uni.unify(&unrelated, &Ty::Int).unwrap();
+        let second = r.uni.fresh();
+        let at = ast::Span::new(9, 2);
+        assert!(matches!(r.solve(&goal(second.clone()), &[], 0, at), Ok(Solved(_))));
+        assert_eq!(r.table.hits, 1);
+        assert_eq!(r.uni.zonk(&second), Ty::Bool);
+        assert_eq!(r.uni.zonk(&unrelated), Ty::Int);
+        let replay = r.transfers.last().unwrap();
+        assert_eq!(replay.span, at);
+        assert_eq!(replay.wanted.args[1], Ty::Bool);
+    }
+
+    #[test]
+    fn polymorphic_answer_renames_residual_slots_in_evidence() {
+        let mut checker = Checker::new();
+        let goal = |ty| ClassApp { class: "Generic".into(), args: vec![Ty::Adt("Box".into(), vec![ty])] };
+        register_inst(&mut checker, mk_instance("M", "GenericBox", vec!["a"], vec![], goal(Ty::Param("a".into()))));
+        let mut r = DictionaryResolver::<LocalId>::new(&checker, ResolverUni::Owned(Unifier::new()));
+        let span = ast::Span::new(1, 1);
+        let first = r.uni.fresh();
+        assert!(matches!(r.solve(&goal(first.clone()), &[], 0, span), Ok(Solved(_))));
+        r.uni.unify(&first, &Ty::Bool).unwrap();
+        let second = r.uni.fresh();
+        let Ok(Solved(DictExpr::Instance(_, _, params))) = r.solve(&goal(second.clone()), &[], 0, span)
+            else { panic!("expected generic instance") };
+        assert_eq!(r.table.hits, 1);
+        assert_eq!(params, vec![second.clone()]);
+        r.uni.unify(&second, &Ty::Int).unwrap();
+        assert_eq!(r.uni.zonk(&first), Ty::Bool);
+    }
+
+    #[test]
+    fn suspended_prerequisites_resume_in_evidence_order() {
+        let mut checker = Checker::new();
+        let goal = |class: &str, ty| ClassApp { class: class.into(), args: vec![ty] };
+        let a = Ty::Param("a".into());
+        register_inst(&mut checker, mk_instance("M", "ChooseInt", vec![], vec![], goal("Choose", Ty::Int)));
+        register_inst(&mut checker, mk_instance("M", "ChooseBool", vec![], vec![], goal("Choose", Ty::Bool)));
+        register_inst(&mut checker, mk_instance("M", "DecideInt", vec![], vec![], goal("Decide", Ty::Int)));
+        register_inst(&mut checker, mk_instance("M", "Resume", vec!["a"],
+            vec![goal("Choose", a.clone()), goal("Choose", a.clone()), goal("Decide", a.clone())],
+            goal("Root", Ty::Adt("Box".into(), vec![a]))));
+        let mut r = DictionaryResolver::<LocalId>::new(&checker, ResolverUni::Owned(Unifier::new()));
+        let slot = r.uni.fresh();
+        let root = goal("Root", Ty::Adt("Box".into(), vec![slot.clone()]));
+        let result = r.solve(&root, &[], 0, ast::Span::new(1, 1)).unwrap();
+        let Solved(DictExpr::Instance(_, args, _)) = result else { panic!("root did not resume") };
+        assert_eq!(r.uni.zonk(&slot), Ty::Int);
+        let ids: Vec<_> = args.iter().map(|arg| match arg {
+            DictExpr::Instance(id, _, _) => id.0.as_str(),
+            _ => panic!("missing evidence"),
+        }).collect();
+        assert_eq!(ids, ["M.ChooseInt", "M.ChooseInt", "M.DecideInt"]);
+        assert!(r.table.hits > 0);
+    }
+
+    #[test]
+    fn diamond_hierarchy_hits_table_and_resolves_in_linear_steps() {
+        let mut checker = Checker::new();
+        register_inst(
+            &mut checker,
+            mk_instance("M", "C0Int", vec![], vec![], ClassApp { class: "C0".into(), args: vec![Ty::Int] }),
+        );
+        for level in 1..=14 {
+            let prev = format!("C{}", level - 1);
+            let cur = format!("C{level}");
+            register_inst(
+                &mut checker,
+                mk_instance(
+                    "M",
+                    &format!("{cur}A"),
+                    vec!["a"],
+                    vec![
+                        ClassApp { class: prev.clone().into(), args: vec![Ty::Param("a".into())] },
+                        ClassApp { class: prev.into(), args: vec![Ty::Param("a".into())] },
+                    ],
+                    ClassApp { class: cur.into(), args: vec![Ty::Param("a".into())] },
+                ),
+            );
+        }
+
+        let uni = ResolverUni::Owned(Unifier::new());
+        let mut resolver = DictionaryResolver::<LocalId>::new(&checker, uni);
+        let span = ast::Span::new(1, 1);
+        let res = resolver
+            .solve(&ClassApp { class: "C14".into(), args: vec![Ty::Int] }, &[], 0, span)
+            .expect("diamond hierarchy must resolve");
+        assert!(matches!(res, SolveOutcome::Solved(_)));
+        assert_eq!(resolver.table.len(), 15, "C0..C14 tabled exactly once");
+        assert_eq!(resolver.table.hits, 14, "each level C1..C14 reuses C(k-1) from the table");
+    }
+
+    #[test]
+    fn cycle_detection_catches_mutual_branching_cycles_immediately() {
+        let mut checker = Checker::new();
+        register_inst(
+            &mut checker,
+            mk_instance(
+                "M",
+                "InstA",
+                vec!["a"],
+                vec![
+                    ClassApp { class: "LoopB".into(), args: vec![Ty::Param("a".into())] },
+                    ClassApp { class: "LoopB".into(), args: vec![Ty::Param("a".into())] },
+                ],
+                ClassApp { class: "LoopA".into(), args: vec![Ty::Param("a".into())] },
+            ),
+        );
+        register_inst(
+            &mut checker,
+            mk_instance(
+                "M",
+                "InstB",
+                vec!["a"],
+                vec![
+                    ClassApp { class: "LoopA".into(), args: vec![Ty::Param("a".into())] },
+                    ClassApp { class: "LoopA".into(), args: vec![Ty::Param("a".into())] },
+                ],
+                ClassApp { class: "LoopB".into(), args: vec![Ty::Param("a".into())] },
+            ),
+        );
+
+        let uni = ResolverUni::Owned(Unifier::new());
+        let mut resolver = DictionaryResolver::<LocalId>::new(&checker, uni);
+        let span = ast::Span::new(1, 1);
+        let err = resolver
+            .solve(&ClassApp { class: "LoopA".into(), args: vec![Ty::Int] }, &[], 0, span)
+            .err()
+            .expect("mutual cycle must fail immediately");
+        assert!(
+            err.message.contains("recursive instance cycle") && err.message.contains("->"),
+            "unexpected cycle diagnostic: {}",
+            err.message
+        );
+        assert!(resolver.active.is_empty(), "active goal stack must unwind cleanly");
+    }
+
+    #[test]
+    fn scope_shadowing_keeps_distinct_table_entries() {
+        let mut checker = Checker::new();
+        register_inst(
+            &mut checker,
+            mk_instance("M", "ScoreInt", vec![], vec![], ClassApp { class: "Score".into(), args: vec![Ty::Int] }),
+        );
+        register_inst(
+            &mut checker,
+            mk_instance(
+                "M",
+                "ScoreBox",
+                vec!["a"],
+                vec![ClassApp { class: "Score".into(), args: vec![Ty::Param("a".into())] }],
+                ClassApp {
+                    class: "Score".into(),
+                    args: vec![Ty::Adt("Box".into(), vec![Ty::Param("a".into())])],
+                },
+            ),
+        );
+
+        let uni = ResolverUni::Owned(Unifier::new());
+        let mut resolver = DictionaryResolver::<LocalId>::new(&checker, uni);
+        let span = ast::Span::new(1, 1);
+        let wanted = ClassApp {
+            class: "Score".into(),
+            args: vec![Ty::Adt("Box".into(), vec![Ty::Int])],
+        };
+
+        let Solved(outer_dict) = resolver.solve(&wanted, &[], 0, span).unwrap() else {
+            panic!("outer Score (Box Int) must resolve");
+        };
+        let local_scope = vec![(
+            LocalId(7),
+            ClassApp {
+                class: "Score".into(),
+                args: vec![Ty::Int],
+            },
+        )];
+        let Solved(inner_dict) = resolver.solve(&wanted, &local_scope, 0, span).unwrap() else {
+            panic!("inner Score (Box Int) must resolve");
+        };
+        match (&outer_dict, &inner_dict) {
+            (DictExpr::Instance(_, os, _), DictExpr::Instance(_, is, _)) => {
+                assert!(matches!(os[0], DictExpr::Instance(..)));
+                assert!(matches!(is[0], DictExpr::Binder(LocalId(7))));
+            }
+            _ => panic!("expected Instance dicts"),
+        }
     }
 }

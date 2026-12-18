@@ -48,34 +48,18 @@ function block($, item) {
 
 /// One left-associative infix layer: `operand (op operand)*`, or just the
 /// operand.
-function infixLeft($, precedence, ops, operand) {
+function infixLeft($, layer, precedence, ops, operand) {
   return choice(
     operand,
-    prec.left(
-      precedence,
-      seq(
-        operand,
-        choice(...ops.map((op) => $[op])),
-        operand,
-        repeat(seq(choice(...ops.map((op) => $[op])), operand)),
-      ),
-    ),
+    prec.left(precedence, seq(layer, choice(...ops.map((op) => $[op])), operand)),
   );
 }
 
 /// One right-associative infix layer.
-function infixRight($, precedence, ops, operand) {
+function infixRight($, layer, precedence, ops, operand) {
   return choice(
     operand,
-    prec.right(
-      precedence,
-      seq(
-        operand,
-        choice(...ops.map((op) => $[op])),
-        operand,
-        repeat(seq(choice(...ops.map((op) => $[op])), operand)),
-      ),
-    ),
+    prec.right(precedence, seq(operand, choice(...ops.map((op) => $[op])), layer)),
   );
 }
 
@@ -207,6 +191,8 @@ module.exports = grammar({
     $.kw_hiding,
     $.kw_via,
     $.kw_family,
+    $.kw_shape,
+    $.kw_effects,
     $.kw_into,
     $.kw_on,
     $.kw_llvm,
@@ -309,6 +295,13 @@ module.exports = grammar({
   // a map literal, and a header's `{` binder versus its body.
   conflicts: ($) => [
     [$.application],
+    [$.map_literal, $.named_application],
+    [$.variable, $.slot_argument],
+    [$.slot_argument, $._name],
+    [$._assignment, $.record_field],
+    [$.implicit_binder, $.shape_field],
+    [$.capability_value, $._type_atom, $.named_application],
+    [$._type_atom, $.named_application],
     [$.list_literal, $.list_pattern],
     [$.record_construction, $.record_pattern],
     [$._atom, $.constructor_pattern],
@@ -377,6 +370,8 @@ module.exports = grammar({
         $.signature_declaration,
         $.instance_declaration,
         $.data_declaration,
+        $.shape_declaration,
+        $.effects_declaration,
         $.codata_declaration,
         $.type_alias_declaration,
         $.type_family_declaration,
@@ -415,7 +410,7 @@ module.exports = grammar({
 
     nested_module: ($) =>
       seq(
-        $.module_path,
+        choice($.module_path, $.constructor),
         optional($.module_parameter_header),
         optional(seq($.colon, $._type)),
         $.declaration_block,
@@ -443,7 +438,7 @@ module.exports = grammar({
         optional($._attribute_list),
         $.kw_import,
         optional(choice($.kw_table, $.kw_lattice)),
-        $.module_path,
+        choice($.module_path, $.constructor),
         optional(choice($.import_clause, $.hiding_clause)),
         optional(seq($.kw_as, choice($.identifier, $.constructor))),
       ),
@@ -472,6 +467,7 @@ module.exports = grammar({
     export_item: ($) =>
       choice(
         seq($.kw_module, $.module_path),
+        seq($.constructor, $.lparen, $.dotdot, $.rparen),
         // `export word/read-u32`, `export Clock/Timeout`: a slash path
         // whose head is the nested module.
         seq(
@@ -572,11 +568,27 @@ module.exports = grammar({
         optional($._attribute_list),
         $.kw_data,
         $.constructor,
-        repeat($._parameter),
+        choice(repeat($._parameter), $.type_slots),
         optional(seq($.colon, $._type)),
         optional(choice($.record_body, $.constructor_body)),
         repeat($.deriving_clause),
       ),
+
+    type_slots: ($) =>
+      seq($.at, $.lbrace, sepBy1($.comma, $.type_slot), optional($.comma), $.rbrace),
+
+    type_slot: ($) =>
+      seq($.identifier, optional(seq($.colon, $._type)), optional(seq($.equals, $._type))),
+
+    shape_declaration: ($) =>
+      seq($.kw_shape, $.constructor, $.equals, $.field_block),
+
+    effects_declaration: ($) =>
+      seq($.kw_effects, $.constructor, $.equals, $.effect_row),
+
+    shape_spread: ($) => seq($.dotdot, $.constructor),
+
+    _field_item: ($) => choice($.field_declaration, $.shape_spread),
 
     // `= [Ctor] { field: T, ... }`
     record_body: ($) =>
@@ -593,8 +605,8 @@ module.exports = grammar({
         $.lbrace,
         optional(
           seq(
-            $.field_declaration,
-            repeat(seq(repeat1(choice($.comma, $.semicolon)), $.field_declaration)),
+            $._field_item,
+            repeat(seq(repeat1(choice($.comma, $.semicolon)), $._field_item)),
             optional(repeat1(choice($.comma, $.semicolon))),
           ),
         ),
@@ -658,7 +670,7 @@ module.exports = grammar({
         optional($._attribute_list),
         $.kw_type,
         $.constructor,
-        repeat($._parameter),
+        choice(repeat($._parameter), $.type_slots),
         optional(seq($.colon, $._type)),
         $.equals,
         $._type,
@@ -1148,24 +1160,12 @@ module.exports = grammar({
       ),
 
     // Operators outside the documented table: one flat layer above `$`.
-    _generic_expr: ($) =>
-      choice(
-        $._or_expr,
-        prec.left(
-          PREC.generic,
-          seq(
-            $._or_expr,
-            $.operator,
-            $._or_expr,
-            repeat(seq($.operator, $._or_expr)),
-          ),
-        ),
-      ),
+    _generic_expr: ($) => infixLeft($, $._generic_expr, PREC.generic, ['operator'], $._or_expr),
 
     // The documented fixity table (see PREC).
-    _or_expr: ($) => infixRight($, PREC.or, ['op_barbar'], $._bind_expr),
-    _bind_expr: ($) => infixLeft($, PREC.bind, ['op_bind'], $._and_expr),
-    _and_expr: ($) => infixRight($, PREC.and, ['op_andand'], $._cmp_expr),
+    _or_expr: ($) => infixRight($, $._or_expr, PREC.or, ['op_barbar'], $._bind_expr),
+    _bind_expr: ($) => infixLeft($, $._bind_expr, PREC.bind, ['op_bind'], $._and_expr),
+    _and_expr: ($) => infixRight($, $._and_expr, PREC.and, ['op_andand'], $._cmp_expr),
     _cmp_expr: ($) =>
       infixNonassoc(
         $,
@@ -1173,19 +1173,19 @@ module.exports = grammar({
         ['op_eqeq', 'op_slasheq', 'op_lt', 'op_le', 'op_gt', 'op_ge'],
         $._alt_expr,
       ),
-    _alt_expr: ($) => infixLeft($, PREC.alt, ['op_ltbar'], $._bor_expr),
+    _alt_expr: ($) => infixLeft($, $._alt_expr, PREC.alt, ['op_ltbar'], $._bor_expr),
     _bor_expr: ($) =>
-      infixLeft($, PREC.bor, ['pipe', 'op_ltstar', 'op_stargt'], $._bxor_expr),
-    _bxor_expr: ($) => infixLeft($, PREC.bxor, ['op_caret'], $._cons_expr),
+      infixLeft($, $._bor_expr, PREC.bor, ['pipe', 'op_ltstar', 'op_stargt'], $._bxor_expr),
+    _bxor_expr: ($) => infixLeft($, $._bxor_expr, PREC.bxor, ['op_caret'], $._cons_expr),
     // `x : xs` (spaced `:`) is list cons at `infixr 5`.
-    _cons_expr: ($) => infixRight($, PREC.cons, ['op_cons'], $._band_expr),
-    _band_expr: ($) => infixLeft($, PREC.band, ['op_amp'], $._concat_expr),
-    _concat_expr: ($) => infixRight($, PREC.concat, ['op_ltgt'], $._shift_expr),
+    _cons_expr: ($) => infixRight($, $._cons_expr, PREC.cons, ['op_cons'], $._band_expr),
+    _band_expr: ($) => infixLeft($, $._band_expr, PREC.band, ['op_amp'], $._concat_expr),
+    _concat_expr: ($) => infixRight($, $._concat_expr, PREC.concat, ['op_ltgt'], $._shift_expr),
     _shift_expr: ($) =>
-      infixLeft($, PREC.shift, ['op_ltlt', 'op_gtgt'], $._add_expr),
-    _add_expr: ($) => infixLeft($, PREC.add, ['op_plus', 'op_minus'], $._mul_expr),
+      infixLeft($, $._shift_expr, PREC.shift, ['op_ltlt', 'op_gtgt'], $._add_expr),
+    _add_expr: ($) => infixLeft($, $._add_expr, PREC.add, ['op_plus', 'op_minus'], $._mul_expr),
     _mul_expr: ($) =>
-      infixLeft($, PREC.mul, ['op_star', 'op_slash', 'op_percent'], $.application),
+      infixLeft($, $._mul_expr, PREC.mul, ['op_star', 'op_slash', 'op_percent'], $.application),
 
     // Prefix negation binds to one postfixed atomic term (`- f x` is
     // `App(Neg(f), [x])`; write `-(f x)` for the application result).
@@ -1245,6 +1245,7 @@ module.exports = grammar({
         $.variable,
         $.constructor_path,
         $.record_construction,
+        $.anonymous_record,
         $.int_literal,
         $.float_literal,
         $.string_literal,
@@ -1289,22 +1290,13 @@ module.exports = grammar({
 
     // `R { x = 1, ..p, a.b = 2 }`
     record_construction: ($) =>
-      seq(
-        $.constructor_path,
-        $.lbrace,
-        optional(
-          choice(
-            // `{ ..p }`, `{ ..p, x = 1 }`
-            seq(
-              $.record_spread,
-              optional(seq($.comma, sepBy($.comma, $.record_field_init), optional($.comma))),
-            ),
-            // `{ x = 1, y }`
-            seq(sepBy($.comma, $.record_field_init), optional($.comma)),
-          ),
-        ),
-        $.rbrace,
-      ),
+      seq($.constructor_path, $.lbrace, optional($._record_items), $.rbrace),
+
+    anonymous_record: ($) => seq($.lbrace, $._record_items, $.rbrace),
+
+    _record_items: ($) =>
+      seq(choice($.record_spread, $.record_field_init),
+          repeat(seq($.comma, $.record_field_init)), optional($.comma)),
 
     record_spread: ($) => seq($.dotdot, $._term),
 
@@ -1595,7 +1587,9 @@ module.exports = grammar({
       ),
 
     forall_type: ($) =>
-      seq($.kw_forall, repeat1($._type_binder), $.dot, $._type),
+      seq($.kw_forall, repeat1($._type_binder), optional($.infer_rest), $.dot, $._type),
+
+    infer_rest: ($) => seq($.lbrace, $.dotdot, $.rbrace),
 
     sigma_type: ($) => seq($.kw_sigma, $.typed_binder, $.dot, $._type),
 
@@ -1696,9 +1690,9 @@ module.exports = grammar({
     _type_infix: ($) => $._type_or_expr,
 
     _type_or_expr: ($) =>
-      infixRight($, PREC.or, ['op_barbar'], $._type_and_expr),
+      infixRight($, $._type_or_expr, PREC.or, ['op_barbar'], $._type_and_expr),
     _type_and_expr: ($) =>
-      infixRight($, PREC.and, ['op_andand'], $._type_cmp_expr),
+      infixRight($, $._type_and_expr, PREC.and, ['op_andand'], $._type_cmp_expr),
     _type_cmp_expr: ($) =>
       infixNonassoc(
         $,
@@ -1708,7 +1702,7 @@ module.exports = grammar({
       ),
     _type_add_expr: ($) =>
       infixLeft(
-        $,
+        $, $._type_add_expr,
         PREC.add,
         ['op_plus', 'op_minus', 'op_star', 'op_slash', 'op_percent', 'op_ltgt',
          'op_amp', 'op_caret', 'op_cons', 'op_ltlt', 'op_gtgt', 'op_ltbar',
@@ -1740,10 +1734,24 @@ module.exports = grammar({
         $.parenthesized_type,
         $.wildcard,
         $.refinement_type,
+        $.shape_type,
+        $.named_application,
         $.effect_row,
         $.type_name_literal,
         $.splice,
       ),
+
+    shape_type: ($) =>
+      seq($.lbrace, sepBy1($.comma, $.shape_field),
+          optional(seq($.comma, $.effect_row_tail)), optional($.comma), $.rbrace),
+
+    shape_field: ($) => seq($.identifier, $.colon, $._type),
+
+    named_application: ($) =>
+      seq($.constructor_path, $.lbrace, optional(seq(sepBy1($.comma, $.slot_argument), optional($.comma))), $.rbrace),
+
+    slot_argument: ($) =>
+      choice(seq($.identifier, optional(seq($.equals, $._type))), seq($.dotdot, optional($.identifier))),
 
     type_projection: ($) =>
       seq(
@@ -1791,7 +1799,7 @@ module.exports = grammar({
         $.lbracket,
         choice(
           seq(
-            sepBy($.comma, $._type),
+            sepBy($.comma, choice($._type, $.shape_spread)),
             optional(seq($.comma, $.effect_row_tail)),
           ),
           $.effect_row_tail,

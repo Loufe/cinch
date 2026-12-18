@@ -1,0 +1,96 @@
+-- modules: fixture/transducers.cinch fixture/combinators.cinch fixture/reducer.cinch
+-- Each case runs in the same binary. Use an exit code for the checksum.
+import fixture/transducers
+import fixture/combinators
+import fixture/reducer
+import data/producer
+import data/list
+import data/result
+import data/nat
+import data/int
+import data/string
+import effect/process
+import effect/throw
+import stream/fold
+
+next: Nat -> Step Nat Nat
+next n = if n == 0 then Done else Yield n (n - 1)
+
+bump: Nat -> Nat
+bump n = n + 1
+
+keep: Nat -> Bool
+keep x = x /= 6
+
+visit: Nat -> Nat -> FoldStep Nat
+visit acc x = if x == 2 then Halt (acc + x) else More (acc + x)
+
+#[decreases(n)]
+manual: Nat -> Nat -> Nat
+manual acc n = if n == 0 then acc else
+  let rest = n - 1 in
+  let x = n + 1 in
+  if x /= 6 then (if x == 2 then acc + x else manual (acc + x) rest) else manual acc rest
+
+total: Nat -> Nat -> Nat
+total acc n = acc + n
+
+count: Nat -> Nat -> Nat
+count acc n = acc + 1
+
+identity: Nat -> Nat
+identity x = x
+
+#[decreases(n)]
+direct: Nat -> Nat -> Nat -> Nat
+direct n acc size = if n == 0 then acc + size else direct (n - 1) (acc + n) (size + 1)
+
+checked: Nat -> Nat -> [Throw Nat] FoldStep Nat
+checked acc x = if x == 1 then throw acc else More (acc + x)
+
+#[decreases(n)]
+checked-loop: Nat -> Nat -> [Throw Nat] Nat
+checked-loop acc n = if n == 0 then acc else
+  if n == 1 then throw acc else checked-loop (acc + n) (n - 1)
+
+read: Nat -> [Throw Nat] Step Nat Nat
+read n = if n == 0 then Done else Yield n (n - 1)
+
+checked-total: Nat -> Nat -> [Throw Nat] Nat
+checked-total acc x = if x == 1 then throw acc else acc + x
+
+checked-size: Nat -> Nat -> [Throw Nat] Nat
+checked-size size x = if size == 9999999 then throw 77 else size + 1
+
+#[decreases(n)]
+checked-direct: Nat -> Nat -> Nat -> [Throw Nat] Nat
+checked-direct n acc size = if n == 0 then acc + size else
+  if n == 1 then throw acc else
+  let after = acc + n in
+  if size == 9999999 then throw 77 else checked-direct (n - 1) after (size + 1)
+
+failed-at-end: Result Nat Nat -> Bool
+failed-at-end r = case r of
+  Err x -> x == 50000004999999
+  Ok _ -> False
+
+check: String -> Nat -> Bool
+check mode n =
+  if mode == "checked-direct" then failed-at-end (catch (checked-direct n 0 0)) else
+  if mode == "checked-product" then (case zip-folds total (Fold 0 checked-total identity) (Fold 0 checked-size identity) of
+    Fold initial step finish -> case catch (reduce read (continuing step) finish n initial) of
+      Err x -> x == 50000004999999
+      Ok _ -> False) else
+  if mode == "catch" then failed-at-end (catch (checked-loop 0 n)) else
+  if mode == "throw" then failed-at-end (catch (fold-steps next checked 0 n)) else
+  if mode == "direct" then direct n 0 0 == 50000015000000 else
+  if mode == "product" then (case zip-folds total (Fold 0 total identity) (Fold 0 count identity) of
+    Fold initial step finish -> reduce next (continuing step) finish n initial == 50000015000000) else
+  if mode == "manual" then manual 0 n == 50000014999994 else
+  if mode == "pull" then fold-pull (filter-step keep (map-step bump next)) visit 0 n == 50000014999994 else
+  if mode == "push" then fold-pull next (mapping bump (filtering keep visit)) 0 n == 50000014999994 else False
+
+main: [IO] Int
+main = case process-args of
+  Ok (Cons mode Nil) -> if check mode 10000000 then 0 else 1
+  _ -> 2

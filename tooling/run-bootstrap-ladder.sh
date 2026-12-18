@@ -1,13 +1,6 @@
 #!/usr/bin/env bash
-# Assemble a bootstrap-ladder project and run it through the real compiler
-# CLI. Rationale: the compiler does not embed the P30/P31 toolkit
-# (Text.Lex, Text.Scan, Text.Parse, Text.Json and Text.Builder are on disk and absent
-# from packages/stdlib/package.toml), and every bootstrap artifact
-# imports it, so a rung runs as a PROJECT: the toolkit sources, every
-# compiler/*.cinch module and one program are copied beside each other in
-# a temp directory and the program runs there. This is the assembly
-# seed/tests/common/mod.rs performs for the tests, exposed so a rung
-# can be run by hand.
+# Use the bootstrap source snapshot so generated host, ABI and epoch
+# modules match the compiler. Each rung gets its own Main.cinch.
 #
 # Usage:
 #   tooling/run-bootstrap-ladder.sh                          # type-check the ladder's modules
@@ -57,12 +50,10 @@ export CINCH_HEAP_LIMIT="$heap_limit"
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 seed="$root/seed"
-dir="$(mktemp -d)"
-trap 'rm -rf "$dir"' EXIT
-
-# Every compiler module and every transitive stdlib dependency from packages/stdlib.
-cp "$root"/compiler/*.cinch "$dir/"
-"$root/tooling/bootstrap.sh" stdlib-closure "$dir"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+dir="$scratch/sources"
+"$root/tooling/bootstrap.sh" collect-sources --output-dir "$dir"
 
 if [ "$#" -eq 0 ]; then
   # No program given: type-check every ladder module as a project. A module
@@ -70,15 +61,15 @@ if [ "$#" -eq 0 ]; then
   # from the CLI is evidence that the artifacts do not depend on the test
   # harness for their correctness.
   failed=0
-  for f in "$root"/compiler/*.cinch; do
-    name="$(basename "$f")"
+  while IFS= read -r -d '' f; do
+    name="${f#"$dir"/}"
     if cargo run -q --manifest-path "$seed/Cargo.toml" --bin cinch -- check "$dir/$name" >/dev/null 2>&1; then
       echo "run-bootstrap-ladder: OK   $name"
     else
       echo "run-bootstrap-ladder: FAIL $name"
       failed=$((failed + 1))
     fi
-  done
+  done < <(find "$dir/cinch" -name '*.cinch' -print0)
   if [ "$failed" -ne 0 ]; then
     echo "run-bootstrap-ladder: $failed module(s) did not check"
     exit 1
@@ -92,15 +83,15 @@ if [ "$1" = "--all-programs" ]; then
   # cannot share a directory.
   built=0
   broke=0
-  for prog in "$root"/compiler/programs/*.cinch; do
+  for prog in "$root"/compiler/programs/Run.*.cinch; do
     [ -f "$prog" ] || continue
     name="$(basename "$prog")"
-    one="$(mktemp -d)"
-    cp "$root"/compiler/*.cinch "$one/"
-    cp "$prog" "$one/$name"
+    one="$scratch/project"
+    cp -R "$dir/." "$one/"
+    cp "$prog" "$one/Main.cinch"
     "$root/tooling/bootstrap.sh" stdlib-closure "$one"
-    err="$(mktemp)"
-    if ! cargo run -q --manifest-path "$seed/Cargo.toml" --bin cinch -- build "$one/$name" -o "$one/program" 2>"$err"; then
+    err="$scratch/build.log"
+    if ! cargo run -q --manifest-path "$seed/Cargo.toml" --bin cinch -- build "$one/Main.cinch" -o "$one/program" 2>"$err"; then
       echo "run-bootstrap-ladder: DID NOT BUILD $name"
       tail -20 "$err"
       broke=$((broke + 1))
@@ -126,6 +117,6 @@ if [ ! -f "$program" ]; then
   echo "run-bootstrap-ladder: no such program: $program" >&2
   exit 2
 fi
-name="$(basename "$program")"
-cp "$program" "$dir/$name"
-cargo run -q --manifest-path "$seed/Cargo.toml" --bin cinch -- run "$dir/$name" -- "$@"
+cp "$program" "$dir/Main.cinch"
+"$root/tooling/bootstrap.sh" stdlib-closure "$dir"
+cargo run -q --manifest-path "$seed/Cargo.toml" --bin cinch -- run "$dir/Main.cinch" -- "$@"

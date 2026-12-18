@@ -312,6 +312,41 @@ impl Encoder<'_> {
                 node("EProject", [value, field.text.as_str().into()])
             }
             Term::ProjSplice { .. } => return Err(err("unsupported projection splice")),
+            Term::Record { con, spread: Some(base), fields, .. } => {
+                let ctor = match con {
+                    Some(p) => self.global(RefKind::Value, p)?,
+                    None => String::new(),
+                };
+                let original = self.term(base, locals)?;
+                // Record provenance in source order before building the spine.
+                let mut updates = Vec::with_capacity(fields.len());
+                for field in fields {
+                    let ast::RecordFieldInit::Field { path, value, .. } = field else {
+                        return Err(err("unsupported record field splice"));
+                    };
+                    let mut labels = Vec::with_capacity(path.len());
+                    for segment in path {
+                        let ast::OpticSeg::Field(label) = segment else { return Err(err("unsupported record path")); };
+                        if !self.header.get() { self.at(label.span); }
+                        labels.push(local(&label.text)?.into());
+                    }
+                    if labels.is_empty() { return Err(err("empty update path")); }
+                    let pun;
+                    let rhs = match (value, path.as_slice()) {
+                        (Some(v), _) => v,
+                        (None, [ast::OpticSeg::Field(label)]) => {
+                            pun = Term::Var(ast::VarPath { quals: vec![], name: label.clone() });
+                            &pun
+                        }
+                        _ => return Err(err("invalid record pun")),
+                    };
+                    updates.push((J::Arr(labels), node("ERecordInitValue", [self.term(rhs, locals)?])));
+                }
+                let rest = updates.into_iter().rev().fold(node("EArgsEnd", []), |tail, (path, rhs)| {
+                    node("ERecordInit", [path, rhs, tail])
+                });
+                node("ERecord", [ctor.into(), node("ERecordSpread", [original, rest])])
+            }
             Term::Record { con: Some(p), spread: None, fields, .. } => {
                 let mut rows = Vec::with_capacity(fields.len());
                 for f in fields {
@@ -671,7 +706,7 @@ impl Encoder<'_> {
                     Some(node("DClass", [self.definition(&class.name.text), self.params(&class.params)?, J::Arr(members)]))
                 },
                 Decl::Instance(instance) if attributes_supported => {
-                    let params = instance.params.iter().map(|n| ast::TypeBinder { name: n.clone(), ann: None, specificity: ast::Specificity::Specified }).collect::<Vec<_>>();
+                    let params = instance.params.iter().map(|n| ast::TypeBinder { slot: None, name: n.clone(), ann: None, specificity: ast::Specificity::Specified }).collect::<Vec<_>>();
                     let target = if instance.ctx.is_empty() {
                         self.ty(&instance.target)?
                     } else {
@@ -1595,6 +1630,32 @@ pub(crate) fn decode_module(table: &J, provenance: &J, parent_module: Option<Str
     })
 }
 
+/// Only a spread may omit its constructor. Initializer values must already
+/// be explicit so replay cannot resolve a pun against the caller's scope.
+type UpdateFields<'a> = (&'a J, Vec<(&'a [J], &'a J)>);
+fn record_update(fields: &J) -> R<Option<UpdateFields<'_>>> {
+    if !matches!(array(fields)?.first(), Some(J::Str(tag)) if tag == "ERecordSpread") {
+        return Ok(None);
+    }
+    let (_, [base, tail]) = parts(fields)? else { return Err(err("invalid record spread")); };
+    let mut updates = Vec::new();
+    let mut cursor = tail;
+    loop {
+        match parts(cursor)? {
+            ("EArgsEnd", []) => return Ok(Some((base, updates))),
+            ("ERecordInit", [path, value, rest]) => {
+                let path = array(path)?;
+                if path.is_empty() { return Err(err("empty update path")); }
+                for label in path { local(text(label)?)?; }
+                let ("ERecordInitValue", [rhs]) = parts(value)? else { return Err(err("invalid update value")); };
+                updates.push((path, rhs));
+                cursor = rest;
+            }
+            _ => return Err(err("invalid record update")),
+        }
+    }
+}
+
 fn global_name(value: &J) -> R<()> {
     let name = text(value)?;
     if !builtin(name) { raw(name)?; }
@@ -1738,6 +1799,12 @@ fn expression(value: &J, bound: &BTreeSet<String>) -> R<()> {
         },
         ("EProject", [value, label]) => { expression(value, bound)?; local(text(label)?)?; },
         ("ERecord", [ctor, fields]) => {
+            if let Some((base, updates)) = record_update(fields)? {
+                if text(ctor)? != "" { global_name(ctor)?; }
+                expression(base, bound)?;
+                for (_, rhs) in updates { expression(rhs, bound)?; }
+                return Ok(());
+            }
             global_name(ctor)?;
             let items = array(fields)?;
             let mut seen = BTreeSet::new();

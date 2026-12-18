@@ -46,6 +46,7 @@ type-unmodeled-count t = case t of
   TArgsEnd s -> 0
   TBound s name ty rest -> type-unmodeled-count ty + type-unmodeled-count rest
   TBoundsEnd s -> 0
+  TNamed s head fields rest -> type-unmodeled-count fields
   TUnmodeled s text -> 1
   TEvidenceField s name ty -> type-unmodeled-count ty
   TUnpackField s unpacked ty -> type-unmodeled-count ty
@@ -265,6 +266,7 @@ decl-unmodeled-count d = case d of
   DDeclsEnd s -> 0
   DWrapperLayout s name repr label -> 0
   DCapability s name -> 0
+  DTypeSlots s name ps defaults -> params-unmodeled ps + type-unmodeled-count defaults
   DDataMult s name mult -> 0
   DOpaqueData s name ctors -> 0
   DUnpackFields s name fields -> 0
@@ -390,6 +392,8 @@ source-identity-type value = case value of
   TArgsEnd part0 -> JArr (JStr "TArgsEnd") (JArrEnd)
   TBound part0 part1 part2 part3 -> JArr (JStr "TBound") (JArr (JStr part1) (JArr (source-identity-type part2) (JArr (source-identity-type part3) (JArrEnd))))
   TBoundsEnd part0 -> JArr (JStr "TBoundsEnd") (JArrEnd)
+  TNamed _ head fields rest ->
+    JArr (JStr "TNamed") (JArr (JStr head) (JArr (source-identity-type fields) (JArr (case rest of None -> JNull; Some key -> JStr key) JArrEnd)))
   TUnmodeled part0 part1 -> JArr (JStr "TUnmodeled") (JArr (JStr part1) (JArrEnd))
   TEvidenceField s name ty -> JArr (JStr "TEvidenceField") (JArr (JStr name) (JArr (source-identity-type ty) JArrEnd))
   TUnpackField s unpacked ty -> JArr (JStr "TUnpackField") (JArr (JBool unpacked) (JArr (source-identity-type ty) JArrEnd))
@@ -966,9 +970,16 @@ default-expression sp globals bound syntax = case syntax of
     "ECon" -> (case (globals name, default-expression sp globals bound arguments) of
       (Some identity, Some args) -> Some (ECon sp identity args)
       other -> None)
-    "ERecord" -> (case (globals name, default-record-fields sp globals bound arguments) of
-      (Some identity, Some args) -> Some (ERecord sp identity args)
-      other -> None)
+    "ERecord" -> (case arguments of
+      JArr (JStr "ERecordSpread") (JArr original (JArr rest JArrEnd)) ->
+        -- A type-directed update has no constructor name. Its base and
+        -- every initializer are still resolved in the defining scope.
+        (case (if name == "" then Some "" else globals name, default-expression sp globals bound original, default-update-fields sp globals bound rest) of
+          (Some identity, Some value, Some more) -> Some (ERecord sp identity (ERecordSpread sp value more))
+          _ -> None)
+      _ -> case (globals name, default-record-fields sp globals bound arguments) of
+        (Some identity, Some args) -> Some (ERecord sp identity args)
+        other -> None)
     other -> None
   JArr (JStr tag) (JArr first (JArr second JArrEnd)) -> case tag of
     "ELam" ->
@@ -1091,6 +1102,17 @@ default-alt-list-flat sp globals bound syntax = case syntax of
         other -> None)
       None -> None)
   other -> None
+
+-- Field puns have already been expanded by name resolution. Replaying a
+-- missing value here would capture a variable from the consumer.
+default-update-fields: Span -> (String -> Option String) -> List String -> Json -> Option Expr
+default-update-fields sp globals bound syntax = case syntax of
+  JArr (JStr "EArgsEnd") JArrEnd -> Some (EArgsEnd sp)
+  JArr (JStr "ERecordInit") (JArr path (JArr (JArr (JStr "ERecordInitValue") (JArr expr JArrEnd)) (JArr rest JArrEnd))) ->
+    (case (default-name-list path, default-expression sp globals bound expr, default-update-fields sp globals bound rest) of
+      (Some (label : labels), Some value, Some more) -> Some (ERecordInit sp (label : labels) (Some value) more)
+      _ -> None)
+  _ -> None
 
 default-record-fields: Span -> (String -> Option String) -> List String -> Json -> Option Expr
 default-record-fields sp globals bound syntax = case syntax of

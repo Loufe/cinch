@@ -11,6 +11,36 @@ Each stays independent: supplying a capability never removes an effect from a ro
 
 # Effect rows and computation types
 
+## Effect row aliases
+
+A module can name a closed row with `effects` and include it in another row
+with `..`. The alias expands at the signature, so `Full Int` in the
+example means `[IO, STM] Int`. The usual effect checks apply after expansion.
+Alias declarations can appear in either order. Cycles are rejected.
+
+<!-- cinch:run exit=42 -->
+```cinch
+effects Full = [..Base, STM]
+effects Base = [IO]
+identity: Int -> Full Int
+identity x = x
+main: Int
+main = 42
+```
+
+Use `export Full` and an unqualified import such as `import Api (Full)`
+to share a closed row across a module or package boundary. Clients can
+use `Full Int` or include `..Full` in another row. The interface contains
+the expanded labels, including those from private aliases.
+Use a lowercase row variable
+such as `..e` in a polymorphic signature. A closed alias declaration
+cannot contain an open tail. Duplicate declarations and cycles are errors.
+An alias can also appear in a callback type such as
+`(Request -> Full Response) -> Full Unit`. At a module boundary the
+consumer checks the expanded row.
+
+## Writing a row directly
+
 Every effectful result carries a prefix effect row `[...]` directly before its return type. Pure functions omit the brackets:
 
 | Syntax | Meaning |
@@ -21,7 +51,7 @@ Every effectful result carries a prefix effect row `[...]` directly before its r
 | `A -> [..e] B` | Open row consisting solely of row variable `e`. |
 | `A -> [Poke, ..e] B` | Open row containing `Poke` plus tail variable `e`. |
 
-Multiple labels inside brackets are comma-separated (for example `[Async r, IO r, Cancel r]`). The tail after `..` must be a row variable, never a concrete effect constructor.
+Multiple labels inside brackets are comma-separated (for example `[Async r, IO r, Cancel r]`). An open tail such as `..e` must be a row variable. A spread such as `..Base` expands a closed effect alias in place.
 
 Row variables have kind `Row`. Unconstrained row variables in a signature generalize automatically, or you can bind `(e: Row)` explicitly in `forall`. Annotating a row variable with another kind fails checking:
 

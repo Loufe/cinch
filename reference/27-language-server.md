@@ -112,7 +112,7 @@ Querying `{line: 3, character: 7}` (the `q` of `quad` in `main = quad 21`) retur
 <-- {"id": 2, "jsonrpc": "2.0", "result": {"contents": {"kind": "markdown", "value": "```cinch\nquad: Int -> Int\n```"}}}
 ```
 
-To keep polymorphic hover text easy to read, the server omits `forall` whenever type variables appear in left-to-right order (printing `map: (a -> b) -> List a -> List b`). It displays explicit `forall` only when a signature uses custom ordering or inferred brace binders (`forall {r: Region}. ...`).
+Written signatures keep explicit `forall` binders. Inferred signatures may omit `forall` when type variables appear in left-to-right order.
 
 Positions without a recorded symbol or expression site (such as integer literals) return `null`:
 
@@ -122,6 +122,56 @@ Positions without a recorded symbol or expression site (such as integer literals
 ```
 
 Hovering over a `machine` name (or a `#[refines]` target) returns a summary with explored state and edge counts, deadlocks, symmetry/POR statistics, action domains, and `PASS`/`FAIL` verdicts for every `#[invariant]` and `#[liveness]` property, even while a check is failing so you can inspect the model as you fix it.
+
+## Reading a signature in the editor
+
+Open this file and hover over `start` in `main`. Its argument is
+`e.input`, and the engine supplies the collection of slots named `e`.
+The same spelling appears in completion details. Hover over `read-port`
+to see `Options -> Int`. Go to definition on `Options` to see which fields
+the caller must supply.
+
+<!-- cinch:run exit=42 -->
+```cinch
+-- | Conversion with a caller-selected result.
+data Engine @{
+  input,
+  output,
+  error = String,
+} = { apply: input -> output, err: error }
+-- | Request parameters.
+shape Options = { port: Int }
+-- | Effects needed to serve a request.
+effects App = [IO, STM]
+-- | Convert the input.
+start:
+  e.input ->
+  Engine { ..e } ->
+  e.output
+start arg engine = engine.apply arg
+engine: Engine { input = Bool, output = Int }
+engine = { apply = (\b -> if b then 40 else 0), err = "" }
+-- | Read the port.
+read-port: Options -> Int
+read-port config = config.port
+serve: { port: Int } -> App Int
+serve config = config.port
+choose: forall b {..}. a -> b -> b
+choose x y = y
+main: Int
+main = start True engine + read-port { port = 2 }
+```
+
+The two compilers use the source signature for editor display when it is
+available. This keeps named slots, projections, `forall b {..}`, shapes
+and effect aliases readable after type checking. Generated adapter names
+are omitted from completion lists. A compiled interface can retain slot
+labels without retaining the author's exact choice of puns or aliases.
+
+To check the self-hosted server directly, run
+`build/bootstrap/stage3/cinch --interfaces build/bootstrap/stage3/base.cpk lsp`.
+The Stage 3 tests exercise framed JSON-RPC requests, including a document
+change that renames the shape and updates the next hover.
 
 ## Optic path hover and completion
 
@@ -327,14 +377,34 @@ The repository ships unpublished editor grammars and a VS Code client scaffold:
 | Sublime Text | `tooling/editors/sublime/Cinch.sublime-syntax` | Syntax definition |
 | Zed | `tooling/editors/zed/` | Extension manifest over `tooling/tree-sitter-cinch` |
 
-In the VS Code extension, `cinch.lsp.command` expects a **single executable path** (not a command with arguments) and defaults to `bin/cinch-lsp`, which runs `cinch lsp` if `cinch` is on `PATH` or falls back to `tooling/lsp-driver`. To point at a specific build, wrap it in a small executable script:
+## Using the Stage 3 compiler in VS Code
 
-```sh
-#!/bin/sh
-exec /path/to/cinch lsp
+Open the compiler checkout as a trusted workspace with the Cinch extension
+installed. The bundled launcher looks for `build/bootstrap/stage3/cinch`
+and `base.cpk` in that workspace first. It then tries `cinch lsp` on
+`PATH`. A development copy of the extension in the checkout can also run
+`tooling/lsp-driver`. In restricted mode only the grammar is active.
+
+To select a particular build, put the executable and its arguments in
+separate settings. Replace the paths below with absolute paths on your
+machine and reload the window. Spaces in paths need no shell quoting.
+
+```json
+{
+  "cinch.lsp.command": "/path/to/build/bootstrap/stage3/cinch",
+  "cinch.lsp.args": ["--interfaces", "/path/to/build/bootstrap/stage3/base.cpk", "lsp"],
+  "[cinch]": { "editor.semanticHighlighting.enabled": true }
+}
 ```
 
-Note that `cinch.lsp.trace` is declared in `package.json` but currently unread by `extension.js`.
+Open the [example above](#reading-a-signature-in-the-editor), hover over
+`start` in the last line and use Go to Definition on `Options`. Change
+both occurrences of `Options` to `Settings`. Hovering over `read-port`
+now shows `Settings -> Int` even though the fields stayed the same.
+
+The base package supplies the standard library. For project imports, open
+the corresponding source buffers or provide a checked package of their
+dependencies. Avoid loading the same module as both source and interface.
 
 # Troubleshooting
 

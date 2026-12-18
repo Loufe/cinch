@@ -207,23 +207,16 @@ fn corpus() -> Vec<(String, String, String)> {
         let name = module_name(src).unwrap_or_else(|| path.to_string());
         out.push((name, path.to_string(), src.to_string()));
     }
-    // Self-hosting starts with reading the actual compiler sources, not
-    // only its examples. Keep this directory-driven as the ladder grows.
-    let bootstrap = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../compiler");
-    let mut sources: Vec<PathBuf> = std::fs::read_dir(&bootstrap)
-        .expect("read bootstrap sources")
-        .map(|e| e.expect("bootstrap source").path())
-        .filter(|p| p.extension().is_some_and(|e| e == "cinch"))
-        .collect();
-    sources.sort();
-    for path in sources {
-        let src = std::fs::read_to_string(&path).expect("read bootstrap module");
-        let name = module_name(&src).expect("bootstrap module name");
-        // Several standalone regression programs declare Main. Measure each
-        // file independently so one result cannot overwrite another.
-        let stem = path.file_stem().unwrap().to_str().unwrap();
-        let label = if name == "Main" { stem.to_owned() } else { name };
-        out.push((label, format!("compiler/{stem}"), src));
+    // Keep the five standalone parser regressions separate even though
+    // they all declare Main. Other files in this suite are test fragments.
+    let suite = common::cinch_corpus::root().join("bootstrap_parse");
+    for entry in std::fs::read_dir(suite).expect("read parser regressions") {
+        let path = entry.expect("parser regression").path();
+        let case = path.file_stem().unwrap().to_str().unwrap();
+        if case.starts_with("stdlib-") && path.extension().is_some_and(|ext| ext == "cinch") {
+            let src = common::cinch_corpus::source("bootstrap_parse", case);
+            out.push((case.to_owned(), format!("regressions/{case}"), src.to_owned()));
+        }
     }
     let exdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/source");
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&exdir)

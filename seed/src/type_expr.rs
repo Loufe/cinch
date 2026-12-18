@@ -201,6 +201,13 @@ pub(crate) fn render(ty: &Type, handles: &mut Handles) -> Result<String> {
     Ok(out.text)
 }
 
+/// The canonical spelling of a standalone effect row in an interface.
+pub(crate) fn render_row(row: &ast::EffectRow, handles: &mut Handles) -> Result<String> {
+    let mut out = Writer { text: String::new(), handles };
+    write_row(row, &mut out)?;
+    Ok(out.text)
+}
+
 /// The syntax tree of canonical text. Every node carries `span` (the
 /// splice or sink row that asked for it), every identity-spelled
 /// reference is bound to its declaration, and every handle to the
@@ -320,6 +327,7 @@ fn write_row(row: &ast::EffectRow, out: &mut Writer<'_>) -> Result<()> {
 #[crate::grows_stack]
 fn write_type(ty: &Type, out: &mut Writer<'_>) -> Result<()> {
     match ty {
+        Type::Named(_, sp) => return Err(Error::at(*sp, "unresolved named type application")),
         Type::Elaborated(scheme, _) => out.push_str(&scheme.ty.to_string()),
         Type::IndexOperand(value, _, _) => out.push_str(&value.to_string()),
         Type::IndexAnnotated(value, annotation, _) => {
@@ -625,7 +633,7 @@ fn bind_identities(ty: &mut Type, restored: &[(String, Restored)]) {
         }
         Type::SpliceConstraint(_, body, _) => bind_identities(body, restored),
         Type::Elaborated(..)
-        | Type::IndexOperand(..)
+        | Type::Named(..) | Type::IndexOperand(..)
         | Type::Splice(..)
         | Type::Unit(_)
         | Type::Num(..)

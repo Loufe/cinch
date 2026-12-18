@@ -134,10 +134,17 @@ bump-tvar: TVar U64 -> [STM] Unit
 bump-tvar tv = atomically (tvar-modify tv (\n -> wrapping-add-u64 n 1))
 
 -- | Build BackendOps wired to MockCounters.
-mock-ops: forall (r: Region). MockCounters -> BackendOps MockPg r MockConn Unit String String U64 String Unit U64
+mock-ops: forall (r: Region). MockCounters -> BackendOps {
+  dialect = MockPg,
+  region = r,
+  conn = MockConn,
+  prepared = String,
+  exec-meta = U64,
+  cancel-token = U64,
+}
 mock-ops ctrs = BackendOps {
   dialect = MockPg,
-  connect = \_ -> do
+  connect = \_ -> (do
     _ <- bump-tvar ctrs.opened
     ph <- tvar-new-io kernel/Idle
     dt <- tvar-new-io False
@@ -152,40 +159,40 @@ mock-ops ctrs = BackendOps {
       commits = ctrs.commits,
       savepoints = ctrs.savepoints,
     }
-    Ok (conn, 1),
+    Ok (conn, 1)),
   ping = \c ->
     if tvar-read-io c.broken then Err (BadConn "broken") else Ok (),
-  close-conn = \_ -> do
+  close-conn = \_ -> (do
     _ <- bump-tvar ctrs.closed
-    Ok (),
-  close-prepared = \c _ -> do
+    Ok ()),
+  close-prepared = \c _ -> (do
     _ <- bump-tvar c.closed-stmts
-    Ok (),
-  begin-tx = \c _ -> do
+    Ok ()),
+  begin-tx = \c _ -> (do
     _ <- atomically (tvar-write c.phase kernel/Active)
-    Ok (),
+    Ok ()),
   commit-tx = \c ->
     if tvar-read-io c.phase == kernel/Aborted then Err TxAborted
-    else do
+    else (do
       _ <- atomically (tvar-write c.phase kernel/Idle)
       _ <- bump-tvar c.commits
-      Ok (),
-  rollback-tx = \c -> do
+      Ok ()),
+  rollback-tx = \c -> (do
     _ <- atomically (tvar-write c.phase kernel/Idle)
     _ <- bump-tvar c.rollbacks
-    Ok (),
-  savepoint = \c _ -> do
+    Ok ()),
+  savepoint = \c _ -> (do
     _ <- bump-tvar c.savepoints
-    Ok (),
-  rollback-to = \c _ -> do
+    Ok ()),
+  rollback-to = \c _ -> (do
     _ <- atomically (tvar-write c.phase kernel/Active)
     _ <- bump-tvar c.rollbacks
-    Ok (),
+    Ok ()),
   release-savepoint = \_ _ -> Ok (),
-  reset-session = \c -> do
+  reset-session = \c -> (do
     _ <- atomically (tvar-write c.dirty False)
     _ <- bump-tvar c.resets
-    Ok (),
+    Ok ()),
   cancel-query = \_ -> Ok (),
   conn-is-broken = \c -> tvar-read-io c.broken,
   conn-tx-phase = \c -> tvar-read-io c.phase,
@@ -350,7 +357,7 @@ check-decoder-and-cache =
 
 -- | Verified STM Pool, nested Savepoint recovery of Aborted 'E' tx, dirty checkin hygiene, and schema-epoch drain.
 #[diverges]
-check-pool-and-tx: forall (r: Region). [IO r, STM] Bool
+check-pool-and-tx: [IO, STM] Bool
 check-pool-and-tx = do
   ctrs <- new-counters
   pool <- open-pool (mock-ops ctrs) () 2 1 4
@@ -389,7 +396,7 @@ check-pool-and-tx = do
 
 -- | Entry point returning exit status 200 when every check passes.
 #[diverges]
-main: [IO r, STM] Int
+main: [IO, STM] Int
 main =
   if not check-kernel then 1
   else if not check-dialect then 2

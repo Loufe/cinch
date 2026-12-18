@@ -1,0 +1,68 @@
+-- Demand portable definitions only at calls with known function arguments.
+-- Rechecking an interface body here leaves the published ABI and the
+-- original checked program untouched. The ordinary partial evaluator
+-- decides which of the resulting calls can be specialized.
+import cinch/ast (Program)
+import cinch/check (CheckedProgram)
+import cinch/elaboration (elaboration-core)
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (CoreTerm, CMethod, CEInstance, CEArgumentsEnd, CUse, CQualifiedUse, core-term-children, core-type)
+import cinch/type/syntax (UFun, UFunEff)
+import cinch/partial-eval/domain (pe-spine, pe-types-closed)
+import cinch/parallel (CompileTuning, tuning-lowering-scope)
+import cinch/lowering-scope (lowering-scope-allows-cross-module)
+import cinch/instantiate (attach-specialization-roots, emit-with-on-demand-instantiation, merge-instantiation-roots)
+import cinch/report (Diagnostic)
+import data/list (any, concat-map, list-length)
+import text/scan (string-starts-with)
+import algebra/semigroup
+
+export emit-specialized-client
+
+static-function: CoreTerm -> Bool
+static-function term = case core-type term of
+  UFun _ _ -> known-head term
+  UFunEff _ _ _ -> known-head term
+  _ -> False
+
+known-head: CoreTerm -> Bool
+known-head term = case pe-spine term [] of
+  (CUse _ _ _ role _, _) -> role == "value" || role == "external"
+  _ -> False
+
+import-head: CoreTerm -> List String
+import-head term = case term of
+  CMethod _ _ _ _ _ actuals [CEInstance _ _ factory [] (CEArgumentsEnd _)] | pe-types-closed actuals -> [factory]
+  CUse _ _ name "external" actuals | pe-types-closed actuals -> [name]
+  CQualifiedUse _ _ name "external" actuals _ | pe-types-closed actuals -> [name]
+  _ -> []
+
+#[diverges]
+requests: CoreTerm -> List String
+requests term = case pe-spine term [] of
+  (_, []) -> concat-map requests (core-term-children term)
+  (head, args) ->
+    let nested = concat-map requests args
+    in case import-head head of
+      [name] | any static-function args ->
+        name : (concat-map (\arg -> case pe-spine arg [] of (f, _) -> import-head f) args <> nested)
+      _ -> requests head <> nested
+
+definition-requests: CoreDefinition -> List String
+definition-requests d = if string-starts-with "i." d.name then [] else
+  concat-map (\c -> case c of CoreClause _ _ body -> requests body) d.clauses
+
+emit-specialized-client: CompileTuning -> Program -> (Program -> Result String CheckedProgram) -> (CheckedProgram -> Result (List Diagnostic) String) -> CheckedProgram -> Result (List Diagnostic) String
+emit-specialized-client tuning view recheck emit checked =
+  let ordinary = \unit -> emit-with-on-demand-instantiation view recheck emit checked in
+  if not (lowering-scope-allows-cross-module (tuning-lowering-scope tuning)) then ordinary () else
+    case merge-instantiation-roots [] (concat-map definition-requests (elaboration-core checked.elaboration)) of
+      -- Bound the number of requested entries and recheck at most once.
+      (roots, True) | list-length roots <= 32 ->
+        let expanded = attach-specialization-roots roots view in
+        case recheck expanded of
+          Err _ -> ordinary ()
+          Ok candidate -> case emit-with-on-demand-instantiation expanded recheck emit candidate of
+            Ok result -> Ok result
+            Err _ -> ordinary ()
+      _ -> ordinary ()

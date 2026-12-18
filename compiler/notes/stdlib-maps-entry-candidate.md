@@ -3,7 +3,7 @@
 The baseline source remains byte-for-byte unchanged at
 `0fc095f0bdcbe26f9ba3f26e5db8cb76891698784b744bb76e2e420dc14eb7c6`.
 The separate snapshot under `build/maps-entry-candidate/sources` is
-reconstructible from `tooling/map-entry-cells-candidate.patch`; its hash
+reconstructible from [`tooling/map-entry-cells-candidate.patch`](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/tooling/map-entry-cells-candidate.patch); its hash
 is recorded in `../evidence/stdlib/stdlib-maps-entry-candidate-results.json`. It is not a
 selected production representation. Exact frozen855/c4 now accepts its
 full source closure, and all12 established live-mutation/ownership controls

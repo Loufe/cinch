@@ -2599,7 +2599,7 @@ impl Iface {
             return Err(ParseError("missing key call_summary".into()));
         };
         let mut extra = BTreeMap::new();
-        for key in ["type_families", "data_families", "promoted_ctors", "data_param_kinds", "promoted_fns", "native_module", "parent_module", "type_aliases", "family_layout", "typed_templates", "prim_evidence", "meta_snapshots", "byte_free_units"] {
+        for key in ["type_families", "data_families", "promoted_ctors", "data_param_kinds", "promoted_fns", "native_module", "parent_module", "type_aliases", "type_slots", "structural_aliases", "family_layout", "typed_templates", "prim_evidence", "meta_snapshots", "byte_free_units"] {
             if let Some(v) = exports_obj.get(key) {
                 extra.insert(key.to_string(), v.clone());
             }

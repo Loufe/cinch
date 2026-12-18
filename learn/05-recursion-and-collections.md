@@ -69,6 +69,55 @@ Partial operations return `Option` rather than crashing on an empty container. `
 
 If you call a generic `category/foldable` combinator directly on an inline list literal, bind the literal to a typed name first (`xs: List Nat; xs = [3, 4, 5]`) so the literal's type is settled before resolution.
 
+# Choose what happens next
+
+Suppose a parser has already read a price. You want to add a fee of
+three and then either print the total or count the numbers that went
+into it. Two ways to pass functions help with different decisions.
+
+In **continuation-passing style** (CPS), the caller supplies the next
+step. Here `with-fee` hands the sum to `done`. The caller decides what
+to do with it. The result type `r` can even differ from `Nat`.
+
+An **object algebra** lets the caller choose the meaning of each
+operation. Here the two operations are a numeric literal and addition.
+The expression `invoice` describes the same calculation for every
+interpretation. Choose `amount` and `plus` to evaluate it. Choose `one`
+and `plus` to count its two literals. Neither interpretation needs to
+build a tree first.
+
+<!-- cinch:run exit=0 -->
+```cinch
+import data/nat
+import data/int
+
+with-fee: forall r. Nat -> (Nat -> r) -> r
+with-fee price done = done (price + 3)
+
+invoice: forall a. (Nat -> a) -> (a -> a -> a) -> Nat -> a
+invoice literal add price = add (literal price) (literal 3)
+
+amount: Nat -> Nat
+amount x = x
+
+one: Nat -> Nat
+one x = 1
+
+plus: Nat -> Nat -> Nat
+plus x y = x + y
+
+main: Int
+main =
+  let total = invoice amount plus 12 in
+  let entries = invoice one plus 12 in
+  if with-fee 12 (\n -> n == total) && total == 15 && entries == 2 then 0 else 1
+```
+
+Try changing the fee to `0` in both definitions. The total changes to
+`12`. The count stays at two because zero is still a literal. For a
+recursive traversal, passing a continuation can move pending work into
+closures. A tail call alone tells you little about those allocations.
+
 # The collection helpers that exist
 
 The standard library ([data/list](../library/data/list.md)) provides everyday list operations with two design rules in mind:

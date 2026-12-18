@@ -121,14 +121,13 @@ fn escaped_five_field_constructor_and_same_ctor_header_elision() {
             "expected same-ctor header/descriptor stores to be elided in reusehit block:\n{hit_block}"
         );
     } else {
-        let rebuild_part = bump_fn
-            .split("wrapping-add-i64")
-            .nth(1)
-            .unwrap_or(&bump_fn);
-        let hit_part = rebuild_part
-            .split("reusemiss")
-            .next()
-            .unwrap_or(rebuild_part);
+        // The seed uses numbered blocks. Follow the true edge of the
+        // nonzero-token comparison, excluding fresh allocation and .app.
+        let branch = bump_fn.split_once(" = icmp ne i64 ").expect("reuse check").1;
+        let label = branch.split_once("label %").unwrap().1.split_once(',').unwrap().0;
+        let hit_part = branch.split_once(&format!("\n{label}:")).unwrap().1
+            .split_once("br label").unwrap().0;
+        assert_eq!(hit_part.matches("getelementptr").count(), 1, "{hit_part}");
         assert!(
             hit_part.contains("i64 16"),
             "expected store to changed field offset 16 in reuse hit path:\n{hit_part}"
@@ -140,4 +139,20 @@ fn escaped_five_field_constructor_and_same_ctor_header_elision() {
             );
         }
     }
+}
+
+#[test]
+fn wide_state_reuses_unique_storage_and_preserves_a_shared_predecessor() {
+    let source = common::cinch_corpus::source("perceus_reuse_elision", "wide_state");
+    let (blocks, _) = run_checked_with_stats("wide_state", source, 42);
+    // The first increment of the shared state needs a fresh block. The
+    // remaining 511 increments must not allocate a new state each time.
+    assert!((1..16).contains(&blocks), "wide state allocated {blocks} blocks");
+}
+
+#[test]
+fn wide_pair_moves_state_and_returns_both_fields_without_loop_allocations() {
+    let source = common::cinch_corpus::source("perceus_reuse_elision", "wide_pair");
+    let (blocks, _) = run_checked_with_stats("wide_pair", source, 42);
+    assert!((1..16).contains(&blocks), "wide pair allocated {blocks} blocks");
 }
