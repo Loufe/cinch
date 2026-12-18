@@ -1558,6 +1558,7 @@ impl<'a> DeclParser<'a> {
     // inside a let RHS belongs to that expression until the matching "in".
     fn layout_end(&self, column: u16) -> (usize, Option<usize>) {
         let mut bind = None;
+        let mut pattern_prefix = true;
         let rhs_start = self.pos;
         let mut scan = rhs_start;
         let mut depth = 0i32;
@@ -1571,9 +1572,6 @@ impl<'a> DeclParser<'a> {
                 if k == TOK_PUNCT && (h == H_RPAREN || h == H_RBRACK || h == H_RBRACE || (h == H_SEMI && let_depth == 0)) {
                     break;
                 }
-                if k == TOK_OP && h == H_LARROW && bind.is_none() {
-                    bind = Some(scan);
-                }
                 if k == TOK_WORD && h == H_IN && let_depth == 0 {
                     break;
                 }
@@ -1581,6 +1579,14 @@ impl<'a> DeclParser<'a> {
                     if unsafe { *self.col.get_unchecked(scan) } <= column {
                         break;
                     }
+                }
+                // Only a pattern prefix may introduce a bind. An arrow in
+                // a nested case arm or do block belongs to that expression.
+                if pattern_prefix && k == TOK_OP && h == H_LARROW {
+                    bind = Some(scan);
+                    pattern_prefix = false;
+                } else if k == TOK_WORD || (k == TOK_OP && h == H_ARROW) {
+                    pattern_prefix = false;
                 }
                 if k == TOK_WORD {
                     if h == H_IF {
