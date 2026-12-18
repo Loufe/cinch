@@ -1442,11 +1442,64 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
+    fn bool_if(&mut self, cond: u32, yes: u32, no: u32) -> (u32, u32) {
+        let (start, count) = self.chunk.push_extra(&[cond, yes, no]);
+        (self.chunk.push(CORE_IF, CT_BOOL, 0, start, count), TID_BOOL)
+    }
+
+    // Inline direct Bool -> [] Bool -> Bool selectors. Only substitute a
+    // suspended operand where the defining case actually demands it.
+    fn bool_selector(&mut self, partial: u32, param: u32, rhs: u32) -> Option<(u32, u32)> {
+        let p = partial as usize;
+        if self.chunk.tag[p] != CORE_APP { return None; }
+        let f = self.chunk.data_a[p] as usize;
+        if self.chunk.tag[f] != CORE_GLOBAL { return None; }
+        let info = self.hdr.defs.get(self.chunk.data_a[f] as usize)?;
+        if info.decl_tag != AST_DECL_VAL_DEF || info.arity != 2 { return None; }
+        let types = &self.hdr.global_types;
+        let (tag, head, arg) = self.cells.inspect(types, param);
+        if tag != TY_APP || arg != TID_BOOL
+            || self.cells.inspect(types, head) != (TY_LIST, TID_ANY, 0)
+            || self.cells.inspect(types, info.scheme_ty).1 != TID_BOOL { return None; }
+
+        let ast = self.ast;
+        let params = ast.data_a[info.root_node as usize] as usize;
+        let body = info.body_node as usize;
+        if ast.tag.get(params) != Some(&AST_PAT_TUPLE) || ast.data_b[params] != 2
+            || ast.tag.get(body) != Some(&AST_EXPR_CASE) || ast.data_b[body] != 3 { return None; }
+        let child = |node: usize, k: usize| ast.extra[ast.data_a[node] as usize + k] as usize;
+        let name = |node: usize| self.tokens.hash[ast.tok[node] as usize];
+        let (x, y, scrut) = (child(params, 0), child(params, 1), child(body, 0));
+        if ast.tag[x] != AST_PAT_VAR || ast.tag[y] != AST_PAT_VAR || name(x) == name(y)
+            || ast.tag[scrut] != AST_EXPR_VAR || name(scrut) != name(x) { return None; }
+        let mut arms = [None; 2];
+        for k in 1..=2 {
+            let alt = child(body, k);
+            if ast.tag[alt] != AST_EXPR_CASE_ALT { return None; }
+            let pat = ast.data_a[alt] as usize;
+            let value = ast.data_b[alt] as usize;
+            if ast.tag[pat] != AST_PAT_CON { return None; }
+            let index = match name(pat) { H_TRUE => 1, H_FALSE => 0, _ => return None };
+            arms[index] = Some(match (ast.tag[value], name(value)) {
+                (AST_EXPR_VAR, h) if h == name(y) => rhs,
+                (AST_EXPR_CON, h @ (H_TRUE | H_FALSE)) =>
+                    self.chunk.push(CORE_LIT_INT, CT_BOOL, 0, u32::from(h == H_TRUE), 0),
+                _ => return None,
+            });
+        }
+        Some(self.bool_if(self.chunk.data_b[p], arms[1]?, arms[0]?))
+    }
+
     fn apply(&mut self, (cf, tf): (u32, u32), (ca, ta): (u32, u32)) -> (u32, u32) {
         self.is_leaf = false;
         let global = &self.hdr.global_types;
         let head = self.cells.resolve(tf);
         let (tag, param, result) = self.cells.inspect(global, head);
+        if tag == TY_ARROW && result == TID_BOOL && param != TID_BOOL {
+            if let Some(selected) = self.bool_selector(cf, param, ca) {
+                return selected;
+            }
+        }
         // A known arrow already has a result. Keep it even if the argument
         // produces a warning and avoid two local type nodes per application.
         let (ret_ty, valid) = if tag == TY_ARROW {
@@ -1719,8 +1772,11 @@ impl<'a> BodyChecker<'a> {
                     H_OP_LE => (PRIM_LE, TID_BOOL),
                     H_OP_GT => (PRIM_GT, TID_BOOL),
                     H_OP_GE => (PRIM_GE, TID_BOOL),
-                    H_OP_AND => (PRIM_AND, TID_BOOL),
-                    H_OP_OR => (PRIM_OR, TID_BOOL),
+                    H_OP_AND | H_OP_OR => {
+                        let or = oh == H_OP_OR;
+                        let literal = self.chunk.push(CORE_LIT_INT, CT_BOOL, 0, or as u32, 0);
+                        return if or { self.bool_if(cl, literal, cr) } else { self.bool_if(cl, cr, literal) };
+                    }
                     crate::parser::H_LIST_CONS | H_OP_CONS => (PRIM_CONS, tr),
                     H_OP_APPEND => (PRIM_APPEND, tl),
                     _ => (PRIM_CALL_OP, self.cells.fresh_var()),
