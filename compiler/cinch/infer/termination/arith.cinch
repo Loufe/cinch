@@ -14,7 +14,7 @@ import text/scan (string-drop, string-ends-with, string-index-of, string-starts-
 import text/show (nat-to-string)
 import cinch/index (IndexTerm, IBound, IInteger, IRigid, IAdd, ISubtract, IMultiply)
 import cinch/proof (AArgument, AArgumentsEnd, ACall, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast, AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth, Proposition, Unequal)
-import cinch/type/syntax (KType, Store, UApp, UBound, UCompare, UCon, UFun, UFunEff, UIndex, UIndexByteLength, UIndexForget, UIndexMath, UIndexPromote, UPi, UProofFun, UPropAnd, UPropApp, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropPositive, URefine, URequire, URigid, UType, UUsageArrow)
+import cinch/type/syntax (KType, Store, UApp, UArg, UEnd, UBound, UCompare, UCon, UFun, UFunEff, UIndex, UIndexByteLength, UIndexForget, UIndexMath, UIndexPromote, UPi, UProofFun, UPropAnd, UPropApp, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropPositive, URefine, URequire, URigid, UType, UUsageArrow)
 import cinch/type/subst (refinement-view)
 import cinch/type (Requirement, Scheme, scheme-body, scheme-requirements)
 import cinch/export-type (diagnostic-member-name, export-global)
@@ -25,7 +25,7 @@ export MeasureExpr, MLit, MVar, MBytesLen, MStringLen, MArrayLen, MVectorLen, ML
 export TermEnv (..), empty-term-env, with-hyp, bind-given, prove-omega, prove-unsat
 export arith-var, short-global-name, decode-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id
 export parse-decreases-measures, eval-measure-at
-export type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts
+export type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, scheme-binder-facts
 export term-cond, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, guard-measures-in-term
 export cond-branch-facts, has-diverge-effect
 
@@ -1080,6 +1080,44 @@ scheme-param-facts: Scheme -> TermEnv -> TermEnv
 scheme-param-facts sc env =
   let hs = scheme-reqs-props (scheme-requirements sc) in
   TermEnv (hs <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)
+
+-- A requirement names the scheme's own binders and a clause names its
+-- patterns. A parameter is one value under both names.
+scheme-binder-names: UType -> List (Nat, String)
+scheme-binder-names ty = case ty of
+  UPi id name _ _ body -> (id, name) : scheme-binder-names body
+  UFun _ body -> scheme-binder-names body
+  UFunEff _ _ body -> scheme-binder-names body
+  URequire _ body -> scheme-binder-names body
+  UUsageArrow _ body -> scheme-binder-names body
+  other -> []
+
+required-props: UType -> List Proposition
+required-props required = case required of
+  UArg first rest -> ref-pred-to-props 0 None first <> required-props rest
+  UEnd -> []
+  other -> ref-pred-to-props 0 None other
+
+-- What a signature requires of its own parameters (`(0 <= o) => ...`).
+scheme-body-requirements: UType -> List Proposition
+scheme-body-requirements ty = case ty of
+  URequire required body -> required-props required <> scheme-body-requirements body
+  UPi _ _ _ _ body -> scheme-body-requirements body
+  UFun _ body -> scheme-body-requirements body
+  UFunEff _ _ body -> scheme-body-requirements body
+  UUsageArrow _ body -> scheme-body-requirements body
+  other -> []
+
+binder-links: List (Nat, String) -> List (String, Arithmetic) -> List Proposition
+binder-links binders named = case binders of
+  [] -> []
+  (id, name) : rest -> case lookup-named-arith name named of
+    Some value -> PCompare Equal (arith-var id) value : binder-links rest named
+    None -> binder-links rest named
+
+scheme-binder-facts: Scheme -> List (String, Arithmetic) -> TermEnv -> TermEnv
+scheme-binder-facts sc named env =
+  TermEnv (binder-links (scheme-binder-names (scheme-body sc)) named <> scheme-body-requirements (scheme-body sc) <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)
 
 case-arm-facts: TermEnv -> CoreTerm -> CorePattern -> TermEnv
 case-arm-facts env scrut pat =

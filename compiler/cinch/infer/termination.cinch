@@ -26,7 +26,7 @@ import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CEr
 import cinch/core/ops (CoreClause, CoreDefinition, scheme-concludes-prop, total-core-has)
 import cinch/logical (check-runtime-sct-reason, check-runtime-sct-scc-reason)
 import cinch/parallel (CompileTuning)
-import cinch/infer/termination/arith (MeasureExpr, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MVar, TermEnv, empty-term-env, with-hyp, bind-given, prove-omega, prove-unsat, arith-var, decode-global-name, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id, parse-decreases-measures, eval-measure-at, type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, guard-measures-in-term, cond-branch-facts, has-diverge-effect)
+import cinch/infer/termination/arith (MeasureExpr, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MVar, TermEnv, empty-term-env, with-hyp, bind-given, prove-omega, prove-unsat, arith-var, decode-global-name, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id, parse-decreases-measures, eval-measure-at, type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, scheme-binder-facts, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, guard-measures-in-term, cond-branch-facts, has-diverge-effect)
 
 export check-termination-and-redundant-diverges, collect-initial-div, def-owner-mod, imported-diverging, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag
 
@@ -302,45 +302,61 @@ clauses-call-div-eff cs = case cs of
   (CoreClause _ _ body) : rest -> collect-term-div-effect-refs 2048 body || clauses-call-div-eff rest
 
 -- Collect recursive/SCC call sites and local CRecursiveFunctions groups
+-- A path is walked in one of two states. It is `live` once its facts have
+-- been found satisfiable, and stays live until a fact is added: facts only
+-- grow along a path, so the same facts need no second look. A term reached
+-- with new facts is entered through `collect-calls-in-term`, which prunes
+-- the path if they contradict.
 collect-calls-in-term: Nat -> List String -> TermEnv -> CoreTerm -> (List CallSite, List LocalRecGroup)
 collect-calls-in-term fuel targets env term =
   if fuel == 0 then ([], []) else
+  if prove-unsat (env.te-hyps) then ([], []) else calls-in-live-term fuel targets env term
+
+same-facts: TermEnv -> TermEnv -> Bool
+same-facts before after = list-length (before.te-hyps) == list-length (after.te-hyps)
+
+calls-after: TermEnv -> Nat -> List String -> TermEnv -> CoreTerm -> (List CallSite, List LocalRecGroup)
+calls-after before fuel targets env term =
+  if same-facts before env then calls-in-live-term fuel targets env term else collect-calls-in-term fuel targets env term
+
+calls-in-live-term: Nat -> List String -> TermEnv -> CoreTerm -> (List CallSite, List LocalRecGroup)
+calls-in-live-term fuel targets env term =
+  if fuel == 0 then ([], []) else
   let f = fuel - 1 in
-  if prove-unsat (env.te-hyps) then ([], []) else
   case term of
     CLet _ _ id lnm sc rhs body ->
       if string-starts-with "#dependent-function" lnm || string-starts-with "#argument-function" lnm then
         let next = TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) (env.te-givens) in
-        collect-calls-in-term f targets next body
+        calls-in-live-term f targets next body
       else
-        let (c1, l1) = collect-calls-in-term f targets env rhs in
+        let (c1, l1) = calls-in-live-term f targets env rhs in
         let next = bind-let-facts 12 id sc rhs env in
-        let (c2, l2) = collect-calls-in-term f targets next body in
+        let (c2, l2) = calls-after env f targets next body in
         (c1 <> c2, l1 <> l2)
     CIf _ _ cond yes no ->
-      let (cc, lc) = collect-calls-in-term f targets env cond in
+      let (cc, lc) = calls-in-live-term f targets env cond in
       let ht = cond-branch-facts 12 env cond True in
       let hf = cond-branch-facts 12 env cond False in
       let (cy, ly) = collect-calls-in-term f targets (TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)) yes in
       let (cn, ln) = collect-calls-in-term f targets (TermEnv (hf <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)) no in
       (cc <> cy <> cn, lc <> ly <> ln)
     CCase _ _ scrut alts ->
-      let (cs, ls) = collect-calls-in-term f targets env scrut in
+      let (cs, ls) = calls-in-live-term f targets env scrut in
       let (ca, la) = collect-calls-in-alts f targets env scrut alts in
       (cs <> ca, ls <> la)
     CGuard _ _ cond body ->
-      let (cc, lc) = collect-calls-in-term f targets env cond in
+      let (cc, lc) = calls-in-live-term f targets env cond in
       let ht = cond-branch-facts 12 env cond True in
       let (cb, lb) = collect-calls-in-term f targets (TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)) body in
       (cc <> cb, lc <> lb)
     CWith _ _ given value body ->
-      let (cv, lv) = collect-calls-in-term f targets env value in
-      let (cb, lb) = collect-calls-in-term f targets (bind-given (given.symbol) value env) body in
+      let (cv, lv) = calls-in-live-term f targets env value in
+      let (cb, lb) = calls-after env f targets (bind-given (given.symbol) value env) body in
       (cv <> cb, lv <> lb)
     CRecursiveFunctions sp _ members body ->
       let ldefs = extract-local-rec-defs sp members in
       let grp = LocalRecGroup ldefs env in
-      let (cb, lb) = collect-calls-in-term f targets env body in
+      let (cb, lb) = calls-in-live-term f targets env body in
       (cb, grp : lb)
     CApply _ _ _ _ -> collect-app-calls f targets env term
     CApplyEff _ _ _ _ _ -> collect-app-calls f targets env term
@@ -349,7 +365,7 @@ collect-calls-in-term fuel targets env term =
       if role /= "constructor" && total-core-has name targets then ([CallSite name [] env], []) else ([], [])
     CLocal _ _ _ name _ ->
       if total-core-has name targets then ([CallSite name [] env], []) else ([], [])
-    other -> collect-calls-in-list f targets env (term-children other)
+    other -> calls-in-live-list f targets env (term-children other)
 
 unwrap-app-calls-acc: Nat -> List String -> TermEnv -> CoreTerm -> List CoreTerm -> (TermEnv, CoreTerm, List CoreTerm, List CallSite, List LocalRecGroup)
 unwrap-app-calls-acc fuel targets env term args =
@@ -366,7 +382,7 @@ unwrap-app-calls-acc fuel targets env term args =
             let next = TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) (env.te-givens) in
             unwrap-app-calls-acc f1 targets next body args
           else
-            let (c1, l1) = collect-calls-in-term f1 targets env rhs in
+            let (c1, l1) = calls-in-live-term f1 targets env rhs in
             let next = bind-let-facts 12 id sc rhs env in
             let (env2, hd, sp, c2, l2) = unwrap-app-calls-acc f1 targets next body args in
             (env2, hd, sp, c1 <> c2, l1 <> l2)
@@ -389,8 +405,8 @@ collect-app-calls fuel targets env term =
         CQualifiedUse _ _ name role _ _ -> if role /= "constructor" && total-core-has name targets then [CallSite name sp env1] else []
         CLocal _ _ _ name _ -> if total-core-has name targets then [CallSite name sp env1] else []
         other -> [] in
-  let (c-args, l-args) = collect-calls-in-list f targets env1 sp in
-  let (c-hd, l-hd) = case head-site of [] -> collect-calls-in-term f targets env1 hd; _ -> ([], []) in
+  let (c-args, l-args) = if same-facts env env1 then calls-in-live-list f targets env1 sp else collect-calls-in-list f targets env1 sp in
+  let (c-hd, l-hd) = case head-site of [] -> calls-after env f targets env1 hd; _ -> ([], []) in
   (c-let <> head-site <> c-hd <> c-args, l-let <> l-hd <> l-args)
 
 collect-calls-in-alts: Nat -> List String -> TermEnv -> CoreTerm -> CoreTerm -> (List CallSite, List LocalRecGroup)
@@ -412,6 +428,16 @@ collect-calls-in-list fuel targets env ts =
     t : rest ->
       let (c1, l1) = collect-calls-in-term (fuel - 1) targets env t in
       let (c2, l2) = collect-calls-in-list (fuel - 1) targets env rest in
+      (c1 <> c2, l1 <> l2)
+
+calls-in-live-list: Nat -> List String -> TermEnv -> List CoreTerm -> (List CallSite, List LocalRecGroup)
+calls-in-live-list fuel targets env ts =
+  if fuel == 0 then ([], []) else
+  case ts of
+    [] -> ([], [])
+    t : rest ->
+      let (c1, l1) = calls-in-live-term (fuel - 1) targets env t in
+      let (c2, l2) = calls-in-live-list (fuel - 1) targets env rest in
       (c1 <> c2, l1 <> l2)
 
 -- Extract CoreDefinitions for a CRecursiveFunctions group
@@ -461,8 +487,8 @@ lex-step hyps lhs rhs = case (lhs, rhs) of
 check-explicit-measures-for-clause: List Decl -> List CoreDefinition -> CoreDefinition -> List MeasureExpr -> TermEnv -> CoreClause -> Bool
 check-explicit-measures-for-clause ds scc-defs owner measures base-env clause = case clause of
   CoreClause _ pats body ->
-    let entry-env = pattern-entry-facts pats (scheme-param-facts (owner.scheme) base-env) in
     let caller-subst = clause-param-subst pats in
+    let entry-env = pattern-entry-facts pats (scheme-binder-facts (owner.scheme) caller-subst (scheme-param-facts (owner.scheme) base-env)) in
     let caller-ariths = eval-measure-list measures caller-subst in
     case caller-ariths of
       None -> False
@@ -663,7 +689,7 @@ clause-frames: List String -> CoreDefinition -> TermEnv -> List CoreClause -> Li
 clause-frames names def env clauses = case clauses of
   [] -> []
   CoreClause _ pats body : rest ->
-    let entry-env = pattern-entry-facts pats env in
+    let entry-env = pattern-entry-facts pats (scheme-binder-facts (def.scheme) (clause-param-subst pats) env) in
     let (calls, _) = collect-calls-in-term 512 names entry-env body in
     let guards = case calls of
           [] -> []
@@ -771,7 +797,7 @@ collect-local-groups-clauses: CoreDefinition -> TermEnv -> List CoreClause -> Li
 collect-local-groups-clauses def base-env clauses = case clauses of
   [] -> []
   CoreClause _ pats body : rest ->
-    let entry-env = pattern-entry-facts pats (scheme-param-facts (def.scheme) base-env) in
+    let entry-env = pattern-entry-facts pats (scheme-binder-facts (def.scheme) (clause-param-subst pats) (scheme-param-facts (def.scheme) base-env)) in
     let (_, grps) = collect-calls-in-term 512 [] entry-env body in
     grps <> collect-local-groups-clauses def base-env rest
 

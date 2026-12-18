@@ -119,3 +119,26 @@ fn a_bit_vector_proof_reads_a_lane_splat() {
     check_sources(case("a_bit_vector_proof_reads_a_lane_splat"), "<test>")
         .unwrap_or_else(|error| panic!("the lane splat is not read: {error}"));
 }
+
+/// A let-bound word in a `bv_decide` goal is named once however often the
+/// body uses it, so a circuit whose written-out form is exponential in its
+/// depth is still proved, and a false claim about it is still refuted.
+#[test]
+fn a_bit_vector_proof_shares_a_let_bound_word() {
+    check_sources(case("a_bit_vector_proof_shares_a_let_bound_word"), "<test>")
+        .unwrap_or_else(|error| panic!("the shared circuit is not proved: {error}"));
+    let error = check_sources(case("a_bit_vector_proof_shares_a_let_bound_word_2"), "<test>")
+        .expect_err("the circuit is not the identity");
+    assert!(error.contains("Disproved"), "the refusal carries a counterexample: {error}");
+}
+
+/// A `#[decreases]` measure is checked under the requirements its function
+/// states on its own parameters, and is refused without them.
+#[test]
+fn a_measure_reads_the_requirements_of_its_function() {
+    check_sources(case("a_measure_reads_the_requirements_of_its_function"), "<test>")
+        .unwrap_or_else(|error| panic!("the requirement does not bound the measure: {error}"));
+    let error = check_sources(case("a_measure_reads_the_requirements_of_its_function_2"), "<test>")
+        .expect_err("the measure has no lower bound");
+    assert!(error.contains("decreases"), "the refusal names the measure: {error}");
+}
