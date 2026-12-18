@@ -458,6 +458,14 @@ unsafe fn buf_ensure(b: *mut Stage4ByteBuf, extra: u64) {
     (*b).cap = new_cap;
 }
 
+unsafe extern "C" fn jit_str_to_buf(s: *const u8) -> *mut Stage4ByteBuf {
+    let b = libc::malloc(std::mem::size_of::<Stage4ByteBuf>()) as *mut Stage4ByteBuf;
+    (*b).data = s.add(8).cast_mut();
+    (*b).len = s.cast::<u64>().read_unaligned();
+    (*b).cap = 0;
+    b
+}
+
 pub unsafe extern "C" fn jit_buf_new(cap: u64) -> *mut Stage4ByteBuf {
     let c = cap.max(64);
     let b = libc::malloc(std::mem::size_of::<Stage4ByteBuf>()) as *mut Stage4ByteBuf;
@@ -532,6 +540,7 @@ pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
         RT_ALLOC_CLOSURE => stage4_alloc_closure as *const () as u64,
         RT_RC_DUP => stage4_rc_dup as *const () as u64,
         RT_RC_DROP => stage4_rc_drop as *const () as u64,
+        RT_STR_TO_BUF => jit_str_to_buf as *const () as u64,
         RT_MEMMOVE => libc::memmove as *const () as u64,
         RT_BUF_NEW => jit_buf_new as *const () as u64,
         RT_BUF_LEN => jit_buf_len as *const () as u64,

@@ -2054,7 +2054,12 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn build_fixture(name: &str) -> std::path::PathBuf {
         let src = stage4_fixture(name);
-        let s = slab::ingest_memory_modules(&[("Main", &src)]).unwrap();
+        build_modules(name, &[("Main", &src)])
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn build_modules(name: &str, modules: &[(&str, &str)]) -> std::path::PathBuf {
+        let s = slab::ingest_memory_modules(modules).unwrap();
         let t = cpu_lex::lex_and_split_cpu(&s);
         let a = parser::parse_all_decls_parallel(&t);
         assert_eq!(a.error_count, 0);
@@ -2068,6 +2073,17 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         let exe = std::env::temp_dir().join(format!("cinch-{name}-{}", std::process::id()));
         macho_link::write_macho_image(&img, st, &exe).unwrap();
         exe
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn literals_use_the_resolved_private_string_constructor() {
+        let home = stage4_fixture("string");
+        let main = stage4_fixture("literal");
+        let exe = build_modules("literal", &[("Main", &main), ("prelude", &home)]);
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

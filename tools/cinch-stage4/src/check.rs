@@ -315,6 +315,7 @@ impl ModuleScope {
 }
 
 pub struct HeaderIndex {
+    string_constructor: Option<u32>,
     // Indexed by resolved definition, never by a source-level alias.
     runtime_imports: std::collections::HashMap<u32, crate::runtime_abi::RuntimeImport>,
     pub(crate) scopes: Vec<ModuleScope>,
@@ -979,7 +980,26 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         }
     }
 
+    // The prelude's abstract String may be a single-constructor Bytes
+    // wrapper. Resolve the private constructor at its declaration site.
+    // Standalone sources without this representation use native literals.
+    let string_constructor = lookup(&prelude, H_TY_STRING).and_then(|id| {
+        let table = &mod_tables[id.module as usize];
+        let ty = &defs[table.get(id.member)? as usize];
+        if ty.decl_tag != AST_DECL_DATA { return None; }
+        let root = ty.root_node as usize;
+        if ast.data_b[root] != 1 { return None; }
+        let ctor = *ast.extra.get(ast.data_a[root] as usize)? as usize;
+        let ctor_id = table.get(*tokens.hash.get(ast.tok[ctor] as usize)?)?;
+        let info = &defs[ctor_id as usize];
+        if info.decl_idx != ty.decl_idx || info.is_ctor == 0 || info.arity != 1 { return None; }
+        let sig = *ast.extra.get(ast.data_a[ctor] as usize)? as usize;
+        let field = if ast.tag[sig] == AST_TY_ARROW { ast.data_a[sig] as usize } else { sig };
+        (ast.tag[field] == AST_TY_CON && *tokens.hash.get(ast.tok[field] as usize)? == fnv1a(b"Bytes"))
+            .then_some(ctor_id)
+    });
     HeaderIndex {
+        string_constructor,
         runtime_imports,
         scopes,
         global_types,
@@ -1374,7 +1394,16 @@ impl<'a> BodyChecker<'a> {
                 let off = self.tokens.off[tok as usize];
                 let len = self.tokens.len[tok as usize] as u32;
                 let c = self.chunk.push(CORE_LIT_STR, CT_PTR, 0, off, len);
-                (c, TID_STR)
+                if let Some(id) = self.hdr.string_constructor {
+                    self.is_leaf = false;
+                    let (start, count) = self.chunk.push_extra(&[c]);
+                    let buf = self.chunk.push(CORE_INTRINSIC, CT_PTR, crate::runtime_abi::RT_STR_TO_BUF, start, count);
+                    let tag = self.hdr.defs[id as usize].ctor_tag as u32;
+                    let ctor = self.chunk.push(CORE_CTOR, CT_PTR, 1, tag, id);
+                    (self.chunk.push(CORE_APP, CT_PTR, 0, ctor, buf), TID_STR)
+                } else {
+                    (c, TID_STR)
+                }
             }
             AST_EXPR_LIT_CHAR => {
                 let ch = self.decode_char_tok(tok);
