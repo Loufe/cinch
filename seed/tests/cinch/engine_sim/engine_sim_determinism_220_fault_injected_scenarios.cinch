@@ -97,6 +97,12 @@ summary-eq a b =
     && (a.sum-disk-sec0 == b.sum-disk-sec0)
     && (a.sum-disk-sec1 == b.sum-disk-sec1)
 
+-- | A sector's bytes, or none when the read fails.
+sector-or-empty: Result IoError Bytes -> Bytes
+sector-or-empty read = case read of
+  Ok b -> b
+  Err _ -> bytes-new 0
+
 -- | Run one complex TCP + UDP + Disk + Partition + Crash scenario for `seed`.
 run-scenario: forall (r: Region). U64 -> [IO r, Mut r] RunSummary
 run-scenario seed = do
@@ -107,9 +113,12 @@ run-scenario seed = do
   udp-b <- case sim-udp-bind w 1 5000 of Ok f -> f; Err _ -> fd-invalid ()
   disk <- sim-disk-open w 512 8
   -- Round 1: TCP bursts, UDP bursts, durable + volatile disk writes
-  _ <- ignore (sim-tcp-send w tcp-a (make-pattern (wrapping-add-u64 seed 11) 64))
-  _ <- ignore (sim-tcp-send w tcp-a (make-pattern (wrapping-add-u64 seed 12) 48))
-  _ <- ignore (sim-tcp-send w tcp-b (make-pattern (wrapping-add-u64 seed 13) 32))
+  sent-a <- sim-tcp-send w tcp-a (make-pattern (wrapping-add-u64 seed 11) 64)
+  ignore sent-a
+  sent-b <- sim-tcp-send w tcp-a (make-pattern (wrapping-add-u64 seed 12) 48)
+  ignore sent-b
+  sent-c <- sim-tcp-send w tcp-b (make-pattern (wrapping-add-u64 seed 13) 32)
+  ignore sent-c
   _ <- sim-udp-send w udp-a (sim-udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 21) 40)
   _ <- sim-udp-send w udp-a (sim-udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 22) 40)
   _ <- sim-udp-send w udp-a (sim-udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 23) 40)
@@ -120,22 +129,26 @@ run-scenario seed = do
   -- Step part way, apply asymmetric partition + NAT rebind + power-loss crash
   _ <- sim-world-run-for w 25000000
   _ <- sim-world-block-link w 0 1
-  _ <- ignore (sim-udp-nat-rebind w udp-a 4099)
+  sent-d <- sim-udp-nat-rebind w udp-a 4099
+  ignore sent-d
   _ <- sim-udp-send w udp-a (sim-udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 25) 36)
   _ <- sim-udp-send w udp-b (sim-udp-addr-make 0 4099) (make-pattern (wrapping-add-u64 seed 26) 36)
   _ <- sim-disk-crash-power-loss! w disk
   -- Heal partition, send final burst + half-close, drain until idle
   _ <- sim-world-heal-all w
   _ <- sim-udp-send w udp-a (sim-udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 27) 28)
-  _ <- ignore (sim-tcp-send w tcp-a (make-pattern (wrapping-add-u64 seed 14) 20))
+  sent-e <- sim-tcp-send w tcp-a (make-pattern (wrapping-add-u64 seed 14) 20)
+  ignore sent-e
   _ <- sim-tcp-shutdown-write w tcp-a
   _ <- sim-world-run-until-idle w
   tcp-h0 <- drain-tcp-hash w tcp-a 1 64
   tcp-h <- drain-tcp-hash w tcp-b tcp-h0 64
   udp-h0 <- drain-udp-hash w udp-a 2 64
   udp-h <- drain-udp-hash w udp-b udp-h0 64
-  s0 <- case sim-disk-read-sector w disk 0 of Ok b -> b; Err _ -> bytes-new 0
-  s1 <- case sim-disk-read-sector w disk 1 of Ok b -> b; Err _ -> bytes-new 0
+  read-s0 <- sim-disk-read-sector w disk 0
+  let s0 = sector-or-empty read-s0
+  read-s1 <- sim-disk-read-sector w disk 1
+  let s1 = sector-or-empty read-s1
   now-ns <- sim-world-now-ns w
   ev-cnt <- sim-world-events-processed w
   tr-hash <- sim-world-trace-hash w
