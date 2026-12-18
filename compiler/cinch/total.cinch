@@ -7,6 +7,8 @@ import cinch/package (PackedBodyTable, packed-definition-for)
 import cinch/packed-body (PackedTerm, PackedArguments, same-packed-term, packed-node, packed-argument-node, PackedLocal, PackedNumber, PackedBool, PackedPrimitive, PackedCall, PackedLet, PackedIf, InvalidPackedTerm, NoPackedArguments, NextPackedArgument)
 import cinch/total-rules (valid-sort, decimal-number, operation-type)
 import cinch/document
+import data/bytes (bytes-get, bytes-len)
+import data/string (string-to-bytes)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/list (sort-by)
 import data/ordering (Ordering, LT, EQ, GT)
@@ -469,17 +471,24 @@ term-node (JsonTerm doc) = let node = text (field "node" doc) in
 -- A universal finite return envelope, derived from actual literal leaves.
 -- Unknown arithmetic/parameters remain unknown. Conditions may narrow the
 -- result further, but taking both checked branches is always conservative.
-decimal-fold: List Char -> Int -> Option Int
-decimal-fold chars value = case chars of
-  [] -> Some value
-  char : rest -> let code = char-code char in
-    if code >= 48 && code <= 57 then decimal-fold rest (value * 10 + (nat-to-int code - 48)) else None
 decimal-value: String -> Option Int
 decimal-value value = if string-length value > 4096 then None else parse-decimal-value value
+
+-- Core literals and checked total bodies have the same decimal syntax.
+-- Only the bounds analysis above imposes a length limit.
+decimal-bytes: Bytes -> Nat -> Int -> Bool -> Option Int
+decimal-bytes bs idx n seen =
+  if idx < bytes-len bs then
+    let code = bytes-get bs idx in
+    if code >= 48 && code <= 57 then decimal-bytes bs (idx + 1) (n * 10 + nat-to-int (code - 48)) True else None
+  else if seen then Some n else None
 parse-decimal-value: String -> Option Int
-parse-decimal-value value = case unpack value of
-  [] -> None
-  char : rest -> if char-code char == 45 then (case rest of [] -> None; other -> (case decimal-fold rest 0 of Some n -> Some (0 - n); None -> None)) else decimal-fold (char : rest) 0
+parse-decimal-value text =
+  let bs = string-to-bytes text in
+  if 0 < bytes-len bs then
+    if bytes-get bs 0 == 45 then (case decimal-bytes bs 1 0 False of Some n -> Some (0 - n); None -> None)
+    else decimal-bytes bs 0 0 False
+  else None
 -- Retain the existing limit on possible literal outcomes, tracking their
 -- count and extrema without copying a list at every conditional.
 data LiteralBounds = {

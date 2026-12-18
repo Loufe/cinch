@@ -391,9 +391,8 @@ fn count_ast_type_arrows(ast: &AstSlab, node: u32) -> u16 {
 #[inline(always)]
 pub(crate) fn prim_type_from_hash(h: u64) -> Option<u32> {
     match h {
-        H_TY_INT | H_TY_I64 | H_TY_I32 | H_TY_U64 | H_TY_U32 | H_TY_U16 | H_TY_U8 | H_TY_NAT => {
-            Some(TID_INT)
-        }
+        H_TY_INT | H_TY_I64 | H_TY_I32 => Some(TID_INT),
+        H_TY_U64 | H_TY_U32 | H_TY_U16 | H_TY_U8 | H_TY_NAT => Some(TID_UINT),
         H_TY_I128 | H_TY_U128 => Some(TID_WIDE),
         H_TY_FLOAT | H_TY_F64 | H_TY_F32 => Some(TID_FLOAT),
         H_TY_BOOL => Some(TID_BOOL),
@@ -486,12 +485,12 @@ fn lower_ast_type(
             if b == 0 {
                 return TID_UNIT;
             }
-            let es = tslab.extra.len() as u32;
             let mut elems = Vec::with_capacity(b as usize);
             for k in 0..(b as usize) {
                 let child = ast.extra[a as usize + k];
                 elems.push(lower_ast_type(names, ast, tokens, tslab, child, depth + 1));
             }
+            let es = tslab.extra.len() as u32;
             tslab.extra.extend_from_slice(&elems);
             tslab.push(TY_TUPLE, 0, es, b)
         }
@@ -1369,8 +1368,11 @@ impl<'a> BodyChecker<'a> {
         let mut head = root;
         let mut arity = 0usize;
         loop {
-            let (tag, id, _) = self.cells.inspect(&self.hdr.global_types, head);
+            let (tag, id, count) = self.cells.inspect(&self.hdr.global_types, head);
             match tag {
+                TY_TUPLE if slot < count as usize => {
+                    return self.hdr.global_types.extra.get(id as usize + slot).copied();
+                }
                 TY_APP => {
                     arity += 1;
                     head = self.cells.resolve(id);
@@ -1513,7 +1515,7 @@ impl<'a> BodyChecker<'a> {
             &AST_EXPR_VAR => {
                 let name = self.tokens.hash[self.ast.tok[operand] as usize];
                 let binding = self.locals.iter().rev().find(|l| l.name_hash == name)?;
-                if self.cells.resolve(binding.ty) != TID_INT { return None; }
+                if !matches!(self.cells.resolve(binding.ty), TID_INT | TID_UINT) { return None; }
             }
             &AST_EXPR_LIT_INT if self.integer_bits(self.ast.tok[operand]) <= u64::MAX as u128 => {}
             _ => return None,
@@ -1689,11 +1691,21 @@ impl<'a> BodyChecker<'a> {
         crate::projections::named_type(&self.hdr.scopes[module], self.ast, self.tokens, node as usize)
     }
 
+    fn primitive_type(&self, node: u32) -> Option<u32> {
+        let i = self.ast.value_type(node as usize);
+        let token = match *self.ast.tag.get(i)? {
+            AST_TY_CON => self.ast.tok[i],
+            AST_TY_QUAL => self.ast.data_b[i],
+            _ => return None,
+        };
+        prim_type_from_hash(*self.tokens.hash.get(token as usize)?)
+    }
+
     fn field_slot(&mut self, ty: u32, name: u64) -> Option<u32> {
         self.field(ty, name).map(|(slot, _)| slot)
     }
 
-    fn field(&mut self, ty: u32, name: u64) -> Option<(u32, Option<GlobalId>)> {
+    fn field(&mut self, ty: u32, name: u64) -> Option<(u32, Option<(usize, u32)>)> {
         let mut head = self.cells.resolve(ty);
         loop {
             let (tag, id, _) = self.cells.inspect(&self.hdr.global_types, head);
@@ -1701,7 +1713,7 @@ impl<'a> BodyChecker<'a> {
                 TY_CON if id != u32::MAX => {
                     let &(slot, node) = self.hdr.record_fields.get(&(id, name))?;
                     let owner = self.ast.decl_metas[id as usize].mod_id;
-                    return Some((slot, self.named_type(owner as usize, node)));
+                    return Some((slot, Some((owner as usize, node))));
                 }
                 TY_APP => head = self.cells.resolve(id),
                 _ => return self.hdr.field_indices.get(name).filter(|&slot| slot != u32::MAX).map(|slot| (slot, None)),
@@ -1992,7 +2004,7 @@ impl<'a> BodyChecker<'a> {
                 let lo = val as u32;
                 let hi = ((val as u64) >> 32) as u32;
                 let c = self.chunk.push(CORE_LIT_INT, CT_I64, 0, lo, hi);
-                (c, TID_INT)
+                (c, if expected_ty == TID_UINT { TID_UINT } else { TID_INT })
             }
             AST_EXPR_LIT_FLOAT => {
                 let off = self.tokens.off[tok as usize] as usize;
@@ -2244,10 +2256,18 @@ impl<'a> BodyChecker<'a> {
                         return (result, TID_BOOL);
                     }
                 }
+                let unsigned = self.cells.resolve(tl) == TID_UINT || self.cells.resolve(tr) == TID_UINT;
+                let numeric = if unsigned { TID_UINT } else { tl };
                 let (prim_op, out_ty) = match oh {
-                    H_OP_ADD => (PRIM_ADD, tl),
-                    H_OP_SUB => (PRIM_SUB, tl),
-                    H_OP_MUL => (PRIM_MUL, tl),
+                    H_OP_DIV if unsigned => (PRIM_UDIV, numeric),
+                    H_OP_MOD if unsigned => (PRIM_UMOD, numeric),
+                    H_OP_LT if unsigned => (PRIM_ULT, TID_BOOL),
+                    H_OP_LE if unsigned => (PRIM_ULE, TID_BOOL),
+                    H_OP_GT if unsigned => (PRIM_UGT, TID_BOOL),
+                    H_OP_GE if unsigned => (PRIM_UGE, TID_BOOL),
+                    H_OP_ADD => (PRIM_ADD, numeric),
+                    H_OP_SUB => (PRIM_SUB, numeric),
+                    H_OP_MUL => (PRIM_MUL, numeric),
                     H_OP_DIV => (PRIM_DIV, tl),
                     H_OP_MOD => (PRIM_MOD, tl),
                     H_OP_EQ => (PRIM_EQ, TID_BOOL),
@@ -2275,7 +2295,7 @@ impl<'a> BodyChecker<'a> {
                         (PRIM_CALL_OP, self.cells.fresh_var())
                     }
                 };
-                if prim_op <= PRIM_OR {
+                if prim_op <= PRIM_OR || (PRIM_ULT..=PRIM_UMOD).contains(&prim_op) {
                     self.chunk.unifications += 1;
                     let _ = self.cells.unify(&self.hdr.global_types, tl, tr, 0);
                 }
@@ -2586,7 +2606,7 @@ impl<'a> BodyChecker<'a> {
             }
             AST_EXPR_PROJ => {
                 let (cb, tb) = self.check_expr(a, depth + 1);
-                let (slot, nominal) = if self.tokens.kind.get(tok as usize) == Some(&crate::slab::TOK_INT) {
+                let (slot, field) = if self.tokens.kind.get(tok as usize) == Some(&crate::slab::TOK_INT) {
                     (self.parse_i64_tok(tok).max(0) as u32, None)
                 } else {
                     let name = self.tokens.hash[tok as usize];
@@ -2596,6 +2616,17 @@ impl<'a> BodyChecker<'a> {
                     })
                 };
                 let c = self.chunk.push(CORE_PROJ, CT_I64, 0, cb, slot);
+                let nominal = if let Some((owner, node)) = field {
+                    if let Some(ty) = self.primitive_type(node) {
+                        return (c, ty);
+                    }
+                    self.named_type(owner, node)
+                } else {
+                    if let Some(ty) = self.projected_type(tb, slot as usize) {
+                        return (c, ty);
+                    }
+                    None
+                };
                 if let Some(id) = nominal {
                     self.chunk.nominals.push((c, crate::projections::TypeName::Declared(id)));
                     if let Some(def) = self.hdr.definition(id) {
@@ -2605,6 +2636,10 @@ impl<'a> BodyChecker<'a> {
                 (c, self.cells.fresh_var())
             }
             AST_EXPR_ANN => {
+                if let Some(ty @ (TID_INT | TID_UINT | TID_WIDE)) = self.primitive_type(b) {
+                    let (inner, _) = self.check_expr_as(a, depth + 1, ty);
+                    return (inner, ty);
+                }
                 let (inner, inferred) = self.check_expr(a, depth + 1);
                 if let Some(id) = self.named_type(self.mod_id, b) {
                     self.chunk.nominals.push((inner, crate::projections::TypeName::Declared(id)));
@@ -2836,8 +2871,27 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
             }
         }
         IdentityWord => return first,
-        Compare { signed } => {
-            let second = chunk.extra[base as usize + 1];
+        WordAt { signed } => {
+            // The one-word ABI has a single magnitude limb. Form the
+            // unsigned absolute value even for the minimum signed word.
+            let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
+            let magnitude = if signed {
+                let shift = chunk.push(CORE_LIT_INT, CT_I64, 0, 63, 0);
+                let sign = chunk.push(CORE_PRIMOP, CT_I64, PRIM_ASHR, first, shift);
+                let flipped = chunk.push(CORE_PRIMOP, CT_I64, PRIM_BIT_XOR, first, sign);
+                chunk.push(CORE_PRIMOP, CT_I64, PRIM_SUB, flipped, sign)
+            } else { first };
+            let index = chunk.extra[base as usize + 1];
+            let at_zero = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_EQ, index, zero);
+            let (start, count) = chunk.push_extra(&[at_zero, magnitude, zero]);
+            return chunk.push(CORE_IF, CT_I64, 0, start, count);
+        }
+        Compare { signed } | WordCount { signed } => {
+            // A signed limb count carries the sign of the value. In a
+            // single word this is the three-way comparison with zero.
+            let second = if argc == 1 {
+                chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0)
+            } else { chunk.extra[base as usize + 1] };
             let (lt, gt) = if signed { (PRIM_LT, PRIM_GT) } else { (PRIM_ULT, PRIM_UGT) };
             let less = chunk.push(CORE_PRIMOP, CT_BOOL, lt, first, second);
             let greater = chunk.push(CORE_PRIMOP, CT_BOOL, gt, first, second);

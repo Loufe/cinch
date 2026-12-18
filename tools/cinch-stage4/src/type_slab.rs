@@ -46,7 +46,10 @@ pub const TID_STR: u32 = 5;
 pub const TID_PTR: u32 = 6;
 pub const TID_ANY: u32 = 7;
 pub const TID_WIDE: u32 = 8;
-pub const PRIMITIVE_COUNT: u32 = TID_WIDE + 1;
+// Integer literals can unify with either word type. Retain the
+// unsigned carrier on resolved words to select comparisons and division.
+pub const TID_UINT: u32 = 9;
+pub const PRIMITIVE_COUNT: u32 = TID_UINT + 1;
 
 /// Compact 1-byte machine representation tag lowered from `TypeId` for CoreSlab / IrSlab / AArch64.
 pub const CT_UNIT: u8 = 0;
@@ -95,6 +98,7 @@ impl TypeSlab {
             (TY_PRIM_PTR, TID_PTR),
             (TY_ANY, TID_ANY),
             (TY_PRIM_WIDE, TID_WIDE),
+            (TY_PRIM_INT, TID_UINT),
         ] {
             let id = s.push(t, 0, 0, 0);
             debug_assert_eq!(id, id_expected);

@@ -2100,6 +2100,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn unsigned_comparisons_and_magnitude_limbs_preserve_high_bits() {
+        let exe = build_stdlib_fixture("unsigned_words");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn substring_scans_use_wide_values_across_calls() {
         let exe = build_stdlib_fixture("substring");
         let status = std::process::Command::new(&exe).status().unwrap();

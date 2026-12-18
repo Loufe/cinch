@@ -289,6 +289,8 @@ pub(crate) enum ImportBody {
     IdentityWord,
     NonnegativeWord,
     Compare { signed: bool },
+    WordCount { signed: bool },
+    WordAt { signed: bool },
     IntArithmetic(u16),
     Division { signed: bool, remainder: bool },
     Sha256,
@@ -339,6 +341,10 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
         b"bytesCompare" => (Runtime(RT_BUF_COMPARE), &[CT_PTR, CT_PTR], CT_I64),
         b"bytesEq" => (Runtime(RT_BUF_EQ), &[CT_PTR, CT_PTR], CT_BOOL),
         b"intFromI64" | b"intToI64" => (IdentityWord, &[CT_I64], CT_I64),
+        b"natWordCount" | b"intWordCount" =>
+            (WordCount { signed: name == b"intWordCount" }, &[CT_I64], CT_I64),
+        b"natWordAt" | b"intWordAt" =>
+            (WordAt { signed: name == b"intWordAt" }, &[CT_I64, CT_I64], CT_I64),
         b"natCmp" | b"intCmp" =>
             (Compare { signed: name == b"intCmp" }, &[CT_I64, CT_I64], CT_I64),
         b"intNeg" => (IntArithmetic(PRIM_SUB), &[CT_I64], CT_I64),
