@@ -2,7 +2,24 @@
 //! signature appends one contiguous range, including for specializations.
 use super::*;
 
+// An arrow domain can share a binder with another parameter, either
+// directly or through a field of an applied constructor (e.g. List a).
+pub(super) struct CallbackInput {
+    pub callback: usize,
+    pub input: usize,
+    pub source: Source,
+}
+
+pub(super) struct Source {
+    pub slot: usize,
+    pub projection: Option<(u64, u32)>,
+}
+
 pub(super) struct Signatures {
+    pub origins: HashMap<u32, u32>,
+    pub outputs: HashMap<(u32, u16), Vec<Source>>,
+    pub arguments: HashMap<(u64, u32), u64>,
+    pub inputs: HashMap<u32, Vec<CallbackInput>>,
     starts: Vec<u32>,
     lengths: Vec<u32>,
     params: Vec<u64>,
@@ -13,6 +30,10 @@ pub(super) struct Signatures {
 impl Signatures {
     pub(super) fn new(count: usize) -> Self {
         Self {
+            origins: HashMap::new(),
+            outputs: HashMap::new(),
+            arguments: HashMap::new(),
+            inputs: HashMap::new(),
             starts: vec![0; count],
             lengths: vec![0; count],
             params: Vec::with_capacity(count),
@@ -25,6 +46,11 @@ impl Signatures {
         let i = id as usize;
         let Some(&start) = self.starts.get(i) else { return &[] };
         &self.params[start as usize..][..self.lengths[i] as usize]
+    }
+
+    pub(super) fn parameters_mut(&mut self, id: u32) -> &mut [u64] {
+        let i = id as usize;
+        &mut self.params[self.starts[i] as usize..][..self.lengths[i] as usize]
     }
 
     pub(super) fn result(&self, id: u32, applied: usize) -> Option<u64> {
@@ -49,6 +75,7 @@ impl Signatures {
     }
 
     pub(super) fn specialize(&mut self, target: u32, id: u32, arity: usize) -> &mut [u64] {
+        self.origins.insert(id, target);
         let i = target as usize;
         let start = self.starts[i] as usize;
         let count = arity.min(self.lengths[i] as usize);
@@ -59,6 +86,9 @@ impl Signatures {
     }
 
     fn append(&mut self, batch: Batch) {
+        for (key, source) in batch.outputs { self.outputs.entry(key).or_default().push(source); }
+        self.arguments.extend(batch.facts.arguments);
+        for (id, input) in batch.inputs { self.inputs.entry(id).or_default().push(input); }
         self.result_args.extend(batch.result_args);
         let base = self.params.len() as u32;
         self.params.extend_from_slice(&batch.params);
@@ -73,6 +103,8 @@ impl Signatures {
 
 #[derive(Default)]
 struct Batch {
+    outputs: Vec<((u32, u16), Source)>,
+    inputs: Vec<(u32, CallbackInput)>,
     result_args: Vec<((u32, u16), u64)>,
     callbacks: Vec<(u32, usize, usize)>,
     rows: Vec<(u32, u32, u32, u64)>,
@@ -82,6 +114,7 @@ struct Batch {
 
 #[derive(Default)]
 pub(super) struct Facts {
+    pub arguments: HashMap<(u64, u32), u64>,
     pub applications: HashMap<u64, (u64, usize)>,
     pub fields: HashMap<(u64, u32), u64>,
 }
@@ -106,6 +139,38 @@ fn constrained(ast: &AstSlab, tokens: &CpuTokenSlab, node: usize, var: u64) -> b
     }
 }
 
+fn domains(ast: &AstSlab, node: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    std::iter::successors(Some(node), |&n| {
+        (ast.tag.get(n) == Some(&AST_TY_ARROW)).then(|| ast.data_b[n] as usize)
+    }).take_while(|&n| ast.tag.get(n) == Some(&AST_TY_ARROW))
+      .map(|n| ast.data_a[n] as usize).enumerate()
+}
+
+// Match a binder within a single signature. The projection is a type
+// argument position, independent of how any variant stores the value.
+fn sources(scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab, signature: usize,
+           param: usize, mut emit: impl FnMut(Source)) {
+    if ast.tag.get(param) != Some(&AST_TY_VAR) { return; }
+    let var = tokens.hash[ast.tok[param] as usize];
+    let matches = |n: usize| ast.tag.get(n) == Some(&AST_TY_VAR) && tokens.hash[ast.tok[n] as usize] == var;
+    for (slot, mut arg) in domains(ast, signature) {
+        if matches(arg) {
+            emit(Source { slot, projection: None });
+            continue;
+        }
+        let mut count = 0;
+        let mut matched = None;
+        while ast.tag.get(arg) == Some(&AST_TY_APP) {
+            if matches(ast.data_b[arg] as usize) { matched = Some(count); }
+            arg = ast.data_a[arg] as usize;
+            count += 1;
+        }
+        let Some(reverse) = matched else { continue };
+        let Some(head) = projections::named_type(scope, ast, tokens, arg) else { continue };
+        emit(Source { slot, projection: Some((head.class_key(), count - reverse - 1)) });
+    }
+}
+
 pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, tokens: &CpuTokenSlab) {
     // All family equations and module scopes have already been merged.
     // Workers only read them, publishing new facts in declaration order.
@@ -117,9 +182,16 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
             let Some(id) = hdr.mod_tables[module].get(sig.name_hash) else { continue };
             let scope = &hdr.scopes[module];
             let mut node = ast.value_type(sig.sig_node as usize);
+            let signature = node;
             let start = batch.params.len();
             while ast.tag.get(node) == Some(&AST_TY_ARROW) {
                 let arg = ast.data_a[node] as usize;
+                for (input, param) in domains(ast, arg) {
+                    let callback = batch.params.len() - start;
+                    sources(scope, ast, tokens, signature, param, |source| {
+                        batch.inputs.push((id, CallbackInput { callback, input, source }));
+                    });
+                }
                 let mut ret = arg;
                 let mut arity = 0;
                 while ast.tag.get(ret) == Some(&AST_TY_ARROW) {
@@ -147,6 +219,7 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
                 && slab.constructor_fields.contains_key(&scope.key(tokens.hash[ast.tok[head] as usize])) {
                 while count > 0 {
                     let arg = ast.data_b[node] as usize;
+                    sources(scope, ast, tokens, signature, arg, |source| batch.outputs.push(((id, count), source)));
                     if let Some(ty) = slab.signature_type(scope, ast, tokens, arg, &mut batch.facts) {
                         batch.result_args.push(((id, count), ty));
                     }

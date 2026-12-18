@@ -191,13 +191,58 @@ fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
     result
 }
 
+// A literal closure belongs to one site. Resolve its inputs from the
+// caller before specializing calls inside its independently numbered body.
+fn infer_inputs(classes: &mut ClassSlab, core: &CoreSlab, functions: &Functions) {
+    if classes.signatures.inputs.is_empty() { return; }
+    let evidence: Vec<_> = core.fns.par_iter().flat_map_iter(|f| {
+        let start = f.node_start as usize;
+        let end = start + f.node_count as usize;
+        let mut found = Vec::new();
+        if !core.tag[start..end].contains(&CORE_CLOSURE) { return found; }
+        let mut calls = None;
+        for n in start..end {
+            if core.tag[n] != CORE_GLOBAL { continue; }
+            let Some(inputs) = classes.signatures.inputs.get(&core.data_a[n]) else { continue };
+            let index = calls.get_or_insert_with(|| CallIndex::new(core, f));
+            if !index.owns(n) { continue; }
+            let args = index.arguments(core, n);
+            for input in inputs {
+                let (Some(&closure), Some(&source)) = (args.get(input.callback), args.get(input.source.slot)) else { continue };
+                if core.tag[closure] != CORE_CLOSURE { continue; }
+                let Some(child) = functions.get(core, core.data_a[closure]) else { continue };
+                let slot = input.input + 1; // slot zero holds the environment
+                if slot >= child.arity as usize { continue; }
+                let params = classes.signatures.parameters(f.def_id);
+                let Some(ty) = classes.source_type(core, params, index, source, &input.source) else { continue };
+                found.push((child.def_id, child.arity, slot, ty));
+            }
+        }
+        found
+    }).collect();
+    let mut resolved = HashMap::new();
+    for (id, arity, slot, ty) in evidence {
+        let entry = resolved.entry((id, arity, slot)).or_insert(Some(0));
+        *entry = entry.and_then(|prior| classes.common_type(prior, ty));
+    }
+    for ((id, arity, slot), key) in resolved {
+        let Some(ty) = key else { continue };
+        if classes.signatures.parameters(id).is_empty() {
+            classes.signatures.allocate(id, arity as usize, 0);
+        }
+        classes.signatures.parameters_mut(id)[slot] = ty;
+    }
+}
+
 pub(super) fn specialize(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &mut CoreSlab) {
+    let mut functions = Functions(vec![usize::MAX; hdr.defs.len()]);
+    for (i, f) in core.fns.iter().enumerate() { functions.0[f.def_id as usize] = i; }
+    infer_inputs(classes, core, &functions);
+    resolve_fields(classes, hdr, core);
     let templates: Vec<_> = core.fns.par_iter().filter(|f| f.arity > 0
         && hdr.defs[f.def_id as usize].decl_tag == AST_DECL_VAL_DEF)
         .filter_map(|&f| template(classes, core, f)).collect();
     if templates.is_empty() { return; }
-    let mut functions = Functions(vec![usize::MAX; hdr.defs.len()]);
-    for (i, f) in core.fns.iter().enumerate() { functions.0[f.def_id as usize] = i; }
     let mut by_def = vec![u32::MAX; hdr.defs.len()];
     for (i, t) in templates.iter().enumerate() {
         by_def[t.function.def_id as usize] = i as u32;

@@ -512,6 +512,7 @@ pub struct ClassSlab {
     methods_by_def: Vec<u32>,
     argument_slots: Vec<MethodArgument>,
     applications: HashMap<u64, (u64, usize)>,
+    record_decls: HashMap<u64, u32>,
     field_types: HashMap<(u64, u32), u64>,
     constructor_fields: HashMap<u64, Vec<projections::Field>>,
     list_types: Vec<Option<u64>>,
@@ -1649,6 +1650,7 @@ pub fn build_and_check_classes(
         methods_by_def,
         argument_slots,
         applications: HashMap::new(),
+        record_decls: HashMap::new(),
         field_types: HashMap::new(),
         constructor_fields: hdr.constructor_fields.iter().map(|(&decl, fields)| {
             let parent = &ast.decl_metas[decl as usize];
@@ -1696,7 +1698,8 @@ pub fn build_and_check_classes(
         }
     }
     let mut records = signatures::Facts::default();
-    for record in ast.decl_metas.iter().filter(|d| d.decl_tag == AST_DECL_RECORD) {
+    for (decl, record) in ast.decl_metas.iter().enumerate().filter(|(_, d)| d.decl_tag == AST_DECL_RECORD) {
+        slab.record_decls.insert(GlobalId { module: record.mod_id, member: record.name_hash }.class_key(), decl as u32);
         let scope = &hdr.scopes[record.mod_id as usize];
         let key = scope.key(record.name_hash);
         let root = record.root_node as usize;
@@ -1709,6 +1712,7 @@ pub fn build_and_check_classes(
             }
         }
     }
+    slab.signatures.arguments.extend(records.arguments);
     slab.applications.extend(records.applications);
     slab.field_types.extend(records.fields);
     signatures::collect(&mut slab, hdr, ast, tokens);
@@ -1751,21 +1755,58 @@ struct Site {
 // Keep nominal identity through local aliases and saturated calls. The
 // runtime representation alone cannot tell Int, Nat and U8 apart.
 struct CallIndex {
+    start: usize,
+    reachable: Vec<bool>,
     function: u32,
     module: usize,
     parents: HashMap<usize, Option<usize>>,
     branches: HashMap<usize, Option<u64>>,
     results: HashMap<usize, Option<u64>>,
+    projected: HashMap<(usize, u16), Option<u64>>,
     locals: HashMap<usize, Option<usize>>,
 }
 
 impl CallIndex {
+    fn owns(&self, n: usize) -> bool {
+        self.reachable.is_empty() || self.reachable[n - self.start]
+    }
+
+    // A lifted body is physically embedded in its parent. Only follow
+    // the closure's capture operands, never the child's own local slots.
+    fn reachable(core: &CoreSlab, f: &CoreFnMeta) -> Vec<bool> {
+        let start = f.node_start as usize;
+        let end = start + f.node_count as usize;
+        if !core.tag[start..end].contains(&CORE_CLOSURE) { return Vec::new(); }
+        let mut live = vec![false; end - start];
+        live[f.root_core as usize - start] = true;
+        // Core children are emitted before their parents.
+        for n in (start..end).rev() {
+            if !live[n - start] { continue; }
+            let mut visit = |child: u32| {
+                let i = child as usize;
+                if i >= start && i < n { live[i - start] = true; }
+            };
+            let (a, b) = (core.data_a[n], core.data_b[n]);
+            match CORE_LAYOUT[core.tag[n] as usize] {
+                CLAY_A => visit(a),
+                CLAY_B => visit(b),
+                CLAY_AB => { visit(a); visit(b); }
+                CLAY_EXTRA if b > 0 => core.extra[a as usize..][..b as usize].iter().copied().for_each(visit),
+                CLAY_CLOSURE if core.aux[n] > 0 => core.extra[b as usize..][..core.aux[n] as usize].iter().copied().for_each(visit),
+                _ => {}
+            }
+        }
+        live
+    }
+
     fn new(core: &CoreSlab, f: &CoreFnMeta) -> Self {
         let start = f.node_start as usize;
         let end = start + f.node_count as usize;
         let mut parents = HashMap::new();
         let mut locals = HashMap::new();
+        let reachable = Self::reachable(core, f);
         for n in start..end {
+            if !reachable.is_empty() && !reachable[n - start] { continue; }
             let child = core.data_a[n] as usize;
             if child < start || child >= n { continue; }
             match core.tag[n] {
@@ -1774,7 +1815,7 @@ impl CallIndex {
                 _ => {}
             }
         }
-        Self { function: f.def_id, module: f.mod_id as usize, parents, locals, branches: HashMap::new(), results: HashMap::new() }
+        Self { start, reachable, function: f.def_id, module: f.mod_id as usize, parents, locals, branches: HashMap::new(), results: HashMap::new(), projected: HashMap::new() }
     }
 }
 
@@ -1853,12 +1894,16 @@ impl ClassSlab {
         }
         let exact = mix2(head, shape);
         if facts.applications.insert(exact, (head, args.len())).is_none() {
+            for (slot, &arg) in args.iter().rev().enumerate() {
+                if let Some(key) = self.signature_type(scope, ast, tokens, arg, facts) {
+                    facts.arguments.insert((exact, slot as u32), key);
+                }
+            }
             if let Some(fields) = self.constructor_fields.get(&head) {
                 for (slot, &field) in fields.iter().enumerate() {
                     let ty = match field {
                         projections::Field::Parameter(i) => {
-                            let Some(&arg) = args.iter().rev().nth(i) else { continue };
-                            let Some(key) = self.signature_type(scope, ast, tokens, arg, facts) else { continue };
+                            let Some(&key) = facts.arguments.get(&(exact, i as u32)) else { continue };
                             key
                         }
                         projections::Field::Recursive => exact,
@@ -1880,6 +1925,14 @@ impl ClassSlab {
         if self.applications.get(&right) != Some(&(head, arity)) { return None; }
         let generic = generic_head(head, arity);
         if right == generic { Some(left) } else if left == generic { Some(right) } else { None }
+    }
+
+    fn source_type(&self, core: &CoreSlab, params: &[u64], index: &mut CallIndex, arg: usize,
+                   source: &signatures::Source) -> Option<u64> {
+        let ty = self.argument_hash(core, params, index, arg)?;
+        let Some((head, field)) = source.projection else { return Some(ty) };
+        if self.applications.get(&ty)?.0 != head { return None; }
+        self.signatures.arguments.get(&(ty, field)).copied()
     }
 
     fn argument_hash(&self, core: &CoreSlab, params: &[u64], index: &mut CallIndex, mut arg: usize) -> Option<u64> {
@@ -1919,9 +1972,27 @@ impl ClassSlab {
                     let id = if core.tag[arg] == CORE_CTOR { core.data_b[arg] } else { a as u32 };
                     if let Some(&(_, param)) = projections.last() {
                         if param != 0 && self.signatures.parameters(id).len() == applied {
-                            if let Some(&ty) = self.signatures.result_args.get(&(id, param)) {
+                            let original = self.signatures.origins.get(&id).copied().unwrap_or(id);
+                            let key = (original, param);
+                            if let Some(&ty) = self.signatures.result_args.get(&key) {
                                 projections.pop();
                                 break ty;
+                            }
+                            if let Some(sources) = self.signatures.outputs.get(&key) {
+                                projections.pop();
+                                if let Some(&known) = index.projected.get(&(arg, param)) { break known?; }
+                                index.projected.insert((arg, param), None);
+                                let args = index.arguments(core, arg);
+                                let mut common = 0;
+                                for source in sources {
+                                    let actual = *args.get(source.slot)?;
+                                    if let Some(ty) = self.source_type(core, params, index, actual, source) {
+                                        common = self.common_type(common, ty)?;
+                                    }
+                                }
+                                if common == 0 { return None; }
+                                index.projected.insert((arg, param), Some(common));
+                                break common;
                             }
                         }
                     }
@@ -2050,11 +2121,34 @@ impl ClassSlab {
 /// pipeline builds its own ClassSlab and retains it for diagnostics.
 pub fn check_for_codegen(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSlab) -> (HeaderIndex, CoreSlab) {
     let (mut hdr, mut core) = crate::check::check_and_lower_all(slab, tokens, ast);
-    if ast.decl_metas.iter().any(|d| d.decl_tag == AST_DECL_SIGNATURE) {
+    if !core.pending_fields.is_empty() || ast.decl_metas.iter().any(|d| d.decl_tag == AST_DECL_SIGNATURE) {
         let mut classes = build_and_check_classes(tokens, ast, &hdr);
         elaborate_for_codegen(&mut classes, &mut hdr, &mut core);
     }
     (hdr, core)
+}
+
+// A projection may have an ambiguous spelling until generic result
+// arguments are substituted. Resolve in emission order, so a resolved
+// inner field can establish the record type of the next projection.
+fn resolve_fields(classes: &ClassSlab, hdr: &HeaderIndex, core: &mut CoreSlab) {
+    if core.pending_fields.is_empty() { return; }
+    for f in &core.fns {
+        let start = core.pending_fields.partition_point(|&(n, _)| n < f.node_start);
+        let mut calls = None;
+        for &(node, name) in &core.pending_fields[start..] {
+            if node >= f.node_start + f.node_count { break; }
+            let index = calls.get_or_insert_with(|| CallIndex::new(core, f));
+            if !index.owns(node as usize) { continue; }
+            let params = classes.signatures.parameters(f.def_id);
+            let base = core.data_a[node as usize] as usize;
+            let Some(key) = classes.argument_hash(core, params, index, base) else { continue };
+            let Some(&decl) = classes.record_decls.get(&key) else { continue };
+            if let Some(&(slot, _)) = hdr.record_fields.get(&(decl, name)) {
+                core.data_b[node as usize] = slot;
+            }
+        }
+    }
 }
 
 pub fn elaborate_for_codegen(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &mut CoreSlab) {
@@ -2093,6 +2187,7 @@ pub fn elaborate_classes_parallel(cslab: &mut ClassSlab, hdr: &HeaderIndex, core
                 // Most functions have no methods. Build their reverse application
                 // index only when needed. A shared callee has no unique spine.
                 let calls = calls.get_or_insert_with(|| CallIndex::new(core, f));
+                if !calls.owns(n) { continue; }
                 let mut end = n;
                 while let Some(&Some(next)) = calls.parents.get(&end) { end = next; }
                 sites.push(Site { node: n, end, method, query: None });

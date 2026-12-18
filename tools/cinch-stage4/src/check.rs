@@ -327,7 +327,7 @@ pub struct HeaderIndex {
     /// Global fallback symbol index for cross-module prelude/re-export resolution.
     pub(crate) global_syms: FlatHashMap,
     /// Record declaration and field spelling -> (zero-based slot, AST type).
-    record_fields: std::collections::HashMap<(u32, u64), (u32, u32)>,
+    pub(crate) record_fields: std::collections::HashMap<(u32, u64), (u32, u32)>,
     // Anonymous records may share a slot only when all layouts agree.
     field_indices: FlatHashMap,
     /// Indices into `defs` of all checkable function/value definitions.
@@ -2308,7 +2308,11 @@ impl<'a> BodyChecker<'a> {
                 let (slot, nominal) = if self.tokens.kind.get(tok as usize) == Some(&crate::slab::TOK_INT) {
                     (self.parse_i64_tok(tok).max(0) as u32, None)
                 } else {
-                    self.tokens.hash.get(tok as usize).and_then(|&name| self.field(tb, name)).unwrap_or((0, None))
+                    let name = self.tokens.hash[tok as usize];
+                    self.field(tb, name).unwrap_or_else(|| {
+                        self.chunk.pending_fields.push((self.chunk.tag.len() as u32, name));
+                        (0, None)
+                    })
                 };
                 let c = self.chunk.push(CORE_PROJ, CT_I64, 0, cb, slot);
                 if let Some(id) = nominal {
@@ -2839,10 +2843,12 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
     });
     let merge_ms = t_merge.elapsed().as_secs_f64() * 1000.0;
 
+    let pending_fields = chunks.iter().zip(&node_bases).flat_map(|((chunk, _), &base)|
+        chunk.pending_fields.iter().map(move |&(node, name)| (base + node, name))).collect();
     let nominals = chunks.iter().zip(node_bases).flat_map(|((chunk, _), base)|
         chunk.nominals.iter().map(move |&(node, id)| (base + node, id))).collect();
     let core = CoreSlab {
-        nominals,
+        pending_fields, nominals,
         tag,
         rep,
         aux,
