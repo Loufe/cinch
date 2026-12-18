@@ -494,7 +494,10 @@ fn m1_3c_open_data_package_and_world_cross_package_native_link_and_meta_count_wi
     // sorts before DepClick, so sealing must also republish that edge.
     std::fs::write(
         dir.join("app_pkg/vendor/open-dep/Consumer.cinch"),
-        "import Dep\nexport consume\nconsume: Event -> Int\nconsume ev = handle-event ev\n",
+        common::cinch_corpus::source(
+            "m1_3c_relational_pipeline",
+            "m1_3c_open_data_package_and_world_cross_package_native_link_and_meta_count_witness_6",
+        ),
     )
     .unwrap();
     let dep_obj = dir.join("app_pkg/vendor/open-dep/dep.o");
