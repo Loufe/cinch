@@ -269,6 +269,7 @@ pub(crate) fn system_import(name: &[u8], arity: usize) -> Option<RuntimeImport> 
 pub(crate) enum ImportBody {
     Runtime(u16),
     SlotsNew,
+    SlotsEnsureUnique,
     SlotsRead,
     SlotsWrite,
     ArrayLen,
@@ -297,6 +298,7 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
         b"processArgCount" => (Runtime(RT_CLI_ARGC), &[CT_UNIT], CT_I64),
         b"processArg" => (Runtime(RT_CLI_ARGV), &[CT_I64], CT_PTR),
         b"arrayFromList" => (Runtime(RT_ARRAY_FROM_LIST), &[CT_PTR], CT_PTR),
+        b"slotsEnsureUnique" => (SlotsEnsureUnique, &[CT_PTR, CT_I64, CT_I64, CT_I64], CT_PTR),
         b"slotsNew" => (SlotsNew, &[CT_I64], CT_PTR),
         b"slotsRead" => (SlotsRead, &[CT_PTR, CT_I64], CT_I64),
         b"slotsWrite" => (SlotsWrite, &[CT_PTR, CT_I64, CT_I64], CT_UNIT),

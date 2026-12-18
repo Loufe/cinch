@@ -2368,10 +2368,33 @@ fn range_fits(chunk: &mut LocalCoreChunk, index: u32, size: u32, len: u32) -> u3
     chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, fits, inside)
 }
 
+fn zeroed_buffer(chunk: &mut LocalCoreChunk, size: u32) -> u32 {
+    use crate::runtime_abi::{RT_BUF_NEW, RT_BUF_RESIZE_ZERO};
+    let (start, count) = chunk.push_extra(&[size]);
+    let buf = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_NEW, start, count);
+    let (start, count) = chunk.push_extra(&[buf, size]);
+    chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_RESIZE_ZERO, start, count)
+}
+
+fn slot_storage(chunk: &mut LocalCoreChunk, capacity: u32) -> (u32, u32) {
+    // The byte length must still fit a signed machine word.
+    let max = (i64::MAX as u64) >> 3;
+    let limit = chunk.push(CORE_LIT_INT, CT_I64, 0, max as u32, (max >> 32) as u32);
+    let valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, capacity, limit);
+    let shift = chunk.push(CORE_LIT_INT, CT_I64, 0, 3, 0);
+    let size = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHL, capacity, shift);
+    (valid, zeroed_buffer(chunk, size))
+}
+
+fn copy_bytes(chunk: &mut LocalCoreChunk, args: [u32; 3]) -> u32 {
+    let (start, count) = chunk.push_extra(&args);
+    chunk.push(CORE_INTRINSIC, CT_PTR, crate::runtime_abi::RT_MEMMOVE, start, count)
+}
+
 // Give supported imports ordinary definition slots. Calls, aliases and
 // function values then use the same relocations as source definitions.
 fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: crate::runtime_abi::RuntimeImport) -> u32 {
-    use crate::runtime_abi::{ImportBody::*, RT_BUF_LEN, RT_BUF_NEW, RT_BUF_RESIZE_ZERO, RT_CLI_ARGC, RT_TRAP};
+    use crate::runtime_abi::{ImportBody::*, RT_BUF_LEN, RT_BUF_NEW, RT_CLI_ARGC, RT_TRAP};
     let base = chunk.extra.len() as u32;
     for (i, &rep) in import.params.iter().enumerate() {
         let arg = chunk.push(CORE_LOCAL, rep, 0, i as u32, 0);
@@ -2384,22 +2407,36 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
     let first = chunk.extra[base as usize];
     let (valid, value) = match import.body {
         Runtime(RT_CLI_ARGC) => return chunk.push(CORE_INTRINSIC, CT_I64, RT_CLI_ARGC, 0, 0),
-        Runtime(RT_BUF_NEW) | SlotsNew => {
-            // Reserve and zero the entire logical buffer. A slot count
-            // must fit in a signed byte length before converting to bytes.
-            let (size, check) = if matches!(import.body, SlotsNew) {
-                let max = (isize::MAX as u64) >> 3;
-                let limit = chunk.push(CORE_LIT_INT, CT_I64, 0, max as u32, (max >> 32) as u32);
-                let fits = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, first, limit);
-                let shift = chunk.push(CORE_LIT_INT, CT_I64, 0, 3, 0);
-                (chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHL, first, shift), Some(fits))
-            } else { (first, None) };
-            let (start, count) = chunk.push_extra(&[size]);
-            let buf = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_NEW, start, count);
-            let (start, count) = chunk.push_extra(&[buf, size]);
-            let value = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_RESIZE_ZERO, start, count);
-            let Some(valid) = check else { return value };
-            (valid, value)
+        Runtime(RT_BUF_NEW) => return zeroed_buffer(chunk, first),
+        SlotsNew => slot_storage(chunk, first),
+        SlotsEnsureUnique => {
+            use crate::runtime_abi::RT_BUF_DATA;
+            // The fast runtime has no proof of exclusive ownership. A
+            // persistent update must detach the live slice before writing.
+            let offset = chunk.extra[base as usize + 1];
+            let len = chunk.extra[base as usize + 2];
+            let min = chunk.extra[base as usize + 3];
+            let shift = chunk.push(CORE_LIT_INT, CT_I64, 0, 3, 0);
+            let bytes = chunk.push(CORE_INTRINSIC, CT_I64, RT_BUF_LEN, base, 1);
+            let slots = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHR, bytes, shift);
+            let inside = range_fits(chunk, offset, len, slots);
+            let larger = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_UGT, len, min);
+            let (start, count) = chunk.push_extra(&[larger, len, min]);
+            let capacity = chunk.push(CORE_IF, CT_I64, 0, start, count);
+            let (fits, storage) = slot_storage(chunk, capacity);
+            let valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, inside, fits);
+            let out = chunk.push(CORE_LOCAL, CT_PTR, 0, argc, 0);
+            let (start, count) = chunk.push_extra(&[out]);
+            let dst = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_DATA, start, count);
+            let data = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_DATA, base, 1);
+            let from = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHL, offset, shift);
+            let src = chunk.push(CORE_PRIMOP, CT_PTR, PRIM_ADD, data, from);
+            let size = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHL, len, shift);
+            let copy = copy_bytes(chunk, [dst, src, size]);
+            let copied = chunk.push(CORE_LET, CT_PTR, argc as u16 + 1, copy, out);
+            let (start, count) = chunk.push_extra(&[len, copied, out]);
+            let result = chunk.push(CORE_IF, CT_PTR, 0, start, count);
+            (valid, chunk.push(CORE_LET, CT_PTR, argc as u16, storage, result))
         }
         Runtime(op) => return chunk.push(CORE_INTRINSIC, import.result, op, base, argc),
         ArrayLen | ArrayGet { .. } | SlotsRead | SlotsWrite => {
@@ -2451,7 +2488,7 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
             (chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_GE, first, zero), first)
         }
         CopyRange => {
-            use crate::runtime_abi::{RT_BUF_DATA, RT_MEMMOVE};
+            use crate::runtime_abi::RT_BUF_DATA;
             let size = chunk.extra[base as usize + 4];
             let mut args = [0, 0, size];
             let mut checks = [0; 2];
@@ -2463,8 +2500,7 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
                 args[i] = chunk.push(CORE_PRIMOP, CT_PTR, PRIM_ADD, ptr, index);
             }
             let valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, checks[0], checks[1]);
-            let (start, count) = chunk.push_extra(&args);
-            let copy = chunk.push(CORE_INTRINSIC, CT_PTR, RT_MEMMOVE, start, count);
+            let copy = copy_bytes(chunk, args);
             let unit = chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
             let value = chunk.push(CORE_LET, CT_UNIT, argc as u16, copy, unit);
             // The runtime treats a zero-length copy as a no-op, even with no backing storage.
@@ -2555,8 +2591,11 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                     AST_DECL_FOREIGN => {
                         let import = hdr.runtime_imports[&def_id];
                         let root = lower_runtime_import(&mut chunk, &hdr, import);
-                        let store = import.result == CT_UNIT;
-                        Some((root, info.arity + u16::from(store), import.result, 0))
+                        let locals = match import.body {
+                            crate::runtime_abi::ImportBody::SlotsEnsureUnique => 2,
+                            _ => u16::from(import.result == CT_UNIT),
+                        };
+                        Some((root, info.arity + locals, import.result, 0))
                     }
                     AST_DECL_PRIM => {
                         let decl = ast.decl_metas[info.decl_idx as usize].decl_idx as usize;

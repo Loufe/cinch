@@ -2380,6 +2380,21 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn detached_slot_slices_preserve_aliases_and_validate_capacity() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("slot_slice");
+        let run = |arg| std::process::Command::new(&exe).arg(arg).status().unwrap();
+        let valid = run("a");
+        let invalid_slice = run("ab");
+        let overflow = run("abc");
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(valid.code(), Some(42));
+        assert_eq!(invalid_slice.signal(), Some(5));
+        assert_eq!(overflow.signal(), Some(5));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn copy_range_preserves_overlap_and_checks_both_ranges() {
         use std::os::unix::process::ExitStatusExt;
         let exe = build_fixture("copy");
