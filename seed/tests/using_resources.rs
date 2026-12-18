@@ -124,3 +124,12 @@ fn unwind_cleanup_can_handle_a_nested_throw_without_losing_the_original() {
     );
     assert_eq!(run_program("using-nested-abort", source), 73);
 }
+
+#[test]
+fn using_releases_before_cancelled_task_is_joined() {
+    let source = common::cinch_corpus::source(
+        "using_resources",
+        "using_releases_before_cancelled_task_is_joined",
+    );
+    assert_eq!(run_program("using-cancel", source), 7);
+}
