@@ -1096,6 +1096,7 @@ struct LocalBind {
     ty: u32,
     mult: u8,
     uses: u16,
+    closure: Option<std::num::NonZeroU32>,
 }
 
 const LIFTED_DEF_BIT: u32 = 0x8000_0000;
@@ -1218,6 +1219,7 @@ impl<'a> BodyChecker<'a> {
             ty,
             mult,
             uses: 0,
+            closure: None,
         });
         slot
     }
@@ -1230,6 +1232,7 @@ impl<'a> BodyChecker<'a> {
             ty,
             mult,
             uses: 0,
+            closure: None,
         });
     }
 
@@ -1684,36 +1687,53 @@ impl<'a> BodyChecker<'a> {
         let tag = self.chunk.tag[head];
         let a = self.chunk.data_a[head];
         let b = self.chunk.data_b[head];
-        let target = match tag {
-            CORE_CTOR => b,
-            CORE_GLOBAL => a,
-            _ => return root,
+        let local = tag == CORE_LOCAL;
+        let (total, name_tok) = if local {
+            let Some(index) = self.locals.iter().rev()
+                .find(|l| u32::from(l.slot) == a).and_then(|l| l.closure) else { return root };
+            let lifted = self.chunk.fns[index.get() as usize - 1];
+            (lifted.arity as usize - 1, lifted.name_tok)
+        } else {
+            let target = match tag {
+                CORE_CTOR => b,
+                CORE_GLOBAL => a,
+                _ => return root,
+            };
+            let Some(info) = self.hdr.defs.get(target as usize) else { return root };
+            (info.arity as usize, info.name_tok)
         };
-        let Some(info) = self.hdr.defs.get(target as usize) else { return root };
-        let total = info.arity as usize;
         if supplied >= total { return root; }
         let base = self.scratch.len();
+        // An indirect callee has its own environment. Capture the closure
+        // itself before the supplied arguments and call it through that slot.
+        if local { self.scratch.push(head as u32); }
+        let first = self.scratch.len();
         let mut at = root as usize;
         for _ in 0..supplied {
             self.scratch.push(self.chunk.data_b[at]);
             at = self.chunk.data_a[at] as usize;
         }
-        self.scratch[base..].reverse();
+        self.scratch[first..].reverse();
         let (captures, count) = self.chunk.push_extra(&self.scratch[base..]);
         self.scratch.truncate(base);
         let start = self.chunk.tag.len() as u32;
-        let mut body = self.chunk.push(tag, CT_PTR, self.chunk.aux[head], a, b);
+        let mut body = if local {
+            let env = self.chunk.push(CORE_LOCAL, CT_PTR, 0, 0, 0);
+            self.chunk.push(CORE_PROJ, CT_CLOSURE, 0, env, 2)
+        } else {
+            self.chunk.push(tag, CT_PTR, self.chunk.aux[head], a, b)
+        };
         for k in 0..total {
             let arg = if k < supplied {
                 let env = self.chunk.push(CORE_LOCAL, CT_PTR, 0, 0, 0);
-                self.chunk.push(CORE_PROJ, CT_I64, 0, env, (k + 2) as u32)
+                self.chunk.push(CORE_PROJ, CT_I64, 0, env, (k + 2 + usize::from(local)) as u32)
             } else {
                 self.chunk.push(CORE_LOCAL, CT_I64, 0, (k - supplied + 1) as u32, 0)
             };
             body = self.chunk.push(CORE_APP, CT_I64, 0, body, arg);
         }
         let arity = u16::try_from(total - supplied + 1).expect("closure arity exceeds Core slot range");
-        let id = self.lift_body(info.name_tok, body, start, arity, arity, CT_I64, false);
+        let id = self.lift_body(name_tok, body, start, arity, arity, CT_I64, false);
         self.is_leaf = false;
         self.chunk.push(CORE_CLOSURE, CT_CLOSURE, count as u16, id, captures)
     }
@@ -1809,6 +1829,7 @@ impl<'a> BodyChecker<'a> {
                                 ty,
                                 mult: MULT_MANY,
                                 uses: 1,
+                                closure: ctx.outer_locals[pos].closure,
                             });
                             islot
                         };
@@ -2077,6 +2098,13 @@ impl<'a> BodyChecker<'a> {
                             let scrut_slot = self.alloc_anon_slot();
                             let mut extracts = Vec::new();
                             self.bind_pattern_extracts(pat, tr, MULT_MANY, scrut_slot, &mut extracts, 0);
+                            if self.chunk.tag[cr as usize] == CORE_CLOSURE {
+                                let id = self.chunk.data_a[cr as usize];
+                                if let Some(binding) = self.locals.last_mut().filter(|l| l.slot == scrut_slot) {
+                                    binding.closure = self.chunk.fns.iter().rposition(|f| f.def_id == id)
+                                        .and_then(|i| std::num::NonZeroU32::new(i as u32 + 1));
+                                }
+                            }
                             bind_nodes.push((scrut_slot, cr, extracts));
                         }
                     }
