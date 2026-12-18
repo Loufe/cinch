@@ -1272,10 +1272,14 @@ impl<'a> BodyChecker<'a> {
                 b'\'' => b'\'' as u32,
                 b'"' => b'"' as u32,
                 b'0' => 0,
+                b'u' => inner.strip_prefix(b"\\u{").and_then(|s| s.strip_suffix(b"}"))
+                    .and_then(|s| std::str::from_utf8(s).ok())
+                    .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+                    .and_then(char::from_u32).map_or(0, |c| c as u32),
                 other => other as u32,
             }
         } else {
-            inner[0] as u32
+            std::str::from_utf8(inner).ok().and_then(|s| s.chars().next()).map_or(0, |c| c as u32)
         }
     }
 

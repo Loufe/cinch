@@ -257,24 +257,21 @@ pub fn scan_slice_cpu(
                 }
             }
         } else if c == b'\'' {
-            if pos + 2 < end && unsafe { *src.get_unchecked(pos + 1) } == b'\\' {
+            // Skip one scalar or escape before testing for the closing
+            // quote. An escaped apostrophe is part of the payload.
+            let mut close = pos + 2;
+            if close < end && src[pos + 1] == b'\\' {
+                close += 1;
+                while close < end && !matches!(src[close], b'\'' | b'\n') { close += 1; }
+            } else {
+                while close < end && close < pos + 5 && src[close] & 0xc0 == 0x80 { close += 1; }
+            }
+            if close < end && src[close] == b'\'' {
                 kind = TOK_CHAR;
-                pos += 2;
-                while pos < end {
-                    let ch = unsafe { *src.get_unchecked(pos) };
-                    if ch == b'\'' || ch == b'\n' {
-                        break;
-                    }
-                    h = (h ^ (ch as u64)).wrapping_mul(FNV_PRIME);
-                    pos += 1;
+                for &byte in &src[pos + 1..close] {
+                    h = (h ^ byte as u64).wrapping_mul(FNV_PRIME);
                 }
-                if pos < end && unsafe { *src.get_unchecked(pos) } == b'\'' {
-                    pos += 1;
-                }
-            } else if pos + 2 < end && unsafe { *src.get_unchecked(pos + 2) } == b'\'' {
-                kind = TOK_CHAR;
-                h = (h ^ (unsafe { *src.get_unchecked(pos + 1) } as u64)).wrapping_mul(FNV_PRIME);
-                pos += 3;
+                pos = close + 1;
             } else {
                 kind = TOK_TICK_NAME;
                 pos += 1;

@@ -230,18 +230,19 @@ inline uint scan_slice_impl(
                 }
             }
         } else if (c == '\'') {
-            if (pos + 2 < end && src[pos + 1] == '\\') {
+            uint close = pos + 2;
+            if (close < end && src[pos + 1] == '\\') {
+                close++;
+                while (close < end && src[close] != '\'' && src[close] != '\n') close++;
+            } else {
+                while (close < end && close < pos + 5 && (src[close] & 0xc0) == 0x80) close++;
+            }
+            if (close < end && src[close] == '\'') {
                 kind = TOK_CHAR;
-                pos += 2;
-                while (pos < end && src[pos] != '\'' && src[pos] != '\n') {
-                    if (EMIT) h = (h ^ (ulong)src[pos]) * FNV_PRIME;
-                    pos++;
+                if (EMIT) {
+                    for (uint i = pos + 1; i < close; i++) h = (h ^ (ulong)src[i]) * FNV_PRIME;
                 }
-                if (pos < end && src[pos] == '\'') pos++;
-            } else if (pos + 2 < end && src[pos + 2] == '\'') {
-                kind = TOK_CHAR;
-                if (EMIT) h = (h ^ (ulong)src[pos + 1]) * FNV_PRIME;
-                pos += 3;
+                pos = close + 1;
             } else {
                 kind = TOK_TICK_NAME;
                 pos++;
