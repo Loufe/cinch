@@ -2104,7 +2104,12 @@ impl<'a> DeclParser<'a> {
 /// Parse ALL ~82,033 declarations of all 524 stdlib modules in parallel across 18 cores
 /// into ONE flat SoA `AstSlab` (zero pointers, zero `Box`, zero String allocations!).
 pub fn parse_all_decls_parallel(tokens: &CpuTokenSlab) -> AstSlab {
+    parse_all_decls_for_target(tokens, crate::target::TargetKind::host_default())
+}
+
+pub fn parse_all_decls_for_target(tokens: &CpuTokenSlab, target: crate::target::TargetKind) -> AstSlab {
     let t_parse = Instant::now();
+    let (active, condition_errors) = target.select_declarations(tokens);
     let total_decls = tokens.decls.len();
     let num_groups = 72usize.min(total_decls.max(1));
     let decls_per_group = (total_decls + num_groups - 1) / num_groups;
@@ -2125,6 +2130,15 @@ pub fn parse_all_decls_parallel(tokens: &CpuTokenSlab) -> AstSlab {
             let mut scratch = Vec::with_capacity(64);
             for d_idx in d0..d1 {
                 let d = tokens.decls[d_idx];
+                if !active[d_idx] {
+                    // Preserve source declaration IDs, including across worker boundaries.
+                    chunk.decl_metas.push(ParsedDeclMeta {
+                        mod_id: d.mod_id, decl_idx: d_idx as u32, decl_tag: AST_INACTIVE,
+                        root_node: NO_NODE, name_tok: NO_NODE, body_node: NO_NODE, sig_node: NO_NODE,
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 let mut parser = DeclParser {
                     kind: &tokens.kind,
                     flags: &tokens.flags,
@@ -2155,7 +2169,7 @@ pub fn parse_all_decls_parallel(tokens: &CpuTokenSlab) -> AstSlab {
     let mut total_nodes = 0usize;
     let mut total_extra = 0usize;
     let mut total_metas = 0usize;
-    let mut error_count = 0usize;
+    let mut error_count = condition_errors;
     for ch in &chunks {
         node_bases.push(total_nodes as u32);
         extra_bases.push(total_extra as u32);
@@ -2255,6 +2269,7 @@ pub fn parse_all_decls_parallel(tokens: &CpuTokenSlab) -> AstSlab {
     let merge_ms = t_merge.elapsed().as_secs_f64() * 1000.0;
 
     AstSlab {
+        target,
         tag,
         flags,
         data_a,

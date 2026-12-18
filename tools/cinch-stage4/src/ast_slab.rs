@@ -90,6 +90,7 @@ pub const AST_PAT_AS: u8 = 103;
 pub const AST_PAT_ANN: u8 = 104;
 pub const AST_DATA_CTOR: u8 = 105;
 pub const AST_FIELD_DECL: u8 = 106;
+pub const AST_INACTIVE: u8 = 126; // excluded by a target condition
 pub const AST_ERROR: u8 = 127;
 
 // ── Node flags ──────────────────────────────────────────────────────────────
@@ -119,6 +120,7 @@ pub struct ParsedDeclMeta {
 }
 
 pub struct AstSlab {
+    pub target: crate::target::TargetKind,
     pub tag: Vec<u8>,
     pub flags: Vec<u8>,
     pub data_a: Vec<u32>,

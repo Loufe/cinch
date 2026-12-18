@@ -1,3 +1,4 @@
+pub mod target;
 pub mod aarch64;
 pub mod ast_slab;
 pub mod bv_lower;
@@ -2184,6 +2185,30 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         std::fs::remove_file(exe).unwrap();
         assert_eq!(valid.code(), Some(232));
         assert_eq!(overrun.signal(), Some(5)); // BRK raises SIGTRAP on Darwin
+    }
+
+    #[test]
+    fn target_conditions_select_declarations_and_reexports_before_resolution() {
+        use target::TargetKind::*;
+        let main = stage4_fixture("target_main");
+        let facade = stage4_fixture("target_facade");
+        let apple = stage4_fixture("target_apple");
+        let penguin = stage4_fixture("target_penguin");
+        let slab = slab::ingest_memory_modules(&[
+            ("Main", &main), ("system", &facade), ("apple", &apple), ("penguin", &penguin),
+        ]).unwrap();
+        let tok = cpu_lex::lex_and_split_cpu(&slab);
+        let platform = parser::fnv1a(b"platform");
+        for (target, provider, selected) in [(MacosArm64, 2, 1), (LinuxX86_64, 3, 1), (LinuxArm64, 3, 2)] {
+            let ast = parser::parse_all_decls_for_target(&tok, target);
+            assert_eq!(ast.error_count, 0);
+            let hdr = check::build_header_index(&slab, &tok, &ast);
+            assert_eq!(hdr.resolve_global(0, platform), Some(hdr.mod_tables[provider].get(platform).unwrap()));
+            let mut defs = hdr.defs.iter().filter(|d| d.name_hash == parser::fnv1a(b"selected"));
+            let body = defs.next().unwrap().body_node as usize;
+            assert!(defs.next().is_none());
+            assert_eq!(tok.hash[ast.tok[body] as usize], parser::fnv1a(selected.to_string().as_bytes()));
+        }
     }
 
     #[test]
