@@ -365,3 +365,9 @@ fn imported_witness_visitors_use_the_producer_evidence() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("leaked=0"));
     common::cleanup(&dir);
 }
+
+#[test]
+fn nested_tail_loops_keep_independent_trip_counts() {
+    let source = common::cinch_corpus::source("try_catch", "nested_tail_loops_keep_independent_trip_counts");
+    assert_eq!(run_program("nested-tail-traces", source), 7);
+}
