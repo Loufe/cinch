@@ -474,6 +474,24 @@ mc-eval-builtin-method mname vals fuel =
       other -> Err (string-concat-all ["unsupported unary method `", short, "` in temporal model checker"])
     other -> Err (string-concat-all ["unsupported method `", short, "` in temporal model checker"])
 
+-- A binary method named without its arguments and with no dictionary to
+-- select from is the function that applies it: `\a b -> method a b`.
+mc-eta-method: Span -> UType -> CoreTerm -> McValue -> Option McValue
+mc-eta-method sp ty method scope = case ty of
+  UFun left (UFun right result) ->
+    let rest = UFun right result
+        a = CLocal sp left mc-eta-left "eta$left" []
+        b = CLocal sp right mc-eta-right "eta$right" []
+    in Some (McClosure (CPVar sp left mc-eta-left "eta$left")
+      (CLambda sp rest (CPVar sp right mc-eta-right "eta$right") (CApply sp result (CApply sp rest method a) b)) scope)
+  other -> None
+
+mc-eta-left: Nat
+mc-eta-left = 4000000001
+
+mc-eta-right: Nat
+mc-eta-right = 4000000002
+
 #[diverges]
 mc-eval-discharged: McContext -> Option (String, CoreInstance) -> McValue -> CoreTerm -> Nat -> Result String (McValue, Nat)
 mc-eval-discharged ctx self env body fuel = if mc-native-mode env then mc-eval-term ctx self env body fuel else case ctx of
@@ -586,7 +604,11 @@ mc-run-term session ctx scope term fuel =
       CUse fsp fty name role actuals | role == "constructor" -> mc-eval-use-in session ctx scope ty name role actuals McFieldsEnd [] rem
       other -> mc-run-term session ctx scope function rem
     CDecision sp ty proposition test -> mc-run-term session ctx scope test rem
-    CMethod sp ty name owner slot actuals evidence -> mc-eval-method-in session ctx scope term name slot evidence [] [] rem
+    CMethod sp ty name owner slot actuals evidence -> case mc-eval-method-in session ctx scope term name slot evidence [] [] rem of
+      Ok value -> Ok value
+      Err error -> case mc-eta-method sp ty term scope of
+        Some closure -> Ok (closure, rem, session)
+        None -> Err error
     CLet sp ty id name scheme rhs body -> case mc-run-term session ctx scope rhs rem of
       Err error -> Err error
       Ok (value, done, after) -> mc-run-term after ctx (McEnvBind id value scope) body done

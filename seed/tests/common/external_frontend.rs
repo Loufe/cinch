@@ -569,6 +569,7 @@ fn target_inputs(request: &Request, frontend: &Frontend) -> Result<Option<(PathB
 }
 
 fn resolve_prelude_sources(
+    dir: &Path,
     project_files: &[PathBuf],
     iface_modules: &BTreeSet<String>,
     profile: &TargetProfile,
@@ -590,6 +591,12 @@ fn resolve_prelude_sources(
         .collect();
     let mut queue: Vec<String> = Vec::new();
     for path in project_files {
+        // A project file is the module its path names (`store/wal/spec.cinch`
+        // is `store/wal/spec`), so a project's own copy of a library module
+        // stands in for the library's and is not bundled a second time.
+        if let Ok(relative) = path.strip_prefix(dir) {
+            provided.insert(relative.with_extension("").to_string_lossy().replace('\\', "/"));
+        }
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         if let Ok(header) = cinch::driver::scan_file_for(&text, &path.display().to_string(), profile) {
             for (mname, imports) in header.modules {
@@ -650,7 +657,7 @@ fn drive_request_captured(frontend: &Frontend, mode: Mode, dir: &Path, entry: &s
     let prelude_files = if request.no_prelude_discovery {
         Vec::new()
     } else {
-        resolve_prelude_sources(&files, &iface_modules, &profile)?
+        resolve_prelude_sources(&dir, &files, &iface_modules, &profile)?
     };
     let invocation_id = next_invocation_id();
     let work = dir.join(".cinch-self-tests").join(&invocation_id);

@@ -42,3 +42,45 @@ fn a_region_container_keeps_its_region_through_an_interface() {
     check_sources(case("a_region_container_keeps_its_region_through_an_interface"), "<test>")
         .unwrap_or_else(|error| panic!("the container's region parameter lost its kind: {error}"));
 }
+
+/// A step tests `nat-rem s.mask 2 == 1`: the checker divides, and reads
+/// the class method `==` where the step names it. The mask alternates
+/// between 0 and 1, so the bound holds and the claim that it stays 0 is
+/// refused.
+#[test]
+fn a_machine_step_compares_a_remainder() {
+    check_sources(case("a_machine_step_compares_a_remainder"), "<test>")
+        .unwrap_or_else(|error| panic!("the machine does not step through the comparison: {error}"));
+    let error = check_sources(case("a_machine_step_compares_a_remainder_2"), "<test>")
+        .expect_err("the odd mask is never reached");
+    assert!(error.contains("temporal safety violation"), "the refusal names the violation: {error}");
+}
+
+/// `sub-sat-u64 rem 1` under the guard `rem /= 0` is `rem - 1`: the
+/// loop needs no `#[diverges]` on either compiler.
+#[test]
+fn a_loop_steps_by_a_truncating_subtraction() {
+    check_sources(case("a_loop_steps_by_a_truncating_subtraction"), "<test>")
+        .unwrap_or_else(|error| panic!("the countdown is not proved to terminate: {error}"));
+}
+
+/// A record field `pop: [IO] Pair` holds a nullary effectful value whose
+/// result is a 16-byte unboxed record. Running it hands the closure the
+/// out pointer it writes that record through.
+#[test]
+fn a_nullary_effect_returns_an_unboxed_record() {
+    let code = run_source(case("a_nullary_effect_returns_an_unboxed_record"))
+        .unwrap_or_else(|error| panic!("the nullary effect does not build: {error}"));
+    assert_eq!(code, 0, "the record's second field did not come back as written");
+}
+
+/// `#[stable(M)]` is model-checked like `#[invariant(M)]`: a latch that
+/// stays set is accepted, and one that drops is refused.
+#[test]
+fn a_stable_machine_property_is_checked() {
+    check_sources(case("a_stable_machine_property_is_checked"), "<test>")
+        .unwrap_or_else(|error| panic!("the latch is not accepted as stable: {error}"));
+    let error = check_sources(case("a_stable_machine_property_is_checked_2"), "<test>")
+        .expect_err("a latch that drops is not stable");
+    assert!(error.contains("temporal stability violation"), "the refusal names the violation: {error}");
+}
