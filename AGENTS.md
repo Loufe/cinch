@@ -1,5 +1,17 @@
 # Agent guidance
 
+## Shipping and landing work
+
+**Ship through the [CI integration train](.github/workflows/integration-train.yml).** When asked to land, merge or ship work, follow this sequence. Only the train advances GitHub `main`. Do not use `jws land`, push `main`, merge a PR directly or enable auto-merge. Respect requests to keep work local or stop at a PR.
+
+1. **Start from published main.** Run `jj git fetch --remote origin`, then `jws new <lane> -r main@origin`. Work in that workspace. Check the lane diff against `main@origin` for unrelated changes, especially if local `main` has unpublished commits.
+2. **Publish the lane.** Keep the applicable gates, including the fixed point, `cargo test --lib`, target set against the baseline, smokes and leak checks. Commit with `jj commit -m "..."`. After each passing increment, create or advance the lane bookmark with `jj bookmark set lane/<lane> -r @-` and run `jj git push --bookmark lane/<lane>`. Push only the lane. If jj reports a non-tracking bookmark, verify ownership before running `jj bookmark track lane/<lane>@origin` and retrying.
+3. **Queue the PR.** Reuse the open PR from `lane/<lane>` to `main` or open one. Check that it is out of draft and points at the tested commit. Run `tooling/integration-train.sh board <PR_NUMBER>`, then `tooling/integration-train.sh status` to confirm `train:ready` and check recent runs.
+4. **Choose the departure.** The scheduled train runs every four hours. For immediate landing, follow any run already covering the PR. Otherwise use `tooling/integration-train.sh dispatch` to run the full queue on all platforms. To limit an immediate run to specific PRs, add `--lanes 42,43`. Reserve `tooling/integration-train.sh dispatch --lanes 42,43 --mode dry-run --platforms linux` for diagnosis. A dry run can update labels and comments but cannot land work.
+5. **Verify the result.** For a queue request, report the PR and queue state. For a landing request, follow the run and confirm the tested PR head reached GitHub `main` with `git fetch origin main` and `git merge-base --is-ancestor <tested-sha> FETCH_HEAD` before reporting success or cleaning up. A green run can skip a PR or defer the wave if `main` moved. Leave queued work for retry in that case. Preserve any divergent local commits.
+
+For `train:conflict` or `train:failed`, inspect the run, fix the conflict, policy violation or failing checks in the lane, retest, push and board again. If blocked, report the PR, run and blocker. Keep the workspace until integration is confirmed and `jws rm <lane>` considers it safe.
+
 ## Definition of done
 
 Any language, type-system, verification, codegen, or CLI feature is **not done** until the self-hosted Cinch compiler (`compiler/`) has full feature parity with the Rust seed (`seed/`). Implementing a feature only in the Rust seed / Stage 0 bootstrap compiler is never sufficient (unless the user explicitly asks for a seed-only experiment).
@@ -78,8 +90,8 @@ Before adding a pass, subsystem, or >150 lines to `compiler/`, read [compiler/AG
 
 The repository is a colocated jj and git repository. Parallel work happens in jj workspaces, one per lane, never in the main checkout.
 
-- The main checkout (`designing-a-safe-language`) is the integration point. It holds `main`. Nobody edits there while lanes are in flight; only integration (landing lanes, final full gates, publishing) happens there.
-- Every lane gets its own workspace as a sibling directory, made with `jws` (`~/.local/bin/jws`): `jws new <lane>` creates `../dasl-<lane>` on `main`. A lane is one agent, one stage-chain build, or one frozen test snapshot. Use `jws list`, `jws path <lane>`, `jws log <lane>`.
+- Keep the main checkout (`designing-a-safe-language`) free of lane edits. Its local `main` may differ from GitHub.
+- Every lane gets its own workspace as a sibling directory, made with `jws` (`~/.local/bin/jws`): `jws new <lane> -r main@origin` creates `../dasl-<lane>` on the fetched GitHub base. A lane is one agent, one stage-chain build, or one frozen test snapshot. Use `jws list`, `jws path <lane>`, `jws log <lane>`.
 - Agents in a lane: your tools may start in the main checkout. Use absolute paths under your lane (`/Users/ian/Code/personal/dasl-<lane>/...`) for every read, edit and command, or `cd` into the lane first. A relative path edits the main checkout and leaks into every other lane's integration.
 - Build outputs live inside the tree (`seed/target`, `build/bootstrap`, `build/modules`), so each lane has its own isolated working outputs, while content-addressed caches (pin-keyed `stage0`/`library-provider`, per-module `layer.cpk`/`.o` cache, LLVM `.o` cache, PGO profiles, the latest verified Stage 3 N-1 seed, and the seed's checked base library) are shared automatically across lanes via `CINCH_SHARED_CACHE` (default `~/.cache/cinch-bootstrap`; disable with `--no-shared-cache` or `CINCH_SHARED_CACHE=0`).
   - The checked base library cache (`base-check` bucket, `seed/src/base_cache.rs`): seed `cinch check`/`build`/`run` keep the checker state of the base library after checking it, keyed by the base's bytes, the seed binary, the `CINCH_*` environment and the target and checker settings, and later invocations with the same key start from it instead of re-checking `packages/stdlib` (about 4.8 s to 1.4 s per debug-build invocation). Turn it off alone with `CINCH_BASE_CACHE=0`; `CINCH_DEBUG_BASE_CACHE=1` logs each hit, miss, store, and the reason a program checks the base inline instead (a module named like a base module, WIT adapters, package objects, an orphan instance of a base class, and the like). A damaged entry is a miss and is rewritten. Stage 3 does not use it.
@@ -93,21 +105,8 @@ The repository is a colocated jj and git repository. Parallel work happens in jj
   - Stages 1, 2, and 3 compile per-module `.o` files (Stage 0 -> Stage 1 via `emit-ir --per-module` / per-module IR splitting; Stages 2 and 3 via `cinch_bootstrap::module_build` parallel DAG `--emit-object` + `modules.json` receipts, with no `compiler.cinch` string bundling or synthetic `CompilerSource` imports).
   - For fast inner-loop compiler edits in a lane, run `tooling/module-build.sh` (reuses unchanged modules and `.o` files from `CINCH_SHARED_CACHE`, then test with `tooling/run-stage-targets.sh --compiler build/modules/cinch ...`), or `tooling/module-build.sh --fixpoint` for a parallel per-module self-hosting fixed-point check.
   - For full Stage 3 receipt parity (with PGO, smokes, interface self-check, and changed-source probe) in a lane, run `tooling/bootstrap.sh --seed-stage3 auto check` (skips Rust Stage 0 and Stage 1, reuses cached per-module artifacts and PGO profiles).
-  - When landing one or more ready lanes into `main`, batch them in an integration wave and run the full cold `tooling/bootstrap.sh check` (Rust Stage 0 -> 1 -> 2 -> 3) once, then bump pins/baseline once if needed. In CI, label ready PRs `train:ready` (or run `tooling/integration-train.sh board <PR>` / `dispatch`) to ride `.github/workflows/integration-train.yml`, which merges the batch with the roots set-merge driver, verifies a single cold 4-stage wave, and fast-forwards `main` on green.
-- Inside a lane, finish work with `jj commit -m "..."` (or `jj describe` plus `jj new`). Every jj command snapshots the working copy, so an interrupted lane loses nothing; resume by opening the same workspace.
-- Landing: from the main checkout, `jws land <lane>` rebases the lane's committed changes onto `main` and moves `main`. The lane's uncommitted working copy stays in the lane. Then run the integration gates in the main checkout, and `jws rm <lane>` when the lane is done (it refuses while the lane has changes not in `main`).
-- Plain git still works for reading history and pushing (`jj git push --bookmark main`, or git). Do not run `jj op restore` or `jj undo` in the main checkout while lanes are running.
-
-## Pushing work to GitHub
-
-Every lane publishes its work as it goes, and `main` is published after every landing. The rule exists so a crash, a killed agent or a lost disk costs at most one increment.
-
-- **A lane publishes to its own bookmark**, one per lane, named `lane/<lane>`. Create it once with `jj bookmark create lane/<lane> -r @-` (or let the first push create it), then after each commit that builds and passes its gates: `jj git push --bookmark lane/<lane>`.
-- **A lane never pushes `main`.** Integration owns `main`; a lane that pushes it collides with every other lane.
-- **Rebased lane commits are rewritten, so a lane's push may need to move its own bookmark.** `jj git push --bookmark lane/<lane>` handles the lease for a bookmark it tracks. If jj reports `Non-tracking remote bookmark`, run `jj bookmark track lane/<lane>@origin` once and push again.
-- **The main checkout pushes `main` after each landing round**: `jj git push --bookmark main`. Do it after the pin bump and the gates, not before, so the published `main` is always one that built and reached the fixed point.
-- **Never push a tree that does not build**, and never push a lane bookmark as if it were `main`. A broken lane bookmark is cheap and expected; a broken `main` is not.
-- Pushing is not a gate. The gates stay what they were: the fixed point, `cargo test --lib`, the target set against the baseline, the smokes and the leak line.
+  - The integration train runs the full cold `tooling/bootstrap.sh check` (Rust Stage 0 -> 1 -> 2 -> 3) on the combined wave. Keep the lane gates above.
+- Do not run `jj op restore` or `jj undo` in the main checkout while lanes are running.
 
 ## Debugging
 
