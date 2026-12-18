@@ -193,6 +193,18 @@ fn a_refined_primitive_is_read_in_a_proof_statement() {
     assert!(error.contains("Disproved"), "the refusal carries a counterexample: {error}");
 }
 
+/// A call whose operands both need a witness sits behind an alias of the
+/// partly applied function. A proof statement reads the alias at the type
+/// left after the operand it holds, and still refuses a false statement.
+#[test]
+fn a_partial_call_alias_is_read_in_a_proof_statement() {
+    check_sources(case("a_partial_call_alias_is_read_in_a_proof_statement"), "<test>")
+        .unwrap_or_else(|error| panic!("the statement is not read: {error}"));
+    let error = check_sources(case("a_partial_call_alias_is_read_in_a_proof_statement_2"), "<test>")
+        .expect_err("the second operands differ");
+    assert!(error.contains("Disproved"), "the refusal carries a counterexample: {error}");
+}
+
 /// The same alias in front of a value record's constructor: the record is
 /// built by the one saturated call, with no closure of the constructor.
 #[test]
