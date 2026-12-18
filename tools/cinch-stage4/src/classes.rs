@@ -1755,7 +1755,7 @@ struct CallIndex {
     module: usize,
     parents: HashMap<usize, Option<usize>>,
     branches: HashMap<usize, Option<u64>>,
-    results: HashMap<usize, u64>,
+    results: HashMap<usize, Option<u64>>,
     locals: HashMap<usize, Option<usize>>,
 }
 
@@ -1890,7 +1890,6 @@ impl ClassSlab {
         let mut followed = 0;
         let mut ty = loop {
             if applied == 0 {
-                if let Some(&ty) = index.results.get(&arg) { break ty; }
                 if let Ok(i) = core.nominals.binary_search_by_key(&(arg as u32), |&(node, _)| node) {
                     break core.nominals[i].1.class_key();
                 }
@@ -1925,6 +1924,19 @@ impl ClassSlab {
                                 break ty;
                             }
                         }
+                    }
+                    if let Some(&method) = self.method(id) {
+                        let (arity, _) = method.result_param?;
+                        if applied != arity { return None; }
+                        if let Some(&known) = index.results.get(&arg) { break known?; }
+                        // Specialization can ask for a method result before
+                        // dictionary elaboration. Share the same inference,
+                        // recording an in-progress visit for cyclic aliases.
+                        let args = index.arguments(core, arg);
+                        if args.len() != arity { return None; }
+                        index.results.insert(arg, None);
+                        self.infer_method_arguments(core, params, arg, method, &args, index)?;
+                        break index.results.get(&arg).copied().flatten()?;
                     }
                     self.signatures.result(id, applied)?
                 }
@@ -1966,10 +1978,9 @@ impl ClassSlab {
         (ty != 0).then_some(ty)
     }
 
-    fn concrete_query(&self, core: &CoreSlab, f: &CoreFnMeta, node: usize, method: MethodInfo, args: &[usize], index: &mut CallIndex) -> Option<DictGoalQuery> {
+    fn infer_method_arguments(&self, core: &CoreSlab, params: &[u64], node: usize, method: MethodInfo, args: &[usize], index: &mut CallIndex) -> Option<DictGoalQuery> {
         let class = self.classes[method.class_id as usize];
         if class.arity > 4 { return None; }
-        let params = self.signatures.parameters(f.def_id);
         let mut query = DictGoalQuery { class_id: method.class_id, arity: class.arity as u8, ..Default::default() };
         for &MethodArgument { slot, parameter: i, applied } in method.slots(&self.argument_slots) {
             let Some(&arg) = args.get(slot) else { continue };
@@ -1987,8 +1998,15 @@ impl ClassSlab {
         // element types for instances polymorphic in their arguments.
         if let Some((arity, param)) = method.result_param {
             let ty = query.arg_hashes[param];
-            if args.len() == arity && ty != 0 { index.results.insert(node, ty); }
+            if args.len() == arity && ty != 0 { index.results.insert(node, Some(ty)); }
         }
+        Some(query)
+    }
+
+    fn concrete_query(&self, core: &CoreSlab, f: &CoreFnMeta, node: usize, method: MethodInfo, args: &[usize], index: &mut CallIndex) -> Option<DictGoalQuery> {
+        let class = self.classes[method.class_id as usize];
+        let params = self.signatures.parameters(f.def_id);
+        let mut query = self.infer_method_arguments(core, params, node, method, args, index)?;
         if query.arg_hashes[..class.arity as usize].contains(&0) { return None; }
         if class.arity == 1 {
             let cid = method.class_id as usize;
@@ -2090,7 +2108,7 @@ pub fn elaborate_classes_parallel(cslab: &mut ClassSlab, hdr: &HeaderIndex, core
             sites.sort_unstable_by_key(|s| s.end);
             for site in &mut sites {
                 let args = calls.arguments(core, site.node);
-                site.query = cslab.concrete_query(core, f, site.end, site.method, &args, &mut calls);
+                site.query = cslab.concrete_query(core, f, site.node, site.method, &args, &mut calls);
             }
         }
         (sites, coercions, reductions)
