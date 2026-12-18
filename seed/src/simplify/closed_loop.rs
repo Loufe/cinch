@@ -103,28 +103,89 @@ fn local_arguments(args: &[Core]) -> Option<HashMap<LocalId, LocalId>> {
         .collect()
 }
 
+#[crate::grows_stack]
+fn safe_to_copy(e: &Core) -> bool {
+    !matches!(e, Core::Bubble | Core::EvAllocEntry)
+        && child_slots_imm(e).into_iter().all(safe_to_copy)
+}
+
 // A callback's Bubble returns zero to its caller. Inside a copied branch
 // it must produce that sentinel locally so the original guard can install
 // the continuation. Reject nested returns and stack-allocated handlers.
 #[crate::grows_stack]
 fn localize_returns(term: &mut Core, class: Class) -> bool {
-    #[crate::grows_stack]
-    fn safe(e: &Core) -> bool {
-        !matches!(e, Core::Bubble | Core::EvAllocEntry) && child_slots_imm(e).into_iter().all(safe)
-    }
     match term {
         Core::Bubble => {
             *term = Core::Zero(class);
             true
         }
-        Core::Let(_, _, value, body) => safe(value) && localize_returns(body, class),
+        Core::Let(_, _, value, body) => safe_to_copy(value) && localize_returns(body, class),
         Core::If(test, yes, no) => {
-            safe(test)
+            safe_to_copy(test)
                 && localize_returns(&mut yes.body, class)
                 && localize_returns(&mut no.body, class)
         }
-        _ => safe(term),
+        _ => safe_to_copy(term),
     }
+}
+
+// If a field or test calls an opaque function, keep the status read.
+// Evaluate fields at their original strict position and sink only the
+// unobserved constructor past the check. The success case consumes it
+// immediately. No capture or abort path may read the packet.
+fn guarded_case(
+    result: LocalId,
+    packet: &Core,
+    rest: &Core,
+    tables: &Tables,
+    fresh: &mut Fresh,
+) -> Option<Core> {
+    let (h, args): (&Core, &[Core]) = match packet {
+        Core::App(h, args) => (h, args),
+        Core::Ctor(..) => (packet, &[]),
+        _ => return None,
+    };
+    let Core::Ctor(name, _) = h else {
+        return None;
+    };
+    if is_identity_bearing(&name.0) || uses_of(rest, result) != 1 {
+        return None;
+    }
+    let (tag, _) = tables.ctors.get(name.0.as_str())?;
+    let mut out = rest.clone();
+    let Core::Let(_, _, _, branch) = &mut out else {
+        return None;
+    };
+    let Core::If(_, normal, _) = branch.as_mut() else {
+        return None;
+    };
+    let Core::Case { scrut, alts } = normal.body.as_mut() else {
+        return None;
+    };
+    let classes = alts.iter().find_map(|arm| match &arm.pat {
+        CPat::Con {
+            tag: t, classes, ..
+        } if t == tag => Some(classes),
+        _ => None,
+    })?;
+    if classes.len() != args.len() || !matches!(scrut.as_ref(), Core::Var(v) if *v == result) {
+        return None;
+    }
+    let fields: Vec<_> = classes
+        .iter()
+        .map(|c| (fresh.local(), concrete(*c)))
+        .collect();
+    **scrut = Core::App(
+        Box::new(h.clone()),
+        fields.iter().map(|(v, _)| Core::Var(*v)).collect(),
+    );
+    if !known_constructor(&mut normal.body, &Scope::default(), tables) {
+        return None;
+    }
+    for ((id, class), arg) in fields.into_iter().zip(args).rev() {
+        out = Core::Let(id, class, Box::new(arg.clone()), Box::new(out));
+    }
+    Some(out)
 }
 
 fn fuse(
@@ -176,28 +237,49 @@ fn fuse(
                 }
             }
         }
-        if carries_join(test) || expr_may_yield(test, &empty, &primitives) {
+        if carries_join(test) || !safe_to_copy(test) {
+            return None;
+        }
+        if !matches!(class, Class::Obj | Class::TObj) {
             return None;
         }
         let direct = |arm: &Core| {
-            matches!(arm, Core::App(h, _) if matches!(h.as_ref(), Core::Ctor(..)))
+            (matches!(arm, Core::App(h, _) if matches!(h.as_ref(), Core::Ctor(..)))
+                || matches!(arm, Core::Ctor(..)))
                 && !carries_join(arm)
-                && !expr_may_yield(arm, &empty, &empty)
+                && safe_to_copy(arm)
         };
         let (fast, slow) = match (direct(&yes.body), direct(&no.body)) {
-            (true, false) => (yes, no),
+            (true, _) => (yes, no),
             (false, true) => (no, yes),
             _ => return None,
         };
-        if !matches!(class, Class::Obj | Class::TObj) || !localize_returns(&mut slow.body, *class) {
-            return None;
-        }
-        let mut fused = Core::Let(*id, *class, fast.body.clone(), Box::new(success.clone()));
+        let test_yields = expr_may_yield(test, &empty, &primitives);
+        let mut consume = |arm: &Core| {
+            if !test_yields && !expr_may_yield(arm, &empty, &empty) {
+                Some(Core::Let(
+                    *id,
+                    *class,
+                    Box::new(arm.clone()),
+                    Box::new(success.clone()),
+                ))
+            } else {
+                guarded_case(*id, arm, rest, tables, fresh)
+            }
+        };
+        let mut fused = consume(&fast.body)?;
+        slow.body = if direct(&slow.body) {
+            Box::new(consume(&slow.body)?)
+        } else {
+            if !localize_returns(&mut slow.body, *class) {
+                return None;
+            }
+            Box::new(Core::Let(*id, *class, slow.body.clone(), rest.clone()))
+        };
         let mut locals = HashMap::new();
         rename_binders(&mut fused, &mut locals, fresh);
         fresh.copied_here(&locals);
         fast.body = Box::new(fused);
-        slow.body = Box::new(Core::Let(*id, *class, slow.body.clone(), rest.clone()));
         names.retain(|local, _| local.0 >= cb.arity);
         fresh.copied(name, &names);
         return Some(copy);

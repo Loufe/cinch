@@ -8,7 +8,7 @@ fn recursive(e: &Core, id: GlobalId, child: LocalId) -> bool {
         && matches!(xs.as_slice(), [Core::Var(v)] if *v == child))
 }
 
-fn pending(e: &Core, id: GlobalId, x: LocalId, child: LocalId) -> Option<NatOp> {
+fn pending(e: &Core, id: GlobalId, x: LocalId, child: LocalId) -> Option<(NatOp, bool)> {
     let (body, result) = match e {
         Core::Let(v, Class::TObj, rhs, body) if recursive(rhs, id, child) && *v != x => {
             (body.as_ref(), Some(*v))
@@ -21,17 +21,24 @@ fn pending(e: &Core, id: GlobalId, x: LocalId, child: LocalId) -> Option<NatOp> 
     let Core::Prim(PrimOp::Nat(op)) = head.as_ref() else {
         return None;
     };
-    let [Core::Var(field), rest] = args.as_slice() else {
+    let [l, r] = args.as_slice() else {
         return None;
     };
-    let same = match result {
-        Some(v) => matches!(rest, Core::Var(r) if *r == v),
-        None => recursive(rest, id, child),
+    let field = |e: &Core| matches!(e, Core::Var(v) if *v == x);
+    let recur = |e: &Core| match result {
+        Some(v) => matches!(e, Core::Var(r) if *r == v),
+        None => recursive(e, id, child),
     };
-    (same && *field == x).then_some(*op)
+    if field(l) && recur(r) {
+        Some((*op, true))
+    } else if recur(l) && field(r) {
+        Some((*op, false))
+    } else {
+        None
+    }
 }
 
-fn plan(f: &FnDef) -> Option<(NatOp, usize, usize)> {
+fn plan(f: &FnDef) -> Option<(NatOp, usize, usize, bool)> {
     if !f.meta.pure
         || f.prim.is_some()
         || f.ctor.is_some()
@@ -54,7 +61,7 @@ fn plan(f: &FnDef) -> Option<(NatOp, usize, usize)> {
     {
         return None;
     }
-    let Core::ConstBig { nat: true, digits } = base.body.as_ref() else {
+    let Core::ConstBig { nat: true, .. } = base.body.as_ref() else {
         return None;
     };
     let CPat::Con {
@@ -71,18 +78,15 @@ fn plan(f: &FnDef) -> Option<(NatOp, usize, usize)> {
         [Class::Obj, Class::TObj] => (1, 0),
         _ => return None,
     };
-    match pending(&step.body, f.id, fields[x], fields[child])? {
-        NatOp::Add if digits.as_str() == "0" => Some((NatOp::Add, x, child)),
-        NatOp::Mul if digits.as_str() == "1" => Some((NatOp::Mul, x, child)),
-        _ => None,
-    }
+    let (op, before) = pending(&step.body, f.id, fields[x], fields[child])?;
+    matches!(op, NatOp::Add | NatOp::Mul).then_some((op, x, child, before))
 }
 
 pub(super) fn lower(program: &mut Program, fresh: &mut Fresh) {
     let mut symbols: HashSet<_> = program.fns.iter().map(|f| f.id).collect();
     let mut workers = Vec::new();
     for f in &mut program.fns {
-        let Some((op, x, child)) = plan(f) else {
+        let Some((op, x, child, before)) = plan(f) else {
             continue;
         };
         let target = GlobalId::new(format!("{}#acc", f.id.0));
@@ -111,11 +115,25 @@ pub(super) fn lower(program: &mut Program, fresh: &mut Fresh) {
             unreachable!()
         };
         let acc = Core::Var(LocalId(1));
-        let identity = std::mem::replace(&mut *base.body, acc.clone());
-        let next = Core::App(
-            Box::new(Core::Prim(PrimOp::Nat(op))),
-            vec![acc, Core::Var(fields[x])],
-        );
+        let unit = if op == NatOp::Add { "0" } else { "1" };
+        let identity = Core::ConstBig {
+            nat: true,
+            digits: unit.into(),
+        };
+        // Preserve the source order even for a non-identity terminal.
+        let extend = |value| {
+            let args = if before {
+                vec![acc.clone(), value]
+            } else {
+                vec![value, acc.clone()]
+            };
+            Core::App(Box::new(Core::Prim(PrimOp::Nat(op))), args)
+        };
+        let end = std::mem::replace(&mut *base.body, acc.clone());
+        if !matches!(&end, Core::ConstBig { digits, .. } if digits == unit) {
+            *base.body = extend(end);
+        }
+        let next = extend(Core::Var(fields[x]));
         let call = |xs, prefix| Core::App(Box::new(Core::Global(target, vec![])), vec![xs, prefix]);
         *step.body = call(Core::Var(fields[child]), next);
         f.body = call(Core::Var(LocalId(0)), identity);

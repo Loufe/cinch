@@ -318,22 +318,38 @@ destination and its eventual initialization. See the [mechanized OCaml
 proof](https://arxiv.org/abs/2411.19397) for a model of those obligations.
 It does not certify Cinch's reference counting or reuse decisions.
 
-For pending arithmetic, use a worker with invariant
-`worker xs acc = acc <> original xs`. A nullary constructor returns the
-identity, so the worker returns its accumulator. For a strict field
-`x` and recursive child `rest`, associativity turns
-`acc <> (x <> original rest)` into `(acc <> x) <> original rest`.
-The worker can jump with the child and updated accumulator. The entry
-uses the left identity. No commutativity is required.
+For pending arithmetic the constructor order determines which side
+of the result the accumulator represents. Write `z` for the terminal
+literal and `e` for the identity of the checked operation.
+
+| Original step | Worker invariant | Next accumulator | Empty result |
+| --- | --- | --- | --- |
+| `x <> f rest` | `W xs a = a <> f xs` | `a <> x` | `a <> z` |
+| `f rest <> x` | `W xs a = f xs <> a` | `x <> a` | `z <> a` |
+
+For the first row associativity turns `a <> (x <> f rest)` into
+`(a <> x) <> f rest`. For the second row it turns
+`(f rest <> x) <> a` into `f rest <> (x <> a)`. Both workers start
+at `e`, so the respective entry laws use left and right identity.
+Only when `z = e` can the empty arm simply return the accumulator.
+No commutativity is required. Starting at `z` instead would move the
+literal to the opposite end of the sequence.
 
 The [Cinch laws](../packages/stdlib/data/nat.cinch) establish both
 identities and associativity for mathematical Nat addition and
 multiplication. The [simulation checks](../seed/tests/cinch/fold_loops/simulation.cinch)
 exercise the induction steps. The seed checks the full [worker
 laws](../seed/tests/cinch/lib_foldable/worker_laws.cinch) by induction on
-the spine for an arbitrary accumulator. Each step applies the induction
+the spine for arbitrary accumulators and terminal values in both orders. Each step applies the induction
 hypothesis at the updated accumulator and closes the arithmetic with
-`ring`. The two entry proofs instantiate the invariant at the identity.
+`ring`. The four entry proofs instantiate the invariant at the identity.
+
+The same file checks both traversal orders in the free monoid of
+lists. Each operand and the terminal stand for arbitrary sequences of
+tokens. The proof uses induction and the local associativity theorem for
+concatenation. This detects a reversed step that a commutative arithmetic
+proof could miss. It models order only. Reassociating actual list append
+could introduce quadratic copying, so the compiler does not enable it.
 Run `cargo test --manifest-path seed/Cargo.toml --test lib_foldable worker_laws`
 for these proofs. The staged checker currently covers only the local
 simulation lemmas. The compiler's recognition of those
@@ -342,15 +358,17 @@ premises and its handling of ownership remain trusted. The staged
 imported method's total body for a single primitive on its original two
 arguments. The [seed](../seed/src/simplify/accumulator.rs) requires the
 actual primitive in Core, including a strict binding of the recursive
-result. An opaque method call carries insufficient evidence.
+result. An opaque method call carries insufficient evidence. In particular a
+`Semigroup` dictionary alone cannot establish totality and a law checked
+on samples cannot justify reassociation for all inputs.
 
 Both paths restrict the rewrite to a pure unary traversal, a literal
-identity and a constructor with two strict fields. The recursive child
+terminal value and a constructor with two strict fields. The recursive child
 and arithmetic operand must be locals. The step cannot skip, repeat or
 reorder an effect. Neither the algebra nor the proof promises equal
 space usage for intermediate bignums. The regression checks a deep sum,
 a product on a second datatype with the fields reversed, boxed values,
-a different base and nonassociative subtraction. General pending work
+non-identity bases in both operand orders and nonassociative subtraction. General pending work
 still requires either more laws or storage for continuations.
 
 ## From a guarded recursive call to a loop
@@ -387,6 +405,36 @@ capture path. A return from a copied callback must produce the sentinel
 returning from the caller here would lose that continuation. The seed
 declines this split for nested returns it cannot localize, handler frame
 allocations and lexical jumps.
+
+### Eliminating a guarded constructor across imports
+
+When a callback test or a constructor field calls an opaque function,
+the seed cannot remove the status read. It can still remove the packet.
+For a fresh, immutable constructor consumed only by the normal case,
+the [seed simplifier](../seed/src/simplify/closed_loop.rs) rewrites
+
+```
+let r = C(e1, e2) in
+if normal() then case r of C(x, y) -> k(x, y) | ... else propagate()
+```
+
+to
+
+```
+let x = e1 in let y = e2 in
+if normal() then k(x, y) else propagate()
+```
+
+The two strict bindings preserve evaluation order and multiplicity.
+Only construction of an unobservable block moves past the status read.
+The exceptional arm cannot observe the block because the only use is
+the case scrutinee. The original handler propagation and capture code
+remains in that arm. Only the matching case executes on ordinary return.
+Each conditional arm is checked independently. Unmatched operations
+retain the complete original guard. The separate-compilation regression
+walks reachable LLVM branches including switch defaults and rejects
+remaining producer or consumer calls, packets and indirect dispatch
+on the ordinary cycle.
 
 ## Preserving the continuation of an uncommon operation
 
@@ -450,11 +498,11 @@ first and third quartiles of paired times.
 
 | Variant | Reference | Stage 3 median | Stage 3 middle half | Rust seed median |
 | --- | --- | ---: | ---: | ---: |
-| Throwing fold | Checked loop | 0.877 | 0.849–0.938 | 2.134 |
-| Checked product | Two checked accumulators | 0.987 | 0.966–1.021 | 4.876 |
-| Product | Two accumulators | 0.994 | 0.982–1.005 | 0.976 |
-| Pull | Map, filter, stop | 0.992 | 0.964–1.012 | 1.004 |
-| Transducer | Map, filter, stop | 0.998 | 0.962–1.012 | 1.000 |
+| Throwing fold | Checked loop | 0.887 | 0.849–0.907 | 1.209 |
+| Checked product | Two checked accumulators | 0.976 | 0.952–1.026 | 4.142 |
+| Product | Two accumulators | 0.989 | 0.960–1.023 | 0.979 |
+| Pull | Map, filter, stop | 0.992 | 0.967–1.016 | 1.015 |
+| Transducer | Map, filter, stop | 0.998 | 0.987–1.066 | 0.999 |
 
 Each frontend uses its own compiled references. The Rust seed still
 pays substantial overhead for both effectful cases. Four Stage 3

@@ -125,7 +125,7 @@ fn loop_work(body: &str) -> Option<Vec<&str>> {
 fn targets(line: &str) -> impl Iterator<Item = &str> {
     line.split("label %")
         .skip(1)
-        .map(|s| s.split(',').next().unwrap())
+        .map(|s| s.split([',', ' ']).next().unwrap())
 }
 
 #[test]
@@ -856,7 +856,7 @@ fn structural_recursion_shapes() {
     } else {
         ".right-total"
     };
-    for driver in [".walk", ".build", ".increment", sum, ".multiply"] {
+    for driver in [".walk", ".build", ".increment", sum, ".multiply", ".scaled", ".offset", ".suffix"] {
         let cycle = driver_cycle(&ir, driver);
         assert!(
             cycle_calls(&cycle).iter().all(|n| !n.contains(driver)),
@@ -1017,4 +1017,22 @@ fn guarded_loops_do_not_compete_for_stack_safety() {
     writeln!(source, "main: Int\nmain = {result}").unwrap();
     let (exit, output) = run_project_source_io(&source, b"", &[]).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
+}
+
+#[test]
+fn guarded_constructor_under_separate_compilation() {
+    let source = common::cinch_corpus::source("fold_loops", "operation_exit");
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+    if common::external_frontend::configured().unwrap().is_some() {
+        check_operation_cycles(&ir, &["fold$2dpull"]);
+        return;
+    }
+    let body = driver_body(&ir, "fold-pull");
+    let cycle = cycle_paths(body, true).expect("no ordinary path back to the header");
+    for call in cycle_calls(&cycle) {
+        for forbidden in [".next-item", ".Yield", ".checked", ".More", ".Halt", "alloc", "apply"] {
+            assert!(!call.contains(forbidden), "{call} survived on the ordinary path");
+        }
+    }
 }
