@@ -7,11 +7,11 @@ import cinch/report (Diagnostic)
 import cinch/document
 import text/lex/token (Span)
 import algebra/semigroup
-import data/bytes (bytes-len-i64, bytes-set-u8-at, bytes-get, bytes-len, bytes-new, bytes-set)
-import data/nat (nat-div, nat-rem, checked-nat-from-i64)
-import data/machine (eq-u8, wrapping-sub-i64, wrapping-add-i64, lt-i64, bit-and-i64, wrapping-shr-i64, wrapping-i64-to-u8)
+import data/bytes (bytes-len-i64, bytes-set-u8-at, bytes-new, bytes-set)
+import data/nat (nat-div, nat-rem, nat-from-i64)
+import data/machine (eq-u8, wrapping-u8-to-i64, wrapping-shl-i64, wrapping-sub-i64, wrapping-add-i64, lt-i64, bit-and-i64, wrapping-shr-i64, wrapping-i64-to-u8)
 import data/char (char-from-code)
-import data/string (string-slice-bytes, string-get-u8-at, string-byte-length-i64, string-byte-length, string-from-bytes, string-to-bytes)
+import data/string (string-slice-bytes, string-get-u8-at, string-byte-length-i64, string-byte-length, string-from-bytes)
 import text/scan (string-starts-with)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/list (elem)
@@ -230,13 +230,13 @@ identity-global-bytes input =
   let size = string-byte-length input in
   if size > 715827881 then None else
     let required = identity-escaped-size input 2
-    in case checked-nat-from-i64 required of
-      Some count | count >= 2 ->
-        let output = bytes-new count
+    in if 2 <= required then
+        let count = nat-from-i64 required
+            output = bytes-new count
             first = bytes-set output 0 105
             second = bytes-set output 1 46
         in if write-identity-bytes input output 2 required then string-from-bytes output else None
-      other -> None
+       else None
 interface-global: String -> String
 interface-global identity = case identity-global-bytes identity of
   Some name -> name
@@ -252,16 +252,17 @@ qualified-bytes source home member =
   in if n + m > 715827881 then None else
     let sep = identity-escaped-size home 2
         size = identity-escaped-size member (wrapping-add-i64 sep 1)
-    in case (checked-nat-from-i64 sep, checked-nat-from-i64 size) of
-      (Some at, Some count) | at >= 2 && at < count ->
-        let output = bytes-new count
+    in if 2 <= sep && sep < size then
+        let count = nat-from-i64 size
+            at = nat-from-i64 sep
+            output = bytes-new count
             first = if source then bytes-set output 0 109 else bytes-set output 0 111
             second = bytes-set output 1 46
             dot = bytes-set output at 46
         in if write-identity-bytes home output 2 sep &&
               write-identity-bytes member output (wrapping-add-i64 sep 1) size
            then string-from-bytes output else None
-      other -> None
+       else None
 
 qualified-global: Bool -> String -> String -> String
 qualified-global source home member = case qualified-bytes source home member of
@@ -277,10 +278,10 @@ object-global home member = qualified-global False home member
 -- canonical global spelling before looking up its decoded UTF-8 name.
 raw-interface-global: String -> Option String
 raw-interface-global name =
-  let input = string-to-bytes name in
-  if 1 < bytes-len input && bytes-get input 0 == 105 && bytes-get input 1 == 46 then
-    (let output = bytes-new (raw-identity-size input 2 0) in
-      if write-raw-identity True (bytes-len input) input 2 output 0 then string-from-bytes output else None)
+  if string-starts-with "i." name then
+    case decoded-identity True (string-byte-length-i64 name) name of
+      Ok identity -> Some identity
+      Err _ -> None
   else None
 -- Compare an already resolved name with several definition-site identities.
 -- Accept only canonical interface encodings. In particular a source global
@@ -291,58 +292,82 @@ interface-identity name =
     (case raw-interface-global name of Some identity -> identity; None -> name)
   else name
 
+-- Scan the immutable string directly. A size pass counts one output byte
+-- per escape, including on malformed input. Only the writer admits a name.
+#[decreases(fuel)]
+raw-identity-size: Nat -> String -> I64 -> I64 -> I64 -> I64
+raw-identity-size fuel input end at size =
+  if fuel == 0 || at >= end then size
+  else
+    let step = if eq-u8 (string-get-u8-at input at) 36 then 3 else 1 in
+    raw-identity-size (fuel - 1) input end (wrapping-add-i64 at step) (wrapping-add-i64 size 1)
+
+raw-identity-hex: U8 -> I64
+raw-identity-hex byte =
+  let code = wrapping-u8-to-i64 byte in
+  if code >= 48 && code <= 57 then wrapping-sub-i64 code 48
+  else if code >= 97 && code <= 102 then wrapping-sub-i64 code 87 else 16
+
+-- The two hex digits are checked before narrowing. A negative result
+-- denotes a malformed escape, including a noncanonical object spelling.
+unescape-byte: Bool -> String -> I64 -> I64
+unescape-byte canonical input at =
+  let high = raw-identity-hex (string-get-u8-at input (wrapping-add-i64 at 1))
+      low = raw-identity-hex (string-get-u8-at input (wrapping-add-i64 at 2))
+  in if high < 16 && low < 16 then
+    let byte = wrapping-add-i64 (wrapping-shl-i64 high 4) low in
+    if canonical && lt-i64 (classify-identity-byte (wrapping-i64-to-u8 byte)) 256 then -1 else byte
+  else -1
+
 valid-raw-interface-global: String -> Bool
 valid-raw-interface-global name =
-  let input = string-to-bytes name in
-  1 < bytes-len input && bytes-get input 0 == 105 && bytes-get input 1 == 46
-    && valid-raw-identity-scan name input 2 True
-#[decreases(bytes-len input - at)]
-valid-raw-identity-scan: String -> Bytes -> Nat -> Bool -> Bool
-valid-raw-identity-scan name input at all-ascii =
-  if at < bytes-len input then
-    let code = bytes-get input at in
-    if plain-code code then valid-raw-identity-scan name input (at + 1) all-ascii
-    else if code == 36 && at + 2 < bytes-len input then
-      let high = raw-identity-hex (bytes-get input (at + 1))
-          low = raw-identity-hex (bytes-get input (at + 2))
-      in if high < 16 && low < 16 then
-        let byte = high * 16 + low in
-        if plain-code byte then False
-        else valid-raw-identity-scan name input (at + 3) (all-ascii && byte < 128)
-      else False
+  string-starts-with "i." name && valid-raw-identity-scan (string-byte-length name) name (string-byte-length-i64 name) 2
+#[decreases(fuel)]
+valid-raw-identity-scan: Nat -> String -> I64 -> I64 -> Bool
+valid-raw-identity-scan fuel name end at =
+  if at == end then True
+  else if fuel == 0 || at > end then False
+  else
+    let code = string-get-u8-at name at in
+    if lt-i64 (classify-identity-byte code) 256 then valid-raw-identity-scan (fuel - 1) name end (wrapping-add-i64 at 1)
+    else if eq-u8 code 36 && wrapping-add-i64 at 2 < end then
+      let byte = unescape-byte True name at in
+      if byte < 0 then False
+      else if byte < 128 then valid-raw-identity-scan (fuel - 1) name end (wrapping-add-i64 at 3)
+      else case raw-interface-global name of Some _ -> True; None -> False
     else False
-  else if all-ascii then True
-  else case raw-interface-global name of Some _ -> True; None -> False
 
-#[decreases(bytes-len input - at)]
-raw-identity-size: Bytes -> Nat -> Nat -> Nat
-raw-identity-size input at size = if at < bytes-len input then
-  (if bytes-get input at == 36 then raw-identity-size input (at + 3) (size + 1)
-   else raw-identity-size input (at + 1) (size + 1))
-  else size
-raw-identity-hex: Nat -> InRange 0 16 Nat
-raw-identity-hex code = if code >= 48 && code <= 57 then code - 48
-  else if code >= 97 && code <= 102 then code - 87 else 16
+#[decreases(fuel)]
+write-raw-identity: Nat -> Bool -> I64 -> String -> I64 -> I64 -> Bytes -> I64 -> Bool
+write-raw-identity fuel canonical separator input end at output pos =
+  if at == end then pos == bytes-len-i64 output
+  else if fuel == 0 || at > end then False
+  else if 0 <= pos && pos < bytes-len-i64 output then
+    let code = string-get-u8-at input at in
+    if lt-i64 (classify-identity-byte code) 256 || (at == separator && eq-u8 code 46) then
+      let written = bytes-set-u8-at output pos code in
+      write-raw-identity (fuel - 1) canonical separator input end (wrapping-add-i64 at 1) output (wrapping-add-i64 pos 1)
+    else if eq-u8 code 36 && wrapping-add-i64 at 2 < end then
+      let byte = unescape-byte canonical input at in
+      if byte < 0 then False else
+        let written = bytes-set-u8-at output pos (wrapping-i64-to-u8 byte) in
+        write-raw-identity (fuel - 1) canonical separator input end (wrapping-add-i64 at 3) output (wrapping-add-i64 pos 1)
+    else False
+  else False
 
-#[decreases(bytes-len input - at)]
-write-raw-identity: Bool -> Nat -> Bytes -> Nat -> Bytes -> Nat -> Bool
-write-raw-identity canonical separator input at output pos =
-  if at < bytes-len input then
-    (if pos < bytes-len output then
-      (let code = bytes-get input at in
-      if plain-code code || (at == separator && code == 46) then
-        (let written = bytes-set output pos code in write-raw-identity canonical separator input (at + 1) output (pos + 1))
-      else if code == 36 && at + 2 < bytes-len input then
-        (let high = raw-identity-hex (bytes-get input (at + 1)) in
-        let low = raw-identity-hex (bytes-get input (at + 2)) in
-        if high < 16 && low < 16 then
-          (let byte = high * 16 + low in
-          if canonical && plain-code byte then False
-          else let written = bytes-set output pos byte in write-raw-identity canonical separator input (at + 3) output (pos + 1))
-        else False)
-      else False)
-    else False)
-  else pos == bytes-len output
+decoded-identity: Bool -> I64 -> String -> Result String String
+decoded-identity canonical separator input =
+  let end = string-byte-length-i64 input
+      fuel = string-byte-length input
+      size = raw-identity-size fuel input end 2 0
+  in if 0 <= size then
+      let output = bytes-new (nat-from-i64 size) in
+      if write-raw-identity fuel canonical separator input end 2 output 0 then
+        (case string-from-bytes output of
+          Some decoded -> Ok decoded
+          None -> Err "invalid encoded defining identity")
+      else Err "invalid encoded defining identity"
+     else Err "invalid encoded defining identity"
 
 -- A dot is one ASCII byte and cannot occur inside a UTF-8 scalar.
 -- Keep both the scan and the slices in byte offsets, including when
@@ -367,11 +392,12 @@ dotted-owner fallback name =
     Some dot -> string-slice-bytes name 0 dot
     None -> fallback
 
-#[decreases(bytes-len input - at)]
-member-separator: Bytes -> Nat -> Nat
-member-separator input at =
-  if at >= bytes-len input then at
-  else if bytes-get input at == 46 then at else member-separator input (at + 1)
+#[decreases(fuel)]
+member-separator: Nat -> String -> I64 -> I64 -> I64
+member-separator fuel input end at =
+  if fuel == 0 || at >= end then at
+  else if eq-u8 (string-get-u8-at input at) 46 then at
+  else member-separator (fuel - 1) input end (wrapping-add-i64 at 1)
 
 -- The caller has recognized the i. or m. prefix. A literal separator is
 -- allowed only for m. and only once. UTF-8 validation also rejects a
@@ -379,18 +405,13 @@ member-separator input at =
 -- use escaped ASCII while object admission requires canonical spelling.
 decode-defining-global: Bool -> String -> Result String String
 decode-defining-global qualified name =
-  let input = string-to-bytes name
-      end = bytes-len input
-      separator = if qualified then member-separator input 2 else end
+  let end = string-byte-length-i64 name
+      separator = if qualified then member-separator (string-byte-length name) name end 2 else end
   in if qualified && separator >= end then Err "source defining identity has no member"
      else if separator == 2 then Err "empty encoded defining identity"
-     else
-       let output = bytes-new (raw-identity-size input 2 0) in
-       if write-raw-identity False separator input 2 output 0 then
-         (case string-from-bytes output of
-           Some decoded -> if qualified && separator + 1 == end then Err "empty encoded defining identity" else Ok decoded
-           None -> Err "invalid encoded defining identity")
-       else Err "invalid encoded defining identity"
+     else case decoded-identity False separator name of
+       Ok decoded -> if qualified && wrapping-add-i64 separator 1 == end then Err "empty encoded defining identity" else Ok decoded
+       Err message -> Err message
 
 -- The encoded global of each identity the compiler compares against, in
 -- the spelling `interface-global` defines. A literal is one read-only
