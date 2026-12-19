@@ -65,6 +65,7 @@ PROBES = [
 # base interface package and the corresponding library object at link time.
 LIBRARY_PROBES = [
     ("cinch_stage4/wide_words", 42),
+    ("cinch_stage4/offset_bounds", 42),
     ("cinch_stage4/wide_divisor", 42),
     ("cinch_stage4/descriptor_mask", 42),
     ("cinch_stage4/arena_reuse", 42),
