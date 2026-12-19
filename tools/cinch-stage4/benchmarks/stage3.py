@@ -36,6 +36,7 @@ def materialize(stage, corpus):
 PROBES = [
     ("salsa_compiler/cinch_build_default_query_cache_end_to_end", 42),
     ("arrays/array_test_interfaces", 0),
+    ("cinch_stage4/shared_apply", 42),
     ("cinch_stage4/tuple_rows", 70),
     ("cinch_stage4/tuple_borrow", 42),
     ("cinch_stage4/family_lengths", 42),
@@ -69,6 +70,14 @@ def smoke(work, compiler, archive):
         (work / "probe.ll").unlink(missing_ok=True)
         subprocess.run([compiler, "--emit-ir-only", "probe.cinch", "probe.ll"],
                        cwd=work, check=True, timeout=15)
+        if source == "cinch_stage4/shared_apply":
+            ir = (work / "probe.ll").read_bytes()
+            # Both entry points must survive for partial application, but
+            # their identical frame and ownership code should be emitted once.
+            helpers = [line.split(b"(", 1)[0].split()[-1] for line in ir.splitlines()
+                       if line.startswith(b'define internal i64 @"cinch.typed.#apply.')]
+            if len(helpers) != 1 or ir.count(b"tail call i64 " + helpers[0] + b"(") != 2:
+                raise RuntimeError(f"{compiler} failed to share the two closure apply bodies")
         if source == "cinch_stage4/tuple_rows":
             ir = (work / "probe.ll").read_bytes()
             if b"call ptr @cinch.typed.alloc.ctor." in ir:

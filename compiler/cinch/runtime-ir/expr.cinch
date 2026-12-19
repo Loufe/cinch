@@ -41,7 +41,7 @@ import cinch/runtime-ir/ev (emit-let, ev-external-allocator, ev-external-arena-a
 import cinch/runtime-ir/prim (allocate-constructor-fields, array-call, builtin-call, flatten-unpacked-terms, fuse-array-case, memo-scope, mvar-call, primitive, store-value-fields)
 import cinch/runtime-ir/match (tuple-input, case-input-value, branch, case-value-mode, case-value-mode-u, decision-constructor, decision-expression, fold-known-case, inline-call, knot-expression, late-case, poly-components, poly-project, tuple)
 
-export app-stub, apply-terms, apply-terms-class, dictionary-worker, evidences, expr-hooks, expression, expressions, external-dict-worker, external-word-worker, external-worker, recursive-locals
+export app-stub, apply-shape, apply-terms, apply-terms-class, dictionary-worker, evidences, expr-hooks, expression, expressions, external-dict-worker, external-word-worker, external-worker, recursive-locals
 
 -- Building the callbacks is finite; invoking them re-enters the emitter
 -- through an indirect call, outside the structural termination analysis.
@@ -1429,13 +1429,13 @@ recursive-expression definitions locals w sp members body =
 -- original closure is dropped; argv fields transfer directly.
 -- Skip no-op `getelementptr i64, ptr %p, i64 0` (offset 0 is `%p` itself).
 app-partial: String -> List Nat -> Nat -> String -> String -> Writer -> Writer
-app-partial name classes descriptor total filled w =
+app-partial entry-word classes descriptor total filled w =
   let arity = list-length classes in
   let (one, words) = fresh w "%v" in
   let (two, bytes) = fresh one "%v" in
   let (three, pointer) = fresh two "%ptr" in
   let allocated = shaped-allocation (insn5 (insn5 three "  " words " = add i64 " total ", 3") "  " bytes " = mul i64 " words ", 8") pointer bytes 2 descriptor in
-  let prefix = [cat ["ptrtoint (ptr ", symbol (cat [name, ".app"]), " to i64)"], nat-to-string arity, total] in
+  let prefix = [entry-word, nat-to-string arity, total] in
   let stored = store-fields allocated pointer 0 prefix in
   let (four, destination) = fresh stored "%ptr" in
   let (five, saved-bytes) = fresh four "%v" in
@@ -1493,7 +1493,7 @@ unpack-app-arguments classes index frame w = case classes of
 -- filled count plus the incoming one, so the excess continues at
 -- `argv + (arity - filled)` words, inside argv whenever there is one.
 app-saturate: String -> List Nat -> Nat -> Nat -> String -> String -> String -> String -> Writer -> Writer
-app-saturate name param-classes ret-class arity frame filled saved-bytes total w =
+app-saturate target param-classes ret-class arity frame filled saved-bytes total w =
   if val-code param-classes || wide-code param-classes || apply-ret-needs-sret ret-class then
     case unpack-app-arguments param-classes 0 frame w of
       (ready, args, out-index) ->
@@ -1502,7 +1502,7 @@ app-saturate name param-classes ret-class arity frame filled saved-bytes total w
             (loaded, outw) ->
               let (w1, outp) = fresh loaded "%outp" in
               let w2 = insn5 w1 "  " outp " = inttoptr i64 " outw " to ptr" in
-              case typed-call w2 "i128" (symbol name) args of
+              case typed-call w2 "i128" target args of
                 (called, wide-res) ->
                   line (line (insn5 called "  store i128 " wide-res ", ptr " outp ", align 8") "  ret i64 0") "}"
         else if val-code-needs-sret-apply ret-class then
@@ -1514,13 +1514,13 @@ app-saturate name param-classes ret-class arity frame filled saved-bytes total w
               let w2 = insn5 w1 "  " outp " = inttoptr i64 " outw " to ptr" in
               if sz > 16 || al > 16 then
                 let sret-arg = cat ["ptr sret([", nat-to-string sz, " x i8]) align ", nat-to-string al, " ", outp] in
-                line (line (insn5 w2 "  call void " (symbol name) "(" (join (sret-arg : (typed-arguments args))) ")") "  ret i64 0") "}"
+                line (line (insn5 w2 "  call void " target "(" (join (sret-arg : (typed-arguments args))) ")") "  ret i64 0") "}"
               else
-                case typed-call w2 "{ i64, i64 }" (symbol name) args of
+                case typed-call w2 "{ i64, i64 }" target args of
                   (called, pair) ->
                     line (line (insn5 called "  store { i64, i64 } " pair ", ptr " outp ", align 8") "  ret i64 0") "}"
         else
-          case typed-call ready "i64" (symbol name) args of
+          case typed-call ready "i64" target args of
             (called, result) ->
               let (one, excess) = fresh called "%v" in
               let (two, more) = fresh one "%v" in
@@ -1533,7 +1533,7 @@ app-saturate name param-classes ret-class arity frame filled saved-bytes total w
               line (insn2 (insn-parts (insn4 (insn6 seven "  " tail-offset " = sub i64 " (nat-to-string (arity * 8)) ", " saved-bytes) "  " tail " = getelementptr i8, ptr %argv, i64 " tail-offset) ["  ", out, " = call i64 @__apply(i64 ", result, ", i64 ", excess, ", ptr ", tail, ")"]) "  ret i64 " out) "}"
   else
   case load-arguments arity 0 frame w of
-  (ready, args) -> case call ready (symbol name) args of
+  (ready, args) -> case call ready target args of
     (called, result) ->
       let (one, excess) = fresh called "%v" in
       let (two, more) = fresh one "%v" in
@@ -1555,32 +1555,56 @@ app-saturate name param-classes ret-class arity frame filled saved-bytes total w
 -- inlines the stub. Saved fields are duplicated before the original
 -- closure is dropped; argv fields transfer directly.
 app-stub: String -> List Nat -> Nat -> Writer -> Writer
-app-stub name param-classes ret-class w = case request-shape-for (Span 0 0 1 1) param-classes ret-class w of
-  (planned, descriptor) ->
+app-stub name param-classes ret-class w =
+  let stub = cat [name, ".app"]
+      entry-word = cat ["ptrtoint (ptr ", symbol stub, " to i64)"]
+      header = line (line w (cat ["define ", worker-linkage w stub, "i64 ", symbol stub, "(ptr %self, i64 %argc, ptr %argv) optsize", worker-open w])) "entry:" in
+  -- Keep the public three-argument entry and its identity for partial
+  -- closures. Native workers of the same ABI share the frame and RC code.
+  -- Source traces describe direct calls and Wasm uses typed table entries.
+  if program-wasm (writer-program w) || (case w.globals.source-trace of Some _ -> True; None -> False) then
+    apply-body (symbol name) entry-word param-classes ret-class header
+  else
+    -- Both counted classes occupy one owned word. Scalar results all
+    -- return i64. Preserve raw arguments and exact wide and value layouts.
+    let shape-params = map (\code -> if code == 2 then 1 else code) param-classes
+        shape-result = if ret-class < 3 then 0 else ret-class
+        key = specialized-name "#apply" (shape-result : shape-params)
+        planned = request-demand (ApplyShapeDemand key shape-params shape-result) header
+        called = insn-parts planned ["  %result = tail call i64 ", symbol key, "(ptr %self, i64 %argc, ptr %argv, ptr ", symbol name, ", i64 ", entry-word, ")"]
+    in line (line called "  ret i64 %result") "}"
+
+apply-shape: String -> List Nat -> Nat -> Writer -> Writer
+apply-shape key param-classes ret-class w =
+  let header = line (line w (cat ["define internal i64 ", symbol key, "(ptr %self, i64 %argc, ptr %argv, ptr %target, i64 %entryword) noinline optsize", worker-open w])) "entry:" in
+  apply-body "%target" "%entryword" param-classes ret-class header
+
+apply-body: String -> String -> List Nat -> Nat -> Writer -> Writer
+apply-body target entry-word param-classes ret-class w = case request-shape-for (Span 0 0 1 1) param-classes ret-class w of
+  (header, descriptor) ->
     let wclasses = closure-word-classes param-classes ret-class in
     let arity = list-length wclasses in
-    let header = line (line planned (cat ["define ", worker-linkage planned (cat [name, ".app"]), "i64 ", symbol (cat [name, ".app"]), "(ptr %self, i64 %argc, ptr %argv) optsize", worker-open w])) "entry:" in
     let (loaded, filled) = load-word header "%self" "2" in
     let (one, total) = fresh loaded "%v" in
     let total-line = insn5 one "  " total " = add i64 " filled ", %argc" in
-    if arity == 0 then saturated-stub name param-classes ret-class wclasses filled total total-line else
+    if arity == 0 then saturated-stub target param-classes ret-class wclasses filled total total-line else
       let (two, full) = fresh total-line "%v" in
       let (three, partial-label) = fresh two "partial" in
       let (four, full-label) = fresh three "saturated" in
       let split = line-label (insn6 (insn6 four "  " full " = icmp uge i64 " total ", " (nat-to-string arity)) "  br i1 " full ", label %" full-label ", label %" partial-label) partial-label
-          partial = app-partial name wclasses descriptor total filled split
-      in saturated-stub name param-classes ret-class wclasses filled total (line-label partial full-label)
+          partial = app-partial entry-word wclasses descriptor total filled split
+      in saturated-stub target param-classes ret-class wclasses filled total (line-label partial full-label)
 -- The static frame the saturated path merges into: exactly `arity`
 -- words, allocated in the entry block.
 saturated-stub: String -> List Nat -> Nat -> List Nat -> String -> String -> Writer -> Writer
-saturated-stub name param-classes ret-class wclasses filled total started =
+saturated-stub target param-classes ret-class wclasses filled total started =
   let arity = list-length wclasses in
   let (one, saved-bytes) = fresh started "%v" in
   let saved-line = insn5 one "  " saved-bytes " = mul i64 " filled ", 8" in
   let (merged, frame) = if arity == 0 then (saved-line, "%self") else merged-frame saved-line arity filled saved-bytes in
   let (two, self-word) = fresh (saved-dups wclasses 0 filled frame merged) "%v" in
   let released = count-line False self-word (insn3 two "  " self-word " = ptrtoint ptr %self to i64") in
-  app-saturate name param-classes ret-class arity frame filled saved-bytes total released
+  app-saturate target param-classes ret-class arity frame filled saved-bytes total released
 poly-bundle: List CoreDefinition -> List Local -> Writer -> Span -> UType -> List Nat -> CoreTerm -> (Writer, String)
 poly-bundle definitions locals w sp ty ids body = case ty of
   UForall qs inner -> let binders = poly-class-binders (quants-list qs) ids in
