@@ -48,6 +48,22 @@ Stages 1, 2, and 3 compile one `.ll` / `.o` unit per compiler module in parallel
 CINCH_HEAP_LIMIT=2G tooling/bootstrap.sh check -j 2
 ```
 
+### Import scalar provider bitcode
+
+Set `CINCH_SCALAR_IMPORTS=1` for an experimental optimized Stage 2 or 3 build.
+The bootstrap driver verifies the selected provider's LLVM against the receipt
+and package, then uses Clang to make a temporary bitcode module of pure,
+always-inline integer functions and their single-call wrappers. Clang imports
+the implementations it needs while compiling the normal module IR. Calls to
+other functions still link against the provider object. The selected Clang
+must support `-mlink-builtin-bitcode`.
+
+The stage receipt records the mode. Object cache keys include the bitcode
+digest, so changing the mode keeps frontend artifacts reusable when the
+compiler and its inputs are unchanged. Leave the variable unset for the
+ordinary build. Compare cold builds with separate shard caches and the
+same provider, thread count and PGO profile.
+
 ### Shared cross-lane cache and cleanup
 Bootstrap stages and `module-build.sh` automatically share content-addressed artifacts across worktrees/lanes via `CINCH_SHARED_CACHE` (default `~/.cache/cinch-bootstrap`; pass `--no-shared-cache` or `CINCH_SHARED_CACHE=0` to isolate a run). It stores pin-keyed `stage0`/`library-provider` builds, per-module frontend/backend cache entries (`module-cache/`), Clang `.o` objects (`shard-cache/`), reusable PGO profiles (`pgo/`), and the latest verified Stage 3 N-1 seed (`stage3-seed/`).
 

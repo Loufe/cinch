@@ -352,6 +352,7 @@ fn compute_backend_key(
 
 #[derive(Clone)]
 pub struct Base {
+    scalar_imports: Option<Arc<scalars::Imports>>,
     pub runtime: PathBuf,
     pub object: PathBuf,
     pub object_sha: String,
@@ -409,6 +410,7 @@ impl Base {
             }
         }
         Ok(Self {
+            scalar_imports: None,
             runtime: p.runtime.clone(),
             object: p.object.clone(),
             object_sha,
@@ -468,6 +470,7 @@ impl Base {
             }
         }
         Ok(Self {
+            scalar_imports: None,
             runtime: runtime.to_path_buf(),
             object: object.to_path_buf(),
             object_sha,
@@ -1767,6 +1770,7 @@ const PRIORITY_FRONTEND: u8 = 1;
 const PRIORITY_OBJECT: u8 = 0;
 
 mod objects;
+mod scalars;
 mod overlap;
 use overlap::{PendingLayer, Pipeline, PREVIEW};
 
@@ -2939,7 +2943,10 @@ pub fn run_pass(
     let (driver, extra) = shard_ir::ir_driver(&opts.clang, None, &opts.clang_flags);
     let mut object_command = vec![driver];
     object_command.extend(object_flags(opts.opt, &extra));
-    let normalized = normalized_flags(&extra)?;
+    let mut normalized = normalized_flags(&extra)?;
+    if let Some(imports) = &base.scalar_imports {
+        imports.configure(&mut object_command, normalized.as_mut());
+    }
     let flags_key = normalized.as_deref().map(flags_digest);
     let object_key_flags = normalized.as_deref().map(|flags| object_flags(opts.opt, flags));
     let backend_key = compute_backend_key(opts.opt, &cache.toolchain, flags_key.as_deref());
@@ -3210,6 +3217,7 @@ mod tests {
         ]))
         .unwrap();
         let base = Base {
+            scalar_imports: None,
             runtime: PathBuf::new(),
             object: PathBuf::new(),
             object_sha: String::new(),
@@ -3384,6 +3392,7 @@ mod tests {
         ]))
         .unwrap();
         let base = Base {
+            scalar_imports: None,
             runtime: PathBuf::new(),
             object: PathBuf::new(),
             object_sha: String::new(),

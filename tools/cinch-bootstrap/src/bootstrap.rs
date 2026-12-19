@@ -1890,6 +1890,10 @@ impl BootstrapContext {
             Json::Null
         };
         input_map.insert("module_object_roots_sha256".into(), roots_hash);
+        let import_scalars = opt_level > 0 && env::var("CINCH_SCALAR_IMPORTS").as_deref() == Ok("1");
+        if import_scalars {
+            input_map.insert("scalar_imports".into(), Json::Int(1));
+        }
         input_map.insert(
             "interface_package_sha256".into(),
             Json::Str(package_hash.clone()),
@@ -1964,7 +1968,11 @@ impl BootstrapContext {
                 );
             }
         }
-        let base = crate::module_build::Base::from_provider(provider, directory, &clang)?;
+        let base = if import_scalars {
+            crate::module_build::Base::with_scalar_imports(provider, directory, &clang)?
+        } else {
+            crate::module_build::Base::from_provider(provider, directory, &clang)?
+        };
         let filtered_files: BTreeMap<String, Vec<u8>> = files
             .iter()
             .filter(|(rel, _)| {

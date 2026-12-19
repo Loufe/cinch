@@ -236,6 +236,10 @@ pub struct LibraryIr {
 
 /// Authenticate provider LLVM against both its retained receipt and packed object ABI.
 pub fn library_ir(provider: &crate::bootstrap::ProviderInfo) -> Result<LibraryIr, String> {
+    library_ir_bytes(provider).map(|(ir, _)| ir)
+}
+
+pub(crate) fn library_ir_bytes(provider: &crate::bootstrap::ProviderInfo) -> Result<(LibraryIr, Vec<u8>), String> {
     let directory = provider.object.parent().ok_or("invalid provider object path")?;
     let path = sys::resolve_path(&directory.join("library.ll"));
     let expected = provider.identity.get("artifacts").and_then(|a| a.get_str("library.ll"))
@@ -249,5 +253,5 @@ pub fn library_ir(provider: &crate::bootstrap::ProviderInfo) -> Result<LibraryIr
     if metadata.get_str("ir_content_hash") != Some(content_hash(&bytes).as_str()) {
         return Err("selected library LLVM differs from its object ABI".into());
     }
-    Ok(LibraryIr { path, sha256: expected.into() })
+    Ok((LibraryIr { path, sha256: expected.into() }, bytes))
 }
