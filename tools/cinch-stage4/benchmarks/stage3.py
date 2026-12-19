@@ -170,6 +170,24 @@ def proof_smoke(work, builder, corpus):
     print("fast arithmetic certificate checks passed")
 
 
+def invalid_layer_requests(work, request):
+    """Check that unit errors still take precedence over export summary errors."""
+    layer, *others = request["layers"]
+    delta = json.loads(Path(layer["delta"]).read_text())
+    for unit in delta["units"]:
+        unit["lss"] = {"called_params": False}
+    for i, message in enumerate(("malformed runtime object lss summary",
+                                 "invalid or duplicate runtime object unit")):
+        if i:
+            delta["units"].append(delta["units"][0])
+        path = work / f"bad-layer-{i}.json"
+        path.write_text(json.dumps(delta, sort_keys=True))
+        replacement = dict(layer, delta=str(path), key=hashlib.sha256(path.read_bytes()).hexdigest())
+        ir = path.with_suffix(".ll")
+        job = dict(request, layers=[replacement, *others], ir=str(ir), abi=str(path.with_suffix(".cpk")))
+        yield json.dumps(job), ir.with_suffix(".ll.diagnostics"), "bootstrap.object: " + message
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage3", type=Path)
@@ -260,6 +278,7 @@ def main():
         }
         modules += tuple(dependencies)
         manifest = json.loads((stage / "modules.json").read_text())["modules"]
+        invalid_layers = []
         for name in modules:
             imports = []
             for dependency in dependencies.get(name, ()):
@@ -272,15 +291,24 @@ def main():
             roots = module / "roots.json"
             layers[ir] = module / "unit.ll"
             layers[abi] = module / "layer.cpk"
-            requests.append(json.dumps(dict(name=name, source=str(module / (name + ".cinch")),
-                                            ir=str(ir), abi=str(abi), layers=imports,
-                                            roots=str(roots) if roots.exists() else "")))
+            request = dict(name=name, source=str(module / (name + ".cinch")),
+                           ir=str(ir), abi=str(abi), layers=imports,
+                           roots=str(roots) if roots.exists() else "")
+            if name == "cinch/interface":
+                invalid_layers = list(invalid_layer_requests(work, request))
+            requests.append(json.dumps(request))
+        # Recover from malformed imports before loading their valid versions.
+        if not invalid_layers:
+            raise RuntimeError("missing layered interface fixture")
+        requests[2:2] = [job for job, _, _ in invalid_layers]
         # Recover after invalid UTF-8, preserve raw multibyte paths across
         # individual reads, accept CRLF and dispatch the last line at EOF.
         data = b"\xff\n" + "\r\n".join(requests).encode()
         reference = None
         for compiler in (stage / "cinch", image):
             zero_diagnostics.unlink(missing_ok=True)
+            for _, diagnostic, _ in invalid_layers:
+                diagnostic.unlink(missing_ok=True)
             for ir in [*outputs, *entry_files, *layers]:
                 ir.unlink(missing_ok=True)
                 ir.with_suffix(".ll.diagnostics").unlink(missing_ok=True)
@@ -289,9 +317,14 @@ def main():
                  "--objects", stage / "serve-base-objects.json"],
                 input=data, cwd=work, capture_output=True, timeout=20, check=False,
             )
-            expected = b'ready\n{"status":1}\n{"status":1}\n{"status":4}\n' + b'{"status":0}\n' * (len(requests) - 2)
+            expected = b'ready\n{"status":1}\n{"status":1}\n{"status":4}\n'
+            expected += b'{"status":7}\n' * len(invalid_layers)
+            expected += b'{"status":0}\n' * (len(requests) - 2 - len(invalid_layers))
             if worker.returncode or worker.stdout != expected or worker.stderr:
                 raise RuntimeError(f"{compiler} failed the worker protocol probe: {worker!r}")
+            for _, diagnostic, message in invalid_layers:
+                if diagnostic.read_text().strip() != message:
+                    raise RuntimeError(f"{compiler} gave the wrong layer error in {diagnostic}")
             if "integer literal 0 is not a NonZero Nat" not in zero_diagnostics.read_text():
                 raise RuntimeError(f"{compiler} failed to diagnose the zero divisor")
             if any((work / "build" / ("entry" + suffix)).exists()

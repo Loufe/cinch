@@ -370,8 +370,20 @@ result-niche-contract row = case field "result_niche" row of
     Some (interface-global (base-unit-symbol empty), interface-global (base-unit-symbol payload), nat-from-int tag, if neg then 0 - n else n)
   other -> None
 
-units: Json -> HashMap String RuntimeUnit -> Result String (HashMap String RuntimeUnit)
-units doc table = case doc of
+-- Keep the unit table and its public indexes in lockstep. Each layer
+-- starts fresh variant masks and extends the provider's finished tables.
+data UnitInventory = {
+  functions: HashMap String RuntimeUnit,
+  borrowed: (List String, HashMap String LentAccum),
+  non-escaping: (List String, HashMap String LentAccum),
+  summaries: Result String (HashMap String LssUnitSummary),
+  public-units: List RuntimeUnit,
+}
+
+units: Json -> HashMap String () -> HashMap String RuntimeUnit ->
+  (List String, HashMap String LentAccum) -> (List String, HashMap String LentAccum) ->
+  Result String (HashMap String LssUnitSummary) -> List RuntimeUnit -> Result String UnitInventory
+units doc exports table borrowed non-escaping summaries public-units = case doc of
   JArr row rest -> (case unit-fields row of
     (JStr name, JStr closure, JNum arity, arguments, result, lent-doc, lent-entry-doc, lent-width-doc, lss-doc, non-esc-doc) ->
       (case classes arguments of
@@ -391,9 +403,20 @@ units doc table = case doc of
                 Ok res-code -> (case (parse-lent-contract params res-code lent-doc lent-entry-doc lent-width-doc, parse-non-escape-mask params non-esc-doc) of
                   (Err message, _) -> Err message
                   (_, Err message) -> Err message
-                  (Ok lent-opt, Ok non-esc-opt) -> units rest (hash-map-insert name (RuntimeUnit name closure params res-code lent-opt non-esc-opt (result-niche-contract row)) table)))))
+                  (Ok lent-opt, Ok non-esc-opt) ->
+                    let unit = RuntimeUnit name closure params res-code lent-opt non-esc-opt (result-niche-contract row)
+                        next = hash-map-insert name unit table
+                        base = base-unit-symbol name
+                    in if has base exports then
+                      let key = interface-global base in
+                      units rest exports next
+                        (accum-lent-unit key params lent-opt borrowed)
+                        (accum-non-esc-unit key params non-esc-opt non-escaping)
+                        (add-unit-summary name params lss-doc summaries)
+                        (if base == name then unit : public-units else public-units)
+                    else units rest exports next borrowed non-escaping summaries public-units))))
     other -> Err "malformed runtime object unit")
-  JArrEnd -> Ok table
+  JArrEnd -> Ok (UnitInventory table borrowed non-escaping summaries public-units)
   other -> Err "malformed runtime object units"
 
 -- Sound cross-object borrow-mode indexing over all variants in the object.
@@ -496,25 +519,8 @@ finalize-lent-table keys accums out = case keys of
           None -> out) in
     finalize-lent-table rest accums next
 
-collect-lent-fns: Json -> HashMap String RuntimeUnit -> HashMap String () -> (List String, HashMap String LentAccum) -> (List String, HashMap String LentAccum)
-collect-lent-fns rows units-map exports state = case rows of
-  JArr row rest ->
-    let next = (case unit-fields row of
-          (JStr name, _, _, _, _, _, _, _, _, _) ->
-            let base = base-unit-symbol name in
-            if has base exports then
-              (case hash-map-lookup name units-map of
-                Some unit -> accum-lent-unit (interface-global base) (unit.params) (unit.lent) state
-                None -> state)
-            else state
-          other -> state) in
-    collect-lent-fns rest units-map exports next
-  other -> state
-
-index-lent-fns: Json -> HashMap String RuntimeUnit -> HashMap String () -> HashMap String (List Bool)
-index-lent-fns units-doc units-map exports =
-  case collect-lent-fns units-doc units-map exports ([], hash-map-empty) of
-    (keys, accums) -> finalize-lent-table keys accums hash-map-empty
+finish-mask: (List String, HashMap String LentAccum) -> HashMap String (List Bool) -> HashMap String (List Bool)
+finish-mask (keys, accums) out = finalize-lent-table keys accums out
 
 unit-non-escape-at: Option (List Bool) -> Nat -> Bool
 unit-non-escape-at non-esc-opt idx = case non-esc-opt of
@@ -562,26 +568,6 @@ accum-non-esc-unit key params ne-opt state = case state of
             else LentAccum (merge-non-esc-allowed params old-allowed ne-opt 0) (merge-non-esc-seen params old-seen ne-opt 0) in
       (keys, hash-map-insert key entry accums)
 
-collect-non-esc-fns: Json -> HashMap String RuntimeUnit -> HashMap String () -> (List String, HashMap String LentAccum) -> (List String, HashMap String LentAccum)
-collect-non-esc-fns rows units-map exports state = case rows of
-  JArr row rest ->
-    let next = (case unit-fields row of
-          (JStr name, _, _, _, _, _, _, _, _, _) ->
-            let base = base-unit-symbol name in
-            if has base exports then
-              (case hash-map-lookup name units-map of
-                Some unit -> accum-non-esc-unit (interface-global base) (unit.params) (unit.non-escape) state
-                None -> state)
-            else state
-          other -> state) in
-    collect-non-esc-fns rest units-map exports next
-  other -> state
-
-index-non-escape-fns: Json -> HashMap String RuntimeUnit -> HashMap String () -> HashMap String (List Bool)
-index-non-escape-fns units-doc units-map exports =
-  case collect-non-esc-fns units-doc units-map exports ([], hash-map-empty) of
-    (keys, accums) -> finalize-lent-table keys accums hash-map-empty
-
 parse-nats: Json -> Option (List Nat)
 parse-nats doc = case doc of
   JArr (JNum n) rest | n >= 0 ->
@@ -613,35 +599,15 @@ parse-lss-summary params doc = case doc of
         Ok (Some (LssUnitSummary rc rp rt cp))
       other2 -> Err "malformed runtime object lss summary"
 
-index-lss-summaries: Json -> HashMap String RuntimeUnit -> HashMap String () -> HashMap String LssUnitSummary -> Result String (HashMap String LssUnitSummary)
-index-lss-summaries rows units-map exports acc = case rows of
-  JArr row rest -> (case unit-fields row of
-    (JStr name, _, _, _, _, _, _, _, lss-doc, _) ->
-      let base = base-unit-symbol name in
-      if not (has base exports) then index-lss-summaries rest units-map exports acc
-      else case hash-map-lookup name units-map of
-        None -> index-lss-summaries rest units-map exports acc
-        Some unit -> case parse-lss-summary (unit.params) lss-doc of
-          Err message -> Err message
-          Ok None -> index-lss-summaries rest units-map exports acc
-          Ok (Some sum) ->
-            let acc1 = hash-map-insert name sum (hash-map-insert (interface-global name) sum acc) in
-            index-lss-summaries rest units-map exports acc1
-    other -> index-lss-summaries rest units-map exports acc)
-  other -> Ok acc
-
-collect-exported-units: Json -> HashMap String RuntimeUnit -> HashMap String () -> List RuntimeUnit -> List RuntimeUnit
-collect-exported-units rows units-map exports acc = case rows of
-  JArr row rest -> (case unit-fields row of
-    (JStr name, _, _, _, _, _, _, _, _, _) ->
-      let base = base-unit-symbol name in
-      if base == name && has name exports then
-        (case hash-map-lookup name units-map of
-          Some unit -> collect-exported-units rest units-map exports (unit : acc)
-          None -> collect-exported-units rest units-map exports acc)
-      else collect-exported-units rest units-map exports acc
-    other -> collect-exported-units rest units-map exports acc)
-  other -> acc
+-- Preserve the first summary error, but report it only after checking
+-- every unit and the interface identity, as in the admission protocol.
+add-unit-summary: String -> List Nat -> Json -> Result String (HashMap String LssUnitSummary) -> Result String (HashMap String LssUnitSummary)
+add-unit-summary name params doc current = case current of
+  Err _ -> current
+  Ok acc -> case parse-lss-summary params doc of
+    Err message -> Err message
+    Ok None -> current
+    Ok (Some sum) -> Ok (hash-map-insert name sum (hash-map-insert (interface-global name) sum acc))
 
 family-logical-slot: Nat -> List (Nat, Nat, List Nat) -> Option Nat
 family-logical-slot phys slots =
@@ -685,10 +651,15 @@ collect-lent-methods rows units-map instances families state = case rows of
     collect-lent-methods rest units-map instances families next
   other -> state
 
-index-lent-methods: Json -> HashMap String RuntimeUnit -> HashMap String () -> HashMap String Json -> HashMap String (List Bool)
-index-lent-methods dicts-doc units-map instances families =
-  case collect-lent-methods dicts-doc units-map instances families ([], hash-map-empty) of
-    (keys, accums) -> finalize-lent-table keys accums hash-map-empty
+finish-inventory: UnitInventory -> Json -> RuntimeObject -> Result String RuntimeObject
+finish-inventory (UnitInventory functions borrowed non-escaping summaries public-units) dicts-doc base =
+  case summaries of
+    Err message -> Err message
+    Ok lss ->
+      let methods = collect-lent-methods dicts-doc functions (base.instances) (base.families) ([], hash-map-empty) in
+      Ok (RuntimeObject functions (base.exports) (base.instances) (base.dictionaries) (base.families) (base.constructors)
+        (finish-mask borrowed (base.lent-fns)) (finish-mask methods (base.lent-methods))
+        (finish-mask non-escaping (base.non-escape-fns)) lss public-units)
 -- The first row for a key wins, as in an ordered metadata lookup.
 index-dictionaries: Json -> HashMap String Json
 index-dictionaries rows = merge-dictionaries rows hash-map-empty
@@ -724,23 +695,15 @@ extend-runtime-object base layers = case layers of
       families1 = merge-families (field "method_families" delta) (base.families)
       dicts1 = merge-dictionaries dicts-doc (base.dictionaries)
       ctors1 = merge-json-objects (field "constructors" delta) (base.constructors)
-    in case units units-doc (base.units) of
+    in case units units-doc exports1 (base.units) ([], hash-map-empty) ([], hash-map-empty)
+              (Ok (base.lss-summaries)) (base.exported-unit-list) of
       Err message -> Err message
-      Ok units1 ->
-        let
-          lent-fns1 = case collect-lent-fns units-doc units1 exports1 ([], hash-map-empty) of
-            (keys, accums) -> finalize-lent-table keys accums (base.lent-fns)
-          lent-methods1 = case collect-lent-methods dicts-doc units1 instances1 families1 ([], hash-map-empty) of
-            (keys, accums) -> finalize-lent-table keys accums (base.lent-methods)
-          non-esc1 = case collect-non-esc-fns units-doc units1 exports1 ([], hash-map-empty) of
-            (keys, accums) -> finalize-lent-table keys accums (base.non-escape-fns)
-          exp-units1 = collect-exported-units units-doc units1 exports1 (base.exported-unit-list)
-        in case index-lss-summaries units-doc units1 exports1 (base.lss-summaries) of
+      Ok inventory ->
+        let updated = RuntimeObject { ..base, exports = exports1, instances = instances1,
+              dictionaries = dicts1, families = families1, constructors = ctors1 } in
+        case finish-inventory inventory dicts-doc updated of
           Err message -> Err message
-          Ok lss1 ->
-            extend-runtime-object
-              (RuntimeObject units1 exports1 instances1 dicts1 families1 ctors1 lent-fns1 lent-methods1 non-esc1 lss1 exp-units1)
-              rest
+          Ok provider -> extend-runtime-object provider rest
 
 exported-symbols: List LoadedInterface -> HashMap String () -> HashMap String ()
 exported-symbols interfaces symbols = foldl (\acc first -> type-ctor-symbols (field "types" (field "exports" ((first: LoadedInterface).doc))) (value-symbols (first.values) acc)) symbols interfaces
@@ -764,20 +727,15 @@ runtime-inventory: List LoadedInterface -> Json -> Result String Bool -> Result 
 runtime-inventory interfaces doc matched =
   (let units-doc = field "units" doc in
    let dicts-doc = field "dictionaries" doc in
-   case (units units-doc hash-map-empty, matched) of
-    (Ok functions, Ok matches) ->
+   let exports = exported-symbols interfaces hash-map-empty in
+   case (units units-doc exports hash-map-empty ([], hash-map-empty) ([], hash-map-empty) (Ok hash-map-empty) [], matched) of
+    (Ok inventory, Ok matches) ->
       if matches then
-        let exports = exported-symbols interfaces hash-map-empty
-            instances = exported-instances interfaces hash-map-empty
+        let instances = exported-instances interfaces hash-map-empty
             families = index-families (field "method_families" doc)
-            lent-fns = index-lent-fns units-doc functions exports
-            lent-methods = index-lent-methods dicts-doc functions instances families
-            non-esc-fns = index-non-escape-fns units-doc functions exports
-        in case index-lss-summaries units-doc functions exports hash-map-empty of
-          Err message -> Err message
-          Ok lss-sums ->
-            let exp-units = collect-exported-units units-doc functions exports [] in
-            Ok (RuntimeObject functions exports instances (index-dictionaries dicts-doc) families (field "constructors" doc) lent-fns lent-methods non-esc-fns lss-sums exp-units)
+            base = RuntimeObject hash-map-empty exports instances (index-dictionaries dicts-doc) families (field "constructors" doc)
+              hash-map-empty hash-map-empty hash-map-empty hash-map-empty []
+        in finish-inventory inventory dicts-doc base
       else Err "runtime object checked interface identity mismatch"
     (Err message, other-files) -> Err message
     (other-units, Err message) -> Err message)
