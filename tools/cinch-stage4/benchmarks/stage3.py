@@ -207,12 +207,12 @@ def main():
                                                ir="zero.ll", layers=[]))]
         outputs = []
         for i, (source, _) in enumerate(PROBES + LIBRARY_PROBES):
-            path = f"input{i}.cinch"
+            path = f"entrée{i}.cinch"
             shutil.copyfile(ROOT / "seed/tests/cinch" / (source + ".cinch"), work / path)
             ir = work / f"client{i}.ll"
             outputs.append(ir)
             requests.append(json.dumps(dict(client="ir", name="Main", source=path,
-                                            ir=ir.name, layers=[])))
+                                            ir=ir.name, layers=[]), ensure_ascii=False))
         # Exercise the entry request with interface publication enabled.
         # Neither worker should repack its dependencies into build/.
         entry = work / "entry.cinch"
@@ -256,7 +256,9 @@ def main():
             requests.append(json.dumps(dict(name=name, source=str(module / (name + ".cinch")),
                                             ir=str(ir), abi=str(abi), layers=imports,
                                             roots=str(roots) if roots.exists() else "")))
-        data = ("\n".join(requests) + "\nquit\n").encode()
+        # Recover after invalid UTF-8, preserve raw multibyte paths across
+        # individual reads, accept CRLF and dispatch the last line at EOF.
+        data = b"\xff\n" + "\r\n".join(requests).encode()
         reference = None
         for compiler in (stage / "cinch", image):
             zero_diagnostics.unlink(missing_ok=True)
@@ -268,7 +270,7 @@ def main():
                  "--objects", stage / "serve-base-objects.json"],
                 input=data, cwd=work, capture_output=True, timeout=20, check=False,
             )
-            expected = b'ready\n{"status":1}\n{"status":4}\n' + b'{"status":0}\n' * (len(requests) - 2)
+            expected = b'ready\n{"status":1}\n{"status":1}\n{"status":4}\n' + b'{"status":0}\n' * (len(requests) - 2)
             if worker.returncode or worker.stdout != expected or worker.stderr:
                 raise RuntimeError(f"{compiler} failed the worker protocol probe: {worker!r}")
             if "integer literal 0 is not a NonZero Nat" not in zero_diagnostics.read_text():

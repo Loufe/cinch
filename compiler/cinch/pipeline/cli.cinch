@@ -43,12 +43,13 @@ import algebra/semigroup
 import effect/process (process-run, command)
 import cinch/document
 import data/bytes (bytes-compare, bytes-len)
+import data/bytes-builder (BytesBuilder, bb-with-capacity, bb-push-bytes, bb-finish)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/list (any, elem, map, reverse)
 import data/nat (nat-to-int, checked-nat-to-i64)
 import data/machine (eq-u64, wrapping-i64-to-u64, max-bound-u64)
 import data/path (Path, path-from-string, path-to-string, path-normalize, path-stem, path-dirname, path-join)
-import data/string (string-concat, string-concat-all, string-from-bytes, string-to-bytes)
+import data/string (string-concat, string-from-bytes, string-to-bytes)
 import effect/fs (FsError, FileIsFile, file-meta-kind, file-meta-size, fs-metadata, fs-read, fs-rename, fs-write)
 import text/scan (string-contains, string-strip, string-starts-with, string-drop)
 import text/parse (Bundle, Failed, ParseOutcome, Parsed, render-bundle)
@@ -86,6 +87,7 @@ export overlay-interface-index, overlay-module, overlay-source-homes, parse-for-
 export phase-arena-first-chunk, pipeline-bad-args, pipeline-check-refused, pipeline-emit-refused
 export pipeline-interface-failed, pipeline-ok, pipeline-parse-failed, pipeline-read-failed, pipeline-roots-requested
 export pipeline-write-failed, profile-tuning, provider-matches-profile, publish-object-client
+export StdinLine, EndOfInput, InvalidEncoding, InputLine
 export publish-object-client-tuned, read-stdin-line, rebuild-source-interface, recheck-indexed-overlays
 export recheck-source-overlays, refresh-resident-file, refusal-path, replace-object-package
 export replace-overlay-interface, report-target-refusal, retain-resolved-source, run-incremental-request-env
@@ -487,18 +489,30 @@ serve-object-builds newline source ir tuning env previous session = case ioRead 
               status -> case ioWrite (string-to-bytes (int-to-string status <> "\n")) of
                 _ -> serve-object-builds newline source ir tuning env (Some (src, output)) next-session)
 
+data StdinLine = EndOfInput | InvalidEncoding | InputLine String
+
+decode-stdin-line: Bytes -> StdinLine
+decode-stdin-line bytes = case string-from-bytes bytes of
+  Some line -> InputLine line
+  None -> InvalidEncoding
+
+-- ioRead waits for the requested byte count. Stop exactly at the newline
+-- so a client waiting for its reply need not send another command. Decode
+-- once per line, since a UTF-8 character can span multiple reads.
 #[diverges]
-read-stdin-line: forall r. Bytes -> Bytes -> List String -> [IO r] Option String
-read-stdin-line newline cr acc = case ioRead 1 of
-  None -> case acc of
-    [] -> None
-    first : rest -> Some (string-concat-all (reverse acc))
+read-stdin-line: forall r. Bytes -> Bytes -> [IO r] StdinLine
+read-stdin-line newline cr = read-stdin-bytes newline cr (bb-with-capacity 256)
+
+#[diverges]
+read-stdin-bytes: forall r. Bytes -> Bytes -> BytesBuilder %1 -> [IO r] StdinLine
+read-stdin-bytes newline cr acc = case ioRead 1 of
+  None ->
+    let line = bb-finish acc in
+    if bytes-len line == 0 then EndOfInput else decode-stdin-line line
   Some chunk ->
-    if bytes-compare chunk newline == 0 then Some (string-concat-all (reverse acc))
-    else if bytes-compare chunk cr == 0 then read-stdin-line newline cr acc
-    else case string-from-bytes chunk of
-      Some piece -> read-stdin-line newline cr (piece : acc)
-      None -> read-stdin-line newline cr acc
+    if bytes-compare chunk newline == 0 then decode-stdin-line (bb-finish acc)
+    else if bytes-compare chunk cr == 0 then read-stdin-bytes newline cr acc
+    else read-stdin-bytes newline cr (bb-push-bytes acc chunk)
 
 -- Streaming JSONL incremental server (--serve-stream).
 -- Commands on stdin (one per line):
@@ -535,9 +549,12 @@ serve-stream-client-tuned requested-tuning inlining debug reclaim profile manife
 #[diverges]
 serve-stream-loop: forall r. Bytes -> Bytes -> Path -> Path -> ServeEnv -> Bool -> CompileTuning -> Option (Bytes, RuntimeOutput) -> IncrementalSession -> [IO r] Int
 serve-stream-loop newline cr source ir env inlining tuning previous session =
-  case read-stdin-line newline cr [] of
-    None -> pipeline-ok
-    Some raw ->
+  case read-stdin-line newline cr of
+    EndOfInput -> pipeline-ok
+    InvalidEncoding ->
+      case ioWrite (string-to-bytes (render-error-event (session.revision) pipeline-bad-args "invalid UTF-8 in stream command")) of
+        _ -> serve-stream-loop newline cr source ir env inlining tuning previous session
+    InputLine raw ->
       let cmd = string-strip raw in
       if cmd == "quit" then pipeline-ok
       else if cmd == "stats" then
