@@ -382,6 +382,7 @@ pub fn emit_imm64(out: &mut Vec<u32>, rd: u32, val: i64) {
 // ── Relocation & CodeSlab structures ────────────────────────────────────────
 
 pub const RELOC_BL26_DEF: u8 = 1;       // target_id = def_id -> `bl` to user function
+pub const RELOC_B26_DEF: u8 = 8;        // target_id = def_id -> tail branch to user function
 pub const RELOC_RUNTIME_ALLOC: u8 = 2;  // legacy alias
 pub const RELOC_BL26_RT: u8 = 3;        // target_id = RT_* runtime helper id -> `bl`
 pub const RELOC_RODATA_ADRP_ADD: u8 = 4;// target_id = byte offset in IrSlab.rodata -> `adrp + add`
@@ -608,10 +609,41 @@ fn emit_fn_aarch64(
         }
     }
 
+    let restore_frame = |out: &mut Vec<u32>| {
+        if outgoing > 4080 {
+            emit_imm64(out, X16, outgoing as i64);
+            out.push(enc_add_sp_reg(X16));
+        } else if outgoing != 0 {
+            out.push(enc_add_imm(SP, SP, outgoing as u32));
+        }
+        if need_frame {
+            for p in 0..save_pairs {
+                let r1 = 19 + (p as u32) * 2;
+                let r2 = r1 + 1;
+                let off = 16 + (p as u32) * 16;
+                out.push(enc_ldr_uoff(r1, SP, off));
+                out.push(enc_ldr_uoff(r2, SP, off + 8));
+            }
+            if frame_bytes <= 504 {
+                out.push(enc_ldp_post(X29, X30, SP, frame_bytes as i32));
+            } else if frame_bytes <= 4080 {
+                out.push(enc_ldr_uoff(X29, SP, 0));
+                out.push(enc_ldr_uoff(X30, SP, 8));
+                out.push(enc_add_imm(SP, SP, frame_bytes as u32));
+            } else {
+                out.push(enc_ldr_uoff(X29, SP, 0));
+                out.push(enc_ldr_uoff(X30, SP, 8));
+                emit_imm64(out, X16, frame_bytes);
+                out.push(enc_add_sp_reg(X16));
+            }
+        }
+    };
+
     label_pos.clear();
     fixups.clear();
 
-    for i in inst_start..inst_end {
+    let mut instructions = inst_start..inst_end;
+    while let Some(i) = instructions.next() {
         let op = unsafe { *ir.op.get_unchecked(i) };
         if op == IR_NOP {
             continue;
@@ -745,40 +777,32 @@ fn emit_fn_aarch64(
                 out.push(enc_cset(rd, cond));
                 store_dst(dst, rd, locs, spill_base_off, out);
             }
-            IR_CALL_DIRECT => {
-                if sb != NO_VREG {
+            IR_CALL_DIRECT | IR_CALL_DIRECT_N => {
+                if op == IR_CALL_DIRECT && sb != NO_VREG {
                     let ra = load_vreg(sb, X0, locs, spill_base_off, out);
                     if ra != X0 {
                         out.push(enc_mov_reg(X0, ra));
                     }
                 }
+                // Restoring SP discards outgoing stack arguments. Only
+                // register arguments survive the jump to a sibling entry.
+                let tail = sa != u32::MAX && (op == IR_CALL_DIRECT || sb <= 8)
+                    && i + 1 < inst_end && ir.op[i + 1] == IR_RET
+                    && dst != NO_VREG && ir.src_a[i + 1] == dst;
+                if tail {
+                    restore_frame(out);
+                    instructions.next(); // consume the return
+                }
                 let widx = out.len() as u32;
-                out.push(enc_bl(0));
+                out.push(if tail { enc_b(0) } else { enc_bl(0) });
                 if sa != u32::MAX {
                     relocs.push(CodeReloc {
                         word_idx: widx,
                         target_id: sa,
-                        kind: RELOC_BL26_DEF,
+                        kind: if tail { RELOC_B26_DEF } else { RELOC_BL26_DEF },
                     });
                 }
-                if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
-                    let rd = dst_reg(dst, locs);
-                    if rd != X0 {
-                        out.push(enc_mov_reg(rd, X0));
-                    }
-                    store_dst(dst, rd, locs, spill_base_off, out);
-                }
-            }
-            IR_CALL_DIRECT_N => {
-                let widx = out.len() as u32;
-                out.push(enc_bl(0));
-                if sa != u32::MAX {
-                    relocs.push(CodeReloc {
-                        word_idx: widx,
-                        target_id: sa,
-                        kind: RELOC_BL26_DEF,
-                    });
-                }
+                if tail { continue; }
                 if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
                     let rd = dst_reg(dst, locs);
                     if rd != X0 {
@@ -1035,33 +1059,7 @@ fn emit_fn_aarch64(
                 } else {
                     out.push(enc_movz(X0, 0, 0));
                 }
-                if outgoing > 4080 {
-                    emit_imm64(out, X16, outgoing as i64);
-                    out.push(enc_add_sp_reg(X16));
-                } else if outgoing != 0 {
-                    out.push(enc_add_imm(SP, SP, outgoing as u32));
-                }
-                if need_frame {
-                    for p in 0..save_pairs {
-                        let r1 = 19 + (p as u32) * 2;
-                        let r2 = r1 + 1;
-                        let off = 16 + (p as u32) * 16;
-                        out.push(enc_ldr_uoff(r1, SP, off));
-                        out.push(enc_ldr_uoff(r2, SP, off + 8));
-                    }
-                    if frame_bytes <= 504 {
-                        out.push(enc_ldp_post(X29, X30, SP, frame_bytes as i32));
-                    } else if frame_bytes <= 4080 {
-                        out.push(enc_ldr_uoff(X29, SP, 0));
-                        out.push(enc_ldr_uoff(X30, SP, 8));
-                        out.push(enc_add_imm(SP, SP, frame_bytes as u32));
-                    } else {
-                        out.push(enc_ldr_uoff(X29, SP, 0));
-                        out.push(enc_ldr_uoff(X30, SP, 8));
-                        emit_imm64(out, X16, frame_bytes);
-                        out.push(enc_add_sp_reg(X16));
-                    }
-                }
+                restore_frame(out);
                 out.push(enc_ret());
             }
             _ => {}
@@ -1220,13 +1218,13 @@ pub fn compile_aarch64_parallel(ir: &IrSlab, total_defs: usize) -> CodeSlab {
     let resolved_bl_count: usize = relocs
         .par_iter()
         .map(|r| {
-            if r.kind == RELOC_BL26_DEF && (r.target_id as usize) < def_to_word.len() {
+            if matches!(r.kind, RELOC_BL26_DEF | RELOC_B26_DEF) && (r.target_id as usize) < def_to_word.len() {
                 let target_w = def_to_word[r.target_id as usize];
                 if target_w != u32::MAX {
                     let delta = (target_w as i64 - r.word_idx as i64) as i32;
                     if delta >= -(1 << 25) && delta < (1 << 25) {
                         unsafe {
-                            *((words_addr as *mut u32).add(r.word_idx as usize)) = enc_bl(delta);
+                            *((words_addr as *mut u32).add(r.word_idx as usize)) = if r.kind == RELOC_B26_DEF { enc_b(delta) } else { enc_bl(delta) };
                         }
                         return 1usize;
                     }

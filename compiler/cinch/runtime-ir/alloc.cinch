@@ -28,7 +28,7 @@ import cinch/ownership (field-needs-storage, frame-let-mode)
 import cinch/document
 import data/hash-map (hash-map-insert, hash-map-lookup)
 import cinch/runtime-ir/plan (GlobalOutput, RuntimeContext, WorkerQueue, Writer, active-niche-layout, arg-word-classes, arguments, arity, base, call, cat, char-word, constructor, continue-if, data-declaration, decision-word-type, definition-all-parameters, definition-parameters, demand-key, entry, erased-decision-fields, field-owner, fresh, fresh-serial, global-parts, head, immediate-literal, insn-parts, insn2, insn3, insn5, insn6, is-value-type, line, line-label, list-null, named, number, pattern-type, program-wasm32, raw-integer, refuse, runtime-source-set-trace, runtime-source-slots, scheme-supported, source-scheme-classes, symbol, term-can-yield, term-uses-ev, type-arg-list, type-value-size-align, value-llvm, wide-scalar, wide-type, word-class, word-type, worker-definition, worker-linkage, writer-program)
-import cinch/runtime-ir/llvm (static-pointer-operand, static-operand, static-aggregate, StaticAddress, StaticBits, actual-pairs, check-niche-range, check-not-sentinels, class-vector, closure-word-classes, combine-scoped-count, constructor-tag-for, constructor-tag-inline, continue-if-cmp, count-op, description-escaped, descriptor-symbol, emit-gep-offset, emit-niche-unpack-field, erased-region-parameters, external-binding, field-slot-words, fields-are-dead, gep-i64-slot, is-single-ctor-data, load-word, local-function-value, local-in-recursive-functions, niche-ctor-lookup, niche-nullary-sentinels, niche-word-literal, ordinary-call-type, pattern-binds, pattern-is-dead, payload-words, program-foreign-binding, program-ptr-bytes, request-shape-for, rewrap-scoped-let-chain, runtime-number, runtime-source-bindings, runtime-source-closure, runtime-source-constant, scoped-argument-uses, scoped-call-saturated, scoped-callable-arity, scoped-function-alias, scoped-let-chain-tail, scoped-next-local, scoped-partial-alias-step, scoped-partial-name, scoped-prefix-lets, scoped-prefix-values, shape-description, static-block, static-constructor, static-header, static-prefix-words, store-fields, store-typed, string-bytes, term-uses, type-param-count, typed-payload, typed-words, unsupported, val-size-words, wide-literal, with-descriptor, word-codes)
+import cinch/runtime-ir/llvm (static-pointer-operand, static-operand, static-aggregate, StaticAddress, StaticBits, actual-pairs, check-niche-range, check-not-sentinels, class-vector, closure-word-classes, combine-scoped-count, constructor-tag-for, constructor-tag-inline, continue-if-cmp, count-op, description-escaped, descriptor-symbol, description-field, emit-gep-offset, emit-niche-unpack-field, erased-region-parameters, external-binding, field-slot-words, fields-are-dead, gep-i64-slot, is-single-ctor-data, load-word, local-function-value, local-in-recursive-functions, niche-ctor-lookup, niche-nullary-sentinels, niche-word-literal, ordinary-call-type, pattern-binds, pattern-is-dead, payload-words, program-foreign-binding, program-ptr-bytes, request-shape-for, rewrap-scoped-let-chain, runtime-number, runtime-source-bindings, runtime-source-closure, runtime-source-constant, scoped-argument-uses, scoped-call-saturated, scoped-callable-arity, scoped-function-alias, scoped-let-chain-tail, scoped-next-local, scoped-partial-alias-step, scoped-partial-name, scoped-prefix-lets, scoped-prefix-values, shape-description, static-block, static-constructor, static-header, static-prefix-words, store-fields, store-typed, string-bytes, term-uses, type-param-count, typed-payload, typed-words, unsupported, val-size-words, wide-literal, with-descriptor, word-codes)
 import cinch/runtime-ir/ownership (borrowed-local-word, deferred-let, foreign-marshal-one, foreign-null-message, inline-immediates-width-cond, inline-runtime, is-immortal-borrow-arg, program-imported-borrows)
 import cinch/runtime-ir/array (program-consumed-params, runtime-source-enter, runtime-source-reset)
 import cinch/runtime-ir/foreign (evidence-uses, evidences-use, given-in, patterns-bind, program-frame-borrows, runtime-source-string-constant, stack-cell-local, struct-field)
@@ -95,7 +95,7 @@ runtime-source-worker worker writer = case writer of
   Writer next (GlobalOutput output defined shared trace) code errors layouts context block -> case trace of
     None -> writer
     Some actual -> Writer next (GlobalOutput output defined shared (Some (source-emission-worker worker actual))) code errors layouts context block
-shaped-allocation: Writer -> String -> String -> Nat -> Nat -> Writer
+shaped-allocation: Writer -> String -> String -> Nat -> BlockShape -> Writer
 shaped-allocation w pointer bytes kind description =
   let entry = if kind == 1 then "@cinch_alloc_ctor" else "@cinch_alloc_shaped"
       kind-word = if kind == 1 then "" else cat [", i64 ", nat-to-string kind]
@@ -103,8 +103,8 @@ shaped-allocation w pointer bytes kind description =
     insn-parts (runtime-source-allocation pointer bytes kind description entry 1 (with-descriptor w description)) ["  ", pointer, " = call ptr ", entry, "_desc(i64 ", bytes, kind-word, ", ptr ", descriptor-symbol description, ")"]
   else if kind == 1 && (bytes == "8" || bytes == "16" || bytes == "24") then
     let alloc-prefix = if program-wasm32 (writer-program w) then "@cinch_alloc_ctor_" else "@cinch.typed.alloc.ctor." in
-    insn-parts (runtime-source-allocation pointer bytes kind description entry 2 w) ["  ", pointer, " = call ptr ", alloc-prefix, bytes, "(i64 ", nat-to-string description, ")"]
-  else insn-parts (runtime-source-allocation pointer bytes kind description entry 0 w) ["  ", pointer, " = call ptr ", entry, "(i64 ", bytes, kind-word, ", i64 ", nat-to-string description, ")"]
+    insn-parts (runtime-source-allocation pointer bytes kind description entry 2 w) ["  ", pointer, " = call ptr ", alloc-prefix, bytes, "(i64 ", nat-to-string (description-field description), ")"]
+  else insn-parts (runtime-source-allocation pointer bytes kind description entry 0 w) ["  ", pointer, " = call ptr ", entry, "(i64 ", bytes, kind-word, ", i64 ", nat-to-string (description-field description), ")"]
 decimal: Writer -> UType -> String -> (Writer, String)
 decimal w ty text = case immediate-literal (named ty "Nat") text of
   Some word -> (w, word)
@@ -465,7 +465,7 @@ static-closure-with sp name classes ret-class w = case request-shape-for sp clas
         block = cat ["[", nat-to-string (4 + skip), " x i64]"]
         stored = static-block declared storage descriptor 2 [StaticAddress (symbol (cat [name, ".app"])), StaticBits arity-words, StaticBits 0]
     in (stored, cat ["getelementptr inbounds (", block, ", ptr ", storage, ", i64 0, i64 ", nat-to-string (1 + skip), ")"])
-concrete-ctor-descriptor: Writer -> Nat -> Nat -> List UType -> Nat
+concrete-ctor-descriptor: Writer -> BlockShape -> Nat -> List UType -> BlockShape
 concrete-ctor-descriptor w fallback-desc tag arg-tys = case class-vector (w.context) arg-tys of
   Some codes -> shape-description 1 tag (word-codes codes)
   None -> fallback-desc
@@ -703,9 +703,9 @@ captures-from-patterns patterns body all locals = filter-map (\l -> case l of
   KnownSelf key owner classes context -> if given-uses key body then Some (KnownSelf key owner classes context) else None
   SelfValue owner slot ty value -> if self-values-used owner body all then Some (SelfValue owner slot ty value) else None
   other -> None) locals
-allocate: Writer -> Nat -> List String -> (Writer, String)
+allocate: Writer -> BlockShape -> List String -> (Writer, String)
 allocate w descriptor values = allocate-typed w descriptor (typed-words values)
-allocate-typed-fields: Writer -> Nat -> List UType -> List String -> (Writer, String)
+allocate-typed-fields: Writer -> BlockShape -> List UType -> List String -> (Writer, String)
 allocate-typed-fields w descriptor tys values = case values of
   [] -> static-constructor w descriptor
   first : rest ->
@@ -741,7 +741,7 @@ store-typed-slots w pointer index tys values = case (tys, values) of
         let wide = wide-type (pointed.context) ty in
         store-typed-slots (insn6 pointed "  store " (if wide then "i128 " else "i64 ") value ", ptr " slot ", align 8, !tbaa !12") pointer (index + (if wide then 2 else 1)) ts vs)
   other -> w
-allocate-typed: Writer -> Nat -> List (String, String) -> (Writer, String)
+allocate-typed: Writer -> BlockShape -> List (String, String) -> (Writer, String)
 allocate-typed w descriptor values = case values of
   [] -> static-constructor w descriptor
   first : rest ->
@@ -1089,12 +1089,12 @@ runtime-source-inline definition classes formals writer = case writer.globals.so
     Some parent ->
       let worker = source-worker (source-worker-symbol parent) "inline" (source-worker-public parent) (Some definition) (runtime-source-slots formals) (definition-parameters definition) (writer.context.bounds) (writer.context.rigids) trace in
       runtime-source-enter definition classes (runtime-source-worker worker writer)
-runtime-source-allocation: String -> String -> Nat -> Nat -> String -> Nat -> Writer -> Writer
+runtime-source-allocation: String -> String -> Nat -> BlockShape -> String -> Nat -> Writer -> Writer
 runtime-source-allocation pointer size kind description entry branch writer = case writer.globals.source-trace of
   None -> writer
   Some trace ->
     let callee = if branch == 1 then cat [entry, "_desc"] else if branch == 2 then cat [entry, "_", size] else entry in
     let kind-args = if kind == 1 then [] else [("i64", nat-to-string kind)] in
-    let arguments = if branch == 2 then [("i64", nat-to-string description)] else
-          ("i64", size) : (kind-args <> [if branch == 1 then ("ptr", descriptor-symbol description) else ("i64", nat-to-string description)]) in
-    runtime-source-set-trace (source-emission-allocation (writer.block) pointer callee arguments size kind description (branch == 1) trace) writer
+    let arguments = if branch == 2 then [("i64", nat-to-string (description-field description))] else
+          ("i64", size) : (kind-args <> [if branch == 1 then ("ptr", descriptor-symbol description) else ("i64", nat-to-string (description-field description))]) in
+    runtime-source-set-trace (source-emission-allocation (writer.block) pointer callee arguments size kind (description-field description) (branch == 1) trace) writer

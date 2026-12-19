@@ -590,17 +590,20 @@ impl<'a> FnLowerer<'a> {
                     }
 
                     self.is_leaf = false;
-                    if argc == 1 {
-                        let v = self.alloc_vreg();
-                        let a0 = self.scratch_u32[vbase];
-                        self.chunk.emit(IR_CALL_DIRECT, rep, v, target, a0);
-                        self.scratch_u32.truncate(rev_base);
-                        return v;
-                    }
-                    self.emit_args(vbase, 0);
-                    self.scratch_u32.truncate(rev_base);
                     let v = self.alloc_vreg();
-                    self.chunk.emit(IR_CALL_DIRECT_N, rep, v, target, argc as u32);
+                    if argc == 1 {
+                        self.chunk.emit(IR_CALL_DIRECT, rep, v, target, self.scratch_u32[vbase]);
+                    } else {
+                        self.emit_args(vbase, 0);
+                        self.chunk.emit(IR_CALL_DIRECT_N, rep, v, target, argc as u32);
+                    }
+                    self.scratch_u32.truncate(rev_base);
+                    // End this arm directly. A join would obscure tail calls
+                    // behind result copies and branches in nested matches.
+                    if in_tail {
+                        self.chunk.emit(IR_RET, rep, NO_VREG, v, NO_VREG);
+                        return NO_VREG;
+                    }
                     return v;
                 }
 

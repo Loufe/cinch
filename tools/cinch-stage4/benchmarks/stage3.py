@@ -48,6 +48,7 @@ PROBES = [
 # base interface package and the corresponding library object at link time.
 LIBRARY_PROBES = [
     ("cinch_stage4/wide_words", 42),
+    ("cinch_stage4/descriptor_mask", 42),
     ("csr/specialized_niche", 42),
     ("opt_elision_and_niche/niche_disjoint_multi_payload_and_gap_nullary", 42),
     ("opt_elision_and_niche/niche_obj_single_and_multi_nullary_leak_free", 42),
@@ -57,6 +58,11 @@ LIBRARY_PROBES = [
 
 
 def run_probe(work, compiler, source, expected, ir, *objects):
+    if source == "cinch_stage4/descriptor_mask":
+        # Exit status alone cannot detect missing pointer bits on immediates.
+        mask = b"[i64 0, i64 65, i64 -9223372036854775808, i64 1]"
+        if mask not in (work / ir).read_bytes():
+            raise RuntimeError(f"{compiler} lost a pointer at the mask boundary")
     subprocess.run(["clang", "-Wl,-dead_strip", ir, *objects, "-o", "probe"],
                    cwd=work, check=True)
     result = subprocess.run([work / "probe"], cwd=work, timeout=5,
@@ -220,6 +226,10 @@ def main():
         dependencies = {
             "cinch/interface": documents,
             "cinch/package-write": documents,
+            "cinch/bench-runner": documents + (
+                "cinch/ast", "cinch/host", "cinch/target", "cinch/lowering-scope",
+                "cinch/parallel", "cinch/runtime-ir/discovery",
+            ),
             "cinch/stage4/classes": ("cinch/soa/index", "cinch/soa/storable"),
         }
         modules += tuple(dependencies)

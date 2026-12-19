@@ -525,7 +525,9 @@ pub fn lookup_prim_fn(h: u64) -> Option<(u16, u8)> {
 /// Identity/cast helper hashes that compile to a zero-cost value pass-through (`u8-to-u64`, etc.).
 #[inline]
 pub fn is_identity_cast_fn(h: u64) -> bool {
-    const CASTS: [u64; 10] = [
+    const CASTS: &[u64] = &[
+        // Refinement evidence is erased. The carrier already has the result ABI.
+        fnv1a(b"unrefine"),
         fnv1a(b"u8-to-u64"),
         fnv1a(b"u16-to-u64"),
         fnv1a(b"u32-to-u64"),

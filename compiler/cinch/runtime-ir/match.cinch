@@ -32,7 +32,7 @@ export late-case, reset-reuse-arm
 export CaseInput (..), input-roots, match-input, tuple-input, case-input-value
 
 decision-constructor: Span -> Bool -> Writer -> (Writer, String)
-decision-constructor sp positive w = allocate w (if positive then 0 else 1) []
+decision-constructor sp positive w = allocate w (InlineShape (if positive then 0 else 1)) []
 decision-expression: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> (Writer, String)
 decision-expression hooks definitions locals w sp test = case hooks.hook-expr definitions locals w test of
   (tested, condition) ->
@@ -668,7 +668,7 @@ store-rebuilt-fields w pointer index words moves = case (words, moves) of
             insn-parts pointed ["  store ", ty, " ", value, ", ptr ", slot, ", align 8, !tbaa !12"] in
     store-rebuilt-fields next-w pointer (index + (if ty == "i128" then 2 else 1)) more-words more-moves
   other -> w
-emit-rebuilt-cell: Writer -> UType -> String -> String -> Bool -> Nat -> List String -> List FieldMove -> (Writer, String)
+emit-rebuilt-cell: Writer -> UType -> String -> String -> Bool -> BlockShape -> List String -> List FieldMove -> (Writer, String)
 emit-rebuilt-cell w ty value pointer is-uniq descriptor types moves =
   if is-uniq then
     (case evaluate-fields moves w of
@@ -698,7 +698,7 @@ emit-rebuilt-cell w ty value pointer is-uniq descriptor types moves =
 
 -- | Idea 2: Full Perceus reset/reuse across `let`, `if`, proof wrappers, and
 -- cross-constructor same-size cells (non-escaped uniform `i64` layouts).
-reuse-case-rows: ExprHooks -> Option String -> List CoreDefinition -> List Local -> Writer -> UType -> String -> Bool -> String -> Bool -> Nat -> Option Nat -> List (Option Nat, UType, String) -> String -> CoreTerm -> List (String, String) -> (Writer, List (String, String))
+reuse-case-rows: ExprHooks -> Option String -> List CoreDefinition -> List Local -> Writer -> UType -> String -> Bool -> String -> Bool -> Nat -> Option BlockShape -> List (Option Nat, UType, String) -> String -> CoreTerm -> List (String, String) -> (Writer, List (String, String))
 reuse-case-rows hooks hoisted definitions locals w ty value owned joined is-uniq arity old-desc-opt old-fvals tok alternatives incoming = case alternatives of
   CAlternativesEnd end -> (line w "  unreachable", incoming)
   CAlternative sp pattern body rest ->
@@ -719,7 +719,7 @@ reuse-case-rows hooks hoisted definitions locals w ty value owned joined is-uniq
             if last-irref then (jumped, next-in)
             else (reuse-case-rows hooks) hoisted definitions locals (line-label jumped failed) ty value owned joined is-uniq arity old-desc-opt old-fvals tok rest next-in
   other -> (line (refuse w (Span 0 0 1 1) "malformed case alternative spine") "  unreachable", incoming)
-reuse-case: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Bool -> Nat -> Option Nat -> List (Option Nat, UType, String) -> String -> CoreTerm -> CoreTerm -> (Writer, String)
+reuse-case: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Bool -> Nat -> Option BlockShape -> List (Option Nat, UType, String) -> String -> CoreTerm -> CoreTerm -> (Writer, String)
 reuse-case hooks definitions locals w is-uniq arity old-desc-opt old-fvals tok scrut alts =
   let scrut-ty = core-type scrut in
   case (case borrowed-local-word locals scrut of
@@ -736,7 +736,7 @@ reuse-case hooks definitions locals w is-uniq arity old-desc-opt old-fvals tok s
             (finished, incoming) -> emit-phi-join finished joined result-ty incoming
 -- A single inline i128 occupies two words. Only the direct, same-constructor
 -- rebuild admitted by reset-reuse-arm can supply this kind of token.
-match-reset-cell: Writer -> Nat -> Option Nat -> List (Option Nat, UType, String) -> CoreTerm -> Option (Writer, Nat, List CoreTerm)
+match-reset-cell: Writer -> Nat -> Option BlockShape -> List (Option Nat, UType, String) -> CoreTerm -> Option (Writer, BlockShape, List CoreTerm)
 match-reset-cell w arity old-desc fields term = case (old-desc, fields) of
   (Some desc, [(_, ty, _)]) | wide-type (w.context) ty ->
     (case arguments term [] of
@@ -745,7 +745,7 @@ match-reset-cell w arity old-desc fields term = case (old-desc, fields) of
   other -> matching-reuse-ctor w arity old-desc term
 
 #[diverges]
-expression-with-reuse: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Bool -> Nat -> Option Nat -> List (Option Nat, UType, String) -> String -> CoreTerm -> (Writer, String)
+expression-with-reuse: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Bool -> Nat -> Option BlockShape -> List (Option Nat, UType, String) -> String -> CoreTerm -> (Writer, String)
 expression-with-reuse hooks definitions locals w is-uniq arity old-desc-opt old-fvals tok term = case term of
   CProved sp ty ev body -> (expression-with-reuse hooks) definitions locals w is-uniq arity old-desc-opt old-fvals tok body
   CRefine sp ty ev body -> (expression-with-reuse hooks) definitions locals w is-uniq arity old-desc-opt old-fvals tok body
@@ -820,7 +820,7 @@ expression-with-reuse hooks definitions locals w is-uniq arity old-desc-opt old-
                   let (done, out-v) = fresh merged "%v" in
                   (insn-parts done ["  ", out-v, " = phi i64 [ ", tok, ", %", hit-l, " ], [ ", fresh-val, ", %", miss-l, " ]"], out-v)
       None -> hooks.hook-expr definitions locals (free-reuse-token tok w) term
-emit-reset-reuse: ExprHooks -> List CoreDefinition -> List Local -> Writer -> UType -> String -> String -> Bool -> Option Nat -> List (Option Nat, UType, String) -> Nat -> CoreTerm -> (Writer, String)
+emit-reset-reuse: ExprHooks -> List CoreDefinition -> List Local -> Writer -> UType -> String -> String -> Bool -> Option BlockShape -> List (Option Nat, UType, String) -> Nat -> CoreTerm -> (Writer, String)
 emit-reset-reuse hooks definitions locals w ty value pointer is-uniq old-desc-opt fvals arity body =
   case reset-partition-fields body fvals of
     (used-locals, unused-fields) ->
@@ -841,7 +841,7 @@ emit-reset-reuse hooks definitions locals w ty value pointer is-uniq old-desc-op
             joined = (insn-parts (line-label after-shared join-l) ["  ", tok, " = phi i64 [ ", value, ", %", uniq-l, " ], [ 0, %", shared-l, " ]"])
         in case (expression-with-reuse hooks) definitions (used-locals <> locals) joined False arity old-desc-opt fvals tok body of
           (done, result) -> (drop-locals used-locals done, result)
-sink-reset-reuse-branch: ExprHooks -> List CoreDefinition -> List Local -> List Local -> Writer -> UType -> String -> String -> Bool -> Option Nat -> List (Option Nat, UType, String) -> Nat -> CoreTerm -> (Writer, String)
+sink-reset-reuse-branch: ExprHooks -> List CoreDefinition -> List Local -> List Local -> Writer -> UType -> String -> String -> Bool -> Option BlockShape -> List (Option Nat, UType, String) -> Nat -> CoreTerm -> (Writer, String)
 sink-reset-reuse-branch hooks definitions locals borrowed-fvals w ty value pointer is-uniq old-desc-opt fvals arity branch =
   if not (value-live-in-body locals value branch) && arm-has-reuse-alloc arity branch then
     (emit-reset-reuse hooks) definitions locals w ty value pointer is-uniq old-desc-opt fvals arity branch
@@ -851,7 +851,7 @@ sink-reset-reuse-branch hooks definitions locals borrowed-fvals w ty value point
     (w, value)
   else case hooks.hook-expr definitions (borrowed-fvals <> locals) w branch of
     (done, res) -> (count-op False ty value done, res)
-sink-reset-case-rows: ExprHooks -> Option String -> List CoreDefinition -> List Local -> List Local -> Writer -> UType -> String -> Bool -> String -> UType -> String -> String -> Bool -> Option Nat -> List (Option Nat, UType, String) -> Nat -> CoreTerm -> List (String, String) -> (Writer, List (String, String))
+sink-reset-case-rows: ExprHooks -> Option String -> List CoreDefinition -> List Local -> List Local -> Writer -> UType -> String -> Bool -> String -> UType -> String -> String -> Bool -> Option BlockShape -> List (Option Nat, UType, String) -> Nat -> CoreTerm -> List (String, String) -> (Writer, List (String, String))
 sink-reset-case-rows hooks hoisted definitions locals borrowed-fvals w sty sval sowned joined ty value pointer is-uniq old-desc-opt fvals arity alternatives incoming = case alternatives of
   CAlternativesEnd end -> (line w "  unreachable", incoming)
   CAlternative sp pattern body rest ->
@@ -871,7 +871,7 @@ sink-reset-case-rows hooks hoisted definitions locals borrowed-fvals w sty sval 
             else (sink-reset-case-rows hooks) hoisted definitions locals borrowed-fvals (line-label jumped failed) sty sval sowned joined ty value pointer is-uniq old-desc-opt fvals arity rest next-in
   other -> (line (refuse w (Span 0 0 1 1) "malformed case alternative spine") "  unreachable", incoming)
 #[diverges]
-sink-reset-reuse-arm: ExprHooks -> List CoreDefinition -> List Local -> List Local -> Writer -> UType -> String -> String -> Bool -> Option Nat -> List (Option Nat, UType, String) -> Nat -> CoreTerm -> (Writer, String)
+sink-reset-reuse-arm: ExprHooks -> List CoreDefinition -> List Local -> List Local -> Writer -> UType -> String -> String -> Bool -> Option BlockShape -> List (Option Nat, UType, String) -> Nat -> CoreTerm -> (Writer, String)
 sink-reset-reuse-arm hooks definitions locals borrowed-fvals w ty value pointer is-uniq old-desc-opt fvals arity term = case term of
   CProved sp rty ev body -> (sink-reset-reuse-arm hooks) definitions locals borrowed-fvals w ty value pointer is-uniq old-desc-opt fvals arity body
   CRefine sp rty ev body -> (sink-reset-reuse-arm hooks) definitions locals borrowed-fvals w ty value pointer is-uniq old-desc-opt fvals arity body

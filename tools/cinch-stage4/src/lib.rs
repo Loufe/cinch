@@ -2247,6 +2247,27 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn refinement_projection_erases_to_the_carrier() {
+        let source = include_str!("../../../seed/tests/cinch/bootstrap_source_projection/source_projection_preserves_carriers_and_kernel_authority_11.cinch");
+        let (_, ir) = fixture_ir(&[("Main", source)]);
+        let project = ir.fns.iter().find(|f| f.name_hash == parser::fnv1a(b"project")).unwrap();
+        let ops = &ir.op[project.inst_start as usize..][..project.inst_len as usize];
+        assert!(!ops.contains(&ir_slab::IR_CALL_DIRECT));
+        assert!(!ops.contains(&ir_slab::IR_CALL_DIRECT_N));
+        assert!(ops.contains(&ir_slab::IR_RET));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn mutual_tail_calls_reuse_the_callers_stack() {
+        let exe = build_fixture("mutual_tail");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn partial_function_parameters_capture_the_callee() {
         let exe = build_fixture("partial_parameter");
         let status = std::process::Command::new(&exe).status().unwrap();

@@ -79,9 +79,8 @@ lookup-known-worker id locals = case locals of
 -- heap. Otherwise it is escaped: the layout field is 255 and the word
 -- before the header holds the address of a static descriptor [tag,
 -- words, mask words...] whose mask covers payload words, the kind's
--- prefix included. An escaped description is the number
--- 16777216 + tag + 16777216 * (words + 65536 * mask): it names its
--- descriptor by content, so two sites share one definition.
+-- prefix included. The descriptor symbol encodes all these fields
+-- so sites with the same shape share one definition.
 struct-field: String -> String -> Nat -> String
 struct-field shape storage index = cat ["getelementptr inbounds (", shape, ", ptr ", storage, ", i64 0, i32 ", nat-to-string index, ")"]
 -- A string literal is one shared read-only data-section object, as in
@@ -299,7 +298,7 @@ drop-typed-fields-rev tys vals w = case tys of
   [] -> w
   ty : ts -> case vals of val : vs -> count-op False ty val (drop-typed-fields-rev ts vs w); [] -> w
 
-frame-rhs-shape: Writer -> CoreTerm -> Option (Writer, Nat, List CoreTerm)
+frame-rhs-shape: Writer -> CoreTerm -> Option (Writer, BlockShape, List CoreTerm)
 frame-rhs-shape w rhs = case rhs of
   CForget _ _ inner -> frame-rhs-shape w inner
   CCast _ _ inner -> frame-rhs-shape w inner
@@ -696,8 +695,8 @@ with-writer-rigids: List (Nat, Nat) -> Writer -> Writer
 with-writer-rigids rigids w = case w of
   Writer next globals code errors layouts (RuntimeContext info bounds old queue inlining) blk ->
     Writer next globals code errors layouts (RuntimeContext info bounds rigids queue inlining) blk
-request-class-layout: Span -> List Nat -> Writer -> (Writer, Nat)
-request-class-layout sp classes w = if wide-code classes then (refuse w sp wide-refusal, 0) else if list-length classes > 16 then (refuse w sp "polymorphic bundle layout needs an extended runtime descriptor", 0)
+request-class-layout: Span -> List Nat -> Writer -> (Writer, BlockShape)
+request-class-layout sp classes w = if wide-code classes then (refuse w sp wide-refusal, InlineShape 0) else if list-length classes > 16 then (refuse w sp "polymorphic bundle layout needs an extended runtime descriptor", InlineShape 0)
   else (w, shape-description 1 0 classes)
 data CaseFold
   | FoldCase: CorePattern -> CoreTerm -> CaseFold
@@ -1402,7 +1401,7 @@ reset-discards locs = case locs of
   (Local _ ty val) : rest -> (Discard ty val) : reset-discards rest
   first : rest -> first : reset-discards rest
 
-trmc-step-non-escaped-desc: Writer -> TrmcStep -> Option Nat
+trmc-step-non-escaped-desc: Writer -> TrmcStep -> Option BlockShape
 trmc-step-non-escaped-desc w step = case request-data (Span 0 0 1 1) (step.trmc-data) (step.trmc-classes) w of
   (planned, descriptor) ->
     let desc = data-descriptor descriptor (step.trmc-tag) in

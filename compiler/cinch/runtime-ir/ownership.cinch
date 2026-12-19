@@ -34,7 +34,7 @@ import cinch/document
 import cinch/target (isa-capability-bit)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import cinch/runtime-ir/plan (BindingIndex, CallableBindings, ForeignBindings, NoInline, ProgramInfo, RuntimeContext, Writer, active-niche-layout, arg-word-classes, argument-words, arguments, arity, base, call, cat, class-bindings, constructor, data-declaration, decision-word-type, dictionary-name, display-global-name, empty-queue, entry, ev-in-ev-function, ev-label-key, ev-string-hash, foreign-type-equal, fresh, head, insn-parts, insn2, insn3, insn4, insn5, insn6, join, line, line-label, local, named, program-arch, program-returns-unique, program-wasm32, refuse, row-guarded, runtime-source-call, runtime-source-set-trace, runtime-source-word-call, scheme-supported, source-scheme-classes, symbol, type-arg-list, uniform-owner, val-class-align, val-class-size, value-llvm, value-llvms, wide-type, word-class, word-type, worker-definition, writer-program)
-import cinch/runtime-ir/llvm (all-i64-llvms, apply-ret-needs-sret, builtin-classes, class-vector, constant-word, constructor-context, count-line-class-obj, count-op, data-descriptor, description-escaped, description-field, descriptor-symbol, external-shape, gep-i64-slot, is-single-ctor-data, load-word, machine-integer-builtin, nat-arithmetic-builtin, nat-runtime-extern, niche-pow2, niche-word-literal, program-callable-bindings, regular-constructor, request-data, runtime-source-count, same-classes, shape-description, store-fields, string-bytes, term-uses, typed-words, val-code, with-descriptor, word-codes)
+import cinch/runtime-ir/llvm (all-i64-llvms, apply-ret-needs-sret, builtin-classes, class-vector, constant-word, constructor-context, count-line-class-obj, count-op, data-descriptor, description-escaped, description-field, descriptor-symbol, same-block-shape, external-shape, gep-i64-slot, is-single-ctor-data, load-word, machine-integer-builtin, nat-arithmetic-builtin, nat-runtime-extern, niche-pow2, niche-word-literal, program-callable-bindings, regular-constructor, request-data, runtime-source-count, same-classes, shape-description, store-fields, string-bytes, term-uses, typed-words, val-code, with-descriptor, word-codes)
 
 export ImportedBinary, ImportedConstant, ImportedLocal, ImportedNot, ImportedOperations, SwitchJoin (..), alloc-last-type, alloc-unbox-handle
 export alternatives-llvm, any-borrowed-local, any-wide-term, apply-one, apply-word-batch, apply-words, arena-err-helper, arena-helper-symbol
@@ -194,13 +194,13 @@ local-isa-scope locals = case locals of
   other : rest -> local-isa-scope rest
 term-types: List CoreTerm -> List UType
 term-types terms = map core-type terms
-request-layout: Span -> List CoreTerm -> Writer -> (Writer, Nat)
+request-layout: Span -> List CoreTerm -> Writer -> (Writer, BlockShape)
 request-layout sp fields w = case class-vector (w.context) (term-types fields) of
-  None -> (refuse w sp "tuple fields need checked runtime representations", 0)
+  None -> (refuse w sp "tuple fields need checked runtime representations", InlineShape 0)
   Some classes -> request-tuple-shape sp classes w
-request-tuple-shape: Span -> List Nat -> Writer -> (Writer, Nat)
+request-tuple-shape: Span -> List Nat -> Writer -> (Writer, BlockShape)
 request-tuple-shape sp classes w = let words = word-codes classes in
-  if not (val-code classes) && list-length words > 16 then (refuse w sp "tuple layout needs an extended runtime descriptor", 0)
+  if not (val-code classes) && list-length words > 16 then (refuse w sp "tuple layout needs an extended runtime descriptor", InlineShape 0)
   else (w, shape-description 1 0 words)
 -- `b.Dec` is Yes (tag 0) or No (tag 1), with no fields.
 borrowed-local-word: List Local -> CoreTerm -> Option String
@@ -1592,7 +1592,7 @@ reset-partition-fields body fields = case fields of
 free-reuse-token: String -> Writer -> Writer
 free-reuse-token tok w = insn3 w "  call void @cinch_free(i64 " tok ")"
 
-matching-reuse-ctor: Writer -> Nat -> Option Nat -> CoreTerm -> Option (Writer, Nat, List CoreTerm)
+matching-reuse-ctor: Writer -> Nat -> Option BlockShape -> CoreTerm -> Option (Writer, BlockShape, List CoreTerm)
 matching-reuse-ctor w arity old-desc-opt term =
   let old-escaped = case old-desc-opt of Some od -> description-escaped od; None -> False in
   case term of
@@ -1629,9 +1629,9 @@ matching-reuse-ctor w arity old-desc-opt term =
 
 -- Elide `-8` header (and `-16` escaped descriptor) stores when reusing a
 -- uniquely-held cell whose constructor descriptor is identical (`old == new`).
-stamp-reuse-header: Writer -> String -> Option Nat -> Nat -> Writer
+stamp-reuse-header: Writer -> String -> Option BlockShape -> BlockShape -> Writer
 stamp-reuse-header w rptr old-desc-opt new-desc =
-  let same-hdr = case old-desc-opt of Some od -> od == new-desc; None -> False in
+  let same-hdr = case old-desc-opt of Some od -> same-block-shape od new-desc; None -> False in
   if same-hdr then w
   else
     let new-hdr = runtime-header-format runtime-header-fresh-rc 1 (description-field new-desc) in
