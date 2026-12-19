@@ -138,7 +138,8 @@ def main():
         layers = {}
         modules = ("cinch/epoch", "cinch/host", "cinch/body-scope", "cinch/parse/boundary",
                    "cinch/total-rules", "cinch/property-laws", "cinch/source-forward-fixtures",
-                   "cinch/packed-body", "cinch/structural", "cinch/source-natural-witness", "cinch/lowering-scope")
+                   "cinch/packed-body", "cinch/structural", "cinch/source-natural-witness", "cinch/lowering-scope",
+                   "cinch/stage4/driver", "cinch/stage4/macho")
         for name in modules:
             module = stage / "modules" / name.replace("/", "__")
             ir = work / (module.name + ".ll")

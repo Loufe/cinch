@@ -972,28 +972,80 @@ natural-carrier carrier = case carrier of UCon name KType -> same-tag name "Nat"
 -- Ground scalar and tuple Copy dictionaries have no runtime payload.
 -- A type variable obtains its evidence through the lexical dictionary.
 integer-carrier: UType -> Bool
-integer-carrier carrier = mathematical-carrier carrier || promotable-carrier carrier
+integer-carrier carrier = case integer-domain carrier of NonInteger -> False; other -> True
+-- Classify the carrier once. A literal check needs the domain but need
+-- not allocate a pair of mathematical endpoints as proof queries do.
+data IntegerDomain
+  | DomainInt: IntegerDomain
+  | DomainNat: IntegerDomain
+  | DomainI8: IntegerDomain
+  | DomainI16: IntegerDomain
+  | DomainI32: IntegerDomain
+  | DomainI64: IntegerDomain
+  | DomainI128: IntegerDomain
+  | DomainU8: IntegerDomain
+  | DomainU16: IntegerDomain
+  | DomainU32: IntegerDomain
+  | DomainU64: IntegerDomain
+  | DomainU128: IntegerDomain
+  | NonInteger: IntegerDomain
+
 -- The supported bootstrap target uses 64-bit machine words.
+integer-domain: UType -> IntegerDomain
+integer-domain carrier = case carrier of
+  UCon name KType -> case name of
+    "Int" -> DomainInt
+    "Nat" -> DomainNat
+    "I8" -> DomainI8
+    "I16" -> DomainI16
+    "I32" -> DomainI32
+    "I64" -> DomainI64
+    "Isize" -> DomainI64
+    "I128" -> DomainI128
+    "U8" -> DomainU8
+    "U16" -> DomainU16
+    "U32" -> DomainU32
+    "U64" -> DomainU64
+    "Usize" -> DomainU64
+    "U128" -> DomainU128
+    other -> NonInteger
+  other -> NonInteger
+
 integer-bounds: UType -> Option (Int, Int)
-integer-bounds carrier = case carrier of
-  UCon name KType ->
-    if same-tag name "I8" then Some (-128, 127)
-    else if same-tag name "I16" then Some (-32768, 32767)
-    else if same-tag name "I32" then Some (-2147483648, 2147483647)
-    else if same-tag name "I64" || same-tag name "Isize" then Some (-9223372036854775808, 9223372036854775807)
-    else if same-tag name "U8" then Some (0, 255)
-    else if same-tag name "U16" then Some (0, 65535)
-    else if same-tag name "U32" then Some (0, 4294967295)
-    else if same-tag name "U64" || same-tag name "Usize" then Some (0, 18446744073709551615)
-    -- The wide scalars (design/wide-scalars.md): their bounds are exact
-    -- here because the carrier arithmetic is `Int`'s.
-    else if same-tag name "I128" then Some (-170141183460469231731687303715884105728, 170141183460469231731687303715884105727)
-    else if same-tag name "U128" then Some (0, 340282366920938463463374607431768211455)
-    else None
+integer-bounds carrier = case integer-domain carrier of
+  DomainI8 -> Some (-128, 127)
+  DomainI16 -> Some (-32768, 32767)
+  DomainI32 -> Some (-2147483648, 2147483647)
+  DomainI64 -> Some (-9223372036854775808, 9223372036854775807)
+  DomainI128 -> Some (-170141183460469231731687303715884105728, 170141183460469231731687303715884105727)
+  DomainU8 -> Some (0, 255)
+  DomainU16 -> Some (0, 65535)
+  DomainU32 -> Some (0, 4294967295)
+  DomainU64 -> Some (0, 18446744073709551615)
+  DomainU128 -> Some (0, 340282366920938463463374607431768211455)
   other -> None
+
+-- Compare the high limbs instead of materialising a bound wider than
+-- a signed word. For signed values -1 - n maps the negative half onto
+-- the positive half without negating the most negative integer.
+high-word: Int -> Int
+high-word n = int-div (int-div n 4294967296) 4294967296
+
 integer-literal-valid: UType -> Int -> Bool
-integer-literal-valid carrier value = if mathematical-carrier carrier then not (natural-carrier carrier) || value >= 0
-  else case integer-bounds carrier of Some (low, high) -> low <= value && value <= high; None -> False
+integer-literal-valid carrier value = case integer-domain carrier of
+  DomainInt -> True
+  DomainNat -> value >= 0
+  DomainI8 -> -128 <= value && value <= 127
+  DomainI16 -> -32768 <= value && value <= 32767
+  DomainI32 -> -2147483648 <= value && value <= 2147483647
+  DomainI64 -> -9223372036854775808 <= value && value <= 9223372036854775807
+  DomainI128 -> high-word (if value < 0 then -1 - value else value) <= 9223372036854775807
+  DomainU8 -> value >= 0 && value <= 255
+  DomainU16 -> value >= 0 && value <= 65535
+  DomainU32 -> value >= 0 && value <= 4294967295
+  DomainU64 -> value >= 0 && int-div value 4294967296 < 4294967296
+  DomainU128 -> value >= 0 && int-div (high-word value) 4294967296 < 4294967296
+  NonInteger -> False
 
 -- | Read a character's scalar bounds in proofs without admitting numeric character literals or runtime arithmetic.
 float-literal-format: UType -> Option (Int, Int, Int)
@@ -1118,7 +1170,10 @@ natural-subtraction-defined carrier a b = index-equal a b ||
 borrow-constructor-kind: Kind
 borrow-constructor-kind = KFun KRegion (KFun KType KType)
 promotable-carrier: UType -> Bool
-promotable-carrier carrier = case carrier of UCon name KType -> same-tag name "Nat" || same-tag name "I8" || same-tag name "I16" || same-tag name "I32" || same-tag name "I64" || same-tag name "I128" || same-tag name "U8" || same-tag name "U16" || same-tag name "U32" || same-tag name "U64" || same-tag name "U128" || same-tag name "Isize" || same-tag name "Usize"; other -> False
+promotable-carrier carrier = case integer-domain carrier of
+  DomainInt -> False
+  NonInteger -> False
+  other -> True
 
 -- | Promote checked character values only at the proof boundary; runtime integer admission remains separate.
 index-promotable-carrier: UType -> Bool
