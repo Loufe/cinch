@@ -22,7 +22,8 @@ import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string)
 import text/scan (string-split-on, string-starts-with, string-ends-with, string-contains)
-import data/string (string-byte-length, string-to-bytes, string-slice, unpack, StringBuilder, sb-with-capacity, sb-push-str, sb-finish)
+import prim/machine (lt-i64, wrapping-add-i64)
+import data/string (string-find-byte-from, string-find-substring-from, string-byte-length-i64, string-byte-length, string-to-bytes, string-slice, unpack, StringBuilder, sb-with-capacity, sb-push-str, sb-finish)
 import data/bytes (bytes-len, bytes-get)
 import text/lex/token (Span)
 import data/array
@@ -672,13 +673,30 @@ push-ir-lines ls sb = case ls of
   [] -> sb
   l : rest -> push-ir-lines rest (sb-push-str (sb-push-str sb l) "\n")
 
+-- scan-leaf-body stops at the first call. If every function would
+-- stop there and no slots need hoisting, preserve the original buffer.
+-- Search from the header newline so a name cannot count as a body call.
+-- Each successful step advances beyond the closing brace.
+#[diverges]
+unit-bodies-have-calls: String -> I64 -> Bytes -> Bytes -> Bytes -> Bool
+unit-bodies-have-calls ir start call-text close-text define-text =
+  let body = string-find-byte-from ir start (string-byte-length-i64 ir) 10 in
+  if lt-i64 body 0 then False else
+  let close = string-find-substring-from ir body close-text
+      site = string-find-substring-from ir body call-text in
+  if lt-i64 site 0 || not (lt-i64 site close) then False else
+  let next = string-find-substring-from ir (wrapping-add-i64 close 2) define-text in
+  lt-i64 next 0 || unit-bodies-have-calls ir (wrapping-add-i64 next 1) call-text close-text define-text
+
 finalize-unit-ir: String -> String
 finalize-unit-ir ir =
   if ir == "" then ir
   else
     let do-hoist = string-contains "%fslot" ir || string-contains "%value.loop" ir
         has-def = string-contains "define " ir
-    in if not do-hoist && not has-def then ir
+    in if not do-hoist && (not has-def ||
+          (string-starts-with "define " ir && string-ends-with "}\n" ir &&
+           unit-bodies-have-calls ir 0 (string-to-bytes "call ") (string-to-bytes "\n}\n") (string-to-bytes "\ndefine "))) then ir
     else
       let ls = string-split-on "\n" ir in
       -- Preserve trailing newline semantics: drop final empty element from split
