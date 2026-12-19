@@ -201,15 +201,21 @@ source-module-core current =
       declarations = reverse (run.run-defaults) <> conditional-declarations (current.module-declarations) <> current.module-declarations
       clauses = clause-index declarations
   in static-core-definitions declarations (run.run-bindings) <> source-proof-definitions (run.run-bindings) hash-map-empty <> source-body-definition-order (collect-body-work hash-map-empty clauses declarations []) (run.run-sources)
-source-check-declarations: CompileTuning -> ElaborationImports -> List (String, Kind) -> ConstructorFamilies -> List Decl -> List Decl -> SourceBodyRun -> SourceBodyRun
-source-check-declarations tuning imports classes families all declarations run =
+source-check-declarations: CompileTuning -> ElaborationImports -> List (String, Kind) -> ConstructorFamilies -> List Decl -> List Decl -> Result String SourceDeclarationPlan -> SourceBodyRun -> SourceBodyRun
+source-check-declarations tuning imports classes families all declarations prepared-plan run =
   let transitions = context-native-transitions (run.run-kinds) in
   let rows = case imports of ElaborationImports admitted signatures syntax ordered imported-families nominals reader seed -> signatures in
   let defaults = source-default-definitions declarations ((run.run-kinds).source-classes)
-      body-declarations = defaults <> conditional-declarations declarations <> declarations
+      generated = defaults <> conditional-declarations declarations
+      body-declarations = generated <> declarations
+      -- Preparation already scheduled these exact declarations. Generated
+      -- defaults and conditional instances can introduce new dependencies.
+      scheduled = case generated of
+        [] -> prepared-plan
+        first : rest -> source-declaration-plan body-declarations
       spec-defs = collect-spec-defs all
       vcfg = (tuning.target-profile, tuning.word-size, tuning.jpl || module-has-jpl-profile all, tuning.prim-verify, spec-defs, tuning.proof-cache, tuning.replay-only)
-  in case source-declaration-plan body-declarations of
+  in case scheduled of
     Err message -> source-run-store (add-error zero message (run.run-store)) run
     Ok plan ->
       let base = source-plan-base plan in
@@ -462,12 +468,12 @@ source-complete-native retain remaining tuning imports current =
           let unmarked = attach-proof-equations (proof-signatures (proof-declarations expanded) hash-map-empty) expanded in
           let (new-specs, raw) = split-specifications (specification-names unmarked) unmarked in
           let unkinded = if record-definitions-present raw then record-declarations (record-shapes raw) raw else raw in
-          let (ds, classes, kinds, checked) = prepare-source-declarations-with materialized imports False (current.module-classes) unkinded (context-with-native-transitions transitions (retired-run.run-kinds)) (retired-run.run-store) in
+          let (ds, plan, classes, kinds, checked) = prepare-source-declarations-with materialized imports False (current.module-classes) unkinded (context-with-native-transitions transitions (retired-run.run-kinds)) (retired-run.run-store) in
           let stable = source-native-kinds-match retired (run.run-kinds) kinds checked
               specifications = current.module-specifications <> new-specs
               families = source-module-families imports materialized
               prepared = SourceBodyRun kinds (retired-run.run-bindings) (retired-run.run-outcomes) (retired-run.run-sources) (retired-run.run-data) (retired-run.run-todos) stable (retired-run.run-instances) (retired-run.run-descriptions) (retired-run.run-effects) (retired-run.run-defaults) refinements module-dict-table
-              completed = source-check-declarations tuning imports classes families (materialized <> specifications) ds prepared
+              completed = source-check-declarations tuning imports classes families (materialized <> specifications) ds plan prepared
           in source-complete-native retain (remaining - 1) tuning imports (SourceModuleRun materialized specifications classes families completed)
 collect-body-work: HashMap String Nat -> HashMap String (List (List Pat, Expr)) -> List Decl -> List BodyWork -> List BodyWork
 collect-body-work seen clauses ds backwards = case ds of
@@ -989,20 +995,20 @@ register-group-source-proofs all-decls classes kinds families proofs env st =
   let (pre-env, s2) = pre-register-corec-proofs classes kinds proofs env s1 in
   register-source-proofs all-decls classes kinds families proofs signatures graph proofs pre-env [] s2
 
-source-preparation-base: List Decl -> Store -> (List Decl, Store)
-source-preparation-base declarations st = case source-declaration-plan declarations of
-  Ok plan -> (source-plan-base plan, st)
-  Err message -> ([], add-error zero message st)
 -- Kind skeletons make forward type names visible. Body-dependent header
 -- contracts are converted only when their actual prerequisite groups finish.
-prepare-source-declarations-with: List Decl -> ElaborationImports -> Bool -> List (String, Kind) -> List Decl -> TypeContext -> Store -> (List Decl, List (String, Kind), TypeContext, Store)
+prepare-source-declarations-with: List Decl -> ElaborationImports -> Bool -> List (String, Kind) -> List Decl -> TypeContext -> Store -> (List Decl, Result String SourceDeclarationPlan, List (String, Kind), TypeContext, Store)
 prepare-source-declarations-with authority imports initial prior-classes unkinded base-kinds contracts =
   let (interfaces, rows, ordered-classes, nominals, total-instances) = case imports of
         ElaborationImports admitted signatures syntax ordered families (nominal-rows, distinct) reader (seed, instances) -> (admitted, signatures, ordered, nominal-rows, instances) in
   let transitions = context-native-transitions base-kinds in
   let (preliminary-kinds, preliminary-store) = collect-kinds-with authority unkinded base-kinds contracts in
   let (ds, source-kinds, source-store) = refine-phantom-data-kinds (phantom-signature-groups unkinded hash-map-empty) unkinded base-kinds preliminary-kinds contracts preliminary-store in
-  let (base, planned-store) = source-preparation-base ds source-store in
+  let plan = source-declaration-plan ds in
+  let (base, planned-store) = case plan of
+        Ok scheduled -> (source-plan-base scheduled, source-store)
+        Err message -> ([], add-error zero message source-store)
+  in
   let (instance-kinds, instance-store) = source-instance-nominals base rows source-kinds planned-store in
   let (nominal-kinds, nominal-store) = collect-nominal-kinds nominals base instance-kinds instance-store in
   let (runtime-kinds, runtime-store) = if initial then imported-runtime-class-kinds ordered-classes nominal-kinds nominal-store else (nominal-kinds, nominal-store) in
@@ -1014,7 +1020,7 @@ prepare-source-declarations-with authority imports initial prior-classes unkinde
   let admitted-bodies = case interfaces of Ok checked -> Some checked; Err message -> None in
   let (import-kinds, import-body-store) = collect-body-contracts transitions admitted-bodies base classes class-kinds class-store in
   let (method-kinds, method-store) = collect-imported-total-methods transitions interfaces total-instances base rows classes import-kinds import-body-store in
-  (ds, classes, prepare-record-scopes method-kinds, with-families-and-promoted (context-type-families method-kinds) (context-promoted-fns method-kinds) method-store)
+  (ds, plan, classes, prepare-record-scopes method-kinds, with-families-and-promoted (context-type-families method-kinds) (context-promoted-fns method-kinds) method-store)
 prepare-source-header-metadata: ElaborationImports -> List (String, Kind) -> List Decl -> TypeContext -> Store -> (TypeContext, Store)
 prepare-source-header-metadata imports classes headers kinds st = case headers of
   [] -> (kinds, st)
