@@ -643,7 +643,8 @@ impl ServeWorker {
 }
 
 struct ServePoolState {
-    supported: Option<bool>,
+    disabled: bool,
+    live: usize,
     idle: Vec<ServeWorker>,
     reaped_usage: sys::ProcUsage,
 }
@@ -682,40 +683,44 @@ impl ServeObjectPool {
             config,
             objects_config,
             state: Mutex::new(ServePoolState {
-                supported: if disabled { Some(false) } else { None },
+                disabled,
+                live: 0,
                 idle: Vec::new(),
                 reaped_usage: sys::ProcUsage::default(),
             }),
         }))
     }
 
-    fn checkout(&self) -> Result<Option<ServeWorker>, String> {
-        let need_spawn = {
-            let mut st = self.state.lock().map_err(|e| e.to_string())?;
-            if st.supported == Some(false) {
-                return Ok(None);
-            }
-            if let Some(worker) = st.idle.pop() {
-                return Ok(Some(worker));
-            }
-            if st.supported.is_none() {
-                // Probe once under lock so parallel threads don't all probe an N-1 compiler.
-                let probed = ServeWorker::spawn(&self.config, &self.objects_config)?;
-                if probed.is_some() {
-                    st.supported = Some(true);
-                    return Ok(probed);
-                } else {
-                    st.supported = Some(false);
-                    return Ok(None);
-                }
-            }
-            true
-        };
-        if need_spawn {
-            ServeWorker::spawn(&self.config, &self.objects_config)
+    fn capacity(&self) -> Option<usize> {
+        let st = self.state.lock().ok()?;
+        (!st.disabled).then_some(st.live)
+    }
+
+    fn start_worker(&self) -> Result<(), String> {
+        let worker = ServeWorker::spawn(&self.config, &self.objects_config)?;
+        let mut st = self.state.lock().map_err(|e| e.to_string())?;
+        if let Some(worker) = worker {
+            st.live += 1;
+            st.idle.push(worker);
         } else {
-            Ok(None)
+            // A compiler without worker support uses the one-shot path.
+            st.disabled = true;
         }
+        Ok(())
+    }
+
+    fn checkout(&self) -> Result<Option<ServeWorker>, String> {
+        let mut st = self.state.lock().map_err(|e| e.to_string())?;
+        if let Some(worker) = st.idle.pop() {
+            return Ok(Some(worker));
+        }
+        // A cache-only graph may reach the entry without a worker.
+        if st.disabled {
+            return Ok(None);
+        }
+        drop(st);
+        self.start_worker()?;
+        Ok(self.state.lock().map_err(|e| e.to_string())?.idle.pop())
     }
 
     fn request(
@@ -790,6 +795,7 @@ impl ServeObjectPool {
     fn record_dead(&self, worker: ServeWorker) {
         let u = worker.shutdown();
         if let Ok(mut st) = self.state.lock() {
+            st.live -= 1;
             merge_usage(&mut st.reaped_usage, &u);
         }
     }
@@ -1246,7 +1252,29 @@ fn publish_shared_backend_objects(
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MissAction {
+    Compile,
+    Start,
+    Wait,
+}
+
+// Worker startup competes for the same cores as compilation. Grow on
+// demand, leaving jobs in priority order until a worker is actually ready.
+// A returning worker can serve the next miss even during another startup.
+fn dispatch_miss(active: usize, capacity: Option<usize>, jobs: usize, starting: bool) -> MissAction {
+    // The standalone compiler only needs a job slot.
+    if capacity.is_none_or(|live| active < live) {
+        MissAction::Compile
+    } else if !starting && active < jobs {
+        MissAction::Start
+    } else {
+        MissAction::Wait
+    }
+}
+
 enum Front {
+    Miss(PendingModule),
     Ready(Built),
     /// The module's package, published although its code requests library
     /// roots; the diagnostics name them.
@@ -1340,27 +1368,56 @@ impl StageModules {
     }
 }
 
-fn build_one(
+// Keep the exact dependency snapshot used to derive the cache key until
+// the miss receives a worker. Cache hits need no compiler process.
+struct PendingModule {
+    key: String,
+    roots: Vec<Json>,
+    dependencies: BTreeMap<String, Arc<Built>>,
+}
+
+struct ModulePaths {
+    stamp: PathBuf,
+    packed: PathBuf,
+    saved: PathBuf,
+    ir_sha_file: PathBuf,
+    local_ir: PathBuf,
+}
+
+impl ModulePaths {
+    fn new(directory: &Path) -> Self {
+        Self {
+            stamp: directory.join("key"),
+            packed: directory.join("layer.cpk"),
+            saved: directory.join("delta.json"),
+            ir_sha_file: directory.join("ir.sha256"),
+            local_ir: directory.join("unit.ll"),
+        }
+    }
+}
+
+fn lookup_module(
     config: &Config,
     cache_dir: &Path,
-    serve_pool: &ServeObjectPool,
     module: &str,
-    roots: &[Json],
-    built: &BTreeMap<String, Arc<Built>>,
+    roots: Vec<Json>,
+    built: BTreeMap<String, Arc<Built>>,
 ) -> Result<Front, String> {
     let directory = config.out.join("modules").join(module_dir_name(module));
     io(fs::create_dir_all(&directory))?;
-    let key = hash(&frontend_key(config, module, roots, built));
+    let key = hash(&frontend_key(config, module, &roots, &built));
     if let Some(stage) = &config.prebuilt {
         if let Some(hit) = stage.lookup(module, &key)? {
             return Ok(Front::Ready(hit));
         }
     }
-    let stamp = directory.join("key");
-    let packed = directory.join("layer.cpk");
-    let saved = directory.join("delta.json");
-    let ir_sha_file = directory.join("ir.sha256");
-    let local_ir = directory.join("unit.ll");
+    let ModulePaths {
+        stamp,
+        packed,
+        saved,
+        ir_sha_file,
+        local_ir,
+    } = ModulePaths::new(&directory);
     let bk = config.backend_key.as_deref();
 
     // 1. Check local workspace cache (full hit first, then frontend-only hit).
@@ -1436,6 +1493,33 @@ fn build_one(
         }
     }
 
+    Ok(Front::Miss(PendingModule {
+        key,
+        roots,
+        dependencies: built,
+    }))
+}
+
+fn compile_module(
+    config: &Config,
+    serve_pool: &ServeObjectPool,
+    module: &str,
+    job: PendingModule,
+) -> Result<Front, String> {
+    let PendingModule {
+        key,
+        roots,
+        dependencies: built,
+    } = job;
+    let directory = config.out.join("modules").join(module_dir_name(module));
+    let ModulePaths {
+        stamp,
+        packed,
+        saved,
+        ir_sha_file,
+        local_ir,
+    } = ModulePaths::new(&directory);
+    let bk = config.backend_key.as_deref();
     // 3. Compile fresh frontend (prefer persistent `--serve-object` worker pool,
     //    falling back transparently to per-module `--emit-object`).
     remove(&stamp)?;
@@ -1471,7 +1555,7 @@ fn build_one(
         &local_ir,
         ServedOutput::Layer { package: &packed, roots: requests_path.as_deref() },
         &config.graph.closure[module],
-        built,
+        &built,
     )?;
 
     let (previous, usage, code) = if let Some(code) = served {
@@ -1485,7 +1569,7 @@ fn build_one(
         }
         (None, sys::ProcUsage::default(), code)
     } else {
-        let previous = provider(config, &directory, &config.graph.closure[module], built)?;
+        let previous = provider(config, &directory, &config.graph.closure[module], &built)?;
         let mut argv = vec![path_str(&config.compiler), "--emit-object".into()];
         if let Some(ref triple) = config.target_triple {
             argv.extend(["--target".into(), triple.clone()]);
@@ -1642,7 +1726,9 @@ impl PoolQueue {
         // Only group jobs already ready in this pass. Bound memory in cc1
         // and keep large shards parallel, without delaying a frontend.
         const MAX_INPUTS: usize = 8;
-        const MAX_BYTES: u64 = 2 * 1024 * 1024;
+        // Fit two full-size IR shards in one invocation. The input count
+        // still bounds batches of tiny modules and their diagnostic output.
+        const MAX_BYTES: u64 = 2 * SHARD_BYTES;
         let mut bytes = item.weight;
         let mut tasks = vec![first];
         while tasks.len() < MAX_INPUTS && self.heap.peek().is_some_and(|next| {
@@ -1758,6 +1844,7 @@ enum ObjectUnit {
 }
 
 enum Event {
+    WorkerReady(Result<(), String>),
     Front(String, Result<Front, String>, mpsc::Sender<()>),
     Object(
         ObjectUnit,
@@ -2000,7 +2087,7 @@ impl Builder {
         while self.objects_pending > 0 {
             match self.rx.recv().map_err(|e| e.to_string())? {
                 Event::Object(unit, r) => self.object_done(unit, r)?,
-                Event::Front(..) => return Err("unexpected frontend completion".into()),
+                Event::WorkerReady(_) | Event::Front(..) => return Err("unexpected frontend completion".into()),
             }
         }
         Ok(())
@@ -2096,6 +2183,9 @@ impl Builder {
         let mut queued = BTreeSet::new();
         let mut completed = BTreeSet::new();
         let mut running = 0;
+        let mut misses = BTreeMap::new();
+        let mut compiling = BTreeSet::new();
+        let mut starting = false;
         let mut requested = Vec::new();
         let mut errors = Vec::new();
         let mut library_requests = String::new();
@@ -2103,8 +2193,40 @@ impl Builder {
         let mut handoff = None;
         loop {
             if errors.is_empty() {
+                let capacity = self.serve_pool.capacity();
                 for name in &modules {
-                    if !queued.contains(name)
+                    if misses.contains_key(name) {
+                        let weight = weights[name];
+                        match dispatch_miss(
+                            compiling.len(),
+                            capacity,
+                            self.pool.threads.len(),
+                            starting,
+                        ) {
+                            MissAction::Wait => {}
+                            MissAction::Start => {
+                                let pool = self.serve_pool.clone();
+                                let tx = self.tx.clone();
+                                self.pool.submit_priority(PRIORITY_FRONTEND, weight, move || {
+                                    let _ = tx.send(Event::WorkerReady(pool.start_worker()));
+                                });
+                                starting = true;
+                            }
+                            MissAction::Compile => {
+                                let job = misses.remove(name).unwrap();
+                                let config = self.config.clone();
+                                let pool = self.serve_pool.clone();
+                                compiling.insert(name.clone());
+                                running += 1;
+                                self.pool.submit_frontend(
+                                    weight,
+                                    name.clone(),
+                                    self.tx.clone(),
+                                    move |name| compile_module(&config, &pool, name, job),
+                                );
+                            }
+                        }
+                    } else if !queued.contains(name)
                         && dispatch_before_restart(&self.config.graph.imports[name], &requested)
                         && self.config.graph.imports[name]
                             .iter()
@@ -2114,7 +2236,6 @@ impl Builder {
                         running += 1;
                         let config = self.config.clone();
                         let cache_dir = self.cache.directory.clone();
-                        let serve_pool = self.serve_pool.clone();
                         let weight = weights.get(name).copied().unwrap_or(0);
                         let name = name.clone();
                         let built = self.config.graph.closure[&name]
@@ -2124,13 +2245,13 @@ impl Builder {
                         let roots = self.roots.get(&name).cloned().unwrap_or_default();
                         let tx = self.tx.clone();
                         self.pool.submit_frontend(weight, name, tx, move |name| {
-                            build_one(&config, &cache_dir, &serve_pool, name, &roots, &built)
+                            lookup_module(&config, &cache_dir, name, roots, built)
                         });
                     }
                 }
             }
             drop(handoff.take());
-            if running == 0 {
+            if running == 0 && !starting {
                 break;
             }
             match self.rx.recv().map_err(|e| e.to_string())? {
@@ -2139,10 +2260,20 @@ impl Builder {
                         errors.push(e);
                     }
                 }
+                Event::WorkerReady(result) => {
+                    starting = false;
+                    if let Err(e) = result {
+                        errors.push(e);
+                    }
+                }
                 Event::Front(name, result, release) => {
                     handoff = Some(release);
                     running -= 1;
+                    compiling.remove(&name);
                     match result {
+                        Ok(Front::Miss(job)) => {
+                            misses.insert(name, job);
+                        }
                         Err(e) => errors.push(e),
                         Ok(Front::Partial(b, text)) if self.roots_from(&text).is_empty() => {
                             // Only the library lacks what this module calls:
@@ -3368,6 +3499,17 @@ mod tests {
         drop(release);
         drop(pool);
         assert_eq!(results.into_iter().collect::<Vec<_>>(), ["frontend", "object"]);
+    }
+
+    #[test]
+    fn cold_misses_do_not_reserve_workers_that_are_still_starting() {
+        use MissAction::*;
+        assert_eq!(dispatch_miss(0, Some(0), 4, false), Start);
+        assert_eq!(dispatch_miss(0, Some(0), 4, true), Wait);
+        assert_eq!(dispatch_miss(1, Some(1), 4, false), Start);
+        assert_eq!(dispatch_miss(0, Some(1), 4, true), Compile);
+        assert_eq!(dispatch_miss(1, Some(1), 1, false), Wait);
+        assert_eq!(dispatch_miss(1, None, 4, false), Compile);
     }
 
     #[test]
