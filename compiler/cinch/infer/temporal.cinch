@@ -73,7 +73,7 @@ import cinch/infer/body (NominalIndex, RuntimeTable, interface-tables, add-bindi
 import cinch/infer/alloc (DataGraph, add-families, cache-body-context, checked-data, checked-data-declaration, closed-conditional-scheme, collect-source-classes, conditional-precondition, data-graph, env-body-bindings, extend-external-families, families-of, imported-families, register-with-verify, registration-index, source-class-kinds, source-default-definitions)
 import cinch/infer/laws (BodyErr, BodyOk, BodyOutcome, BodyWork, CheckFunctionWork, CheckMissingWork, ElaborationImports, InstanceBodyPlans, SourceBodyRun, SourceModuleRun, check-body-work-parallel, check-corec-proof-rules-loop, checked-effects, checked-source-instances-with, has-native-source-header, index-native-contracts, name-set, native-defining-header, proof-signatures, proof-syntax-concludes-bisim, proof-syntax-is-quantified, register-source-proofs, source-dictionary-instance-definitions, source-group-definitions, source-group-failed, source-group-instances, source-header-contracts-indexed, source-header-descriptions, source-header-primitives, source-publish-group, source-run-store, source-unit-declarations)
 
-export add-record-shape, attach-proof-equations, check-bodies, check-global-core, check-global-core-retaining, codata-present, collect-body-work, collect-spec-record-defs, collect-usage, complete-runtime-data, conditional-declarations, env-instances, finish-bindings, has-imported-method-body, index-codata-cycles, instance-exports, module-has-jpl-profile, prepare-source-declarations-with, proof-declarations, record-declarations, record-definitions-present, record-shapes, source-body-definition-order, source-check-declarations, source-complete-native, source-module-core, source-module-families, unwrap-corec, unwrap-corec-declarations
+export add-record-shape, attach-proof-equations, check-bodies, check-global-core, check-global-core-retaining, codata-present, collect-body-work, collect-spec-record-defs, collect-usage, complete-runtime-data, conditional-declarations, env-instances, finish-bindings, has-imported-method-body, index-codata-cycles, instance-exports, module-has-jpl-profile, prepare-source-declarations-with, proof-declarations, record-declarations, record-definitions-present, record-shapes, source-check-declarations, source-complete-native, source-module-families, unwrap-corec, unwrap-corec-declarations
 
 source-check-groups: CompileTuning -> ElaborationImports -> (Option TargetProfile, Nat, Bool, String, List SpecDef, List (String, String), Bool) -> DataGraph -> ImportedClasses -> List (String, Kind) -> ConstructorFamilies -> List Decl -> HashMap String (List (List Pat, Expr)) -> SourceDeclarationPlan -> List (List String) -> SourceBodyRun -> SourceBodyRun
 source-check-groups tuning imports vcfg graph rows classes families all clauses plan groups run =
@@ -188,19 +188,28 @@ source-check-waves tuning imports vcfg graph rows classes families all contract-
   wave : rest -> if store-error-count (run.run-store) /= 0 && not (store-collect-goals (run.run-store)) then run else
     let next-run = source-check-wave-entries tuning imports vcfg graph rows classes families all contract-index clauses plan wave run in
     source-check-waves tuning imports vcfg graph rows classes families all contract-index clauses plan rest next-run
-source-body-definition-order: List BodyWork -> TotalCoreSources -> List CoreDefinition
-source-body-definition-order work sources = case work of
-  [] -> []
-  CheckFunctionWork sp name : rest -> case indexed-source-definition sources name of
-    Some definition -> definition : source-body-definition-order rest sources
-    None -> source-body-definition-order rest sources
-  other : rest -> source-body-definition-order rest sources
-source-module-core: SourceModuleRun -> List CoreDefinition
+-- Only the first function clause determines definition order. Missing
+-- signatures belong to body checking and have no corresponding definition.
+source-body-definition-order: List Decl -> TotalCoreSources -> HashMap String Nat -> List CoreDefinition -> List CoreDefinition
+source-body-definition-order declarations sources seen acc = case declarations of
+  [] -> reverse acc
+  DFun sp name clauses : rest | not (indexed name seen) ->
+    let next = case indexed-source-definition sources name of
+          Some definition -> definition : acc
+          None -> acc
+    in source-body-definition-order rest sources (hash-map-insert name 0 seen) next
+  other : rest -> source-body-definition-order rest sources seen acc
+source-module-core: SourceModuleRun -> (List CoreDefinition, List CoreDefinition)
 source-module-core current =
   let run = current.module-bodies
-      declarations = reverse (run.run-defaults) <> conditional-declarations (current.module-declarations) <> current.module-declarations
-      clauses = clause-index declarations
-  in static-core-definitions declarations (run.run-bindings) <> source-proof-definitions (run.run-bindings) hash-map-empty <> source-body-definition-order (collect-body-work hash-map-empty clauses declarations []) (run.run-sources)
+      ordinary = conditional-declarations (current.module-declarations) <> current.module-declarations
+      ordered = source-body-definition-order ordinary (run.run-sources) hash-map-empty []
+      declarations = reverse (run.run-defaults) <> ordinary
+      bodies = case run.run-defaults of
+        [] -> ordered
+        first : rest -> source-body-definition-order declarations (run.run-sources) hash-map-empty []
+      core = static-core-definitions declarations (run.run-bindings) <> source-proof-definitions (run.run-bindings) hash-map-empty <> bodies
+  in (ordered, core)
 source-check-declarations: CompileTuning -> ElaborationImports -> List (String, Kind) -> ConstructorFamilies -> List Decl -> List Decl -> Result String SourceDeclarationPlan -> SourceBodyRun -> SourceBodyRun
 source-check-declarations tuning imports classes families all declarations prepared-plan run =
   let transitions = context-native-transitions (run.run-kinds) in
@@ -435,13 +444,13 @@ source-attached-value-roots bindings = case bindings of
   binding : rest -> if binding-role binding == "value" then binding-name binding : source-attached-value-roots rest
     else source-attached-value-roots rest
 #[diverges]
-source-complete-native: Bool -> Nat -> CompileTuning -> ElaborationImports -> SourceModuleRun -> SourceModuleRun
+source-complete-native: Bool -> Nat -> CompileTuning -> ElaborationImports -> SourceModuleRun -> (SourceModuleRun, List CoreDefinition, List CoreDefinition)
 source-complete-native retain remaining tuning imports current =
   let run = current.module-bodies in
   let declarations = current.module-declarations in
-  let definitions = if retain && store-error-count (run.run-store) == 0 then source-module-core current else [] in
+  let (ordinary, definitions) = source-module-core current in
   let explicit-roots = if retain && store-error-count (run.run-store) == 0 then native-definition-roots declarations else [] in
-  let mutation-roots = if retain && store-error-count (run.run-store) == 0 then native-mutation-definition-roots declarations else [] in
+  let mutation-roots = case explicit-roots of [] -> []; first : rest -> native-mutation-definition-roots declarations in
   let has-mutation = (case mutation-roots of [] -> False; first : rest -> True) in
   let roots = (case explicit-roots of
         [] -> []
@@ -450,16 +459,16 @@ source-complete-native retain remaining tuning imports current =
               <> source-attached-value-roots (env-body-bindings (run.run-bindings))
               <> map (\definition -> case definition of CoreDefinition _ name _ _ _ _ _ -> name) definitions
           else explicit-roots) in
-  if (case roots of [] -> True; first : rest -> False) || store-error-count (run.run-store) /= 0 then current else
+  if (case roots of [] -> True; first : rest -> False) || store-error-count (run.run-store) /= 0 then (current, ordinary, definitions) else
     let demands = native-core-demands roots definitions (reverse (run.run-instances)) in
     case (if has-mutation then materialize-native-instance-extension demands declarations else materialize-native-proof-extension demands declarations) of
       (materialized, added, retired, changed, errors) ->
         let diagnosed = add-diagnostics errors (run.run-store) in
         let (refinements, admitted) = if changed then check-imported-refinements added (run.run-refinements) diagnosed else (run.run-refinements, diagnosed) in
         if not changed || store-error-count admitted /= 0 then
-          SourceModuleRun declarations (current.module-specifications) (current.module-classes) (current.module-families) (source-run-store admitted run)
-        else if remaining == 0 then SourceModuleRun declarations (current.module-specifications) (current.module-classes) (current.module-families)
-          (source-run-store (add-error zero "native checked body/dictionary admission exhausted deterministic budget" admitted) run)
+          (SourceModuleRun declarations (current.module-specifications) (current.module-classes) (current.module-families) (source-run-store admitted run), ordinary, definitions)
+        else if remaining == 0 then (SourceModuleRun declarations (current.module-specifications) (current.module-classes) (current.module-families)
+          (source-run-store (add-error zero "native checked body/dictionary admission exhausted deterministic budget" admitted) run), ordinary, definitions)
         else
           let (transitions, transition-store) = source-native-transition-contracts materialized admitted in
           let replaced = source-retire-native-transitions imports (current.module-classes) transitions declarations added retired (source-run-store transition-store run) in
