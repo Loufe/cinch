@@ -835,6 +835,7 @@ struct Config {
     clang_toolchain: String,
     clang_flags: Vec<String>,
     object_command: Vec<String>,
+    batch_command: objects::BatchCommand,
     object_key_flags: Option<Vec<String>>,
     flags_key: Option<String>,
     backend_key: Option<String>,
@@ -1585,7 +1586,12 @@ fn build_one(
 const PRIORITY_FRONTEND: u8 = 1;
 const PRIORITY_OBJECT: u8 = 0;
 
-type Job = Box<dyn FnOnce() + Send>;
+mod objects;
+
+enum Job {
+    Single(Box<dyn FnOnce() + Send>),
+    Object(objects::ObjectTask),
+}
 
 struct PrioritizedJob {
     tier: u8,
@@ -1620,6 +1626,31 @@ struct PoolQueue {
     next_seq: u64,
 }
 
+impl PoolQueue {
+    fn pop_ready(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        let item = self.heap.pop()?;
+        let first = match item.job {
+            Job::Single(run) => return Some(run),
+            Job::Object(task) => task,
+        };
+        // Only group jobs already ready in this pass. Bound memory in cc1
+        // and keep large shards parallel, without delaying a frontend.
+        const MAX_INPUTS: usize = 8;
+        const MAX_BYTES: u64 = 2 * 1024 * 1024;
+        let mut bytes = item.weight;
+        let mut tasks = vec![first];
+        while tasks.len() < MAX_INPUTS && self.heap.peek().is_some_and(|next| {
+            matches!(next.job, Job::Object(_)) && bytes.saturating_add(next.weight) <= MAX_BYTES
+        }) {
+            let next = self.heap.pop().unwrap();
+            bytes += next.weight;
+            let Job::Object(task) = next.job else { unreachable!() };
+            tasks.push(task);
+        }
+        Some(Box::new(move || objects::run(tasks)))
+    }
+}
+
 struct Pool {
     state: Arc<(Mutex<PoolQueue>, Condvar)>,
     threads: Vec<thread::JoinHandle<()>>,
@@ -1643,8 +1674,8 @@ impl Pool {
                         let (lock, cv) = &*state;
                         let mut q = lock.lock().unwrap();
                         loop {
-                            if let Some(item) = q.heap.pop() {
-                                break Some(item.job);
+                            if let Some(run) = q.pop_ready() {
+                                break Some(run);
                             }
                             if q.closed {
                                 break None;
@@ -1683,6 +1714,10 @@ impl Pool {
     }
 
     fn submit_priority(&self, tier: u8, weight: u64, job: impl FnOnce() + Send + 'static) {
+        self.enqueue(tier, weight, Job::Single(Box::new(job)));
+    }
+
+    fn enqueue(&self, tier: u8, weight: u64, job: Job) {
         let (lock, cv) = &*self.state;
         let mut q = lock.lock().unwrap();
         let seq = Reverse(q.next_seq);
@@ -1691,7 +1726,7 @@ impl Pool {
             tier,
             weight,
             seq,
-            job: Box::new(job),
+            job,
         });
         cv.notify_one();
     }
@@ -2019,72 +2054,22 @@ impl Builder {
         target: &Path,
         digest: Option<&str>,
     ) {
-        static STORE: Mutex<()> = Mutex::new(());
-        let (shard, target) = (shard.to_owned(), target.to_owned());
-        let cache = self.cache.clone();
-        let config = self.config.clone();
-        let tx = self.tx.clone();
-        let digest = digest.map(str::to_owned);
-        let shard_bytes = fs::metadata(&shard).map(|m| m.len()).unwrap_or(0);
+        let shard_bytes = fs::metadata(shard).map(|m| m.len()).unwrap_or(0);
         self.objects_pending += 1;
-        self.pool.submit_priority(PRIORITY_OBJECT, shard_bytes, move || {
-            let result = (|| {
-                let entry = config.object_key_flags.as_deref()
-                    .map(|flags| match &digest {
-                        Some(hash) => Ok(cache.key_for_digest(hash, flags)),
-                        None => cache.shard_key(&shard, flags),
-                    })
-                    .transpose()?;
-                // A previous hit can still be hardlinked to a cache entry.
-                remove(&target)?;
-                if let Some(ref entry_path) = entry {
-                    if entry_path.is_file() {
-                        if fs::hard_link(entry_path, &target).is_err() {
-                            io(fs::copy(entry_path, &target))?;
-                        }
-                        shared_cache::touch_mtime(entry_path);
-                        let entry_name = entry_path
-                            .file_name()
-                            .unwrap()
-                            .to_string_lossy()
-                            .into_owned();
-                        return Ok((true, Some(entry_name), 0, sys::ProcUsage::default()));
-                    }
-                }
-                let mut argv = config.object_command.clone();
-                let cwd = shard.parent().unwrap();
-                // Preserve the entry's relative IR filename for Clang and PGO.
-                let arg = |p: &Path| match unit {
-                    ObjectUnit::Entry => path_str(p.strip_prefix(cwd).unwrap_or(p)),
-                    ObjectUnit::Shard(..) => path_str(p),
-                };
-                argv.extend(["-c".into(), arg(&shard), "-o".into(), arg(&target)]);
-                let (code, log, usage) = capture_measured(&argv, cwd, None)?;
-                let pgo_warns = count_pgo_mismatch_warnings(&log);
-                if code != 0 {
-                    return Err(format!(
-                        "clang refused {}:\n{}",
-                        shard.display(),
-                        tail(&log, 2000)
-                    ));
-                }
-                let entry_name = if let Some(ref entry_path) = entry {
-                    let _guard = STORE.lock().map_err(|e| e.to_string())?;
-                    cache.store(entry_path, &target)?;
-                    Some(
-                        entry_path
-                            .file_name()
-                            .unwrap()
-                            .to_string_lossy()
-                            .into_owned(),
-                    )
-                } else {
-                    None
-                };
-                Ok((false, entry_name, pgo_warns, usage))
-            })();
-            let _ = tx.send(Event::Object(unit, result));
-        });
+        let task = objects::ObjectTask {
+            unit,
+            shard: shard.to_owned(),
+            target: target.to_owned(),
+            digest: digest.map(str::to_owned),
+            cache: self.cache.clone(),
+            config: self.config.clone(),
+            tx: self.tx.clone(),
+        };
+        if matches!(task.unit, ObjectUnit::Shard(..)) && objects::can_batch(&self.config) {
+            self.pool.enqueue(PRIORITY_OBJECT, shard_bytes, Job::Object(task));
+        } else {
+            self.pool.submit_priority(PRIORITY_OBJECT, shard_bytes, move || objects::run(vec![task]));
+        }
     }
 
     fn walk(&mut self) -> Result<Vec<(String, Json)>, String> {
@@ -2698,6 +2683,7 @@ pub fn run_pass(
         clang_toolchain: cache.toolchain.clone(),
         clang_flags: opts.clang_flags.clone(),
         object_command,
+        batch_command: Default::default(),
         object_key_flags,
         flags_key,
         backend_key,
@@ -2947,6 +2933,7 @@ mod tests {
             clang_toolchain: "clang-19".into(),
             clang_flags: Vec::new(),
             object_command: vec!["clang".into()],
+            batch_command: Default::default(),
             object_key_flags: Some(object_flags(1, &[])),
             flags_key: Some(String::new()),
             backend_key: compute_backend_key(1, "clang-19", Some("")),
@@ -3120,6 +3107,7 @@ mod tests {
             clang_toolchain: "clang-20".into(),
             clang_flags: Vec::new(),
             object_command: vec!["clang".into()],
+            batch_command: Default::default(),
             object_key_flags: Some(object_flags(1, &[])),
             flags_key: Some(String::new()),
             backend_key: Some("bk".into()),
