@@ -389,11 +389,11 @@ data PairScan
   | Pair: Scan -> List Char -> PairScan
 
 data DecPartScan
-  | DecOk: Scan -> Nat -> List Char -> DecPartScan
+  | DecOk: Scan -> List Char -> DecPartScan
   | DecErr: DecPartScan
 
 data RadixScan
-  | RadixOk: Scan -> Nat -> RadixScan
+  | RadixOk: Scan -> String -> RadixScan
   | RadixErr: RadixScan
 
 data TokenStep
@@ -637,16 +637,16 @@ lex-number s =
   let sp0 = scan-span s in
   case radix-prefix s of
     Some radix ->
-      case scan-radix-digits (skip-char (skip-char s)) radix 0 False False of
-        RadixOk s3 digits -> Tok1 s3 (TInt (nat-to-string digits))
+      case scan-radix-digits (skip-char (skip-char s)) radix 0 Nil False False of
+        RadixOk s3 digits -> Tok1 s3 (TInt digits)
         RadixErr -> ErrAt sp0 MalformedNumber
     None ->
-      case scan-dec-part s 0 Nil False False of
+      case scan-dec-part s Nil False False of
         DecErr -> ErrAt sp0 MalformedNumber
-        DecOk s2 n rev ->
+        DecOk s2 rev ->
           if is-bad-dot-underscore s2 then ErrAt sp0 MalformedNumber
           else case scan-float-frac sp0 s2 rev of
-            FTNone -> Tok1 s2 (TInt (nat-to-string n))
+            FTNone -> Tok1 s2 (TInt (decimal-token (reverse rev)))
             FTErr sp k -> ErrAt sp k
             FTOk s3 cs -> Tok1 s3 (TFloat (case string-from-bytes (chars-bytes cs) of Some t -> t; None -> empty-string))
 
@@ -673,33 +673,60 @@ digit-val-radix radix c =
     else None
   else digit-value c
 
+-- Decimal digits are already collected for the possible float suffix.
+-- Keep them exact even when the host Nat is narrower than the literal.
+decimal-token: List Char -> String
+decimal-token digits = case digits of
+  Nil -> "0"
+  Cons c rest -> if eq-char c '0' then decimal-token rest else pack digits
+
+-- Base 10^9 leaves space for a radix-16 step and carry in one word.
+-- Keep the low limb unboxed for ordinary literals.
+radix-carry: Nat -> Nat -> List Nat -> List Nat
+radix-carry radix carry limbs = case limbs of
+  Nil -> if carry == 0 then Nil else Cons carry Nil
+  Cons limb rest ->
+    let n = limb * radix + carry in
+    Cons (nat-rem n 1000000000) (radix-carry radix (nat-div n 1000000000) rest)
+
+radix-text: Nat -> List Nat -> List String -> String
+radix-text low high acc = case high of
+  Nil -> string-concat-all (Cons (nat-to-string low) acc)
+  Cons next rest ->
+    let padded = nat-to-string (1000000000 + low) in
+    radix-text next rest (Cons (string-slice padded 1 10) acc)
+
 #[diverges]
-scan-radix-digits: Scan -> Nat -> Nat -> Bool -> Bool -> RadixScan
-scan-radix-digits s radix acc any prev-us = case peek-char s of
-  None -> if prev-us || not any then RadixErr else RadixOk s acc
+scan-radix-digits: Scan -> Nat -> Nat -> List Nat -> Bool -> Bool -> RadixScan
+scan-radix-digits s radix acc high any prev-us = case peek-char s of
+  None -> if prev-us || not any then RadixErr else RadixOk s (radix-text acc high Nil)
   Some c ->
     case digit-val-radix radix c of
-      Some n -> scan-radix-digits (skip-char s) radix (acc * radix + n) True False
+      Some n ->
+        let next = acc * radix + n in
+        if next < 1000000000 && (case high of Nil -> True; Cons _ _ -> False) then scan-radix-digits (skip-char s) radix next high True False
+        else scan-radix-digits (skip-char s) radix (nat-rem next 1000000000)
+          (radix-carry radix (nat-div next 1000000000) high) True False
       None ->
         if eq-char c '_' then
           if not any || prev-us then RadixErr
-          else scan-radix-digits (skip-char s) radix acc any True
+          else scan-radix-digits (skip-char s) radix acc high any True
         else if prev-us || not any || is-alpha-char c || is-ascii-digit c then RadixErr
-        else RadixOk s acc
+        else RadixOk s (radix-text acc high Nil)
 
 #[diverges]
-scan-dec-part: Scan -> Nat -> List Char -> Bool -> Bool -> DecPartScan
-scan-dec-part s acc rev any prev-us = case peek-char s of
-  None -> if prev-us then DecErr else DecOk s acc rev
+scan-dec-part: Scan -> List Char -> Bool -> Bool -> DecPartScan
+scan-dec-part s rev any prev-us = case peek-char s of
+  None -> if prev-us then DecErr else DecOk s rev
   Some c ->
     case digit-value c of
-      Some n -> scan-dec-part (skip-char s) (acc * 10 + n) (Cons c rev) True False
+      Some n -> scan-dec-part (skip-char s) (Cons c rev) True False
       None ->
         if eq-char c '_' then
           if not any || prev-us then DecErr
-          else scan-dec-part (skip-char s) acc rev any True
+          else scan-dec-part (skip-char s) rev any True
         else if prev-us then DecErr
-        else DecOk s acc rev
+        else DecOk s rev
 
 is-bad-dot-underscore: Scan -> Bool
 is-bad-dot-underscore s = case peek-char s of
@@ -744,14 +771,14 @@ scan-float-exp sp0 s rev =
         Some f | eq-char f '+' || eq-char f '-' ->
           case peek-at s 2 of
             Some d | is-ascii-digit d ->
-              case scan-dec-part (skip-char (skip-char s)) 0 (Cons f (Cons e rev)) False False of
+              case scan-dec-part (skip-char (skip-char s)) (Cons f (Cons e rev)) False False of
                 DecErr -> FTErr sp0 MalformedNumber
-                DecOk s3 _ cs2 -> FTOk s3 (reverse cs2)
+                DecOk s3 cs2 -> FTOk s3 (reverse cs2)
             _ -> FTNone
         Some d | is-ascii-digit d ->
-          case scan-dec-part (skip-char s) 0 (Cons e rev) False False of
+          case scan-dec-part (skip-char s) (Cons e rev) False False of
             DecErr -> FTErr sp0 MalformedNumber
-            DecOk s3 _ cs2 -> FTOk s3 (reverse cs2)
+            DecOk s3 cs2 -> FTOk s3 (reverse cs2)
         _ -> FTNone
     _ -> FTNone
 
@@ -760,9 +787,9 @@ scan-float-frac sp0 s rev = case peek-char s of
   Some c | eq-char c '.' ->
     case peek-at s 1 of
       Some d | is-ascii-digit d ->
-        case scan-dec-part (skip-char s) 0 (Cons '.' rev) False False of
+        case scan-dec-part (skip-char s) (Cons '.' rev) False False of
           DecErr -> FTErr sp0 MalformedNumber
-          DecOk s2 _ cs ->
+          DecOk s2 cs ->
             case scan-float-exp sp0 s2 cs of
               FTOk s3 cs2 -> FTOk s3 cs2
               FTErr sp k -> FTErr sp k

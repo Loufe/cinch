@@ -47,6 +47,7 @@ PROBES = [
 # These clients import library modules and need a worker with the full
 # base interface package and the corresponding library object at link time.
 LIBRARY_PROBES = [
+    ("cinch_stage4/wide_words", 42),
     ("csr/specialized_niche", 42),
     ("opt_elision_and_niche/niche_disjoint_multi_payload_and_gap_nullary", 42),
     ("opt_elision_and_niche/niche_obj_single_and_multi_nullary_leak_free", 42),
@@ -84,6 +85,18 @@ def smoke(work, compiler, archive):
             if b"call ptr @cinch.typed.alloc.ctor." in ir:
                 raise RuntimeError(f"{compiler} allocated a tuple for local pattern matching")
         run_probe(work, compiler, source, expected, "probe.ll", archive)
+
+    # Neither a wrapped zero nor a wrapped positive value is a valid U64.
+    for fixture, literal in (("word_overflow", "18446744073709551616"),
+                             ("word_negative", "-18446744073709551615")):
+        source = ROOT / "seed/tests/cinch/cinch_stage4" / (fixture + ".cinch")
+        shutil.copyfile(source, work / "probe.cinch")
+        diagnostics = work / "probe.ll.diagnostics"
+        diagnostics.unlink(missing_ok=True)
+        result = subprocess.run([compiler, "--emit-ir-only", "probe.cinch", "probe.ll"],
+                                cwd=work, timeout=15)
+        if result.returncode != 4 or f"{literal} is out of range for U64" not in diagnostics.read_text():
+            raise RuntimeError(f"{compiler} failed to diagnose {fixture}")
 
     # Recursive local calls use binder IDs, including calls between siblings.
     for fixture in ("a_local_letrec_self_loop_is_refused", "a_local_letrec_sibling_cycle_is_refused"):
@@ -197,7 +210,7 @@ def main():
         # Exercise library compilation too. Identical IR can still hide
         # lost method families in the packed interface used by dependents.
         layers = {}
-        modules = ("cinch/epoch", "cinch/host", "cinch/body-scope", "cinch/parse/boundary",
+        modules = ("cinch/proof", "cinch/epoch", "cinch/host", "cinch/body-scope", "cinch/parse/boundary",
                    "cinch/total-rules", "cinch/property-laws", "cinch/source-forward-fixtures",
                    "cinch/packed-body", "cinch/structural", "cinch/source-natural-witness", "cinch/lowering-scope",
                    "cinch/stage4/driver", "cinch/stage4/macho", "cinch/manifest")
