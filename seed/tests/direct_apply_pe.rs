@@ -167,28 +167,28 @@ fn indirect_multi_arg_apply_is_batched() {
     let opts = DriverOptions { no_specialise_arguments: true, no_inline: true, ..DriverOptions::default() };
     build_and_run("batched-apply-run", source, &opts);
     let text = ir("batched-apply-ir", source, &opts);
-    let apply3_def = main_user_defs(&text)
+    assert_batched(&text, "apply3", 3);
+}
+
+#[test]
+fn indirect_apply_retains_a_reused_word_without_a_partial_closure() {
+    // Exercise both a binary function and a unary function returning a
+    // closure. The second argument is also read after the application.
+    let source = common::cinch_corpus::source("direct_apply_pe", "retained_word");
+    let opts = DriverOptions { no_specialise_arguments: true, no_inline: true, ..DriverOptions::default() };
+    build_and_run("retained-apply-run", source, &opts);
+    assert_batched(&ir("retained-apply-ir", source, &opts), "comparepair", 2);
+}
+
+fn assert_batched(text: &str, name: &str, arity: usize) {
+    let calls: Vec<_> = main_user_defs(text)
         .into_iter()
-        .find(|d| {
-            let h = d.lines().next().unwrap_or("");
-            h.contains("apply3")
-        })
-        .expect("apply3 definition in IR");
-    let calls: Vec<&str> = apply3_def
-        .lines()
-        .filter(|l| l.contains("call i64 @__apply("))
+        .filter(|def| def.lines().next().unwrap_or("").contains(name))
+        .flat_map(str::lines)
+        .filter(|line| line.contains("call i64 @__apply("))
         .collect();
-    assert_eq!(
-        calls.len(),
-        1,
-        "apply3 should issue a single batched @__apply call, got:\n{}\nfull IR:\n{apply3_def}",
-        calls.join("\n")
-    );
-    assert!(
-        calls[0].contains(", i64 3, ptr "),
-        "batched @__apply should pass argc = 3, got: {}",
-        calls[0]
-    );
+    assert_eq!(calls.len(), 1, "{name} should issue one batched application: {calls:?}");
+    assert!(calls[0].contains(&format!(", i64 {arity}, ptr ")), "{name}: {}", calls[0]);
 }
 
 #[test]

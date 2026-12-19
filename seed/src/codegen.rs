@@ -17283,17 +17283,22 @@ impl CoreEmitter<'_, '_> {
         if args.iter().any(|a| self.expr_val_size_align(a).is_some()) {
             return self.emit_indirect_apply(f, args, None);
         }
-        // Batch chained indirect applications `(f a1) a2 a3` when the outer
-        // arguments are pure atomic words (no side effects, allocations, or
-        // RC ops): `@__apply` applies stages left-to-right if `f` saturates
-        // early, and invokes multi-argument closures directly in one call.
+        // Batch indirect applications when the remaining arguments are
+        // atomic words. A retained read is also atomic: its local is live
+        // across the earlier application and emit_expr still performs the
+        // retain for the callee. Do not move drops or arbitrary Dup bodies.
+        // __apply handles early saturation in left-to-right order.
         let mut head = f;
         let mut arg_groups: Vec<&[Core]> = vec![args];
         while let Core::App(inner_f, inner_args) = head {
             let outer_atomic = arg_groups.last().is_some_and(|g| {
                 g.iter().all(|a| {
-                    matches!(a, Core::Var(_) | Core::Int(_) | Core::Bool(_) | Core::Unit)
-                        && !self.rep_wide(a)
+                    let atomic = match a {
+                        Core::Var(_) | Core::Int(_) | Core::Bool(_) | Core::Unit => true,
+                        Core::Dup(x, _, body) => matches!(&**body, Core::Var(y) if x == y),
+                        _ => false,
+                    };
+                    atomic && !self.rep_wide(a)
                         && self.expr_val_size_align(a).is_none()
                 })
             });
