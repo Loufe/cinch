@@ -6,7 +6,7 @@ import cinch/ast
 import cinch/ast/codec (portable-default-clauses, portable-law-syntax)
 import cinch/builtin (builtin-syntax-metadata)
 import cinch/export-type (export-global)
-import cinch/native-mutation (native-expansion, native-expansion-partition, native-proof-expansion-partition, native-root-requested)
+import cinch/native-mutation (NativePool, native-expansion, native-expansion-partition, native-proof-expansion-partition, native-root-requested)
 import cinch/load
 import cinch/parse/type (parse-scheme)
 import cinch/nominal (global-stage-str-nat, global-stage-str-append, global-stage-nat-str, global-stage-str-len, interface-global, resolved-text, qualify-resolved, object-global, global-data-core-cons, global-data-core-nil, global-data-fromlist-fromlist, global-data-fromlist-fromlist-from-list)
@@ -26,7 +26,7 @@ export overload-candidates, overload-references, sequencing-providers, materiali
 export ImportedClasses (..), imported-classes, imported-class-row
 export prepare-imported-class-methods, imported-class-methods
 export PreparedExternals (..), prepare-externals, extend-externals, prepared-externals-all, select-externals, has-native-proof-roots
-export materialize-native-instances, materialize-native-instance-extension, materialize-native-proof-extension, restore-external
+export materialize-native-instances, materialize-native-extension, restore-external
 
 zero: Span
 zero = Span 0 0 1 1
@@ -267,8 +267,8 @@ restore-external declaration = case declaration of
     other -> declaration
   other -> other
 materialize-native-instances: List String -> List Decl -> (List Decl, Bool, List Diagnostic)
-materialize-native-instances identities ds = case materialize-native-instance-extension identities ds of
-  (materialized, extension, retired, changed, errors) -> (materialized, changed, errors)
+materialize-native-instances identities ds = case materialize-native-extension True identities ds of
+  (materialized, extension, retired, changed, errors, pool) -> (materialized, changed, errors)
 -- Schema-2 `native_module` tables (emitted by the Rust seed) omit top-level
 -- `DSig` rows from `declarations` and record each function's checked scheme in
 -- `native_module.bindings` (materialized as `DExternal _ name "native-contract"`).
@@ -306,32 +306,26 @@ synthesize-missing-native-sigs added =
       contracts = native-contract-index added hash-map-empty
   in synthesize-missing-native-sigs-loop sigs contracts added
 
-materialize-native-instance-extension: List String -> List Decl -> (List Decl, List Decl, List Decl, Bool, List Diagnostic)
-materialize-native-instance-extension identities ds =
+materialize-native-extension: Bool -> List String -> List Decl -> (List Decl, List Decl, List Decl, Bool, List Diagnostic, Option NativePool)
+materialize-native-extension mutation identities ds =
   let viewed = map restore-external ds
       base-refs = reference-index (declaration-references viewed <> imported-class-references viewed)
       references = reference-index-from (core-value-abi-references base-refs) base-refs
-  in case native-expansion-partition restore-external (\name -> referenced name references) declaration-reference ds identities of
-    Err errors -> (ds, [], [], False, errors)
-    Ok (added, retained, retired, dependencies, changed) -> if not changed then (ds, [], [], False, []) else
+      used = \name -> referenced name references
+      partition = if mutation then native-expansion-partition viewed used declaration-reference ds identities
+                  else native-proof-expansion-partition viewed used declaration-reference ds identities
+  in case partition of
+    Err errors -> (ds, [], [], False, errors, None)
+    Ok (added, retained, retired, dependencies, changed, pool) -> if not changed then (ds, [], [], False, [], None) else
       let (extra-sigs, sig-errs) = synthesize-missing-native-sigs added in
       let full-added = extra-sigs <> added
           all-deps = declaration-references extra-sigs <> dependencies
       in case materialize-external-origins True (reference-index-from all-deps references) hash-map-empty (list-length full-added) (full-added <> retained) of
-        (materialized, extension, errors) -> (materialized, extension, retired, True, sig-errs <> errors)
-materialize-native-proof-extension: List String -> List Decl -> (List Decl, List Decl, List Decl, Bool, List Diagnostic)
-materialize-native-proof-extension identities ds =
-  let viewed = map restore-external ds
-      base-refs = reference-index (declaration-references viewed <> imported-class-references viewed)
-      references = reference-index-from (core-value-abi-references base-refs) base-refs
-  in case native-proof-expansion-partition restore-external (\name -> referenced name references) declaration-reference ds identities of
-    Err errors -> (ds, [], [], False, errors)
-    Ok (added, retained, retired, dependencies, changed) -> if not changed then (ds, [], [], False, []) else
-      let (extra-sigs, sig-errs) = synthesize-missing-native-sigs added in
-      let full-added = extra-sigs <> added
-          all-deps = declaration-references extra-sigs <> dependencies
-      in case materialize-external-origins True (reference-index-from all-deps references) hash-map-empty (list-length full-added) (full-added <> retained) of
-        (materialized, extension, errors) -> (materialized, extension, retired, True, sig-errs <> errors)
+        -- Retention preserves every DInterface in order. Only an extension
+        -- introducing another interface can change the defining pool.
+        (materialized, extension, errors) ->
+          let prepared = if any (\d -> case d of DInterface _ _ _ _ -> True; other -> False) extension then None else pool
+          in (materialized, extension, retired, True, sig-errs <> errors, prepared)
 materialize-externals-from: HashMap String Bool -> HashMap String (List String) -> List Decl -> (List Decl, List Diagnostic)
 materialize-externals-from references seen ds = materialize-externals-from-mode False references seen ds
 materialize-externals-from-mode: Bool -> HashMap String Bool -> HashMap String (List String) -> List Decl -> (List Decl, List Diagnostic)

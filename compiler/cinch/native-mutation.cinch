@@ -21,7 +21,7 @@ export native-mutation-targets, native-definition-roots, native-mutation-definit
 export native-core-demands
 export native-materialized-type-contracts
 export native-referenced-roots
-export native-materialized-value-contracts
+export NativePool, native-materialized-value-contracts
 
 -- Ordinary proof/index consumers select exact referenced definitions, not
 -- every imported native module and not the mutator-only root policy.
@@ -291,9 +291,10 @@ native-value-from-declarations pool declarations = case declarations of
     None -> native-value-from-declarations pool rest
 has-native-value-claims: List Decl -> Bool
 has-native-value-claims declarations = any (\declaration -> case declaration of DSource sp "#mutation-native-value" metadata -> True; other -> False) declarations
-native-materialized-value-contracts: List Decl -> Result String (HashMap String Json)
-native-materialized-value-contracts declarations =
-  if not (has-native-value-claims declarations) then Ok hash-map-empty else case native-pool declarations of
+native-materialized-value-contracts: Option NativePool -> List Decl -> Result String (HashMap String Json)
+native-materialized-value-contracts prepared declarations =
+  if not (has-native-value-claims declarations) then Ok hash-map-empty else
+  case (case prepared of Some pool -> Ok pool; None -> native-pool declarations) of
     Err errors -> Err "native materialized value has an invalid defining native module"
     Ok pool -> let source = pool.declarations in
       case checked-native-value-claims declarations pool source hash-map-empty [] of
@@ -587,19 +588,18 @@ native-expansion used references declarations = case native-roots used declarati
   [] -> Ok (declarations, [], False, False)
   roots -> case expand-native-roots references declarations declarations roots of
     Err errors -> Err errors
-    Ok (added, retained, retired, dependencies, changed) -> Ok (added <> retained, dependencies, changed, True)
+    Ok (added, retained, retired, dependencies, changed, pool) -> Ok (added <> retained, dependencies, changed, True)
 -- The partition originates at the actual retention/addition decisions. The
 -- source view may restore deferred external headers; retained runtime bodies
 -- are the original declaration values, never looked up again by spelling.
-native-expansion-partition: (Decl -> Decl) -> (String -> Bool) -> (Decl -> List String) -> List Decl -> List String -> Result (List Diagnostic) (List Decl, List Decl, List Decl, List String, Bool)
-native-expansion-partition source-view used references declarations explicit =
-  let viewed = map source-view declarations
-      roots = explicit <> native-roots used viewed
+native-expansion-partition: List Decl -> (String -> Bool) -> (Decl -> List String) -> List Decl -> List String -> Result (List Diagnostic) (List Decl, List Decl, List Decl, List String, Bool, Option NativePool)
+native-expansion-partition viewed used references declarations explicit =
+  let roots = explicit <> native-roots used viewed
   in case roots of
-    [] -> Ok ([], declarations, [], [], False)
+    [] -> Ok ([], declarations, [], [], False, None)
     other -> expand-native-roots references viewed declarations roots
 
-expand-native-roots: (Decl -> List String) -> List Decl -> List Decl -> List String -> Result (List Diagnostic) (List Decl, List Decl, List Decl, List String, Bool)
+expand-native-roots: (Decl -> List String) -> List Decl -> List Decl -> List String -> Result (List Diagnostic) (List Decl, List Decl, List Decl, List String, Bool, Option NativePool)
 expand-native-roots references viewed declarations roots =
     case native-pool viewed of
       Err errors -> Err errors
@@ -613,7 +613,7 @@ expand-native-roots references viewed declarations roots =
             let requested = DSource (Span 0 0 1 1) "#mutation-plugin-roots" (JObj "symbols" (strings-document roots) JObjEnd) in
             case contract-declarations pool added of
               Err errors -> Err errors
-              Ok contracts -> Ok (added <> contracts <> native-type-claims pool added <> native-value-claims pool added <> [requested], retained, retired, roots <> dependencies, case added of [] -> False; other -> True)
+              Ok contracts -> Ok (added <> contracts <> native-type-claims pool added <> native-value-claims pool added <> [requested], retained, retired, roots <> dependencies, (case added of [] -> False; other -> True), Some pool)
 native-proof-roots-supported: (Decl -> List String) -> List Decl -> List Decl -> NativePool -> HashMap String (List Decl) -> HashMap String (List Decl) -> List String -> List String
 native-proof-roots-supported references original retained pool source portable candidates = case candidates of
   [] -> []
@@ -622,18 +622,17 @@ native-proof-roots-supported references original retained pool source portable c
       Ok _ -> root : native-proof-roots-supported references original retained pool source portable rest
       Err _ -> native-proof-roots-supported references original retained pool source portable rest
     Err _ -> native-proof-roots-supported references original retained pool source portable rest
-native-proof-expansion-partition: (Decl -> Decl) -> (String -> Bool) -> (Decl -> List String) -> List Decl -> List String -> Result (List Diagnostic) (List Decl, List Decl, List Decl, List String, Bool)
-native-proof-expansion-partition source-view used references declarations explicit =
-  let viewed = map source-view declarations in
+native-proof-expansion-partition: List Decl -> (String -> Bool) -> (Decl -> List String) -> List Decl -> List String -> Result (List Diagnostic) (List Decl, List Decl, List Decl, List String, Bool, Option NativePool)
+native-proof-expansion-partition viewed used references declarations explicit =
   case explicit of
-    [] -> Ok ([], declarations, [], [], False)
+    [] -> Ok ([], declarations, [], [], False, None)
     other -> case native-pool viewed of
       Err errors -> Err errors
       Ok pool -> let source = declaration-index viewed hash-map-empty in
         let portable = pool.declarations
             roots = native-proof-roots-supported references viewed declarations pool source portable explicit
         in case roots of
-          [] -> Ok ([], declarations, [], [], False)
+          [] -> Ok ([], declarations, [], [], False, None)
           selected -> case demand-native references viewed declarations pool source portable selected hash-map-empty [] [] of
             Err errors -> Err errors
             Ok (added, dependencies) ->
@@ -642,7 +641,7 @@ native-proof-expansion-partition source-view used references declarations explic
               let requested = DSource (Span 0 0 1 1) "#native-proof-roots" (JObj "symbols" (strings-document selected) JObjEnd) in
               case contract-declarations pool added of
                 Err errors -> Err errors
-                Ok contracts -> Ok (added <> contracts <> native-type-claims pool added <> native-value-claims pool added <> [requested], retained, retired, selected <> dependencies, case added of [] -> False; other -> True)
+                Ok contracts -> Ok (added <> contracts <> native-type-claims pool added <> native-value-claims pool added <> [requested], retained, retired, selected <> dependencies, (case added of [] -> False; other -> True), Some pool)
 keep-external: HashMap String Bool -> Decl -> Bool
 keep-external owned declaration = case declaration of
   DExternal sp name category ty metadata -> category == "native-contract" || not (present name owned)
