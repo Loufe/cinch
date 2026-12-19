@@ -259,3 +259,102 @@ fn nested_package_error_reaches_worker_before_startup() {
         "error: bootstrap.interfaces: unknown structured contract tag"
     );
 }
+
+#[test]
+fn preview_checks_before_abi_and_survives_cancellation() {
+    use cinch_bootstrap::{module_build::delta_of, pack_interfaces::PackedInterfaces};
+    let suite = Suite::new();
+    for name in ["leaf", "branch"] {
+        suite.source(
+            &format!("{name}.cinch"),
+            &suite.fixture("private_constructor_interfaces", &format!("runtime_{name}")),
+        );
+    }
+    let base = fs::read(suite.path("provider.cpk")).unwrap();
+    let manifest = PackedInterfaces::parse(&base)
+        .unwrap()
+        .full_metadata()
+        .unwrap();
+    let mut child = worker(&suite);
+    let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(replies.next().unwrap().unwrap(), "ready");
+    let mut exchange = |line: &str| {
+        if !line.is_empty() {
+            writeln!(child.stdin.as_mut().unwrap(), "{line}").unwrap();
+        }
+        json::parse_unique(&replies.next().unwrap().unwrap()).unwrap()
+    };
+    let preview = exchange(
+        r#"{"name":"leaf","source":"leaf.cinch","ir":"leaf.ll","abi":"leaf.cpk","preview":"preview.cpk","layers":[]}"#,
+    );
+    assert_eq!(preview.to_canonical(), r#"{"preview":true}"#);
+    let early = fs::read(suite.path("preview.cpk")).unwrap();
+    assert_eq!(exchange("").get_i64("status"), Some(0));
+    let bytes = fs::read(suite.path("leaf.cpk")).unwrap();
+    let mut package = PackedInterfaces::parse(&bytes).unwrap();
+    let rows = package.documents().unwrap();
+    assert_eq!(
+        PackedInterfaces::parse(&early)
+            .unwrap()
+            .documents()
+            .unwrap(),
+        rows
+    );
+    let delta = delta_of("leaf", &rows[0].1, &package.metadata().unwrap(), &manifest).unwrap();
+    let compile = |out: &str, pending: bool| {
+        json::obj([
+            ("name", Json::Str("branch".into())),
+            ("source", Json::Str("branch.cinch".into())),
+            ("ir", Json::Str(format!("{out}.ll"))),
+            ("abi", Json::Str(format!("{out}.cpk"))),
+            (
+                "layers",
+                Json::Array(vec![json::obj([
+                    ("pending", Json::Bool(pending)),
+                    ("key", Json::Str("leaf".into())),
+                    (
+                        "cpk",
+                        Json::Str(if pending { "preview.cpk" } else { "leaf.cpk" }.into()),
+                    ),
+                    ("delta", Json::Str("future.json".into())),
+                ])]),
+            ),
+        ])
+        .to_canonical()
+    };
+    // Invalid requests must return immediately instead of blocking for a resume.
+    let mut invalid = json::parse_unique(&compile("invalid", true)).unwrap();
+    let Json::Object(fields) = &mut invalid else {
+        unreachable!()
+    };
+    let Some(Json::Array(layers)) = fields.get_mut("layers") else {
+        unreachable!()
+    };
+    layers.push(layers[0].clone());
+    assert_eq!(exchange(&invalid.to_canonical()).get_i64("status"), Some(1));
+
+    for out in ["cancelled", "early"] {
+        assert!(!suite.path("future.json").exists());
+        assert_eq!(
+            exchange(&compile(out, true)).to_canonical(),
+            r#"{"await":true}"#
+        );
+        assert!(!suite.path(&format!("{out}.ll")).exists());
+        if out == "cancelled" {
+            assert_ne!(exchange("cancel").get_i64("status").unwrap(), 0);
+            assert!(fs::read(suite.path("cancelled.cpk")).unwrap().is_empty());
+        }
+    }
+    suite.source("future.json", &delta.to_canonical());
+    assert_eq!(exchange("resume").get_i64("status"), Some(0));
+    assert_eq!(
+        exchange(&compile("normal", false)).get_i64("status"),
+        Some(0)
+    );
+    for ext in ["ll", "cpk"] {
+        let read = |name: &str| fs::read(suite.path(&format!("{name}.{ext}"))).unwrap();
+        assert!(read("early") == read("normal"));
+    }
+    child.stdin.take();
+    assert!(child.wait().unwrap().success());
+}

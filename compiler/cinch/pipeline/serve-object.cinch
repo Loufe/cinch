@@ -41,11 +41,15 @@ import text/show (int-to-string)
 
 export serve-object-worker-tuned
 
+data LayerDelta
+  | LoadedDelta: Json -> LayerDelta
+  | AwaitDelta: String -> LayerDelta
+
 data CachedLayer = {
   layer-key: String,
   layer-iface: LoadedInterface,
   layer-scope: PreparedScope,
-  layer-delta: Json,
+  layer-delta: LayerDelta,
   layer-projection: NominalProjection,
 }
 
@@ -53,10 +57,11 @@ data LayerRef = {
   ref-cpk: String,
   ref-delta: String,
   ref-key: String,
+  ref-pending: Bool,
 }
 
 data ServedOutput
-  | LibraryLayer: String -> ServedOutput
+  | LibraryLayer: String -> Option String -> ServedOutput
   | ObjectClient: PipelineMode -> Bool -> ServedOutput
 
 data ServeObjectRequest = {
@@ -73,6 +78,7 @@ data LayerIndexes = {
   indexed-nominals: NominalIndex,
   indexed-scopes: ResolutionCache,
   indexed-fixities: HashMap String Module,
+  pending-layers: List CachedLayer,
 }
 data ServeObjectBase = {
   base-ctx: BaseInterfaceContext,
@@ -87,14 +93,16 @@ json-field key doc = case doc of
   JObj k v rest -> if k == key then v else json-field key rest
   _ -> JNull
 
-parse-layer-refs: Json -> Option (List LayerRef)
-parse-layer-refs arr = case arr of
+parse-layer-refs: Bool -> Json -> Option (List LayerRef)
+parse-layer-refs allow arr = case arr of
   JArrEnd -> Some []
   JArr row rest ->
     case (json-field "cpk" row, json-field "delta" row, json-field "key" row) of
-      (JStr cpk, JStr delta, JStr key) -> case parse-layer-refs rest of
-        Some more -> Some (LayerRef cpk delta key : more)
-        None -> None
+      (JStr cpk, JStr delta, JStr key) ->
+        let pending = case json-field "pending" row of JBool True -> True; _ -> False in
+        if pending && not allow then None else case parse-layer-refs (allow && not pending) rest of
+          Some more -> Some (LayerRef cpk delta key pending : more)
+          None -> None
       _ -> None
   _ -> None
 
@@ -102,8 +110,10 @@ parse-serve-request: String -> Result String ServeObjectRequest
 parse-serve-request line = case parse-json "<serve-object>" (string-to-bytes line) of
   Parsed doc [] ->
     let roots = case json-field "roots" doc of JStr r -> r; _ -> "" in
-    case (json-field "name" doc, json-field "source" doc, json-field "ir" doc, json-field "abi" doc, json-field "client" doc, parse-layer-refs (json-field "layers" doc)) of
-      (JStr name, JStr src, JStr ir, JStr abi, JNull, Some layers) -> Ok (ServeObjectRequest name src ir (LibraryLayer abi) roots layers)
+    let preview = case json-field "preview" doc of JStr path -> Some path; _ -> None in
+    let layer = case json-field "abi" doc of JStr _ -> True; _ -> False in
+    case (json-field "name" doc, json-field "source" doc, json-field "ir" doc, json-field "abi" doc, json-field "client" doc, parse-layer-refs layer (json-field "layers" doc)) of
+      (JStr name, JStr src, JStr ir, JStr abi, JNull, Some layers) -> Ok (ServeObjectRequest name src ir (LibraryLayer abi preview) roots layers)
       (JStr name, JStr src, JStr ir, JNull, JStr "ir", Some layers) -> Ok (ServeObjectRequest name src ir (ObjectClient IrOnly False) roots layers)
       (JStr name, JStr src, JStr ir, JNull, JStr "interfaces", Some layers) ->
         -- Bootstrap publishes its own assembled compiler package. It still
@@ -115,6 +125,13 @@ parse-serve-request line = case parse-json "<serve-object>" (string-to-bytes lin
       _ -> Err "malformed serve-object request"
   _ -> Err "invalid JSON in serve-object request"
 
+read-layer-delta: forall r. String -> [IO r] Result String Json
+read-layer-delta file = case fs-read (path-from-string file) of
+  Err _ -> Err ("cannot read layer delta: " <> file)
+  Ok bytes -> case parse-json file bytes of
+    Parsed doc [] -> Ok doc
+    _ -> Err ("invalid JSON in layer delta: " <> file)
+
 load-single-layer: forall r. LayerRef -> [IO r] Result String CachedLayer
 load-single-layer ref = case read-package-documents (ref.ref-cpk) of
   Err msg -> Err ("cannot read layer package: " <> msg)
@@ -122,11 +139,12 @@ load-single-layer ref = case read-package-documents (ref.ref-cpk) of
     let (name, hash, payload) = package-contract single in
     case load-packed-contract name hash payload of
       Err msg -> Err ("invalid layer contract: " <> msg)
-      Ok iface -> case fs-read (path-from-string (ref.ref-delta)) of
-        Err _ -> Err ("cannot read layer delta: " <> ref.ref-delta)
-        Ok delta-bytes -> case parse-json (ref.ref-delta) delta-bytes of
-          Parsed delta-doc [] -> Ok (CachedLayer (ref.ref-key) iface (prepare-interface-scope iface) delta-doc (project-interface iface))
-          _ -> Err ("invalid JSON in layer delta: " <> ref.ref-delta)
+      Ok iface ->
+        let finish = \delta -> Ok (CachedLayer (ref.ref-key) iface (prepare-interface-scope iface) delta (project-interface iface)) in
+        if ref.ref-pending then finish (AwaitDelta (ref.ref-delta))
+        else case read-layer-delta (ref.ref-delta) of
+          Ok doc -> finish (LoadedDelta doc)
+          Err msg -> Err msg
   Ok _ -> Err ("layer package must contain a single module: " <> ref.ref-cpk)
 
 -- Populate the cache outside the per-request arena. Layer documents
@@ -138,14 +156,14 @@ load-request-layers: forall r.
   [IO r] Result String (List CachedLayer, WorkerCache)
 load-request-layers refs cache = case refs of
   [] -> Ok ([], cache)
-  ref : rest -> case hash-map-lookup (ref.ref-key) (cache.layers) of
+  ref : rest -> case (if ref.ref-pending then None else hash-map-lookup (ref.ref-key) (cache.layers)) of
     Some cached -> case load-request-layers rest cache of
       Err msg -> Err msg
       Ok (more, cache1) -> Ok (cached : more, cache1)
     None -> case load-single-layer ref of
       Err msg -> Err msg
       Ok loaded ->
-        let cache1 = WorkerCache (hash-map-insert (ref.ref-key) loaded (cache.layers)) (cache-interface-contracts (cache.contracts) (loaded.layer-projection)) in
+        let cache1 = if ref.ref-pending then cache else WorkerCache (hash-map-insert (ref.ref-key) loaded (cache.layers)) (cache-interface-contracts (cache.contracts) (loaded.layer-projection)) in
         case load-request-layers rest cache1 of
           Err msg -> Err msg
           Ok (more, cache2) -> Ok (loaded : more, cache2)
@@ -164,31 +182,50 @@ compare-interface-names left right =
 data LayerPrefix
   | LayerPrefix: String -> LayerIndexes -> LayerPrefix
 
-extend-indexes: LayerIndexes -> CachedLayer -> Result String LayerIndexes
-extend-indexes prior layer =
-  case extend-runtime-object (prior.indexed-provider) (layer.layer-iface) (layer.layer-delta) of
-    Err message -> Err message
-    Ok provider ->
-      let entry = layer.layer-scope
-          header = entry.scope-header
-      in Ok (LayerIndexes provider (add-projection (prior.indexed-nominals) (layer.layer-projection))
-        (add-resolution-scope entry (prior.indexed-scopes))
-        (hash-map-insert (header.name) header (prior.indexed-fixities)))
+add-scope: LayerIndexes -> CachedLayer -> LayerIndexes
+add-scope prior layer =
+  let entry = layer.layer-scope
+      header = entry.scope-header
+  in LayerIndexes (prior.indexed-provider) (add-projection (prior.indexed-nominals) (layer.layer-projection))
+    (add-resolution-scope entry (prior.indexed-scopes))
+    (hash-map-insert (header.name) header (prior.indexed-fixities)) (prior.pending-layers)
 
+-- Only complete prefixes enter the cache. A preview can occur anywhere
+-- in topological order, so defer its entire ABI suffix, in that order.
 request-indexes: LayerIndexes -> List CachedLayer -> List LayerPrefix -> Result String (LayerIndexes, List LayerPrefix)
 request-indexes prior layers previous = case layers of
   [] -> Ok (prior, [])
-  layer : rest ->
-    let step = case previous of
-          LayerPrefix key saved : more | key == layer.layer-key -> Ok (saved, more)
-          _ -> case extend-indexes prior layer of
-            Err message -> Err message
-            Ok next -> Ok (next, [])
-    in case step of
-      Err message -> Err message
-      Ok (next, remaining) -> case request-indexes next rest remaining of
+  layer : rest -> case layer.layer-delta of
+    AwaitDelta _ -> Ok (foldl add-scope (LayerIndexes { ..prior, pending-layers = layers }) layers, [])
+    LoadedDelta delta ->
+      let step = case previous of
+            LayerPrefix key saved : more | key == layer.layer-key -> Ok (saved, more)
+            _ -> case extend-runtime-object (prior.indexed-provider) (layer.layer-iface) delta of
+              Err message -> Err message
+              Ok provider -> Ok (add-scope (LayerIndexes { ..prior, indexed-provider = provider }) layer, [])
+      in case step of
         Err message -> Err message
-        Ok (final, suffix) -> Ok (final, LayerPrefix (layer.layer-key) next : suffix)
+        Ok (next, remaining) -> case request-indexes next rest remaining of
+          Err message -> Err message
+          Ok (final, suffix) -> Ok (final, LayerPrefix (layer.layer-key) next : suffix)
+
+await-delta: forall r. String -> [IO r] Result String Json
+await-delta file = do
+  _ <- ioWrite (string-to-bytes "{\"await\":true}\n")
+  case read-stdin-line (string-to-bytes "\n") (string-to-bytes "\r") of
+    InputLine "resume" -> read-layer-delta file
+    _ -> Err "dependency did not publish its ABI"
+
+finish-provider: forall r. RuntimeObject -> List CachedLayer -> [IO r] Result String RuntimeObject
+finish-provider provider layers = case layers of
+  [] -> Ok provider
+  layer : rest -> do
+    result <- case layer.layer-delta of LoadedDelta doc -> Ok doc; AwaitDelta file -> await-delta file
+    case result of
+      Err msg -> Err msg
+      Ok delta -> case extend-runtime-object provider (layer.layer-iface) delta of
+        Err msg -> Err msg
+        Ok next -> finish-provider next rest
 
 -- Validate the whole requested set before consulting the object indexes.
 -- Keep reusable state outside the phase arena and leave it before returning.
@@ -197,13 +234,13 @@ run-served-module base contracts req layers previous =
   let ir = path-from-string (req.req-ir) in
   case (case req.req-output of
     ObjectClient _ _ -> Ok ()
-    LibraryLayer path -> replace-object-package (path-from-string path) (string-to-bytes "")) of
+    LibraryLayer path _ -> replace-object-package (path-from-string path) (string-to-bytes "")) of
     Err _ -> (pipeline-write-failed, previous)
     Ok _ ->
       let added-ifaces = map (\l -> (l: CachedLayer).layer-iface) layers
           ctx = base.base-ctx
           checked-interfaces = case req.req-output of
-            LibraryLayer _ -> extend-validated-interfaces ctx added-ifaces
+            LibraryLayer _ _ -> extend-validated-interfaces ctx added-ifaces
             ObjectClient _ _ -> case added-ifaces of
               [] -> Ok ctx.base-validated
               _ -> validate-interfaces (sort-by compare-interface-names (((ctx.base-validated).interfaces-members) <> added-ifaces))
@@ -222,7 +259,7 @@ run-served-module base contracts req layers previous =
             (status, path)
 
 emit-served-module: forall r. ServeObjectBase -> ContractCache -> ServeObjectRequest -> ValidatedInterfaces -> LayerIndexes -> [IO r] Int
-emit-served-module base contracts req admitted (LayerIndexes provider index scopes fixities) =
+emit-served-module base contracts req admitted (LayerIndexes provider index scopes fixities pending) =
   let ir = path-from-string (req.req-ir)
       name = req.req-name
       source = req.req-source
@@ -234,7 +271,7 @@ emit-served-module base contracts req admitted (LayerIndexes provider index scop
       emit-object-client-using-tuned tuning inlining False True profile mode save admitted.interfaces-members provider
         (\module-name src -> parse-for-tuning tuning module-name src fixities)
         (prepare-object-client-cached scopes contracts tuning profile admitted) source ir
-    LibraryLayer path -> do
+    LibraryLayer path preview -> do
       let abi = path-from-string path
       roots-res <- if string-length (req.req-roots) == 0 then Ok []
                    else read-object-unit-roots (req.req-roots)
@@ -250,10 +287,10 @@ emit-served-module base contracts req admitted (LayerIndexes provider index scop
                 let check = prepare-object-client-cached scopes (with-nominal-index contracts index) tuning profile admitted bytes
                 in case check view of
                   Err msg -> write-failure ir msg pipeline-check-refused
-                  Ok checked ->
-                    emit-served-library-object-tuned tuning profile inlining requested view
-                      check
-                      checked admitted bytes provider ir abi
+                  Ok checked -> case finish-provider provider pending of
+                    Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-interface-failed
+                    Ok ready -> emit-served-library-object-tuned tuning profile inlining requested view
+                      check checked admitted bytes ready ir abi preview
             Parsed program errors -> write-failure ir (render-bundle (Bundle name bytes errors)) pipeline-parse-failed
 
 #[diverges]
@@ -294,6 +331,6 @@ serve-object-worker-tuned tuning inlining profile manifest configuration =
             projections = map project-interface ((base-ctx.base-validated).interfaces-members)
             contracts = foldl cache-interface-contracts empty-contract-cache projections
             nominals = foldl add-projection empty-nominal-index projections
-            base = ServeObjectBase base-ctx (LayerIndexes provider nominals (prepare-resolution-cache scopes (base-ctx.base-validated)) fixities) tuning (effective-inlining tuning inlining) profile
+            base = ServeObjectBase base-ctx (LayerIndexes provider nominals (prepare-resolution-cache scopes (base-ctx.base-validated)) fixities []) tuning (effective-inlining tuning inlining) profile
           in case ioWrite (string-to-bytes "ready\n") of
             _ -> serve-object-loop (string-to-bytes "\n") (string-to-bytes "\r") base (WorkerCache hash-map-empty contracts) []

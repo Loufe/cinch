@@ -644,29 +644,33 @@ impl ServeWorker {
         }
     }
 
-    fn run_request(&mut self, request_json: &[u8]) -> Result<i32, String> {
-        self.stdin
-            .write_all(request_json)
+    fn send_line(&mut self, line: &[u8]) -> Result<(), String> {
+        self.stdin.write_all(line)
             .and_then(|_| self.stdin.write_all(b"\n"))
             .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("serve-object write failed: {e}"))?;
-        let mut reply = String::new();
-        let n = self
-            .stdout
-            .read_line(&mut reply)
-            .map_err(|e| format!("serve-object read failed: {e}"))?;
-        if n == 0 {
-            return Err("serve-object worker exited unexpectedly".into());
+            .map_err(|e| format!("serve-object write failed: {e}"))
+    }
+
+    fn run_request(&mut self, request: &[u8], pipeline: &mut Pipeline) -> Result<i32, String> {
+        self.send_line(request)?;
+        loop {
+            let mut reply = String::new();
+            if io(self.stdout.read_line(&mut reply))? == 0 {
+                return Err("serve-object worker exited unexpectedly".into());
+            }
+            let doc = json::parse(&reply).map_err(|e| format!("serve-object bad reply: {e}"))?;
+            if doc.get_bool("await") == Some(true) {
+                let pending = pipeline.pending.as_mut().ok_or("unexpected dependency wait")?;
+                let ready = pending.admit()?;
+                self.send_line(if ready { b"resume" } else { b"cancel" })?;
+            } else if doc.get_bool("preview") == Some(true) {
+                let (name, tx) = pipeline.announce.take().ok_or("unexpected interface preview")?;
+                let _ = tx.send(Event::Preview(name));
+            } else {
+                return doc.get_i64("status").map(|code| code as i32)
+                    .ok_or_else(|| format!("serve-object reply missing status: {}", reply.trim()));
+            }
         }
-        let doc = json::parse(&reply).map_err(|e| format!("serve-object bad reply: {e}"))?;
-        let status = doc
-            .get("status")
-            .and_then(|v| match v {
-                Json::Int(i) => Some(*i as i32),
-                _ => None,
-            })
-            .ok_or_else(|| format!("serve-object reply missing status: {}", reply.trim()))?;
-        Ok(status)
     }
 
     fn request_shutdown(&mut self) {
@@ -775,12 +779,17 @@ impl ServeObjectPool {
         output: ServedOutput<'_>,
         dependencies: &[String],
         built: &BTreeMap<String, Arc<Built>>,
+        pipeline: &mut Pipeline,
     ) -> Result<Option<i32>, String> {
-        let keys: Vec<_> = dependencies.iter().map(|dep| built[dep].layer_sha256.as_str()).collect();
+        let keys: Vec<_> = dependencies.iter().filter_map(|dep| built.get(dep))
+            .map(|layer| layer.layer_sha256.as_str()).collect();
         let Some(mut worker) = self.checkout(&keys)? else {
             return Ok(None);
         };
         let layers = array(dependencies.iter().map(|dep| {
+            if let Some(wait) = pipeline.pending.as_ref().filter(|wait| &wait.name == dep) {
+                return wait.layer();
+            }
             let layer = &built[dep];
             let dir = layer.external_dir.clone()
                 .unwrap_or_else(|| self.config.out.join("modules").join(module_dir_name(dep)));
@@ -798,6 +807,9 @@ impl ServeObjectPool {
         ];
         match output {
             ServedOutput::Layer { package, roots } => {
+                if pipeline.announce.is_some() {
+                    fields.push(("preview", s(path_str(&package.with_file_name(PREVIEW)))));
+                }
                 fields.push(("abi", s(path_str(package))));
                 fields.push(("roots", s(roots.map(path_str).unwrap_or_default())));
             }
@@ -812,7 +824,7 @@ impl ServeObjectPool {
             }
         }
         let request = pack_interfaces::canonical(&json::obj(fields));
-        match worker.run_request(&request) {
+        match worker.run_request(&request, pipeline) {
             Ok(code) => {
                 if code == 0 || code == ROOTS_REQUESTED {
                     for key in keys {
@@ -829,7 +841,10 @@ impl ServeObjectPool {
                 }
                 Ok(Some(code))
             }
-            Err(_) => {
+            Err(error) => {
+                if std::env::var_os("CINCH_MODULE_TRACE").is_some() {
+                    eprintln!("worker error: {error}");
+                }
                 self.record_dead(worker);
                 Ok(None)
             }
@@ -1326,6 +1341,7 @@ fn dispatch_miss(active: usize, capacity: Option<usize>, jobs: usize, starting: 
 }
 
 enum Front {
+    Deferred,
     Miss(PendingModule),
     Ready(Built),
     /// The module's package, published although its code requests library
@@ -1422,8 +1438,13 @@ impl StageModules {
 
 // Keep the exact dependency snapshot used to derive the cache key until
 // the miss receives a worker. Cache hits need no compiler process.
+enum PendingKey {
+    Known(String),
+    Await(PendingLayer),
+}
+
 struct PendingModule {
-    key: String,
+    key: PendingKey,
     roots: Vec<Json>,
     dependencies: BTreeMap<String, Arc<Built>>,
 }
@@ -1546,7 +1567,7 @@ fn lookup_module(
     }
 
     Ok(Front::Miss(PendingModule {
-        key,
+        key: PendingKey::Known(key),
         roots,
         dependencies: built,
     }))
@@ -1557,12 +1578,17 @@ fn compile_module(
     serve_pool: &ServeObjectPool,
     module: &str,
     job: PendingModule,
+    notify: Option<mpsc::Sender<Event>>,
 ) -> Result<Front, String> {
-    let PendingModule {
-        key,
-        roots,
-        dependencies: built,
-    } = job;
+    let PendingModule { key, roots, dependencies: mut built } = job;
+    let (known, pending) = match key {
+        PendingKey::Known(key) => (Some(key), None),
+        PendingKey::Await(layer) => (None, Some(layer)),
+    };
+    let mut pipeline = Pipeline {
+        announce: notify.map(|tx| (module.to_owned(), tx)),
+        pending,
+    };
     let directory = config.out.join("modules").join(module_dir_name(module));
     let ModulePaths {
         stamp,
@@ -1608,8 +1634,20 @@ fn compile_module(
         ServedOutput::Layer { package: &packed, roots: requests_path.as_deref() },
         &config.graph.closure[module],
         &built,
+        &mut pipeline,
     )?;
 
+    // No output, diagnostic or stamp from speculative work is usable
+    // without the final dependency. Retry normally if the worker exited
+    // before reaching its ABI barrier, including on an early refusal.
+    if let Some(wait) = pipeline.pending {
+        let Some(layer) = wait.accepted else { return Ok(Front::Deferred) };
+        if std::env::var_os("CINCH_MODULE_TRACE").is_some() {
+            eprintln!("pipeline: {module} checked ahead of {}", wait.name);
+        }
+        built.insert(wait.name, layer);
+    }
+    let key = known.unwrap_or_else(|| hash(&frontend_key(config, module, &roots, &built)));
     let (previous, usage, code) = if let Some(code) = served {
         if code != 0 && code != ROOTS_REQUESTED {
             return Ok(Front::Refused(
@@ -1729,6 +1767,8 @@ const PRIORITY_FRONTEND: u8 = 1;
 const PRIORITY_OBJECT: u8 = 0;
 
 mod objects;
+mod overlap;
+use overlap::{PendingLayer, Pipeline, PREVIEW};
 
 enum Job {
     Single(Box<dyn FnOnce() + Send>),
@@ -1896,6 +1936,7 @@ enum ObjectUnit {
 }
 
 enum Event {
+    Preview(String),
     WorkerReady(Result<(), String>),
     Front(String, Result<Front, String>, mpsc::Sender<()>),
     Object(
@@ -2139,7 +2180,7 @@ impl Builder {
         while self.objects_pending > 0 {
             match self.rx.recv().map_err(|e| e.to_string())? {
                 Event::Object(unit, r) => self.object_done(unit, r)?,
-                Event::WorkerReady(_) | Event::Front(..) => return Err("unexpected frontend completion".into()),
+                Event::WorkerReady(_) | Event::Preview(_) | Event::Front(..) => return Err("unexpected frontend completion".into()),
             }
         }
         Ok(())
@@ -2223,17 +2264,25 @@ impl Builder {
         let mut running = 0;
         let mut misses = Vec::from_iter(schedule.modules.iter().map(|_| None));
         let mut compiling = BTreeSet::new();
+        let mut previews = Vec::new();
         let mut starting = false;
         let mut requested = Vec::new();
         let mut errors = Vec::new();
         let mut library_requests = String::new();
         let mut partial_modules = Vec::new();
         let mut handoff = None;
+        let mut waiting = BTreeMap::new();
+        // Warm lookups depend on completed ABI hashes and must still run first.
+        let overlap = config.shared_module_cache.is_none() && config.prebuilt.is_none()
+            && self.pool.threads.len() > 1 && std::env::var("CINCH_MODULE_OVERLAP").as_deref() != Ok("0");
         loop {
             if errors.is_empty() {
                 let capacity = self.serve_pool.capacity();
                 schedule.ready.retain(|&i| {
                     let (name, weight) = schedule.modules[i];
+                    if compiling.contains(name) {
+                        return true;
+                    }
                     if misses[i].is_some() {
                         match dispatch_miss(
                             compiling.len(),
@@ -2255,13 +2304,14 @@ impl Builder {
                                 let job = misses[i].take().unwrap();
                                 let config = self.config.clone();
                                 let pool = self.serve_pool.clone();
+                                let notify = (overlap && !schedule.dependents[i].is_empty()).then(|| self.tx.clone());
                                 compiling.insert(name.clone());
                                 running += 1;
                                 self.pool.submit_frontend(
                                     weight,
                                     name.clone(),
                                     self.tx.clone(),
-                                    move |name| compile_module(&config, &pool, name, job),
+                                    move |name| compile_module(&config, &pool, name, job, notify),
                                 );
                             }
                         }
@@ -2296,6 +2346,29 @@ impl Builder {
                         errors.push(e);
                     }
                 }
+                Event::Preview(name) => {
+                    previews.push(config.out.join("modules").join(module_dir_name(&name)).join(PREVIEW));
+                    // A preview never publishes the graph vertex. Offer a
+                    // single critical successor a head start with the other
+                    // dependencies already committed.
+                    if errors.is_empty() && requested.is_empty() {
+                        if let Some(i) = schedule.preview_client(&name, &config.out, &compiling) {
+                            let client = schedule.modules[i].0;
+                            let (tx, rx) = mpsc::channel();
+                            let dependencies = config.graph.closure[client].iter()
+                                .filter(|dep| **dep != name)
+                                .map(|dep| (dep.clone(), self.built[dep].clone()))
+                                .collect();
+                            misses[i] = Some(PendingModule {
+                                key: PendingKey::Await(PendingLayer::new(&config, &name, rx)),
+                                roots: self.roots.get(client).cloned().unwrap_or_default(),
+                                dependencies,
+                            });
+                            waiting.insert(name, (i, tx));
+                            schedule.ready.insert(i);
+                        }
+                    }
+                }
                 Event::WorkerReady(result) => {
                     starting = false;
                     if let Err(e) = result {
@@ -2306,7 +2379,22 @@ impl Builder {
                     handoff = Some(release);
                     running -= 1;
                     compiling.remove(&name);
+                    let mut resume = None;
+                    if let Some((i, tx)) = waiting.remove(&name) {
+                        schedule.ready.remove(&i);
+                        if misses[i].take().is_none() {
+                            // Drop the sender on every producer failure, including
+                            // root retries, so a waiting compiler cannot hang.
+                            resume = Some((i, tx));
+                        }
+                    }
                     match result {
+                        Ok(Front::Deferred) => {
+                            let i = schedule.index[name.as_str()];
+                            if schedule.remaining[i] == 0 {
+                                schedule.ready.insert(i);
+                            }
+                        }
                         Ok(Front::Miss(job)) => {
                             let i = schedule.index[name.as_str()];
                             misses[i] = Some(job);
@@ -2323,6 +2411,10 @@ impl Builder {
                             self.compiled += 1;
                             self.built.insert(name.clone(), Arc::new(b));
                             schedule.published(&name);
+                            if let Some((i, tx)) = resume {
+                                schedule.ready.remove(&i);
+                                let _ = tx.send(self.built[&name].clone());
+                            }
                         }
                         Ok(Front::Partial(_, text)) | Ok(Front::Refused(text)) => {
                             let wanted = self.roots_from(&text);
@@ -2393,10 +2485,17 @@ impl Builder {
                             }
                             self.built.insert(name.clone(), Arc::new(b));
                             schedule.published(&name);
+                            if let Some((i, tx)) = resume {
+                                schedule.ready.remove(&i);
+                                let _ = tx.send(self.built[&name].clone());
+                            }
                         }
                     }
                 }
             }
+        }
+        for path in previews {
+            remove(&path)?;
         }
         if !errors.is_empty() {
             return Err(errors.join("\n"));
@@ -2567,6 +2666,7 @@ impl Builder {
                         ServedOutput::Client { publish_interfaces: c.publish_interfaces },
                         &modules,
                         &self.built,
+                        &mut Pipeline::default(),
                     )?
                 };
                 let (code, log) = if let Some(code) = served {

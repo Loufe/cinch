@@ -18,7 +18,7 @@ import cinch/object (RuntimeObject, read-object-unit-roots, object-has-unit-symb
 import cinch/object/admission (RuntimeObjectConfig, read-runtime-object-config, runtime-object-input-files)
 import cinch/object/admission (read-object-runtime-artifact)
 import cinch/runtime-artifact (SelectedRuntimeArtifact)
-import cinch/package-write (encode-object-package)
+import cinch/package-write (PreparedPackage, encode-object-package, finish-package, prepare-package)
 import cinch/parse (parse-program-with-index-tuned)
 import cinch/load (LoadedInterface, ValidatedInterfaces, canonical-interface-validation)
 import cinch/inputs (InterfaceInputs, read-validated-interfaces, read-interface-inputs, interface-package-file)
@@ -527,14 +527,29 @@ check-served-export-collisions rows indexed = case rows of
       else Err "object source disagrees with an admitted interface identity"
     None -> check-served-export-collisions rest indexed
 
+-- A dependency may check against the exported source contract while we
+-- emit code. This separate file is never a completed object package. The
+-- coordinator compares its document with the final package before allowing
+-- the dependent to emit code or commit a cache entry.
+announce-interface: forall r. Option String -> List (String, Json) -> [IO r] Result String PreparedPackage
+announce-interface path exported = case prepare-package (map object-package-row exported) of
+  Err message -> Err message
+  Ok package -> case path of
+    None -> Ok package
+    Some file -> case finish-package package None of
+      Err message -> Err message
+      Ok bytes -> case replace-object-package (path-from-string file) bytes of
+        Err message -> Err message
+        Ok _ -> case ioWrite (string-to-bytes "{\"preview\":true}\n") of _ -> Ok package
+
 -- Fast in-memory path for `--serve-object` (`object == "-"`): checks exported
 -- interfaces directly against `admitted.indexed` and skips rebuilding the
 -- provider manifest closure, emitting identical `unit.ll` and `layer.cpk`.
 emit-served-library-object-tuned: forall r.
   CompileTuning -> TargetProfile -> Bool -> List (String, List Nat) ->
   Program -> (Program -> Result String CheckedProgram) -> CheckedProgram ->
-  ValidatedInterfaces -> Bytes -> RuntimeObject -> Path -> Path -> [IO r] Int
-emit-served-library-object-tuned tuning profile inlining requested view recheck checked admitted source provider ir abi =
+  ValidatedInterfaces -> Bytes -> RuntimeObject -> Path -> Path -> Option String -> [IO r] Int
+emit-served-library-object-tuned tuning profile inlining requested view recheck checked admitted source provider ir abi preview =
   let interfaces = admitted.interfaces-members in
   case runtime-library-unit-roots checked requested of
     Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
@@ -542,20 +557,22 @@ emit-served-library-object-tuned tuning profile inlining requested view recheck 
       Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-emit-refused
       Ok exported -> case check-served-export-collisions exported (admitted.indexed) of
         Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
-        Ok _ -> case emit-with-on-demand-instantiation view recheck (\c -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining c (Some provider) roots) checked of
-          Err errors -> if library-roots-requested errors
-            then publish-with-root-requests tuning profile inlining checked provider roots exported errors ir abi
-            else write-failure ir (render-diagnostics errors) pipeline-emit-refused
-          Ok (text, units, facts) ->
-            if (case object-field "unpublished_dictionaries" facts of JBool True -> True; other -> False) then
-              write-failure ir "bootstrap.object: reached source dictionaries require physical factory and method metadata" pipeline-emit-refused
-            else case index-object-output-units units provider hash-map-empty of
-              None -> write-failure ir "bootstrap.object: source and provider symbols collide" pipeline-emit-refused
-              Some indexed -> case object-conditional-methods exported indexed JObjEnd of
-                Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
-                Ok rows -> case fs-write ir (string-to-bytes text) of
-                  Err _ -> pipeline-write-failed
-                  Ok _ -> publish-library-package (map object-package-row exported) (JObj "facts" (object-set "dictionaries" rows facts) (JObj "units" units JObjEnd)) ir abi
+        Ok _ -> case announce-interface preview exported of
+          Err message -> write-failure ir message pipeline-write-failed
+          Ok package -> case emit-with-on-demand-instantiation view recheck (\c -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining c (Some provider) roots) checked of
+            Err errors -> if library-roots-requested errors
+              then publish-with-root-requests tuning profile inlining checked provider roots exported errors ir abi
+              else write-failure ir (render-diagnostics errors) pipeline-emit-refused
+            Ok (text, units, facts) ->
+              if (case object-field "unpublished_dictionaries" facts of JBool True -> True; other -> False) then
+                write-failure ir "bootstrap.object: reached source dictionaries require physical factory and method metadata" pipeline-emit-refused
+              else case index-object-output-units units provider hash-map-empty of
+                None -> write-failure ir "bootstrap.object: source and provider symbols collide" pipeline-emit-refused
+                Some indexed -> case object-conditional-methods exported indexed JObjEnd of
+                  Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
+                  Ok rows -> case fs-write ir (string-to-bytes text) of
+                    Err _ -> pipeline-write-failed
+                    Ok _ -> publish-encoded-package (finish-package package (Some (JObj "facts" (object-set "dictionaries" rows facts) (JObj "units" units JObjEnd)))) ir abi
 
 prepare-library-object: forall r. TargetProfile -> Bool -> List (String, List Nat) -> CheckedProgram -> List LoadedInterface -> Bytes -> RuntimeObject -> Json -> Bytes -> Path -> Path -> Path -> [IO r] Int
 prepare-library-object profile inlining requested checked interfaces source provider document provider-code ir object abi =
@@ -617,7 +634,11 @@ write-library-object profile document closure exported text units facts provider
 -- its facts alone, the two things `object-manifest` would have merged.
 publish-library-package: forall r. List (String, String, Json) -> Json -> Path -> Path -> [IO r] Int
 publish-library-package rows metadata ir abi =
-  case encode-object-package rows metadata of
+  publish-encoded-package (encode-object-package rows metadata) ir abi
+
+publish-encoded-package: forall r. Result String Bytes -> Path -> Path -> [IO r] Int
+publish-encoded-package encoded ir abi =
+  case encoded of
     Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-write-failed
     Ok bytes -> case fs-write (refusal-path ir) (string-to-bytes "") of
       Err error -> pipeline-write-failed
