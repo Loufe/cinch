@@ -14,7 +14,7 @@ import cinch/usage (UsageShape, usage-single-field)
 import cinch/document
 import algebra/semigroup
 import data/char (char-code)
-import data/list (all, reverse, elem, any, find, elem-index, filter, filter-map, map)
+import data/list (all, is-empty, reverse, elem, any, find, elem-index, filter, filter-map, map)
 import data/machine (max-bound-u64, wrapping-i64-to-u64)
 import data/nat (nat-from-int, nat-div, nat-rem, checked-div, checked-rem, nat-to-int, checked-nat-to-i64)
 import data/string (string-length, unpack)
@@ -771,8 +771,11 @@ partition-all-niche-ctors ctors = case ctors of
       [] -> ((c.constructor-name) : nulls, pays)
       fs -> (nulls, ((c.constructor-name, fs) : pays))
 
+at-least-two: forall a. List a -> Bool
+at-least-two xs = case xs of _ : _ : _ -> True; other -> False
+
 has-multi-field: List (String, List UType) -> Bool
-has-multi-field pays = any (\(cname, fs) -> niche-list-len fs >= 2) pays
+has-multi-field pays = any (\(cname, fs) -> at-least-two fs) pays
 
 unwrap-single-payloads: List (String, List UType) -> List (String, UType)
 unwrap-single-payloads pays = filter-map (\pay -> case pay of (cname, [pty]) -> Some (cname, pty); other -> None) pays
@@ -847,18 +850,17 @@ build-nullary-enum idx names = case names of
   [] -> []
   cname : rest -> (NicheNullary cname idx) : (build-nullary-enum (idx + 1) rest)
 
-niche-list-len: forall a. List a -> Nat
-niche-list-len xs = case xs of [] -> 0; _ : rest -> 1 + niche-list-len rest
-
+-- Gap selection and range extension both prepend to the same reversed
+-- accumulator. Restore constructor order only once at the end.
 alloc-range-sentinels: Nat -> Int -> Int -> Int -> Int -> List Int -> List Int -> Result String (List Int, Int, Int, List Int)
-alloc-range-sentinels need min-b max-b lo hi excl acc =
-  if need == 0 then Ok (acc, lo, hi, excl)
-  else case excl of
-    ex : more -> alloc-range-sentinels (need - 1) min-b max-b lo hi more (acc <> [ex])
-    [] ->
-      if lo > min-b then alloc-range-sentinels (need - 1) min-b max-b (lo - 1) hi [] (acc <> [lo - 1])
-      else if hi < max-b then alloc-range-sentinels (need - 1) min-b max-b lo (hi + 1) [] (acc <> [hi + 1])
-      else Err "repr(niche) cannot find enough unused niche values for nullary constructors"
+alloc-range-sentinels need lower upper lo hi excl acc =
+  if need == 0 then Ok (reverse acc, lo, hi, excl)
+  else case first-sentinel lower upper lo hi excl of
+    None -> Err "repr(niche) cannot find enough unused niche values for nullary constructors"
+    Some word -> case excl of
+      _ : more -> alloc-range-sentinels (need - 1) lower upper lo hi more (word : acc)
+      [] -> if lo > lower then alloc-range-sentinels (need - 1) lower upper word hi [] (word : acc)
+            else alloc-range-sentinels (need - 1) lower upper lo word [] (word : acc)
 
 -- An applied payload may have a spare word even when its type parameter
 -- did not. Use the same domain and sentinel order as declaration layouts.
@@ -869,24 +871,29 @@ specialized-niche bits ty = case extract-niche-domain bits [] [] [] [] [] ty of
   other -> None
 
 first-sentinel: Int -> Int -> Int -> Int -> List Int -> Option Int
-first-sentinel lower upper lo hi excl = case alloc-range-sentinels 1 lower upper lo hi excl [] of
-  Ok ([word], _, _, _) -> Some word
-  other -> None
+first-sentinel lower upper lo hi excl = case excl of
+  word : _ -> Some word
+  [] -> if lo > lower then Some (lo - 1)
+        -- The domain starts within its carrier and refinements only
+        -- lower hi. Equality detects exhaustion for both signed and
+        -- unsigned words without ordering the unsigned maximum as Int.
+        else if hi == upper then None
+        else Some (hi + 1)
 
 #[diverges]
 alloc-even-sentinels: Nat -> Int -> List Int -> List Int -> (List Int, List Int)
 alloc-even-sentinels need cand used acc =
-  if need == 0 then (acc, used)
+  if need == 0 then (reverse acc, used)
   else if elem cand used then alloc-even-sentinels need (cand + 2) used acc
-  else alloc-even-sentinels (need - 1) (cand + 2) (cand : used) (acc <> [cand])
+  else alloc-even-sentinels (need - 1) (cand + 2) (cand : used) (cand : acc)
 
 #[diverges]
 alloc-obj-sentinels: Nat -> Int -> List Int -> List Int -> (List Int, List Int)
 alloc-obj-sentinels need next-odd used acc =
-  if need == 0 then (acc, used)
-  else if not (elem 0 used) then alloc-obj-sentinels (need - 1) next-odd (0 : used) (acc <> [0])
+  if need == 0 then (reverse acc, used)
+  else if not (elem 0 used) then alloc-obj-sentinels (need - 1) next-odd (0 : used) (0 : acc)
   else if elem next-odd used then alloc-obj-sentinels need (next-odd + 2) used acc
-  else alloc-obj-sentinels (need - 1) (next-odd + 2) (next-odd : used) (acc <> [next-odd])
+  else alloc-obj-sentinels (need - 1) (next-odd + 2) (next-odd : used) (next-odd : acc)
 
 any-nonzero: List Int -> Bool
 any-nonzero xs = any (\first -> first /= 0) xs
@@ -939,7 +946,7 @@ sort-intervals arms = case arms of
 take-gap-values: Nat -> Int -> Int -> List Int -> (Nat, List Int)
 take-gap-values need cur limit acc =
   if need == 0 || cur >= limit then (need, acc)
-  else take-gap-values (need - 1) (cur + 1) limit (acc <> [cur])
+  else take-gap-values (need - 1) (cur + 1) limit (cur : acc)
 
 #[diverges]
 alloc-from-gaps: Nat -> List (Int, Int) -> List Int -> (Nat, List Int)
@@ -1006,18 +1013,18 @@ niche-small-raw dom = case dom of
 #[diverges]
 alloc-tagged-sentinels: Nat -> Bool -> Int -> List Int -> Bool -> List Int -> Result String (List Int, Bool, List Int)
 alloc-tagged-sentinels need used-null next-odd used-odd odd-full acc =
-  if need == 0 then Ok (acc, used-null, used-odd)
-  else if not used-null then alloc-tagged-sentinels (need - 1) True next-odd used-odd odd-full (acc <> [0])
+  if need == 0 then Ok (reverse acc, used-null, used-odd)
+  else if not used-null then alloc-tagged-sentinels (need - 1) True next-odd used-odd odd-full (0 : acc)
   else if odd-full then Err "repr(niche) cannot find enough unused niche values for nullary constructors"
   else if elem next-odd used-odd then alloc-tagged-sentinels need used-null (next-odd + 2) used-odd odd-full acc
-  else alloc-tagged-sentinels (need - 1) used-null (next-odd + 2) (next-odd : used-odd) odd-full (acc <> [next-odd])
+  else alloc-tagged-sentinels (need - 1) used-null (next-odd + 2) (next-odd : used-odd) odd-full (next-odd : acc)
 
 #[diverges]
 alloc-nan-sentinels: Nat -> Int -> List Int -> List Int -> (List Int, List Int)
 alloc-nan-sentinels need cand used acc =
-  if need == 0 then (acc, used)
+  if need == 0 then (reverse acc, used)
   else if elem cand used then alloc-nan-sentinels need (cand + 1) used acc
-  else alloc-nan-sentinels (need - 1) (cand + 1) (cand : used) (acc <> [cand])
+  else alloc-nan-sentinels (need - 1) (cand + 1) (cand : used) (cand : acc)
 
 #[diverges]
 extract-all-domains: Nat -> List Request -> List String -> List CoreData -> List UsageShape -> List String -> List (String, UType) -> Result String (List (String, UType, NicheDomain))
@@ -1056,20 +1063,21 @@ partition-mixed-arms arms = case arms of
         Some (bits, signed, bias) -> Some (ptrs, (cn, bits, signed, bias) : smalls)
         None -> None)))
 
-ctor-short-name-chars: List Char -> List Char -> List Char
-ctor-short-name-chars chars acc = case chars of
-  [] -> acc
-  ch : rest -> if char-code ch == 46 then ctor-short-name-chars rest [] else ctor-short-name-chars rest (acc <> [ch])
-
+-- Only the final component matters. Test a bounded suffix without
+-- unpacking the qualified name or rebuilding its member character by character.
 is-hot-ctor-name: String -> Bool
 is-hot-ctor-name name =
-  let short = pack (ctor-short-name-chars (unpack name) []) in
-  short == "Ok" || short == "Right" || short == "Some" || short == "Found" || short == "Good" || short == "Just"
+  name == "Ok" || string-ends-with ".Ok" name
+  || name == "Right" || string-ends-with ".Right" name
+  || name == "Some" || string-ends-with ".Some" name
+  || name == "Found" || string-ends-with ".Found" name
+  || name == "Good" || string-ends-with ".Good" name
+  || name == "Just" || string-ends-with ".Just" name
 
 hoist-hot-ptr: List String -> List String -> Option (String, List String)
 hoist-hot-ptr before rest = case rest of
   [] -> None
-  cn : more -> if is-hot-ctor-name cn then Some (cn, before <> more) else hoist-hot-ptr (before <> [cn]) more
+  cn : more -> if is-hot-ctor-name cn then Some (cn, reverse before <> more) else hoist-hot-ptr (cn : before) more
 
 order-ptr-arms: List String -> List String
 order-ptr-arms ptrs = case ptrs of
@@ -1132,13 +1140,14 @@ niche-multi-layout word-bits layouts autos datas shapes seen nulls all-pays =
       other -> (case partition-packed-arms multi-arms of
         None -> Err "repr(niche) multi-field constructors must bit-pack into a single 64-bit word"
         Some (ptrs, packs) ->
-          let n-ptrs = niche-list-len ptrs in
-          if n-ptrs >= 1 && n-ptrs <= 3 && niche-list-len packs >= 1 then
+          let n-ptrs = list-length ptrs in
+          let n-packs = list-length packs in
+          if n-ptrs >= 1 && n-ptrs <= 3 && n-packs >= 1 then
             let ordered-ptrs = order-ptr-arms ptrs in
             let (used-null, null0-ctors, rem-nulls) = (case nulls of
                   [] -> (False, [], [])
                   n0 : more-n -> (True, [NicheNullary n0 0], more-n)) in
-            let n-odd = niche-list-len packs + niche-list-len rem-nulls
+            let n-odd = n-packs + list-length rem-nulls
                 subtag-bits = bits-for-count n-odd
                 shift = 1 + subtag-bits
                 mask = pow2-int shift - 1
@@ -1148,15 +1157,15 @@ niche-multi-layout word-bits layouts autos datas shapes seen nulls all-pays =
                 let rem-null-ctors = (if n-odd == 0 then [] else make-odd-rem-nulls (nat-to-int (n-odd - 1)) rem-nulls) in
                 let (ptr-ctors, ptags) = make-ptr-ctors used-null 0 ordered-ptrs in
                 Ok (2, null0-ctors <> rem-null-ctors <> packed-ctors <> ptr-ctors, NicheTaggedObj ptags used-null [] True))
-          else if n-ptrs == 0 && niche-list-len packs >= 1 then
-            let total = niche-list-len packs + niche-list-len nulls
+          else if n-ptrs == 0 && n-packs >= 1 then
+            let total = n-packs + list-length nulls
                 tb0 = bits-for-count total
                 tag-bits = if tb0 == 0 then 1 else tb0
                 mask = pow2-int tag-bits - 1
             in (case make-raw-packed-ctors mask tag-bits 0 tag-bits packs of
               None -> Err "repr(niche) multi-field constructors must bit-pack into a single 64-bit word"
               Some (packed-ctors, max-total) ->
-                let null-ctors = make-raw-nulls (nat-to-int (niche-list-len packs)) nulls
+                let null-ctors = make-raw-nulls (nat-to-int n-packs) nulls
                     hi = if max-total < 64 then pow2-int max-total - 1 else (18446744073709551615: Int)
                 in Ok (0, null-ctors <> packed-ctors, NicheUnsigned 0 hi []))
           else Err "repr(niche) multi-field constructors must bit-pack into a single 64-bit word")
@@ -1172,14 +1181,14 @@ niche-layout word-bits layouts autos datas shapes seen d =
       (nulls, all-pays) | has-multi-field all-pays -> niche-multi-layout word-bits layouts autos datas shapes (owner : seen) nulls all-pays
       (nulls, all-pays) -> let pays = unwrap-single-payloads all-pays in case pays of
         [] ->
-          let n = niche-list-len nulls
+          let n = list-length nulls
               hi = if n == 0 then (0: Int) else nat-to-int (n - 1)
           in Ok (0, build-nullary-enum 0 nulls, NicheUnsigned 0 hi [])
         [(pname, pty)] ->
           (case extract-niche-domain word-bits layouts autos datas shapes (owner : seen) pty of
             Err msg -> Err msg
             Ok dom ->
-              let n = niche-list-len nulls in
+              let n = list-length nulls in
               case dom of
                 NicheSigned lo hi excl ->
                   (case alloc-range-sentinels n (0 - 9223372036854775808) 9223372036854775807 lo hi excl [] of
@@ -1222,7 +1231,7 @@ niche-layout word-bits layouts autos datas shapes seen d =
                       let ivs = sort-intervals arms in
                       let min-lo = (case ivs of (l, h) : _ -> l; [] -> 0) in
                       let max-hi = last-hi min-lo ivs in
-                      let (rem, gap-sents) = alloc-from-gaps (niche-list-len nulls) ivs [] in
+                      let (rem, gap-sents) = alloc-from-gaps (list-length nulls) ivs [] in
                       (case alloc-range-sentinels rem min-b max-b min-lo max-hi [] gap-sents of
                         Err _ -> None
                         Ok (sents, lo1, hi1, _) ->
@@ -1238,12 +1247,13 @@ niche-layout word-bits layouts autos datas shapes seen d =
                 None -> (case partition-mixed-arms arm-doms of
                   None -> Err "repr(niche) payload constructors must have provably disjoint value domains or fit in tagged single-word layout"
                   Some (ptrs, smalls) ->
-                    let n-ptrs = niche-list-len ptrs in
+                    let n-ptrs = list-length ptrs in
+                    let n-smalls = list-length smalls in
                     if n-ptrs >= 1 && n-ptrs <= 3 then
                       let ordered-ptrs = order-ptr-arms ptrs in
                       (case smalls of
                         [] ->
-                          let (sents, used1) = alloc-obj-sentinels (niche-list-len nulls) 1 [] [] in
+                          let (sents, used1) = alloc-obj-sentinels (list-length nulls) 1 [] [] in
                           let used-null = elem 0 used1 in
                           let (ptr-ctors, ptags) = make-ptr-ctors used-null 0 ordered-ptrs in
                           Ok (2, pair-nullaries nulls sents <> ptr-ctors, NicheTaggedObj ptags used-null used1 False)
@@ -1251,7 +1261,7 @@ niche-layout word-bits layouts autos datas shapes seen d =
                           let (used-null, null0-ctors, rem-nulls) = (case nulls of
                                 [] -> (False, [], [])
                                 n0 : more-n -> (True, [NicheNullary n0 0], more-n)) in
-                          let n-odd = niche-list-len smalls + niche-list-len rem-nulls
+                          let n-odd = n-smalls + list-length rem-nulls
                               subtag-bits = bits-for-count n-odd
                               shift = 1 + subtag-bits
                           in if all-fit-shift shift smalls then
@@ -1261,15 +1271,15 @@ niche-layout word-bits layouts autos datas shapes seen d =
                             let (ptr-ctors, ptags) = make-ptr-ctors used-null 0 ordered-ptrs in
                             Ok (2, null0-ctors <> rem-null-ctors <> small-ctors <> ptr-ctors, NicheTaggedObj ptags used-null [] True)
                           else Err "repr(niche) payload constructors must have provably disjoint value domains or fit in tagged single-word layout")
-                    else if n-ptrs == 0 && niche-list-len smalls >= 1 then
-                      let total = niche-list-len smalls + niche-list-len nulls
+                    else if n-ptrs == 0 && n-smalls >= 1 then
+                      let total = n-smalls + list-length nulls
                           tb0 = bits-for-count total
                           tag-bits = if tb0 == 0 then 1 else tb0
                           max-b = max-small-bits 0 smalls
                       in if max-b + tag-bits <= 64 then
                         let mask = pow2-int tag-bits - 1 in
                         let small-ctors = make-raw-shifted-ctors mask tag-bits 0 smalls in
-                        let null-ctors = make-raw-nulls (nat-to-int (niche-list-len smalls)) nulls in
+                        let null-ctors = make-raw-nulls (nat-to-int n-smalls) nulls in
                         let total-bits = max-b + tag-bits in
                         let occ = (if not (any-small-signed smalls) && total-bits < 64
                               then NicheUnsigned 0 (pow2-int total-bits - 1) []
@@ -1279,9 +1289,7 @@ niche-layout word-bits layouts autos datas shapes seen d =
                     else Err "repr(niche) payload constructors must have provably disjoint value domains or fit in tagged single-word layout"))
 
 is-builtin-data-name: String -> Bool
-is-builtin-data-name name = case unpack name of
-  c1 : c2 : rest -> char-code c1 == 98 && char-code c2 == 46
-  other -> False
+is-builtin-data-name name = string-starts-with "b." name
 
 surface-export-symbols: Json -> List String -> List String
 surface-export-symbols rows acc = case rows of
@@ -1324,7 +1332,7 @@ all-regular-ctors: String -> Nat -> List CoreConstructor -> Bool
 all-regular-ctors owner arity ctors =
   all (\c -> let sc = c.constructor-scheme in
          let qs = scheme-params sc in
-         niche-list-len qs <= arity
+         list-length qs <= arity
            && all-ktype-quants qs
            && result-args-are-ktype-vars owner (ctor-result-ty (scheme-body sc)) arity) ctors
 
@@ -1387,12 +1395,12 @@ auto-niche-candidates ds layouts datas exported unpacks = case ds of
             let cs = core-data-constructors d in
             let ps = core-data-params d in
             let visible-ok = not (elem name exported) || all-ctors-exported cs exported in
-            let arity-ok = niche-list-len cs >= 2
-                  || (case (ps, cs) of ([], [c0]) -> niche-list-len (core-constructor-fields c0) >= 2; other -> False) in
+            let arity-ok = at-least-two cs
+                  || (case (ps, cs) of ([], [c0]) -> at-least-two (core-constructor-fields c0); other -> False) in
             if arity-ok
               && visible-ok
               && all-ktype-quants ps
-              && all-regular-ctors name (niche-list-len ps) cs
+              && all-regular-ctors name (list-length ps) cs
             then name : more
             else more
           other -> more)))
@@ -1408,7 +1416,7 @@ auto-niche-candidates ds layouts datas exported unpacks = case ds of
             let cs = core-data-constructors d in
             let ps = core-data-params d in
             let visible-ok = not (elem name exported) || all-ctors-exported cs exported in
-            let arity-ok = (case (ps, cs) of ([], [c0]) -> niche-list-len (core-constructor-fields c0) >= 2; other -> False) in
+            let arity-ok = (case (ps, cs) of ([], [c0]) -> at-least-two (core-constructor-fields c0); other -> False) in
             if arity-ok && visible-ok then name : more else more
           other -> more)))
   other : rest -> auto-niche-candidates rest layouts datas exported unpacks
@@ -1475,15 +1483,15 @@ poly-niche-layout word-bits layouts autos datas shapes d =
   let owner = core-data-name d
       ps = core-data-params d
       cs = core-data-constructors d
-  in if is-core-option-or-result owner || niche-list-len ps == 0 || niche-list-len cs < 2 then None
+  in if is-core-option-or-result owner || is-empty ps || not (at-least-two cs) then None
   else case classify-poly-ctors word-bits layouts autos datas shapes owner cs of
     None -> None
     Some (nulls, ptrs, req, has-param) ->
-      let n-ptrs = niche-list-len ptrs in
+      let n-ptrs = list-length ptrs in
       if not has-param || n-ptrs == 0 || n-ptrs > 3 then None
       else
         let ordered-ptrs = order-ptr-arms ptrs in
-        let (sents, used1) = alloc-obj-sentinels (niche-list-len nulls) 1 [] [] in
+        let (sents, used1) = alloc-obj-sentinels (list-length nulls) 1 [] [] in
         let used-null = elem 0 used1 in
         let (ptr-ctors, ptags) = make-ptr-ctors used-null 0 ordered-ptrs in
         Some (req, pair-nullaries nulls sents <> ptr-ctors)

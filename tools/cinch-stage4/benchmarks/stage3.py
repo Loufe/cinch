@@ -42,6 +42,26 @@ PROBES = [
 ]
 
 
+# These clients import library modules and need a worker with the full
+# base interface package and the corresponding library object at link time.
+LIBRARY_PROBES = [
+    ("csr/specialized_niche", 42),
+    ("opt_elision_and_niche/niche_disjoint_multi_payload_and_gap_nullary", 42),
+    ("opt_elision_and_niche/niche_obj_single_and_multi_nullary_leak_free", 42),
+    ("opt_elision_and_niche/niche_nested_obj_avoids_sentinel_collision", 42),
+    ("opt_elision_and_niche/niche_refined_immediate_nat_uses_even_sentinels", 42),
+]
+
+
+def run_probe(work, compiler, source, expected, ir, *objects):
+    subprocess.run(["clang", "-Wl,-dead_strip", ir, *objects, "-o", "probe"],
+                   cwd=work, check=True)
+    result = subprocess.run([work / "probe"], cwd=work, timeout=5,
+                            env=dict(os.environ, CINCH_RC_DEBUG="1", CINCH_LEAK_CHECK="1"))
+    if result.returncode != expected:
+        raise RuntimeError(f"{compiler} compiled {source} to exit {result.returncode}")
+
+
 def smoke(work, compiler, archive):
     # Reuse the same input and output names to catch stale compilation.
     for source, expected in PROBES:
@@ -53,12 +73,7 @@ def smoke(work, compiler, archive):
             ir = (work / "probe.ll").read_bytes()
             if b"call ptr @cinch.typed.alloc.ctor." in ir:
                 raise RuntimeError(f"{compiler} allocated a tuple for local pattern matching")
-        subprocess.run(["clang", "-Wl,-dead_strip", "probe.ll", archive, "-o", "probe"],
-                       cwd=work, check=True)
-        result = subprocess.run([work / "probe"], cwd=work, timeout=5,
-                                env=dict(os.environ, CINCH_RC_DEBUG="1", CINCH_LEAK_CHECK="1"))
-        if result.returncode != expected:
-            raise RuntimeError(f"{compiler} compiled {source} to exit {result.returncode}")
+        run_probe(work, compiler, source, expected, "probe.ll", archive)
 
 
 def worker_refusal(work, compiler, package, config, expected):
@@ -81,7 +96,8 @@ def main():
     if args.runs < 1:
         parser.error("--runs must be positive")
     stage = args.stage3.resolve()
-    archive = json.loads((stage / "base-objects.json").read_text())["runtime_archive"]
+    objects = json.loads((stage / "base-objects.json").read_text())
+    archive = objects["runtime_archive"]
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         corpus = work / "compiler"
@@ -119,7 +135,7 @@ def main():
         # recovery from invalid input and cleanup between phase arenas.
         requests = ["invalid"]
         outputs = []
-        for i, (source, _) in enumerate(PROBES):
+        for i, (source, _) in enumerate(PROBES + LIBRARY_PROBES):
             path = f"input{i}.cinch"
             shutil.copyfile(ROOT / "seed/tests/cinch" / (source + ".cinch"), work / path)
             ir = work / f"client{i}.ll"
@@ -139,7 +155,7 @@ def main():
         modules = ("cinch/epoch", "cinch/host", "cinch/body-scope", "cinch/parse/boundary",
                    "cinch/total-rules", "cinch/property-laws", "cinch/source-forward-fixtures",
                    "cinch/packed-body", "cinch/structural", "cinch/source-natural-witness", "cinch/lowering-scope",
-                   "cinch/stage4/driver", "cinch/stage4/macho")
+                   "cinch/stage4/driver", "cinch/stage4/macho", "cinch/manifest")
         for name in modules:
             module = stage / "modules" / name.replace("/", "__")
             ir = work / (module.name + ".ll")
@@ -179,8 +195,10 @@ def main():
             for artifact, original in layers.items():
                 if artifact.read_bytes() != original.read_bytes():
                     raise RuntimeError(f"{compiler} differs from Stage 3 for {original}")
+            for ir, (source, code) in zip(outputs[len(PROBES):], LIBRARY_PROBES):
+                run_probe(work, compiler, source, code, ir, objects["object"], archive)
             reference = emitted
-            print(f"{compiler.name} recovered from invalid input and compiled {len(PROBES)} clients")
+            print(f"{compiler.name} recovered from invalid input and compiled {len(outputs)} clients")
         print(f"worker LLVM IR, entry outputs and {len(modules)} compiler module interfaces match byte for byte")
 
 
