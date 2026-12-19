@@ -861,21 +861,16 @@ impl BootstrapContext {
             let data = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
             files.insert(rel, data);
         }
-        let mut abi_source = runtime_abi_source_for_root(&self.root, abi)?;
+        // Keep the logical version independent of the target and artifact
+        // readers. Name resolution and type syntax need only this leaf.
+        files.insert("cinch/runtime-abi.cinch".into(), runtime_abi_source(abi)?);
         // A genuine origin is not permission to bind a different root's native
         // inputs. Compare the one captured snapshot through the producer's
         // canonical framing; unavailable inputs leave logical collection intact.
         let selected = selected.filter(|artifact| self.seed_sources(&self.root).is_ok_and(
             |sources| artifact.matches_compiler_inputs(&sources, abi as u32, &self.host)));
-        let runtime_identity = selected.map(|artifact| {
-            let receipt = artifact.receipt();
-            (receipt.runtime_abi(), receipt.archive_sha256(), receipt.source_sha256(), receipt.target())
-        });
-        let runtime_record = selected.map(|artifact| artifact.receipt().to_json().to_canonical());
-        abi_source.extend_from_slice(runtime_abi_manifest::cinch_selected_runtime_declarations(
-            runtime_identity, runtime_record.as_deref(),
-        ).as_bytes());
-        files.insert("cinch/runtime-abi.cinch".into(), abi_source);
+        files.insert("cinch/runtime-artifact.cinch".into(),
+            selected_runtime_artifact_source(&self.root, abi, selected)?);
         let host_cinch = match target_triple {
             Some(triple) => host_source_for_triple(triple)?,
             None => host_source(&self.host)?,
@@ -3552,9 +3547,19 @@ pub fn runtime_abi_source(abi: i64) -> Result<Vec<u8>, String> {
 
 /// Retain the actual runtime implementation identity in generated compiler inputs.
 /// Missing source inputs disable physical observations without changing logical ABI checks.
-pub fn runtime_abi_source_for_root(root: &Path, abi: i64) -> Result<Vec<u8>, String> {
-    let mut source = runtime_abi_source(abi)?;
-    source.extend_from_slice(runtime_abi_manifest::cinch_runtime_binding_code().as_bytes());
+pub fn runtime_artifact_source(root: &Path, abi: i64) -> Result<Vec<u8>, String> {
+    selected_runtime_artifact_source(root, abi, None)
+}
+
+fn selected_runtime_artifact_source(
+    root: &Path,
+    abi: i64,
+    selected: Option<&crate::runtime_build::RuntimeArtifactAuthority>,
+) -> Result<Vec<u8>, String> {
+    if !RUNTIME_ABIS.contains(&abi) {
+        return Err(format!("unsupported compiler runtime ABI: {abi}"));
+    }
+    let mut source = runtime_abi_manifest::cinch_runtime_binding_code().as_bytes().to_vec();
     source.extend_from_slice(runtime_abi_manifest::cinch_foreign_operation_declarations().as_bytes());
     source.extend_from_slice(runtime_abi_manifest::cinch_builtin_operation_declarations().as_bytes());
     source.extend_from_slice(runtime_abi_manifest::cinch_builtin_cabi_declarations().as_bytes());
@@ -3575,6 +3580,14 @@ pub fn runtime_abi_source_for_root(root: &Path, abi: i64) -> Result<Vec<u8>, Str
     source.extend_from_slice(
         runtime_abi_manifest::cinch_identity_declarations(implementation.as_deref()).as_bytes()
     );
+    let runtime_identity = selected.map(|artifact| {
+        let receipt = artifact.receipt();
+        (receipt.runtime_abi(), receipt.archive_sha256(), receipt.source_sha256(), receipt.target())
+    });
+    let runtime_record = selected.map(|artifact| artifact.receipt().to_json().to_canonical());
+    source.extend_from_slice(runtime_abi_manifest::cinch_selected_runtime_declarations(
+        runtime_identity, runtime_record.as_deref(),
+    ).as_bytes());
     Ok(source)
 }
 
