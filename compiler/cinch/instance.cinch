@@ -1,23 +1,18 @@
 -- Typed class contracts and source dictionary constructors. A constructor
 -- binds its factory parameters/context once; each field is a method closure
 -- capturing that same prefix and the dictionary being constructed.
+import cinch/core/scheme (contract-quants-closed, contract-scheme-closed, quant-pairs, scheme-equivalent)
 import cinch/nominal (GlobalSymbol)
-import cinch/type/syntax (KFun, KType, Kind, Quant, TypeFamilyRuleSet, UApp, UBound, UCon, UEnd, UFun, UIndex, UPi, URow, UType, integer-carrier, kind-free-bound, type-all-ids)
+import cinch/type/syntax (KFun, KType, Kind, Quant, UApp, UBound, UCon, UEnd, UFun, UIndex, UPi, URow, UType, integer-carrier, kind-free-bound, type-all-ids)
 import cinch/type/subst (kind-equal, type-kind, valid-kind, valid-type)
-import cinch/type (Requirement, Scheme, map-kind-types, map-requirements, mono, qualified, reduce-types, scheme-body, scheme-params, scheme-requirements, scheme-runtime-arity, substitute-bound, unify-without-index-levels)
+import cinch/type (Requirement, Scheme, map-kind-types, map-requirements, mono, qualified, scheme-body, scheme-params, scheme-requirements, scheme-runtime-arity, substitute-bound)
 import cinch/ast (LawSyntax)
 import cinch/ast/codec (source-law-document)
 import cinch/document (canonical-bytes)
 import data/bytes (bytes-compare)
-import cinch/core/syntax (CAlternative, CApply, CArgument, CArgumentsEnd, CCase, CEArgumentsEnd, CEGiven, CEInstance, CIf, CInt, CLet, CLocal, CMethod, CPAs, CPConstructor, CPDone, CPField, CPInt, CPVar, CPWild, CPrimitive, CProved, CUse, CoreEffect, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-effects, core-type)
-import cinch/core/ops (CoreClause, CoreDefinition, TotalCoreSources)
-import cinch/core/obligations (core-definition-result-types)
-import cinch/core/reduce (core-definition-checked-contracts-closed)
-import cinch/core/bytes (contract-quants-closed, contract-scheme-closed, core-definition-result-types-with-sources)
-import cinch/core (core-definition-typed-contracts-closed)
-import cinch/promote (PromotedFn)
-import cinch/guarded (GuardedBinding)
-import cinch/body-contract (BodyBindings, empty-body-bindings, body-binding, binding-function, binding-matches, binding-name, selected-method-body, method-selection-matches)
+import cinch/core/syntax (CAlternative, CApply, CArgument, CArgumentsEnd, CCase, CEArgumentsEnd, CEGiven, CEInstance, CIf, CInt, CLet, CLocal, CMethod, CPAs, CPConstructor, CPDone, CPField, CPInt, CPVar, CPWild, CPrimitive, CProved, CUse, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-effects, core-type)
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/body-contract (BodyBindings, body-binding, binding-function, binding-matches, binding-name, selected-method-body, method-selection-matches)
 import cinch/builtin (u32-wrapping-operation)
 import cinch/total (TotalFunction, total-decimal-value, total-result)
 import cinch/total-semantics (total-boolean-reading, total-numeric-reading, arithmetic-constant)
@@ -35,10 +30,9 @@ export CoreClass (..), CoreClassMethod, MkCoreClassMethod, MkCoreEquationMethod
 export CoreClassContext (..), class-context-closed, merge-class-contexts
 export class-method-name, class-method-slot, class-method-scheme, class-method-equation, class-closed
 export CoreInstance (..), CoreDictionaryField (..)
-export field-at, find-instance, instance-closed, instance-contracts-closed
-export instance-typed-contracts-representable
+export field-at, find-instance, instance-description
 export find-class, class-target, specialize-method, implementation-scheme, default-annotation-bindings
-export dictionary-method-symbol, scheme-equivalent
+export dictionary-method-symbol
 export FiniteLawResult, FiniteLawSamples, FiniteLawCounterexample, FiniteLawUnavailable, sample-finite-law
 export LawEnvironment (..)
 export LawValue, LawNumber, LawOpaque, LawFunction, LawConstructor, LawField, LawFieldsEnd
@@ -140,8 +134,6 @@ class-method-equation member = case member of
   MkCoreEquationMethod s name slot sc symbol equation -> Some (symbol, equation)
 field-at: Nat -> List CoreDictionaryField -> Option CoreDictionaryField
 field-at slot fields = find (\first -> first.field-slot == slot) fields
-equal-type: UType -> UType -> Bool
-equal-type a b = unify-without-index-levels a b
 declaration-kind: List Quant -> Kind
 declaration-kind qs = case qs of [] -> KType; q : rest -> KFun (q.kind) (declaration-kind rest)
 find-class: String -> List CoreClass -> Option CoreClass
@@ -194,34 +186,6 @@ class-closed description = string-length (description.name) > 0 && contract-quan
   && kind-equal (description.kind) (declaration-kind (description.params))
   && methods-closed description 0 [] (description.methods)
 
--- Alpha comparison checks each binder kind in the already matched prefix.
-quant-pairs: List Quant -> List Quant -> List (Nat, UType) -> Option (List (Nat, UType))
-quant-pairs first second pairs = case (first, second) of
-  ([], []) -> Some pairs
-  (a : rest, b : more) -> if kind-equal (map-kind-types (substitute-bound pairs) (a.kind)) (b.kind) && a.only == b.only then
-    quant-pairs rest more ((a.id, UBound (b.id) (b.name) (b.kind)) : pairs) else None
-  other -> None
-requirement-types-equal: List Requirement -> List Requirement -> Bool
-requirement-types-equal first second = case (first, second) of
-  ([], []) -> True
-  (a : rest, b : more) -> equal-type (a.ty) (b.ty) && requirement-types-equal rest more
-  other -> False
-scheme-equivalent: Scheme -> Scheme -> Bool
-scheme-equivalent first second = contract-scheme-closed first && contract-scheme-closed second && (case quant-pairs (scheme-params first) (scheme-params second) [] of
-  Some pairs -> equal-type (substitute-bound pairs (scheme-body first)) (scheme-body second)
-    && requirement-types-equal (map-requirements (substitute-bound pairs) (scheme-requirements first)) (scheme-requirements second)
-  None -> False)
-requirement-types-equal-in: List TypeFamilyRuleSet -> List PromotedFn -> List Requirement -> List Requirement -> Bool
-requirement-types-equal-in families promoted first second = case (first, second) of
-  ([], []) -> True
-  (a : rest, b : more) -> equal-type (reduce-types families promoted (a.ty)) (reduce-types families promoted (b.ty))
-    && requirement-types-equal-in families promoted rest more
-  other -> False
-scheme-equivalent-in: List TypeFamilyRuleSet -> List PromotedFn -> Scheme -> Scheme -> Bool
-scheme-equivalent-in families promoted first second = contract-scheme-closed first && contract-scheme-closed second && (case quant-pairs (scheme-params first) (scheme-params second) [] of
-  Some pairs -> equal-type (reduce-types families promoted (substitute-bound pairs (scheme-body first))) (reduce-types families promoted (scheme-body second))
-    && requirement-types-equal-in families promoted (map-requirements (substitute-bound pairs) (scheme-requirements first)) (scheme-requirements second)
-  None -> False)
 pair-id: Nat -> List (Nat, UType) -> Bool
 pair-id id pairs = is-some (lookup id pairs)
 highest: List Nat -> Nat
@@ -297,53 +261,17 @@ implementation-scheme factory member = qualified (scheme-params member)
     <> [Requirement "#instance-self" (scheme-body factory)] <> scheme-requirements member) (scheme-body member)
 dictionary-method-symbol: String -> Nat -> String
 dictionary-method-symbol owner slot = string-concat-all ["#instance-method:", owner, ":", int-to-string (nat-to-int slot)]
-fields-closed: BodyBindings -> List GuardedBinding -> CoreClass -> Scheme -> String -> List CoreClassMethod -> List CoreDictionaryField -> Bool
-fields-closed bodies guards description factory symbol members fields = case (members, fields) of
-  ([], []) -> True
-  (member : rest, field : more) -> case specialize-method description factory member of
-    Some expected -> let definition = field.field-definition in
-      field.field-slot == class-method-slot member
-        && definition.name == dictionary-method-symbol symbol (class-method-slot member)
-        && scheme-equivalent (implementation-scheme factory expected) (definition.scheme)
-        && core-definition-checked-contracts-closed bodies guards definition && core-definition-result-types definition
-        && fields-closed bodies guards description factory symbol rest more
-    None -> False
-  other -> False
 target-owner: UType -> Option String
 target-owner ty = case ty of UCon name kind -> Some name; UApp f x -> target-owner f; other -> None
-instance-closed: CoreClassContext -> CoreInstance -> Bool
-instance-closed = instance-contracts-closed empty-body-bindings []
-instance-contracts-closed: BodyBindings -> List GuardedBinding -> CoreClassContext -> CoreInstance -> Bool
-instance-contracts-closed bodies guards context node = let factory = node.scheme in
-  class-context-closed context && signature-requirements (context.class-kinds) (scheme-requirements factory) && string-length (node.name) > 0 && contract-scheme-closed factory && (case target-owner (scheme-body factory) of
-    Some owner -> (case find-class owner (context.classes) of
-      Some description -> class-closed description && class-target description (scheme-body factory) && fields-closed bodies guards description factory (node.name) (description.methods) (node.fields)
-      None -> False)
-    None -> False)
-
--- Dictionary representation retains typed assumptions; it is not the
--- strict instance/body seal above and supplies no verified law authority.
-typed-fields-representable: List TypeFamilyRuleSet -> List PromotedFn -> BodyBindings -> List GuardedBinding -> List CoreEffect -> TotalCoreSources -> CoreClass -> Scheme -> String -> List CoreClassMethod -> List CoreDictionaryField -> Bool
-typed-fields-representable families promoted bodies guards effects sources description factory symbol members fields = case (members, fields) of
-  ([], []) -> True
-  (member : rest, field : more) -> case specialize-method description factory member of
-    Some expected -> let definition = field.field-definition in
-      field.field-slot == class-method-slot member
-        && definition.name == dictionary-method-symbol symbol (class-method-slot member)
-        && scheme-equivalent-in families promoted (implementation-scheme factory expected) (definition.scheme)
-        && core-definition-typed-contracts-closed families promoted bodies guards effects (Some sources) definition
-        && core-definition-result-types-with-sources families bodies guards sources definition
-        && typed-fields-representable families promoted bodies guards effects sources description factory symbol rest more
-    None -> False
-  other -> False
-instance-typed-contracts-representable: List TypeFamilyRuleSet -> List PromotedFn -> BodyBindings -> List GuardedBinding -> List CoreEffect -> TotalCoreSources -> CoreClassContext -> CoreInstance -> Bool
-instance-typed-contracts-representable families promoted bodies guards effects sources context node = let factory = node.scheme in
-  class-context-closed context && signature-requirements (context.class-kinds) (scheme-requirements factory) && string-length (node.name) > 0 && contract-scheme-closed factory && (case target-owner (scheme-body factory) of
-    Some owner -> (case find-class owner (context.classes) of
-      Some description -> class-closed description && class-target description (scheme-body factory)
-        && typed-fields-representable families promoted bodies guards effects sources description factory (node.name) (description.methods) (node.fields)
-      None -> False)
-    None -> False)
+instance-description: CoreClassContext -> CoreInstance -> Option CoreClass
+instance-description context node = let factory = node.scheme in
+  if class-context-closed context && signature-requirements (context.class-kinds) (scheme-requirements factory)
+    && string-length (node.name) > 0 && contract-scheme-closed factory then case target-owner (scheme-body factory) of
+      Some owner -> case find-class owner (context.classes) of
+        Some description -> if class-closed description && class-target description (scheme-body factory) then Some description else None
+        None -> None
+      None -> None
+  else None
 
 -- Values are built only from checked types and fully applied constructors.
 -- Opaque samples can pass through a parametric implementation but never

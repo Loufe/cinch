@@ -1,4 +1,5 @@
 
+import cinch/core/scheme (scheme-equivalent)
 import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/type/syntax (IntrinsicOrigin, KType, Quant, TypeFamilyRuleSet, UCon, UEnd, UError, UFun, UIndex, UPi, URefine, URow, UType)
@@ -27,7 +28,6 @@ import cinch/core (core-definition-typed-contracts-closed, core-definition-typed
 import cinch/instance
 import cinch/global
 import cinch/export-type (defining-identity, export-global)
-import cinch/typing/context (TypingContext, copyable-type, scoped-copy, with-copy-givens)
 import cinch/builtin (intrinsic-contract, ScalarOperation)
 import cinch/builtin/names (ScalarShape)
 import cinch/runtime-abi (runtime-abi-int)
@@ -414,7 +414,7 @@ data MutationState = {
   laws: List CheckedMutationLaw,
   origins: List IntrinsicOrigin,
   quotes: List ClosedMutationQuote,
-  copy-contexts: List (List String, TypingContext),
+  copy-checks: List (List String, (List CoreGiven -> UType -> Bool)),
 }
 elaboration-mutation-laws: Elaboration -> List CheckedMutationLaw
 elaboration-mutation-laws e = case e.errors of [] -> e.mutation-state.laws; other -> []
@@ -763,20 +763,12 @@ elaboration-closed-mutation-quotes elaboration = case elaboration.errors of [] -
 
 elaboration-mutation-copyable: Elaboration -> String -> Result String (List CoreGiven -> UType -> Bool)
 elaboration-mutation-copyable elaboration owner = case elaboration.errors of
-  [] -> case selected-mutation-copy-context owner (elaboration.mutation-state.copy-contexts) None of
-    Err message -> Err message
-    Ok context -> Ok (\givens -> \carrier -> mutation-copyable context givens carrier)
+  [] -> selected-mutation-copy-check owner (elaboration.mutation-state.copy-checks) None
   other -> Err "mutation ownership requires an error-free checked elaboration"
-selected-mutation-copy-context: String -> List (List String, TypingContext) -> Option TypingContext -> Result String TypingContext
-selected-mutation-copy-context owner contexts found = case contexts of
-  [] -> case found of Some context -> Ok context; None -> Err "mutation target has no retained ordinary typing context"
-  (names, context) : rest -> if elem owner names then (case found of
+selected-mutation-copy-check: String -> List (List String, (List CoreGiven -> UType -> Bool)) -> Option (List CoreGiven -> UType -> Bool) -> Result String (List CoreGiven -> UType -> Bool)
+selected-mutation-copy-check owner checks found = case checks of
+  [] -> case found of Some check -> Ok check; None -> Err "mutation target has no retained ordinary typing context"
+  (names, check) : rest -> if elem owner names then (case found of
     Some previous -> Err "mutation target has ambiguous retained ordinary typing contexts"
-    None -> selected-mutation-copy-context owner rest (Some context))
-    else selected-mutation-copy-context owner rest found
-
--- Reuse the exact ordinary ownership world, including hidden usage facts
--- and lexical checked Copy dictionaries. This is not an instance claim.
-mutation-copyable: TypingContext -> List CoreGiven -> UType -> Bool
-mutation-copyable context givens carrier = let scoped = with-copy-givens context givens in
-  scoped-copy scoped carrier || copyable-type scoped [] 64 carrier
+    None -> selected-mutation-copy-check owner rest (Some check))
+    else selected-mutation-copy-check owner rest found
