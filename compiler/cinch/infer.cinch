@@ -55,7 +55,7 @@ import cinch/elaboration (TemporalRow)
 import cinch/elaboration (contexts)
 import cinch/elaboration (env-body-context)
 import cinch/elaboration (env-guarded-bindings)
-import data/list (any, elem, filter, find, find-map, foldl, foldr)
+import data/list (any, elem, filter, find, foldl, foldr)
 import category/traversable (traverse)
 import cinch/elaboration (mutation-global-bindings, native-primitive-definitions)
 import cinch/elaboration (primitive-type)
@@ -405,11 +405,11 @@ check-value-clauses word-bits no-alloc no-raw-ptr datas clauses st = foldl (\st 
 -- Compile-time `#[alloc("bounded(n)")]` and `#[fip]` safety checks
 -- ------------------------------------------------------------------
 
-decl-explicit-alloc-bound: String -> List Decl -> Option Nat
-decl-explicit-alloc-bound wanted decls =
-  find-map (\d -> case d of
-      DInlineHint sp name (Ok h) -> if name == wanted then parse-alloc-bounded-hint h else None
-      other -> None) decls
+-- Buckets are newest first. The first valid bound in source order wins.
+explicit-alloc-bound: List String -> Option Nat
+explicit-alloc-bound hints = foldl (\prior hint -> case parse-alloc-bounded-hint hint of
+  Some cap -> Some cap
+  None -> prior) None hints
 
 decl-is-in-place-or-no-alloc: String -> List Decl -> Bool
 decl-is-in-place-or-no-alloc wanted decls = any (\d -> case d of
@@ -801,23 +801,24 @@ check-in-place-clauses def-name ds datas clauses st = case clauses of
     let (_, s1) = check-in-place-term def-name ds datas body earned st in
     check-in-place-clauses def-name ds datas rest s1
 
-check-value-defs: Nat -> List Decl -> List CoreData -> List CoreDefinition -> Store -> Store
-check-value-defs word-bits ds datas defs st = case defs of
+check-value-defs: Nat -> List Decl -> HashMap String (List String) -> List CoreData -> List CoreDefinition -> Store -> Store
+check-value-defs word-bits ds indexed datas defs st = case defs of
   [] -> st
   (CoreDefinition sp name sc openings givens private clauses) : rest ->
-    let no-alloc = decl-has-hint name "no-alloc" ds in
-    let no-raw-ptr = decl-has-hint name "no-raw-ptr" ds in
+    let hints = (case hash-map-lookup name indexed of Some rows -> rows; None -> []) in
+    let no-alloc = elem "no-alloc" hints in
+    let no-raw-ptr = elem "no-raw-ptr" hints in
     let s0 = if no-raw-ptr && type-has-raw-ptr (scheme-body sc) then add-error sp "`#[no-raw-ptr]` forbids raw pointers (`RawPtr`) in this function signature" st else st in
     let s1 = check-value-clauses word-bits no-alloc no-raw-ptr datas clauses s0 in
-    let s2 = (case decl-explicit-alloc-bound name ds of
+    let s2 = (case explicit-alloc-bound hints of
       Some cap ->
         let (measured, sb) = eval-bounded-clauses name cap ds datas clauses s1 in
         if measured > cap then
           add-error sp ("`#[alloc \"bounded(" <> int-to-string (nat-to-int cap) <> ")\"]` on " <> name <> " asserts bounded allocation: worst-case path allocates " <> int-to-string (nat-to-int measured) <> " site(s), above the bound of " <> int-to-string (nat-to-int cap)) sb
         else sb
       None -> s1) in
-    let s3 = if decl-has-hint name "alloc=in-place" ds then check-in-place-clauses name ds datas clauses s2 else s2 in
-    check-value-defs word-bits ds datas rest s3
+    let s3 = if elem "alloc=in-place" hints then check-in-place-clauses name ds datas clauses s2 else s2 in
+    check-value-defs word-bits ds indexed datas rest s3
 
 decl-is-foreign-import: String -> List Decl -> Bool
 decl-is-foreign-import wanted ds = any (\d -> case d of
@@ -863,11 +864,6 @@ collect-hook-global-alloc all-ds ds ha hf hr st = case ds of
     else collect-hook-global-alloc all-ds rest ha hf hr st
   other : rest -> collect-hook-global-alloc all-ds rest ha hf hr st
 
-find-main-def: List CoreDefinition -> Option (Span, String)
-find-main-def defs =
-  find-map (\d -> case d of
-      CoreDefinition sp name _ _ _ _ _ -> if name == "main" || ends-with-text name ".main" then Some (sp, name) else None) defs
-
 check-global-allocator-rules: List Decl -> List CoreDefinition -> Store -> Store
 check-global-allocator-rules ds defs st =
   let (mod-pol, s1) = collect-mod-global-alloc ds None st in
@@ -892,9 +888,9 @@ check-global-allocator-rules ds defs st =
         else s2 in
   case mod-pol of
     Some (msp, "global-allocator=pool") ->
-      (case find-main-def defs of
+      (case find (\d -> let name = (d: CoreDefinition).name in name == "main" || ends-with-text name ".main") defs of
         None -> s3
-        Some (main-sp, main-name) ->
+        Some (CoreDefinition main-sp main-name _ _ _ _ _) ->
           case decl-callee-alloc-bound main-name ds of
             Some _ -> s3
             None ->
@@ -904,7 +900,8 @@ check-global-allocator-rules ds defs st =
 
 check-value-rules: Nat -> List Decl -> List CoreData -> List CoreDefinition -> Store -> Store
 check-value-rules word-bits ds datas core st =
-  check-global-allocator-rules ds core (check-value-defs word-bits ds datas core st)
+  let indexed = safety-hint-index ds hash-map-empty in
+  check-global-allocator-rules ds core (check-value-defs word-bits ds indexed datas core st)
 
 finish-module-context-native-inner: Bool -> CompileTuning -> ElaborationImports -> Bool -> String -> PreparedModule -> (Elaboration, List McMachineReport, Option (Nat, String))
 finish-module-context-native-inner inspect-models tuning imports retain home (PreparedModule unkinded original-declarations original-specs original-clauses original-classes method-kinds method-store refinements repr-specs) =
