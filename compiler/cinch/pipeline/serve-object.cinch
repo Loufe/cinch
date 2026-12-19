@@ -10,18 +10,18 @@ import category/foldable (foldl)
 import cinch/ast (Module, module-name-index)
 import cinch/resolve (PreparedScope, prepare-interface-scope)
 import cinch/document (Json, JObj, JArr, JArrEnd, JStr, JNull, JBool, parse-json)
-import cinch/inputs (read-validated-interfaces)
+import cinch/inputs (read-interface-inputs)
 import cinch/infer/body (ContractCache, NominalProjection, NominalIndex, add-projection, empty-nominal-index, project-interface, empty-contract-cache, cache-interface-contracts, with-nominal-index)
 import cinch/load (LoadedInterface, ValidatedInterfaces, BaseInterfaceContext, prepare-base-interface-context, extend-validated-interfaces, validate-interfaces, load-packed-contract)
 import cinch/object (RuntimeObject, extend-runtime-object, read-object-unit-roots)
-import cinch/object/admission (read-runtime-object-client-mode)
+import cinch/object/admission (read-runtime-object-config)
 import cinch/package (read-package-documents, package-contract)
 import cinch/parallel (CompileTuning)
 import cinch/pipeline (emit-served-library-object-tuned)
 import cinch/pipeline/cli (
   PipelineMode, IrOnly, EmitWithInterfaces, emit-object-client-using-tuned,
   arena-new, arena-leave, phase-arena-first-chunk,
-  prepare-object-client-cached, effective-inlining, parse-for-tuning,
+  load-object-client, prepare-object-client-cached, effective-inlining, parse-for-tuning,
   provider-matches-profile, read-stdin-line, replace-object-package,
   EndOfInput, InvalidEncoding, InputLine,
   target-and-meta-view-io, write-failure,
@@ -279,23 +279,21 @@ serve-object-loop newline cr base cache previous = case read-stdin-line newline 
 
 serve-object-worker-tuned: forall r. CompileTuning -> Bool -> TargetProfile -> String -> String -> [IO r] Int
 serve-object-worker-tuned tuning inlining profile manifest configuration =
-  case read-validated-interfaces manifest of
-    Err msg -> case ioWrite (string-to-bytes ("error: bootstrap.interfaces: " <> msg <> "\n")) of _ -> pipeline-interface-failed
-    Ok admitted -> case prepare-base-interface-context admitted of
+  case load-object-client True (read-interface-inputs manifest) (read-runtime-object-config configuration) of
+    Err msg -> case ioWrite (string-to-bytes ("error: " <> msg <> "\n")) of _ -> pipeline-interface-failed
+    Ok (admitted, provider, doc, _, _) -> case prepare-base-interface-context admitted of
       Err msg -> case ioWrite (string-to-bytes ("error: bootstrap.interfaces: " <> msg <> "\n")) of _ -> pipeline-interface-failed
-      Ok base-ctx -> case read-runtime-object-client-mode True (base-ctx.base-validated) configuration of
-        Err msg -> case ioWrite (string-to-bytes ("error: bootstrap.object: " <> msg <> "\n")) of _ -> pipeline-interface-failed
-        Ok (provider, doc, _, _) ->
-          if not (provider-matches-profile doc profile) then
-            case ioWrite (string-to-bytes "error: bootstrap.object: runtime object target mismatch\n") of _ -> pipeline-interface-failed
-          else
-            let
-              prepared = map prepare-interface-scope ((base-ctx.base-validated).interfaces-members)
-              scopes = foldl (\m entry -> hash-map-insert ((entry: PreparedScope).scope-header.name) entry m) hash-map-empty prepared
-              fixities = module-name-index (map (\entry -> (entry: PreparedScope).scope-header) prepared)
-              projections = map project-interface ((base-ctx.base-validated).interfaces-members)
-              contracts = foldl cache-interface-contracts empty-contract-cache projections
-              nominals = foldl add-projection empty-nominal-index projections
-              base = ServeObjectBase base-ctx (LayerIndexes provider nominals scopes fixities) tuning (effective-inlining tuning inlining) profile
-            in case ioWrite (string-to-bytes "ready\n") of
-              _ -> serve-object-loop (string-to-bytes "\n") (string-to-bytes "\r") base (WorkerCache hash-map-empty contracts) []
+      Ok base-ctx ->
+        if not (provider-matches-profile doc profile) then
+          case ioWrite (string-to-bytes "error: bootstrap.object: runtime object target mismatch\n") of _ -> pipeline-interface-failed
+        else
+          let
+            prepared = map prepare-interface-scope ((base-ctx.base-validated).interfaces-members)
+            scopes = foldl (\m entry -> hash-map-insert ((entry: PreparedScope).scope-header.name) entry m) hash-map-empty prepared
+            fixities = module-name-index (map (\entry -> (entry: PreparedScope).scope-header) prepared)
+            projections = map project-interface ((base-ctx.base-validated).interfaces-members)
+            contracts = foldl cache-interface-contracts empty-contract-cache projections
+            nominals = foldl add-projection empty-nominal-index projections
+            base = ServeObjectBase base-ctx (LayerIndexes provider nominals scopes fixities) tuning (effective-inlining tuning inlining) profile
+          in case ioWrite (string-to-bytes "ready\n") of
+            _ -> serve-object-loop (string-to-bytes "\n") (string-to-bytes "\r") base (WorkerCache hash-map-empty contracts) []

@@ -15,7 +15,7 @@ import cinch/parallel (Throughput, CompileTuning, default-tuning, tuning-with-st
 import cinch/test-runner (TestCliConfig, parse-test-cli-args, run-mutation-suite, list-tests-output, run-test-suite)
 import cinch/bench-runner (BenchCliConfig, list-benchmarks-output, run-benchmark-suite)
 import cinch/object (RuntimeObject, read-object-unit-roots, object-has-unit-symbol)
-import cinch/object/admission (RuntimeObjectConfig, read-runtime-object-publication, read-runtime-object-config, runtime-object-input-files, read-runtime-object-client-mode)
+import cinch/object/admission (RuntimeObjectConfig, read-runtime-object-config, runtime-object-input-files)
 import cinch/object/admission (read-object-runtime-artifact)
 import cinch/runtime-artifact (SelectedRuntimeArtifact)
 import cinch/package-write (encode-object-package)
@@ -59,7 +59,7 @@ import cinch/pipeline/cli (check-expanded-source, check-expanded-source-raw, che
 import cinch/pipeline/cli (checked-admitted-source-tuned, checked-object-bytes, checked-source-tuned, target-and-meta-view-io)
 import cinch/pipeline/cli (compile-source-interfaces-tuned, complete-build-interfaces-hashed, effective-inlining)
 import cinch/pipeline/cli (emit-object-client-query-cached, emit-object-client-tuned, emit-source-interfaces-tuned, emit-target-program-tuned, failure-output)
-import cinch/pipeline/cli (load-object-client, manifest-target, object-field, object-input-overlaps, object-package-row)
+import cinch/pipeline/cli (load-object-client, load-object-view, ObjectOnly, EmitOnly, manifest-target, object-field, object-input-overlaps, object-package-row)
 import cinch/pipeline/cli (object-path-member, object-paths-distinct, object-set, overlay-interface-index, parse-for-tuning)
 import cinch/pipeline/cli (phase-arena-first-chunk, pipeline-bad-args, pipeline-check-refused, pipeline-emit-refused, pipeline-roots-requested)
 import cinch/pipeline/cli (pipeline-interface-failed, pipeline-ok, pipeline-parse-failed, pipeline-read-failed)
@@ -500,14 +500,12 @@ compile-source-library-object-roots-tuned tuning inlining profile requested mani
   if not (object-paths-distinct [manifest, configuration, source, ir-name, object-name, abi-name, object-name <> ".new.o", object-name <> ".provider.o"]) then pipeline-bad-args else
     case replace-object-package abi (string-to-bytes "") of
       Err error -> pipeline-write-failed
-      Ok cleared -> case read-validated-interfaces manifest of
-        Err message -> write-failure ir ("bootstrap.interfaces: " <> message) pipeline-interface-failed
-        -- A caller that takes no object (`-`) takes no merged manifest
-        -- either, so the provider's embedded contracts are never written
-        -- back and the carved read a client uses is enough.
-        Ok admitted -> let interfaces = admitted.interfaces-members in case (if object-name == "-" then read-runtime-object-client-mode True admitted configuration else read-runtime-object-publication admitted configuration) of
-          Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-interface-failed
-          Ok (provider, document, provider-path, provider-code) ->
+      Ok cleared ->
+        let mode = if object-name == "-" then EmitOnly else ObjectOnly in
+        case load-object-view mode True (read-interface-inputs manifest) (read-runtime-object-config configuration) of
+          Err message -> write-failure ir message pipeline-interface-failed
+          Ok (admitted, provider, document, provider-path, provider-code) ->
+            let interfaces = admitted.interfaces-members in
             if not (provider-matches-profile document profile) then write-failure ir "bootstrap.object: runtime object target mismatch" pipeline-interface-failed else
             if object-path-member provider-path [source, ir-name, object-name, abi-name, object-name <> ".new.o", object-name <> ".provider.o"] then write-failure ir "bootstrap.object: provider and output paths collide" pipeline-bad-args else
               case fs-read (path-from-string source) of

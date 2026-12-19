@@ -23,7 +23,7 @@ import cinch/query/persist (query-cache-build-module, query-cache-build-module-f
 import effect/concurrent/mvar (MVar, mvar-new, mvar-take, mvar-swap)
 import cinch/incremental (index-body-count, PlanReuseIr, PlanBodyOnly, PlanFullRebuild, IncrementalSession, empty-incremental-session, session-for-target, plan-incremental-build, record-incremental-success, invalidate-incremental-session, render-ready-event, render-plan-event, render-done-event, render-error-event, render-stats-event)
 import cinch/object (RuntimeObject)
-import cinch/object/admission (RuntimeObjectConfig, read-runtime-object-config, runtime-object-input-files, admit-runtime-object-client-mode, admit-runtime-object-package-client)
+import cinch/object/admission (RuntimeObjectConfig, read-runtime-object-config, runtime-object-input-files, admit-runtime-object-view, admit-runtime-object-package-client)
 import cinch/package-write (encode-interface-package)
 import cinch/parse (parse-program-with-index-tuned)
 import cinch/load (LoadedInterface, load-interface, validate-interface-set, ValidatedInterfaces, canonical-interface-validation)
@@ -79,7 +79,7 @@ export emit-admitted-object-client-tuned, emit-object-client, emit-object-client
 export emit-object-client-using, emit-object-client-using-tuned, emit-proof-todo-warnings, emit-redundant-diverges-warnings, emit-redundant-pattern-warnings
 export emit-source-interfaces-tuned, emit-target-program-tuned, failure-output, finish-check
 export four-words, has-signature-overlay, ignore-artifact-outcome, incremental-target-key
-export interface-output-conflict, interface-output-path, invalidate-interface-package, load-object-client
+export interface-output-conflict, interface-output-path, invalidate-interface-package, load-object-client, load-object-view
 export manifest-target, matched-object-overlays, object-field, object-input-overlaps, object-package-row
 export object-path-member, object-paths-distinct, object-set, object-source-conflict
 export overlay-build-interface-names-hashed, overlay-contract-bytes, overlay-dependencies, overlay-interface
@@ -304,7 +304,7 @@ emit-admitted-object-client inlining debug reclaim profile mode manifest object-
 emit-admitted-object-client-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> String -> String -> String -> Path -> [IO r, MVar] Int
 emit-admitted-object-client-tuned tuning inlining debug reclaim profile mode manifest object-config source ir = do
   arena <- arena-new phase-arena-first-chunk
-  status <- case load-object-view (mode == IrOnly) reclaim (read-interface-inputs manifest) (read-runtime-object-config object-config) of
+  status <- case load-object-view mode reclaim (read-interface-inputs manifest) (read-runtime-object-config object-config) of
     Err message -> write-failure ir message pipeline-interface-failed
     Ok (checked, provider, metadata, object-path, code) ->
       if not (provider-matches-profile metadata profile) then
@@ -314,20 +314,22 @@ emit-admitted-object-client-tuned tuning inlining debug reclaim profile mode man
   status
 
 load-object-client: forall r. Bool -> Result String InterfaceInputs -> Result String RuntimeObjectConfig -> [IO r] Result String (ValidatedInterfaces, RuntimeObject, Json, String, Bytes)
-load-object-client reclaim references configuration = load-object-view False reclaim references configuration
+load-object-client reclaim references configuration = load-object-view EmitOnly reclaim references configuration
 
-load-object-view: forall r. Bool -> Bool -> Result String InterfaceInputs -> Result String RuntimeObjectConfig -> [IO r] Result String (ValidatedInterfaces, RuntimeObject, Json, String, Bytes)
-load-object-view ir-only reclaim references configuration = case references of
+-- The interface loader retains a snapshot only when the package also
+-- supplies the ABI. Use its string and body tables for both consumers.
+load-object-view: forall r. PipelineMode -> Bool -> Result String InterfaceInputs -> Result String RuntimeObjectConfig -> [IO r] Result String (ValidatedInterfaces, RuntimeObject, Json, String, Bytes)
+load-object-view mode reclaim references configuration = case references of
   Err message -> Err ("bootstrap.interfaces: " <> message)
   Ok inputs ->
     let metadata = (case configuration of Err message -> None; Ok config -> Some (config.object-metadata-file)) in
-    (case load-client-interface-inputs ir-only inputs metadata of
+    (case load-client-interface-inputs (mode == IrOnly) inputs metadata of
       Err message -> Err ("bootstrap.interfaces: " <> message)
       Ok (checked, package-snapshot) -> (case configuration of
         Err message -> Err ("bootstrap.object: " <> message)
         Ok config -> do
           admitted <- case package-snapshot of
-                None -> admit-runtime-object-client-mode reclaim checked config
+                None -> admit-runtime-object-view (mode /= ObjectOnly) reclaim checked config
                 Some package -> admit-runtime-object-package-client reclaim checked config package
           case admitted of
             Err message -> Err ("bootstrap.object: " <> message)
