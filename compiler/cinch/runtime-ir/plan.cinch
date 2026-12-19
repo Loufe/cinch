@@ -69,7 +69,7 @@ data BindingIndex = {
 -- so their iteration order cannot affect the output.
 data DataIndex = {
   datas: List CoreData,
-  types: HashMap String CoreData,
+  types: HashMap String (CoreData, Option (List UType)),
   constructors: HashMap String (String, Nat, CoreConstructor),
   unpacked: Bool,
   value-layouts: HashMap String (String, Nat, Nat, List ValueField),
@@ -80,7 +80,7 @@ index-data datas = case index-data-rows datas of
 includes-unpacked: List CoreData -> Bool
 includes-unpacked = any (\d -> case core-data-layout d of UnpackedRecord _ -> True; _ -> False)
 
-index-data-rows: List CoreData -> (HashMap String CoreData, HashMap String (String, Nat, CoreConstructor), HashMap String (String, Nat, Nat, List ValueField))
+index-data-rows: List CoreData -> (HashMap String (CoreData, Option (List UType)), HashMap String (String, Nat, CoreConstructor), HashMap String (String, Nat, Nat, List ValueField))
 index-data-rows rows = case rows of
   [] -> (hash-map-empty, hash-map-empty, hash-map-empty)
   d : rest -> case index-data-rows rest of
@@ -89,7 +89,34 @@ index-data-rows rows = case rows of
       let next-vlayouts = case core-data-layout d of
             ValueData repr sz al fs -> hash-map-insert owner (repr, sz, al, fs) vlayouts
             other -> vlayouts in
-      (hash-map-insert owner d types, index-constructors owner 0 (core-data-constructors d) constructors, next-vlayouts)
+      (hash-map-insert owner (d, inline-tag-fields d) types, index-constructors owner 0 (core-data-constructors d) constructors, next-vlayouts)
+-- Tag width and slot count belong to the declaration. Representation
+-- depends on the worker, so retain the field types for that later check.
+-- Repeated concrete names (including recursive fields) need just one check.
+inline-tag-fields: CoreData -> Option (List UType)
+inline-tag-fields d = case core-data-layout d of
+  UniformData -> case core-data-constructors d of
+    [] -> None
+    ctors -> collect-tag-fields ctors 0 hash-map-empty []
+  _ -> None
+
+collect-tag-fields: List CoreConstructor -> Nat -> HashMap String Bool -> List UType -> Option (List UType)
+collect-tag-fields ctors tag seen fields = case ctors of
+  [] -> Some fields
+  c : rest ->
+    let members = core-constructor-fields c in
+    if tag >= 254 || list-length members > 16 then None
+    else case foldl add-tag-field (seen, fields) members of
+      (keys, types) -> collect-tag-fields rest (tag + 1) keys types
+
+add-tag-field: (HashMap String Bool, List UType) -> UType -> (HashMap String Bool, List UType)
+add-tag-field acc ty = case acc of
+  (seen, fields) -> case ty of
+    UCon name KType -> (case hash-map-lookup name seen of
+      Some _ -> acc
+      None -> (hash-map-insert name True seen, ty : fields))
+    _ -> (seen, ty : fields)
+
 index-constructors: String -> Nat -> List CoreConstructor -> HashMap String (String, Nat, CoreConstructor) -> HashMap String (String, Nat, CoreConstructor)
 index-constructors owner tag constructors index = case constructors of
   [] -> index
@@ -361,7 +388,9 @@ worker-linkage w name = case writer-program w of
       in if is-materialized-import then "internal " else ""
     Some names -> if exposed-worker name names then "" else "internal "
 data-declaration: String -> ProgramInfo -> Option CoreData
-data-declaration name info = case info.index-of of DataIndex datas types constructors unpacked vlayouts -> hash-map-lookup name types
+data-declaration name info = case hash-map-lookup name (info.index-of.types) of
+  Some (d, _) -> Some d
+  None -> None
 #[diverges]
 type-head: UType -> UType
 type-head ty = case base ty of UApp f x -> type-head f; other -> other

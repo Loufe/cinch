@@ -191,3 +191,25 @@ fn same_symbol_in_replaced_layer_uses_current_constructor_contract() {
     child.stdin.take();
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn inline_tag_width() {
+    let suite = Suite::new();
+    suite.source(
+        "Main.cinch",
+        &suite.fixture("serve_object_tests", "inline_tag_width"),
+    );
+    suite
+        .raw(&["--emit-ir-only", "Main.cinch", "tags.ll"])
+        .code(0);
+    let ir = fs::read_to_string(suite.path("tags.ll")).unwrap();
+    // A single oversized constructor requires the whole family to handle escaped tags.
+    for (name, escaped) in [("Main.get$2dsmall#b", false), ("Main.get$2dlarge#b", true)] {
+        let body = ir
+            .split("\ndefine ")
+            .find(|f| f.lines().next().unwrap_or_default().contains(name))
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert!(body.contains("lshr i64"), "{name}");
+        assert_eq!(body.contains("escaped-tag"), escaped, "{name}");
+    }
+}
