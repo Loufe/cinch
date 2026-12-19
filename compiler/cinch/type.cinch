@@ -17,9 +17,9 @@ import algebra/monoid (Monoid)
 import data/list (any, elem, foldl, foldr, list-length)
 import cinch/type/syntax (lookup-family, index-families, Cell, ErrorLog, IntrinsicOrigin, KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, PendingComparison, PendingFloat, PendingNumber, PlainError, QCons, QEnd, Quant, Quants, ReplaceBound, ReplaceMeta, Store, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, UsageZero, add-error, borrow-constructor-kind, carrier-tree, contains-id, escapes, find-cell, float-literal-format, integer-bounds, integer-carrier, kind-free-bound, kind-is-ground, later-kind, map-uquals, merge-ids, natural-carrier, number-decimal-valid, prepend-error, refinement-pi, remove-id, same-tag, sigma-pi, store-error-count, structural-arithmetic-valid, type-free-bound, type-text, value-kind, wide-carrier, without-type-pair)
 import cinch/type/pretty (apply-app-spine, empty-store, fresh-id, lookup-type-family, patterns-apart, reserve-type-ids, split-args-at, thunk-kind, unwrap-app-spine)
-import cinch/type/subst (borrow-type-parts, carrier-equal, free-metas, instantiate-params, kind-equal, kind-metas, make-index-math, normalize, normalize-kind, normalized-free-metas, quant-metas, read-carrier-tree, refinement-view, same-shape, structural-actuals, structural-call-valid, structural-function-valid, structural-specialize, substitute, substitute-rigid-types, transform-kind, transform-type, transform-type-nonempty, try-family-rules, type-kind, typed-index-admissible, typed-index-carrier, unify, unify-kind, valid-type, validate-type-indices)
+import cinch/type/subst (store-errors, borrow-type-parts, carrier-equal, free-metas, instantiate-params, kind-equal, kind-metas, make-index-math, normalize, normalize-kind, normalized-free-metas, quant-metas, read-carrier-tree, refinement-view, same-shape, structural-actuals, structural-call-valid, structural-function-valid, structural-specialize, substitute, substitute-rigid-types, transform-kind, transform-type, transform-type-nonempty, try-family-rules, type-kind, typed-index-admissible, typed-index-carrier, unify, unify-kind, valid-type, validate-type-indices)
 
-export TypeReduction, prepare-reduction, reduce-prepared, has-type-family
+export unify-without-index-levels, TypeReduction, prepare-reduction, reduce-prepared, has-type-family
 export Eq_Kind, MkQualifiedScheme, MkScheme, Monoid_ErrorLog, Requirement (..), Scheme, Semigroup_ErrorLog, Show_Kind, Show_UType, abstract-metas, add-diagnostics, add-promoted-fn, append-intrinsic-origins, append-proof-goals, arrow-shape, borrow-region-conflict, borrow-regions, boxed-marker-carrier, checked-structural-function, clocked-later-kind, clocked-later-parts, clocked-later-type, copy-marker-carrier, default-numbers-for, deferral-parts, erased-value-arrow, finish-numbers, float-string-bits, float-string-error, float-string-valid, fresh-for-types, generalize, generalize-application-with, generalize-with, index-value-bounds, instantiate, kernel-marker-carrier, kind-text, later-parts, later-type, lazy-kind, lazy-parts, lazy-type, make-same-type, make-sing-type, map-kind-types, map-quant-kinds, map-requirements, map-scheme-types, map-type-immediate, mono, nonempty-marker-carrier, normalize-structural-call, number-literal-carrier, number-literal-error, open-pi, open-qualified, open-refinement, open-scheme, open-sigma, pattern-constructor-type, pending-comparison, pending-float, pending-number, pi-dependent, qualified, record-closed-quote-origin, record-intrinsic-origin, record-pattern-warning, record-proof-goal, reduce-structural-type, reduce-type-families, reduce-types, refinement-formals, same-type-parts, scheme-arity, scheme-body, scheme-metas, scheme-params, scheme-requirements, scheme-runtime-arity, share-marker-carrier, shared-pattern-carrier, sing-type-parts, skolemize, store-clear-errors, store-collect-goals, store-current-decl, store-intrinsic-origins, store-pattern-warnings, store-proof-goals, store-raw-goals, store-with-goals, store-with-pattern-warnings, strip-via, structural-arithmetic-result, structural-scheme-matches, substitute-bound, thunk-parts, thunk-type, type-family-patterns-overlap, types-apart, uquals-list, uquals-of, via-inst, with-active-reprs, with-current-decl, with-families-and-promoted, with-goal-collection, with-law-scope, with-let-depth, with-promoted, with-type-families, without-index-levels, append-pattern-warnings
 
 instance Eq_Kind: Eq Kind
@@ -876,6 +876,31 @@ without-index-levels-kind kind = case kind of
   KValue carrier -> KValue (without-index-levels carrier)
   KFun a b -> if kind-is-ground kind then kind else KFun (without-index-levels-kind a) (without-index-levels-kind b)
   other -> kind
+-- These nodes have no index levels to erase and their index validation
+-- is a no-op. Check both sides, since same-shape can ignore kind details
+-- on promoted constructors. All other cases still go through unification.
+plain-contract: UType -> Bool
+plain-contract ty = case ty of
+  UCon _ k -> kind-is-ground k
+  UBound _ _ k -> kind-is-ground k
+  URigid _ _ _ k -> kind-is-ground k
+  UMeta _ k -> kind-is-ground k
+  UApp f x -> plain-contract f && plain-contract x
+  UFun a b -> plain-contract a && plain-contract b
+  UFunEff a row b -> plain-contract a && plain-contract row && plain-contract b
+  URow labels -> plain-contract labels
+  UTuple fields -> plain-contract fields
+  UArg field rest -> plain-contract field && plain-contract rest
+  UEnd -> True
+  other -> False
+
+unify-without-index-levels: UType -> UType -> Bool
+unify-without-index-levels a b =
+  if plain-contract a && plain-contract b && same-shape a b then True
+  else case store-errors (unify (Span 0 0 1 1) (without-index-levels a) (without-index-levels b) (empty-store "type comparison")) of
+    [] -> True
+    other -> False
+
 without-index-levels: UType -> UType
 without-index-levels ty = case ty of
   UCompare relation left right -> UCompare relation (without-index-levels left) (without-index-levels right)
