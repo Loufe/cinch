@@ -36,7 +36,7 @@ import cinch/resolve/scope (select-phase, short-name, source-effect-name, stage-
 import cinch/resolve/scope (vector-alternative, view-index, visible-lookup, visible-origin, visible-scopes, split-symbol-slash)
 
 export MacroNamespaces (..), lookup-macro, macro-namespaces, mutation-source-spelling
-export prepare-admitted-resolution, render-cycle, resolve-admitted-signature-overlays
+export PreparedScope (..), prepare-interface-scope, prepare-admitted-resolution-with, prepare-admitted-resolution, render-cycle, resolve-admitted-signature-overlays
 export resolve-checked-mutation-selector, resolve-overlay-with, resolve-program, resolve-program-with
 export resolve-signature-overlays, source-import-closure, stage-operation-available, unshadowed-interfaces
 
@@ -1087,10 +1087,29 @@ interface-scope: LoadedInterface -> Bool -> (Scoped, Module)
 interface-scope i exposed =
   (Scoped (i.name) (if exposed then interface-bindings i else []) (interface-declarations i) [] (interface-abstracts i), interface-fixity-header i)
 
-interface-contexts: HashMap String Bool -> List LoadedInterface -> (List Scoped, List Module)
-interface-contexts targets interfaces = case interfaces of
+-- Only the interface's own lexical surface is independent of the client.
+-- Never reuse the merged declaration index or a client's shadowing decision.
+data PreparedScope = {
+  scope-hash: String,
+  scope-member: Scoped,
+  scope-header: Module,
+}
+
+prepare-interface-scope: LoadedInterface -> PreparedScope
+prepare-interface-scope i = case interface-scope i True of
+  (member, header) -> PreparedScope (i.hash) member header
+
+client-interface-scope: HashMap String PreparedScope -> LoadedInterface -> Bool -> (Scoped, Module)
+client-interface-scope scopes i exposed =
+  if not exposed then interface-scope i False
+  else case hash-map-lookup (i.name) scopes of
+    Some cached | cached.scope-hash == i.hash -> (cached.scope-member, cached.scope-header)
+    _ -> interface-scope i True
+
+interface-contexts: HashMap String PreparedScope -> HashMap String Bool -> List LoadedInterface -> (List Scoped, List Module)
+interface-contexts scopes targets interfaces = case interfaces of
   [] -> ([], [])
-  i : rest -> case (interface-scope i (referenced (i.name) targets), interface-contexts targets rest) of
+  i : rest -> case (client-interface-scope scopes i (referenced (i.name) targets), interface-contexts scopes targets rest) of
     ((built, header), (more, headers)) -> (built : more, header : headers)
 
 -- The type symbols an interface's own module exports abstractly, each
@@ -1140,11 +1159,14 @@ resolve-admitted-signature-overlays p admitted checked = case admitted of
 -- for the session. The result records whether the resolved program kept
 -- the original package declarations in order.
 prepare-admitted-resolution: Result String ValidatedInterfaces -> (Program -> List LoadedInterface -> (Program, List Diagnostic, Bool))
-prepare-admitted-resolution admitted = case admitted of
+prepare-admitted-resolution admitted = prepare-admitted-resolution-with hash-map-empty admitted
+
+prepare-admitted-resolution-with: HashMap String PreparedScope -> Result String ValidatedInterfaces -> (Program -> List LoadedInterface -> (Program, List Diagnostic, Bool))
+prepare-admitted-resolution-with cached admitted = case admitted of
   Err message -> \p checked -> (p, fail (p.span) message, False)
   Ok ready -> let ordered = ready.interfaces-members in
     let imported = reference-index (map (\r -> (r: LoadedInterface).name) ordered) in
-    case interface-contexts imported ordered of
+    case interface-contexts cached imported ordered of
       (members, headers) ->
         let scopes = scope-index members hash-map-empty
             base = builtin-declarations <> scoped-decls members
@@ -1234,7 +1256,7 @@ resolve-context-with prepared p available base checked = case p of
             (resolve-ordered sources ordered blocked [] scopes base [] checked) [] base
         ((ordered, blocked), None) ->
           let targets = import-target-index ordered (reference-index ["prelude", "prelude"]) in
-          case interface-contexts targets available of
+          case interface-contexts hash-map-empty targets available of
             (interfaces, headers) -> finish-resolution p sp ordered sources prepared
               (resolve-ordered sources ordered blocked (reverse interfaces) (scope-index interfaces hash-map-empty) base [] checked)
               headers base

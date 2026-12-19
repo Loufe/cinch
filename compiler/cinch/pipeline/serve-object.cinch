@@ -8,7 +8,7 @@
 import algebra/semigroup
 import category/foldable (foldl)
 import cinch/ast (Module, module-name-index)
-import cinch/contracts (interface-fixity-header, interface-fixity-headers)
+import cinch/resolve (PreparedScope, prepare-interface-scope)
 import cinch/document (Json, JObj, JArr, JArrEnd, JStr, JNull, JBool, parse-json)
 import cinch/inputs (read-validated-interfaces)
 import cinch/infer/body (ContractCache, NominalProjection, NominalIndex, add-projection, empty-nominal-index, project-interface, empty-contract-cache, cache-interface-contracts, with-nominal-index)
@@ -43,7 +43,7 @@ export serve-object-worker-tuned
 
 data CachedLayer = {
   layer-iface: LoadedInterface,
-  layer-fixity: Module,
+  layer-scope: PreparedScope,
   layer-delta: Json,
   layer-projection: NominalProjection,
 }
@@ -71,6 +71,7 @@ data ServeObjectBase = {
   base-ctx: BaseInterfaceContext,
   base-provider: RuntimeObject,
   base-nominals: NominalIndex,
+  base-scopes: HashMap String PreparedScope,
   base-fixities: HashMap String Module,
   base-tuning: CompileTuning,
   base-inlining: Bool,
@@ -120,7 +121,7 @@ load-single-layer ref = case read-package-documents (ref.ref-cpk) of
       Ok iface -> case fs-read (path-from-string (ref.ref-delta)) of
         Err _ -> Err ("cannot read layer delta: " <> ref.ref-delta)
         Ok delta-bytes -> case parse-json (ref.ref-delta) delta-bytes of
-          Parsed delta-doc [] -> Ok (CachedLayer iface (interface-fixity-header iface) delta-doc (project-interface iface))
+          Parsed delta-doc [] -> Ok (CachedLayer iface (prepare-interface-scope iface) delta-doc (project-interface iface))
           _ -> Err ("invalid JSON in layer delta: " <> ref.ref-delta)
   Ok _ -> Err ("layer package must contain a single module: " <> ref.ref-cpk)
 
@@ -181,12 +182,13 @@ run-served-module base contracts req layers =
         Ok admitted -> case extend-runtime-object (base.base-provider) added-pairs of
           Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-interface-failed
           Ok provider ->
-            let fixities = foldl (\m l -> let f = (l: CachedLayer).layer-fixity in hash-map-insert (f.name) f m) (base.base-fixities) layers
+            let fixities = foldl (\m l -> let f = (l: CachedLayer).layer-scope.scope-header in hash-map-insert (f.name) f m) (base.base-fixities) layers
+                scopes = foldl (\m l -> let entry = (l: CachedLayer).layer-scope in hash-map-insert (entry.scope-header.name) entry m) (base.base-scopes) layers
             in case req.req-output of
               ObjectClient mode save ->
                 emit-object-client-using-tuned tuning inlining False True profile mode save admitted.interfaces-members provider
                   (\module-name src -> parse-for-tuning tuning module-name src fixities)
-                  (prepare-object-client-cached contracts tuning profile admitted) source ir
+                  (prepare-object-client-cached scopes contracts tuning profile admitted) source ir
               LibraryLayer path -> do
                 let abi = path-from-string path
                 roots-res <- if string-length (req.req-roots) == 0 then Ok []
@@ -203,7 +205,7 @@ run-served-module base contracts req layers =
                           -- Assemble only this request's admitted layers. Other requests may
                           -- have loaded different versions of the same module.
                           let index = foldl (\acc l -> add-projection acc ((l: CachedLayer).layer-projection)) (base.base-nominals) layers
-                              check = prepare-object-client-cached (with-nominal-index contracts index) tuning profile admitted bytes
+                              check = prepare-object-client-cached scopes (with-nominal-index contracts index) tuning profile admitted bytes
                           in case check view of
                             Err msg -> write-failure ir msg pipeline-check-refused
                             Ok checked ->
@@ -248,10 +250,12 @@ serve-object-worker-tuned tuning inlining profile manifest configuration =
             case ioWrite (string-to-bytes "error: bootstrap.object: runtime object target mismatch\n") of _ -> pipeline-interface-failed
           else
             let
-              fixities = module-name-index (interface-fixity-headers ((base-ctx.base-validated).interfaces-members))
+              prepared = map prepare-interface-scope ((base-ctx.base-validated).interfaces-members)
+              scopes = foldl (\m entry -> hash-map-insert ((entry: PreparedScope).scope-header.name) entry m) hash-map-empty prepared
+              fixities = module-name-index (map (\entry -> (entry: PreparedScope).scope-header) prepared)
               projections = map project-interface ((base-ctx.base-validated).interfaces-members)
               contracts = foldl cache-interface-contracts empty-contract-cache projections
               nominals = foldl add-projection empty-nominal-index projections
-              base = ServeObjectBase base-ctx provider nominals fixities tuning (effective-inlining tuning inlining) profile
+              base = ServeObjectBase base-ctx provider nominals scopes fixities tuning (effective-inlining tuning inlining) profile
             in case ioWrite (string-to-bytes "ready\n") of
               _ -> serve-object-loop (string-to-bytes "\n") (string-to-bytes "\r") base (WorkerCache hash-map-empty contracts)

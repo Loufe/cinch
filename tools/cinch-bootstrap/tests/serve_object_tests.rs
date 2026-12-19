@@ -176,6 +176,11 @@ fn same_symbol_in_replaced_layer_uses_current_constructor_contract() {
         if status == 0 {
             let ir = fs::read(suite.path(&format!("{out}.ll"))).unwrap();
             assert!(first.get_or_insert_with(|| ir.clone()) == &ir);
+            // A warm layer is not an implicit import in the next request.
+            let missing = format!("branch-without-{id}");
+            assert_eq!(compile("branch", &missing, vec![]), 4);
+            let error = fs::read_to_string(suite.path(&format!("{missing}.ll.diagnostics"))).unwrap();
+            assert!(error.contains("leaf"), "{error}");
         } else {
             assert!(
                 diagnostics.contains("Bool") && diagnostics.contains("Int"),
