@@ -1261,14 +1261,15 @@ finish-resolution p sp modules sources prepared resolution headers base = case r
     let surface-references = export-references source-surfaces <> record-context-references contexts in
     let reference-set = reference-index-from surface-references (reference-index own-references) in
     let references = [own-references, surface-references] in
-    let candidates = select references in
+    let candidates = select reference-set references in
     let base-additional = overload-references reference-set candidates <> kernel-references reference-set candidates <> imported-class-references candidates in
     let base-ref-set = reference-index-from base-additional reference-set in
-    let (all-reference-set, record-references) = (case imported-records of
-      [] -> (base-ref-set, [])
-      other -> close-record-references select base-ref-set imported-record-index [] (base-additional : references)) in
-    let additional = record-references <> base-additional in
-    let declarations = select (additional : references) in
+    -- Reuse the selection that closed the record dependencies. Each round
+    -- prepends just the new names and shares the prior reference groups.
+    let groups = base-additional : references in
+    let (all-reference-set, declarations) = (case imported-records of
+      [] -> (base-ref-set, select base-ref-set groups)
+      other -> close-record-references select base-ref-set imported-record-index groups) in
     -- The parallel interface is a kernel declaration: a program that
     -- names `Parallelism` or one of its methods keeps it, exactly as
     -- a source mention of a prelude family would.
@@ -1294,17 +1295,17 @@ finish-resolution p sp modules sources prepared resolution headers base = case r
             (Program sp [Module sp "Main" (decl-spine sp (contexts <> expanded))], errors <> slot-errors, retained)
   (done, indexed, errors) -> (p, errors, False)
 
-resolution-declarations: Option PreparedDeclarations -> List Scoped -> List Scoped -> (List (List String) -> List Decl, List String, HashMap String Bool)
+resolution-declarations: Option PreparedDeclarations -> List Scoped -> List Scoped -> (HashMap String Bool -> List (List String) -> List Decl, List String, HashMap String Bool)
 resolution-declarations prepared done sources = case prepared of
   -- The only external declaration source resolution can synthesize is
   -- the staging primitive. Imported record declarations belong to the
   -- pinned package, while source record names come from the source AST.
   Some (PreparedDeclarations externals records indexed headers known scopes) -> let body = scoped-decls sources in
     let keep-all = has-native-proof-roots body in
-    (\used -> (if keep-all then prepared-externals-all externals else select-externals used externals) <> body, records, indexed)
+    (\refs used -> (if keep-all then prepared-externals-all externals else select-externals refs used externals) <> body, records, indexed)
   None -> let declarations = builtin-declarations <> scoped-decls done in
     let records = imported-record-symbols declarations in
-    (\used -> declarations, records, reference-index records)
+    (\refs used -> declarations, records, reference-index records)
 
 -- A program that names the signature, one of its methods, or the host
 -- instance keeps the kernel declarations. The instance is named so a
@@ -1478,13 +1479,13 @@ filter-unreferenced seen names acc = case names of
     if referenced name seen then filter-unreferenced seen rest acc
     else filter-unreferenced (hash-map-insert name True seen) rest (name : acc)
 #[diverges]
-close-record-references: (List (List String) -> List Decl) -> HashMap String Bool -> HashMap String Bool -> List String -> List (List String) -> (HashMap String Bool, List String)
-close-record-references select ref-set records acc groups =
-  let selected = select (acc : groups)
+close-record-references: (HashMap String Bool -> List (List String) -> List Decl) -> HashMap String Bool -> HashMap String Bool -> List (List String) -> (HashMap String Bool, List Decl)
+close-record-references select ref-set records groups =
+  let selected = select ref-set groups
       found = imported-record-references ref-set records selected
   in case filter-unreferenced ref-set found [] of
-    (next-set, []) -> (next-set, acc)
-    (next-set, added) -> close-record-references select next-set records (added <> acc) groups
+    (next-set, []) -> (next-set, selected)
+    (next-set, added) -> close-record-references select next-set records (added : groups)
 record-nominal-references: HashMap String Bool -> Json -> List String
 record-nominal-references records rows = case rows of
   JArr nominal rest -> let more = record-nominal-references records rest in

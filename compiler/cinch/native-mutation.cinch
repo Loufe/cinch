@@ -580,10 +580,14 @@ existing-demanded-foreign-header name metadata declarations found = case declara
     else existing-demanded-foreign-header name metadata rest True
   other : rest -> existing-demanded-foreign-header name metadata rest found
 
-native-expansion: (String -> Bool) -> (Decl -> List String) -> List Decl -> List String -> Result (List Diagnostic) (List Decl, List String, Bool)
-native-expansion used references declarations explicit = case native-expansion-partition (\declaration -> declaration) used references declarations explicit of
-  Err errors -> Err errors
-  Ok (added, retained, retired, dependencies, changed) -> Ok (added <> retained, dependencies, changed)
+-- Ordinary resolution already holds the source view. Keep the root
+-- decision separate from whether demand introduced any new definitions.
+native-expansion: (String -> Bool) -> (Decl -> List String) -> List Decl -> Result (List Diagnostic) (List Decl, List String, Bool, Bool)
+native-expansion used references declarations = case native-roots used declarations of
+  [] -> Ok (declarations, [], False, False)
+  roots -> case expand-native-roots references declarations declarations roots of
+    Err errors -> Err errors
+    Ok (added, retained, retired, dependencies, changed) -> Ok (added <> retained, dependencies, changed, True)
 -- The partition originates at the actual retention/addition decisions. The
 -- source view may restore deferred external headers; retained runtime bodies
 -- are the original declaration values, never looked up again by spelling.
@@ -593,7 +597,11 @@ native-expansion-partition source-view used references declarations explicit =
       roots = explicit <> native-roots used viewed
   in case roots of
     [] -> Ok ([], declarations, [], [], False)
-    other -> case native-pool viewed of
+    other -> expand-native-roots references viewed declarations roots
+
+expand-native-roots: (Decl -> List String) -> List Decl -> List Decl -> List String -> Result (List Diagnostic) (List Decl, List Decl, List Decl, List String, Bool)
+expand-native-roots references viewed declarations roots =
+    case native-pool viewed of
       Err errors -> Err errors
       Ok pool -> let source = declaration-index viewed hash-map-empty in
         let portable = pool.declarations in

@@ -187,14 +187,12 @@ prepared-externals-all (PreparedExternals original _ _ _) = original
 has-native-proof-roots: List Decl -> Bool
 has-native-proof-roots = any (\d -> case d of DSource _ "#native-proof-roots" _ -> True; _ -> False)
 
-select-externals: List (List String) -> PreparedExternals -> List Decl
-select-externals used (PreparedExternals original kept index budget) =
-  if native-request-groups used original then original else
+select-externals: HashMap String Bool -> List (List String) -> PreparedExternals -> List Decl
+select-externals refs used (PreparedExternals original kept index budget) =
+  if native-root-requested (\name -> referenced name refs) original || any native-interface-mentioned used then original else
     case collect-externals [] used budget index hash-map-empty [] of
       None -> original
       Some reached -> merge-external-positions kept (sort-by compare-external-position reached)
-native-request-groups: List (List String) -> List Decl -> Bool
-native-request-groups groups original = any (\names -> native-root-requested (\name -> elem name names) original || native-interface-mentioned names) groups
 native-interface-mentioned: List String -> Bool
 native-interface-mentioned names = any (\name -> case export-global name of
   Ok identity -> elem identity ["effect/test/mutate.MutateCtx", "effect/test/mutate.CoreExpr", "effect/test/mutate.Mutant", "effect/test/mutate.core-value", "effect/test/property.Sample"]
@@ -245,12 +243,12 @@ core-value-abi-references refs =
 materialize-externals: HashMap String Bool -> List Decl -> List (String, String) -> (List Decl, List Diagnostic)
 materialize-externals refs ds seen =
   let references = reference-index-from (core-value-abi-references refs) refs in
-  case native-expansion (\name -> referenced name references) declaration-reference ds [] of
+  case native-expansion (\name -> referenced name references) declaration-reference ds of
   Err errors -> (ds, errors)
-  Ok (expanded, dependencies, changed) ->
+  Ok (expanded, dependencies, changed, requested) ->
     let (extra-sigs, sig-errs) = if changed then synthesize-missing-native-sigs expanded else ([], []) in
     let needed = reference-index-from (declaration-references extra-sigs <> dependencies) references
-        native = native-root-requested (\name -> referenced name references) ds || has-native-proof-roots ds
+        native = requested || has-native-proof-roots ds
     in case materialize-externals-from-mode native needed (seen-index seen) (extra-sigs <> expanded) of
       (materialized, errs) -> (materialized, sig-errs <> errs)
 -- Preserve actual unselected contracts for later exact dictionary demand.
