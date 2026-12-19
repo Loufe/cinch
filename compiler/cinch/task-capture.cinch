@@ -6,15 +6,15 @@
 
 import cinch/nominal (GlobalSymbol)
 import algebra/semigroup
-import data/hash-map (hash-map-lookup)
-import data/list (reverse, any, find, elem, nth)
+import data/hash-map (HashMap, hash-map-empty, hash-map-lookup)
+import data/list (reverse, any, elem, nth)
 import text/lex/token (Span)
 import text/scan (string-starts-with)
 import text/show (nat-to-string)
 import cinch/type/syntax (KFun, KRegion, KRow, KType, UApp, UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff, UPi, UQCons, UQEnd, UQual, UQuals, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, UsageAffine, UsageOne)
 import cinch/type (Requirement, Scheme, scheme-body, scheme-requirements)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDischarge, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPDone, CPErasedValue, CPField, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith, CoreGiven, CorePattern, CoreTerm, core-type, runtime-term-children, scope-parameters)
-import cinch/core/ops (CoreClause, CoreDefinition, opening-value-types, task-parts)
+import cinch/core/ops (CoreClause, CoreDefinition, index-core-defs, opening-value-types, task-parts)
 import cinch/global (CoreGlobal, CoreGlobals, GlobalBody, GlobalGuardedBody, GlobalMethod, GlobalValue, global-name, global-scheme)
 import cinch/typing/context (builtin-oneshot-transfer, TypingContext, Uninterrupted, context-type-is-restricted, has, task-free, task-id-present, task-pattern-ids, task-shareable, task-transfer-safe, tuple-fields, use-count, with-share-givens)
 
@@ -367,11 +367,8 @@ all-other-free-loop args matched lid idx = case args of
     if idx /= matched && term-mentions-local lid a then True
     else all-other-free-loop rest matched lid (idx + 1)
 
-find-def-by-name: String -> List CoreDefinition -> Option CoreDefinition
-find-def-by-name target defs = find (\d -> d.name == target) defs
-
-lookup-global-scheme-arity: TypingContext -> List CoreDefinition -> String -> Option (Scheme, Nat)
-lookup-global-scheme-arity context defs name = case find-def-by-name name defs of
+lookup-global-scheme-arity: TypingContext -> HashMap String CoreDefinition -> String -> Option (Scheme, Nat)
+lookup-global-scheme-arity context defs name = case hash-map-lookup name defs of
   Some d -> Some (d.scheme, def-visible-arity d)
   None -> case hash-map-lookup name (((context.globals): CoreGlobals).index) of
     Some g ->
@@ -385,8 +382,8 @@ pattern-param-id p = case p of
   CPAs _ ty id _ (CPWild _ _) -> Some (id, ty)
   other -> None
 
-collect-def-param-facts: List CoreDefinition -> CoreDefinition -> List ((String, Nat), (Nat, List ParamUse))
-collect-def-param-facts defs d =
+collect-def-param-facts: CoreDefinition -> List ((String, Nat), (Nat, List ParamUse))
+collect-def-param-facts d =
   let positions = concurrent-positions (d.scheme) in
   case d.clauses of
     [CoreClause _ patterns body] -> collect-clause-param-facts d positions patterns (list-length patterns) body
@@ -405,22 +402,22 @@ collect-clause-param-facts d positions patterns arity body = case positions of
         None -> collect-clause-param-facts d rest patterns arity body)
       None -> collect-clause-param-facts d rest patterns arity body
 
-collect-all-param-facts: List CoreDefinition -> List CoreDefinition -> List ((String, Nat), (Nat, List ParamUse))
-collect-all-param-facts all defs = case defs of
+collect-all-param-facts: List CoreDefinition -> List ((String, Nat), (Nat, List ParamUse))
+collect-all-param-facts defs = case defs of
   [] -> []
-  d : rest -> collect-def-param-facts all d <> collect-all-param-facts all rest
+  d : rest -> collect-def-param-facts d <> collect-all-param-facts rest
 
 verdict-has: String -> Nat -> List (String, Nat) -> Bool
 verdict-has unit pos xs = elem (unit, pos) xs
 
-uses-preserve-oneshot: TypingContext -> List CoreDefinition -> List (String, Nat) -> Nat -> List ParamUse -> Bool
-uses-preserve-oneshot context defs ok spine-req uses = case uses of
+uses-preserve-oneshot: List (String, Nat) -> Nat -> List ParamUse -> Bool
+uses-preserve-oneshot ok spine-req uses = case uses of
   [] -> False
-  u : [] -> use-preserves-oneshot context defs ok spine-req u
+  u : [] -> use-preserves-oneshot ok spine-req u
   other -> False
 
-use-preserves-oneshot: TypingContext -> List CoreDefinition -> List (String, Nat) -> Nat -> ParamUse -> Bool
-use-preserves-oneshot context defs ok spine-req u = case u of
+use-preserves-oneshot: List (String, Nat) -> Nat -> ParamUse -> Bool
+use-preserves-oneshot ok spine-req u = case u of
   UseForce -> True
   UseTaskBuiltin -> True
   UseOpaque -> False
@@ -429,19 +426,19 @@ use-preserves-oneshot context defs ok spine-req u = case u of
     else verdict-has callee idx ok
 
 #[diverges]
-fixpoint-oneshot: TypingContext -> List CoreDefinition -> List ((String, Nat), (Nat, List ParamUse)) -> List (String, Nat) -> List (String, Nat)
-fixpoint-oneshot context defs facts ok =
-  let next = fixpoint-step context defs facts ok ok False in
-  if list-length next == list-length ok then ok else fixpoint-oneshot context defs facts next
+fixpoint-oneshot: List ((String, Nat), (Nat, List ParamUse)) -> List (String, Nat) -> List (String, Nat)
+fixpoint-oneshot facts ok =
+  let next = fixpoint-step facts ok ok False in
+  if list-length next == list-length ok then ok else fixpoint-oneshot facts next
 
-fixpoint-step: TypingContext -> List CoreDefinition -> List ((String, Nat), (Nat, List ParamUse)) -> List (String, Nat) -> List (String, Nat) -> Bool -> List (String, Nat)
-fixpoint-step context defs facts ref acc changed = case facts of
+fixpoint-step: List ((String, Nat), (Nat, List ParamUse)) -> List (String, Nat) -> List (String, Nat) -> Bool -> List (String, Nat)
+fixpoint-step facts ref acc changed = case facts of
   [] -> acc
   ((unit, pos), (arity, uses)) : rest ->
-    if verdict-has unit pos ref then fixpoint-step context defs rest ref acc changed
-    else if uses-preserve-oneshot context defs ref arity uses then
-      fixpoint-step context defs rest ref ((unit, pos) : acc) True
-    else fixpoint-step context defs rest ref acc changed
+    if verdict-has unit pos ref then fixpoint-step rest ref acc changed
+    else if uses-preserve-oneshot ref arity uses then
+      fixpoint-step rest ref ((unit, pos) : acc) True
+    else fixpoint-step rest ref acc changed
 
 is-oneshot-transfer-pos: List (String, Nat) -> String -> Nat -> Bool
 is-oneshot-transfer-pos ok name pos =
@@ -602,7 +599,7 @@ validate-captured-local context whole-body params scopes allow-transfer dest-sco
     Some (sp, "a task capture must be `Copy`, a shared `Ref`, or transferred exactly once: crosses the task boundary without shareable evidence (concurrency specification, section 3)")
 
 #[diverges]
-check-value-reaches: TypingContext -> List CoreDefinition -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Bool -> Option Nat -> Span -> CoreTerm -> Option (Span, String)
+check-value-reaches: TypingContext -> HashMap String CoreDefinition -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Bool -> Option Nat -> Span -> CoreTerm -> Option (Span, String)
 check-value-reaches context defs whole-body params aliases scopes allow-transfer dest-scope sp term =
   let u = unwrap-wrappers term in
   case u of
@@ -646,7 +643,7 @@ check-value-reaches context defs whole-body params aliases scopes allow-transfer
           else None
 
 #[diverges]
-check-lambda-free: TypingContext -> List CoreDefinition -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Bool -> Option Nat -> Span -> List (Nat, UType) -> Option (Span, String)
+check-lambda-free: TypingContext -> HashMap String CoreDefinition -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Bool -> Option Nat -> Span -> List (Nat, UType) -> Option (Span, String)
 check-lambda-free context defs whole-body params aliases scopes allow-transfer dest-scope sp free = case free of
   [] -> None
   (id, ty) : rest ->
@@ -663,7 +660,7 @@ check-lambda-free context defs whole-body params aliases scopes allow-transfer d
     first-error err (check-lambda-free context defs whole-body params aliases scopes allow-transfer dest-scope sp rest)
 
 #[diverges]
-check-reaches-list: TypingContext -> List CoreDefinition -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Bool -> Option Nat -> Span -> List CoreTerm -> Option (Span, String)
+check-reaches-list: TypingContext -> HashMap String CoreDefinition -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Bool -> Option Nat -> Span -> List CoreTerm -> Option (Span, String)
 check-reaches-list context defs whole-body params aliases scopes allow-transfer dest-scope sp xs = case xs of
   [] -> None
   x : rest ->
@@ -672,7 +669,7 @@ check-reaches-list context defs whole-body params aliases scopes allow-transfer 
       (check-reaches-list context defs whole-body params aliases scopes allow-transfer dest-scope sp rest)
 
 #[diverges]
-check-reaches-alts: TypingContext -> List CoreDefinition -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Bool -> Option Nat -> Span -> CoreTerm -> CoreTerm -> Option (Span, String)
+check-reaches-alts: TypingContext -> HashMap String CoreDefinition -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Bool -> Option Nat -> Span -> CoreTerm -> CoreTerm -> Option (Span, String)
 check-reaches-alts context defs whole-body params aliases scopes allow-transfer dest-scope sp scrut alts = case alts of
   CAlternativesEnd _ -> None
   CAlternative _ pat body rest ->
@@ -686,7 +683,7 @@ check-reaches-alts context defs whole-body params aliases scopes allow-transfer 
   other -> None
 
 #[diverges]
-check-reaches-global: TypingContext -> List CoreDefinition -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Bool -> Option Nat -> Span -> UType -> String -> String -> List CoreTerm -> Option (Span, String)
+check-reaches-global: TypingContext -> HashMap String CoreDefinition -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Bool -> Option Nat -> Span -> UType -> String -> String -> List CoreTerm -> Option (Span, String)
 check-reaches-global context defs whole-body params aliases scopes allow-transfer dest-scope sp res-ty name role args =
   if role == "constructor" then
     check-reaches-list context defs whole-body params aliases scopes allow-transfer dest-scope sp args
@@ -705,7 +702,7 @@ check-reaches-global context defs whole-body params aliases scopes allow-transfe
         Some (sp, "a task capture crosses the task boundary without shareable evidence (its captures are not known here)")
       else None
 
-check-arg-positions: TypingContext -> List CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Span -> String -> List CoreTerm -> List (Nat, Bool) -> Option (Span, String)
+check-arg-positions: TypingContext -> HashMap String CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Span -> String -> List CoreTerm -> List (Nat, Bool) -> Option (Span, String)
 check-arg-positions context defs ok whole-body params aliases scopes sp name args positions = case positions of
   [] -> None
   (pos, is-one) : rest ->
@@ -723,7 +720,7 @@ nth-term n xs = case xs of
   x : rest -> if n == 0 then Some x else nth-term (n - 1) rest
 
 #[diverges]
-check-term-crossings: TypingContext -> List CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> CoreTerm -> Option (Span, String)
+check-term-crossings: TypingContext -> HashMap String CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> CoreTerm -> Option (Span, String)
 check-term-crossings context defs ok whole-body params aliases scopes term = case term of
   CScope sp _ region _ callback ->
     let next-scopes = case region-id-of region of Some rid -> rid : scopes; None -> scopes in
@@ -756,7 +753,7 @@ check-term-crossings context defs ok whole-body params aliases scopes term = cas
   _ -> check-children-crossings context defs ok whole-body params aliases scopes (runtime-term-children term)
 
 #[diverges]
-check-conc-builtin-args: TypingContext -> List CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Span -> String -> CoreTerm -> Option (Span, String)
+check-conc-builtin-args: TypingContext -> HashMap String CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Span -> String -> CoreTerm -> Option (Span, String)
 check-conc-builtin-args context defs ok whole-body params aliases scopes sp op args = case collect-args-list args of
   _ : a1 : a2 : _ ->
     if op == "conc-timeout" then check-value-reaches context defs whole-body params aliases scopes True None sp (unwrap-thunk-wrapper a2)
@@ -778,7 +775,7 @@ check-conc-builtin-args context defs ok whole-body params aliases scopes sp op a
   other -> None
 
 #[diverges]
-check-app-crossings: TypingContext -> List CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Span -> CoreTerm -> Option (Span, String)
+check-app-crossings: TypingContext -> HashMap String CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Span -> CoreTerm -> Option (Span, String)
 check-app-crossings context defs ok whole-body params aliases scopes sp term =
   let (head, args) = unwrap-callee-and-args term [] in
   let callee-err = case head of
@@ -787,7 +784,7 @@ check-app-crossings context defs ok whole-body params aliases scopes sp term =
         other -> check-term-crossings context defs ok whole-body params aliases scopes head in
   first-error callee-err (check-children-crossings context defs ok whole-body params aliases scopes args)
 
-check-unapplied-concurrent: TypingContext -> List CoreDefinition -> Span -> String -> Option (Span, String)
+check-unapplied-concurrent: TypingContext -> HashMap String CoreDefinition -> Span -> String -> Option (Span, String)
 check-unapplied-concurrent context defs sp name = case lookup-global-scheme-arity context defs name of
   Some (sc, arity) ->
     (case concurrent-positions sc of
@@ -795,7 +792,7 @@ check-unapplied-concurrent context defs sp name = case lookup-global-scheme-arit
       _ -> Some (sp, string-concat name " must be fully applied: its argument carries a `Concurrent` computation, whose captures are checked where it is passed"))
   None -> None
 
-check-call-concurrent: TypingContext -> List CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Span -> String -> List CoreTerm -> Option (Span, String)
+check-call-concurrent: TypingContext -> HashMap String CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> Span -> String -> List CoreTerm -> Option (Span, String)
 check-call-concurrent context defs ok whole-body params aliases scopes sp name args =
   case lookup-global-scheme-arity context defs name of
     Some (sc, arity) ->
@@ -809,7 +806,7 @@ check-call-concurrent context defs ok whole-body params aliases scopes sp name a
     None -> None
 
 #[diverges]
-check-alts-crossings: TypingContext -> List CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> CoreTerm -> CoreTerm -> Option (Span, String)
+check-alts-crossings: TypingContext -> HashMap String CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> CoreTerm -> CoreTerm -> Option (Span, String)
 check-alts-crossings context defs ok whole-body params aliases scopes scrut alts = case alts of
   CAlternativesEnd _ -> None
   CAlternative _ pat body rest ->
@@ -820,7 +817,7 @@ check-alts-crossings context defs ok whole-body params aliases scopes scrut alts
   other -> None
 
 #[diverges]
-check-children-crossings: TypingContext -> List CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> List CoreTerm -> Option (Span, String)
+check-children-crossings: TypingContext -> HashMap String CoreDefinition -> List (String, Nat) -> CoreTerm -> List ParamInfo -> List LocalAlias -> List Nat -> List CoreTerm -> Option (Span, String)
 check-children-crossings context defs ok whole-body params aliases scopes xs = case xs of
   [] -> None
   x : rest ->
@@ -828,14 +825,14 @@ check-children-crossings context defs ok whole-body params aliases scopes xs = c
       (check-term-crossings context defs ok whole-body params aliases scopes x)
       (check-children-crossings context defs ok whole-body params aliases scopes rest)
 
-check-def-crossings: TypingContext -> List CoreDefinition -> List (String, Nat) -> CoreDefinition -> Option (Span, String)
+check-def-crossings: TypingContext -> HashMap String CoreDefinition -> List (String, Nat) -> CoreDefinition -> Option (Span, String)
 check-def-crossings context defs ok d =
   let rows = concurrent-rows-of-def d
       arity = def-visible-arity d
       is-conc-res = concurrent-result-of (d.scheme) arity
   in check-def-clauses (with-share-givens context (d.givens)) defs ok d rows is-conc-res (d.clauses)
 
-check-def-clauses: TypingContext -> List CoreDefinition -> List (String, Nat) -> CoreDefinition -> List Nat -> Bool -> List CoreClause -> Option (Span, String)
+check-def-clauses: TypingContext -> HashMap String CoreDefinition -> List (String, Nat) -> CoreDefinition -> List Nat -> Bool -> List CoreClause -> Option (Span, String)
 check-def-clauses context defs ok d rows is-conc-res clauses = case clauses of
   [] -> None
   (CoreClause sp patterns body) : rest ->
@@ -844,7 +841,7 @@ check-def-clauses context defs ok d rows is-conc-res clauses = case clauses of
         res-err = if is-conc-res then check-value-reaches context defs body params [] [] False None sp body else None
     in first-error (first-error cross-err res-err) (check-def-clauses context defs ok d rows is-conc-res rest)
 
-check-all-defs-crossings: TypingContext -> List CoreDefinition -> List (String, Nat) -> List CoreDefinition -> Option (Span, String)
+check-all-defs-crossings: TypingContext -> HashMap String CoreDefinition -> List (String, Nat) -> List CoreDefinition -> Option (Span, String)
 check-all-defs-crossings context defs ok pending = case pending of
   [] -> None
   d : rest -> first-error (check-def-crossings context defs ok d) (check-all-defs-crossings context defs ok rest)
@@ -859,9 +856,12 @@ oneshot-keys ok = case ok of
 
 task-capture-module-check: TypingContext -> List CoreDefinition -> (Option (Span, String), List String)
 task-capture-module-check context defs =
-  let facts = collect-all-param-facts defs defs
-      ok = fixpoint-oneshot context defs facts []
-  in (check-all-defs-crossings context defs ok defs, oneshot-keys ok)
+  -- Preserve the first matching local definition and original diagnostic
+  -- order. Imported declarations remain the fallback on a local miss.
+  let local = index-core-defs (reverse defs) hash-map-empty
+      facts = collect-all-param-facts defs
+      ok = fixpoint-oneshot facts []
+  in (check-all-defs-crossings context local ok defs, oneshot-keys ok)
 
 task-capture-module-error: TypingContext -> List CoreDefinition -> Option (Span, String)
 task-capture-module-error context defs =
