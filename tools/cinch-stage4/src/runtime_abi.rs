@@ -340,6 +340,9 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
         b"bytesData" => (Runtime(RT_BUF_DATA), &[CT_PTR], CT_I64),
         b"bytesCompare" => (Runtime(RT_BUF_COMPARE), &[CT_PTR, CT_PTR], CT_I64),
         b"bytesEq" => (Runtime(RT_BUF_EQ), &[CT_PTR, CT_PTR], CT_BOOL),
+        // Mut actions execute eagerly in the native backend. Leaving the
+        // region returns the already evaluated result in the same word.
+        b"runMut" => (IdentityWord, &[CT_I64], CT_I64),
         b"intFromI64" | b"intToI64" => (IdentityWord, &[CT_I64], CT_I64),
         b"natWordCount" | b"intWordCount" =>
             (WordCount { signed: name == b"intWordCount" }, &[CT_I64], CT_I64),

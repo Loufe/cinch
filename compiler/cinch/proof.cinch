@@ -272,11 +272,14 @@ add-scaled-row by row total = case (row, total) of
   (Row xs x, Row ys y) ->
     let constant = if by == -1 then exact-sub y x else
           (case exact-scale by x of Some z -> exact-add y z; None -> None) in
-    case constant of
-      None -> None
-      Some n -> case add-scaled-terms by xs ys of
-        None -> None
-        Some terms -> Some (Row terms n)
+    merge-row by xs ys constant
+
+merge-row: Int -> List (Arithmetic, Int) -> List (Arithmetic, Int) -> Option Int -> Option Row
+merge-row by xs ys constant = case constant of
+  None -> None
+  Some n -> case add-scaled-terms by xs ys of
+    None -> None
+    Some terms -> Some (Row terms n)
 
 affine: Arithmetic -> Option Row
 affine expr = case expr of
@@ -342,13 +345,31 @@ cited-row hypotheses goal alternatives derived reference = case reference of
   other -> case cited hypotheses goal alternatives reference of
     Some p -> atom-row p
     None -> None
+
+-- Each row means terms <= bound. When two negative upper bounds
+-- underflow, retaining the tighter operand only weakens the sum.
+-- Positive overflow has no representable upper bound. Never apply
+-- this rule to coefficients or the constants of affine expressions.
+add-bounds: Int -> Int -> Option Int
+add-bounds x y = case exact-add x y of
+  None -> if x < 0 && y < 0 then Some (if x < y then x else y) else None
+  sum -> sum
+
+scaled-bound: Int -> Int -> Int -> Int -> Option Int
+scaled-bound a x b y = case exact-scale a x of
+  None -> None
+  Some ax -> case exact-scale b y of
+    None -> None
+    Some by -> add-bounds ax by
+
 sum-citations: List Proposition -> Proposition -> List Proposition -> ArrayList Row -> List (Int, Citation) -> Option Row
 sum-citations hypotheses goal alternatives derived weights = case weights of
   [] -> Some (Row [] 0)
   [(1, reference)] -> cited-row hypotheses goal alternatives derived reference
   (by, reference) : rest -> if by <= 0 then None else case cited-row hypotheses goal alternatives derived reference of
     Some row -> case sum-citations hypotheses goal alternatives derived rest of
-      Some total -> add-scaled-row by row total
+      Some (Row ys y) -> case row of
+        Row xs x -> merge-row by xs ys (scaled-bound by x 1 y)
       None -> None
     None -> None
 -- Unit-weight cancellation compares endpoints directly. It needs no
@@ -549,12 +570,15 @@ combine-pair key positive negative =
   else combine (int-div an g) positive (int-div ap g) negative
 opposite-certificate: Int -> Int -> List (Int, Citation) -> Int -> Int -> List (Int, Citation) -> Option Certificate
 opposite-certificate g1 c1 w1 g2 c2 w2 =
-  if c1 * g2 + c2 * g1 < 0 then
-    let d = int-gcd g1 g2 in
-    let combined = (if d <= 1 then weighted-plus (weighted-scale g2 w1) (weighted-scale g1 w2)
-      else weighted-plus (weighted-scale (int-div g2 d) w1) (weighted-scale (int-div g1 d) w2)) in
-    Some (Farkas (normalize-weights combined))
-  else None
+  if c1 >= 0 && c2 >= 0 then None else
+  let d = int-gcd g1 g2 in
+  let (a, b) = if d <= 1 then (g2, g1) else (int-div g2 d, int-div g1 d) in
+  case scaled-bound a c1 b c2 of
+    Some bound | bound < 0 ->
+      let combined = weighted-plus (weighted-scale a w1) (weighted-scale b w2) in
+      Some (Farkas (normalize-weights combined))
+    _ -> None
+
 data OmegaCut = {
   cut-weights: List (Int, Citation),
   cut-divisor: Int,
@@ -828,14 +852,16 @@ imerge-scaled-terms x first y second = case (first, second) of
       let sv = x * a + y * b in
       if sv == 0 then imerge-scaled-terms x r1 y r2 else (v1, sv) : (imerge-scaled-terms x r1 y r2)
 
-icombine-pair: Int -> IFmRow -> Int -> IFmRow -> IFmRow
+icombine-pair: Int -> IFmRow -> Int -> IFmRow -> Option IFmRow
 icombine-pair ap p an n =
   let g = int-gcd ap an in
   let (mp, mn) = if g > 1 then (int-div an g, int-div ap g) else (an, ap) in
-  let next-terms = imerge-scaled-terms mp (p.ifr-terms) mn (n.ifr-terms)
-      next-const = mp * (p.ifr-const) + mn * (n.ifr-const)
-      next-weights = weighted-plus (weighted-scale mp (p.ifr-weights)) (weighted-scale mn (n.ifr-weights))
-  in inormalize-row next-terms next-const next-weights
+  case scaled-bound mp (p.ifr-const) mn (n.ifr-const) of
+    None -> None
+    Some next-const ->
+      let next-terms = imerge-scaled-terms mp (p.ifr-terms) mn (n.ifr-terms)
+          next-weights = weighted-plus (weighted-scale mp (p.ifr-weights)) (weighted-scale mn (n.ifr-weights))
+      in Some (inormalize-row next-terms next-const next-weights)
 
 data IDirSlot = {
   ids-slot: Int,
@@ -1102,31 +1128,33 @@ ieliminate-one: Bool -> Nat -> PVarTab -> IRowSet -> Int -> IFmRow -> List (Int,
 ieliminate-one track-omega limit vt init-rs ap p neg rs bounds cuts cut-count cut-seen = case neg of
   [] -> IOElimDone rs bounds cuts cut-count cut-seen
   (an, n) : rest ->
-    let combined = icombine-pair ap p an n in
-    let (cuts1, count1, seen1) =
-          if track-omega && cut-count < 4 then
-            case combined.ifr-terms of
-              [] -> (cuts, cut-count, cut-seen)
-              (_, first-a) : _ ->
-                let g = iterms-gcd (combined.ifr-terms)
-                    c = combined.ifr-const
-                in if g > 1 && int-rem c g /= 0 then
-                  let neg-flag = first-a < 0 in
-                  let dir = iscale-idir g neg-flag (combined.ifr-terms) in
-                  let cut-c = floor-div c g in
-                  let ch = idir-hash dir in
-                  let cbucket = case pm-lookup-u64 ch cut-seen of Some xs -> xs; None -> [] in
-                  if irs-subsumes-cut dir neg-flag cut-c init-rs || any (\(d, n, c) -> neg-flag == n && dir == d && c <= cut-c) cbucket then
-                    (cuts, cut-count, cut-seen)
-                  else
-                    let oc = OmegaCut (normalize-weights (combined.ifr-weights)) g (Row (arith-terms-from-ids (vt.pvt-by-id) (idiv-iterms g (combined.ifr-terms))) cut-c) in
-                    (oc : cuts, cut-count + 1, pm-set-u64 ch ((dir, neg-flag, cut-c) : cbucket) cut-seen)
-                else (cuts, cut-count, cut-seen)
-          else (cuts, cut-count, cut-seen) in
-    case irs-insert track-omega limit rs bounds combined of
-      IInsertFound cert -> IOElimFound cert
-      IInsertOverflow -> IOElimOverflow bounds cuts1
-      IInsertDone rs1 b1 -> ieliminate-one track-omega limit vt init-rs ap p rest rs1 b1 cuts1 count1 seen1
+    case icombine-pair ap p an n of
+      None -> ieliminate-one track-omega limit vt init-rs ap p rest rs bounds cuts cut-count cut-seen
+      Some combined ->
+        let (cuts1, count1, seen1) =
+              if track-omega && cut-count < 4 then
+                case combined.ifr-terms of
+                  [] -> (cuts, cut-count, cut-seen)
+                  (_, first-a) : _ ->
+                    let g = iterms-gcd (combined.ifr-terms)
+                        c = combined.ifr-const
+                    in if g > 1 && int-rem c g /= 0 then
+                      let neg-flag = first-a < 0 in
+                      let dir = iscale-idir g neg-flag (combined.ifr-terms) in
+                      let cut-c = floor-div c g in
+                      let ch = idir-hash dir in
+                      let cbucket = case pm-lookup-u64 ch cut-seen of Some xs -> xs; None -> [] in
+                      if irs-subsumes-cut dir neg-flag cut-c init-rs || any (\(d, n, c) -> neg-flag == n && dir == d && c <= cut-c) cbucket then
+                        (cuts, cut-count, cut-seen)
+                      else
+                        let oc = OmegaCut (normalize-weights (combined.ifr-weights)) g (Row (arith-terms-from-ids (vt.pvt-by-id) (idiv-iterms g (combined.ifr-terms))) cut-c) in
+                        (oc : cuts, cut-count + 1, pm-set-u64 ch ((dir, neg-flag, cut-c) : cbucket) cut-seen)
+                    else (cuts, cut-count, cut-seen)
+              else (cuts, cut-count, cut-seen) in
+        case irs-insert track-omega limit rs bounds combined of
+          IInsertFound cert -> IOElimFound cert
+          IInsertOverflow -> IOElimOverflow bounds cuts1
+          IInsertDone rs1 b1 -> ieliminate-one track-omega limit vt init-rs ap p rest rs1 b1 cuts1 count1 seen1
 
 ieliminate-pairs: Bool -> Nat -> PVarTab -> IRowSet -> List (Int, IFmRow) -> List (Int, IFmRow) -> IRowSet -> IDirBounds -> List OmegaCut -> Nat -> PMap (List (List (Int, Int), Bool, Int)) -> IOElimRes
 ieliminate-pairs track-omega limit vt init-rs pos neg rs bounds cuts cut-count cut-seen = case pos of

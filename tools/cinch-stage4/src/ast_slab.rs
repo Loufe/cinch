@@ -91,6 +91,7 @@ pub const AST_PAT_AS: u8 = 103;
 pub const AST_PAT_ANN: u8 = 104;
 pub const AST_DATA_CTOR: u8 = 105;
 pub const AST_FIELD_DECL: u8 = 106;
+pub const AST_PAT_FIELD: u8 = 107; // tok = label, b = bound pattern
 pub const AST_INACTIVE: u8 = 126; // excluded by a target condition
 pub const AST_ERROR: u8 = 127;
 

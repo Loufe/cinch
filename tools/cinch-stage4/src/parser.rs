@@ -171,6 +171,7 @@ pub const NODE_LAYOUT: [u8; 128] = {
     t[AST_PAT_TUPLE as usize] = LAY_EXTRA;
     t[AST_PAT_LIST as usize] = LAY_EXTRA;
     t[AST_PAT_RECORD as usize] = LAY_EXTRA;
+    t[AST_PAT_FIELD as usize] = LAY_NODE_B;
     t[AST_PAT_AS as usize] = LAY_NODE_B;
     t[AST_PAT_ANN as usize] = LAY_NODE_AB;
     t[AST_DATA_CTOR as usize] = LAY_EXTRA;
@@ -2025,6 +2026,30 @@ impl<'a> DeclParser<'a> {
         }
     }
 
+    // A named record pattern selects fields of the record itself. The
+    // braces do not introduce a second constructor or a payload slot.
+    fn parse_record_pattern(&mut self, owner: u32) -> u32 {
+        self.bump(); // {
+        let base = self.scratch.len();
+        while !self.at_end() && !self.is_punct(H_RBRACE) {
+            let label = self.bump();
+            if self.kind[label as usize] != TOK_VAR { continue; }
+            let sub = if self.eat_op(H_EQ) {
+                self.parse_pat_full()
+            } else {
+                self.chunk.push_node(AST_PAT_VAR, 0, NO_NODE, NO_NODE, label)
+            };
+            if sub != NO_NODE {
+                self.scratch.push(self.chunk.push_node(AST_PAT_FIELD, 0, NO_NODE, sub, label));
+            }
+            self.eat_punct(H_COMMA);
+        }
+        self.eat_punct(H_RBRACE);
+        let (es, el) = self.chunk.push_extra_slice(&self.scratch[base..]);
+        self.scratch.truncate(base);
+        self.chunk.push_node(AST_PAT_RECORD, 0, es, el, owner)
+    }
+
     fn parse_pat_atom(&mut self) -> u32 {
         if self.at_end() {
             return NO_NODE;
@@ -2042,11 +2067,13 @@ impl<'a> DeclParser<'a> {
                 self.chunk.push_node(AST_PAT_VAR, 0, NO_NODE, NO_NODE, t)
             }
             TOK_CON => {
-                let t = self.bump();
+                let mut t = self.bump();
                 if self.peek_kind() == TOK_QUAL_SLASH {
                     self.pos += 1;
-                    let member = if !self.at_end() { self.bump() } else { t };
-                    return self.chunk.push_node(AST_PAT_CON, 0, 0, 0, member);
+                    if !self.at_end() { t = self.bump(); }
+                }
+                if self.is_punct(H_LBRACE) {
+                    return self.parse_record_pattern(t);
                 }
                 self.chunk.push_node(AST_PAT_CON, 0, 0, 0, t)
             }
@@ -2108,21 +2135,7 @@ impl<'a> DeclParser<'a> {
                     return tail;
                 }
                 if h == H_LBRACE {
-                    let lb = self.bump();
-                    let base = self.scratch.len();
-                    while !self.at_end() && !self.is_punct(H_RBRACE) {
-                        let p = self.parse_pat_full();
-                        if p != NO_NODE {
-                            self.scratch.push(p);
-                        } else {
-                            self.pos += 1;
-                        }
-                        let _ = self.eat_punct(H_COMMA) || self.eat_op(H_EQ);
-                    }
-                    let _ = self.eat_punct(H_RBRACE);
-                    let (es, el) = self.chunk.push_extra_slice(&self.scratch[base..]);
-                    self.scratch.truncate(base);
-                    return self.chunk.push_node(AST_PAT_RECORD, 0, es, el, lb);
+                    return self.parse_record_pattern(self.pos as u32);
                 }
                 NO_NODE
             }

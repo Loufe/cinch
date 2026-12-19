@@ -1355,6 +1355,24 @@ impl<'a> BodyChecker<'a> {
         });
     }
 
+    // Extraction and nested tests must use the same declaration slot.
+    // Prefer the constructor even when inference has not fixed the receiver.
+    fn pattern_field(&mut self, pat: usize, k: usize, ty: u32) -> Option<(u32, usize)> {
+        let node = self.ast.extra[self.ast.data_a[pat] as usize + k];
+        if self.ast.tag[pat] != AST_PAT_RECORD { return Some((node, k)); }
+        let field = node as usize;
+        let name = self.tokens.hash[self.ast.tok[field] as usize];
+        let sub = self.ast.data_b[field];
+        let owner = self.ast.tok[pat];
+        let slot = if self.tokens.kind[owner as usize] == crate::slab::TOK_CON {
+            let decl = self.hdr.defs[self.member(owner)? as usize].decl_idx;
+            self.hdr.record_fields.get(&(decl, name))?.0
+        } else {
+            self.field_slot(ty, name)?
+        };
+        Some((sub, slot as usize))
+    }
+
     // Instantiate a constructor projection from the scrutinee's applied
     // type. Type applications are left associated, so the final argument
     // is the first one encountered while walking back to the head.
@@ -1435,7 +1453,7 @@ impl<'a> BodyChecker<'a> {
                 // The pattern proves the particular variant. Field 0 of
                 // another variant may have a completely different type.
                 if tag == AST_PAT_CON && self.decision_tag(tok).is_some() { return; }
-                let ctor = if tag == AST_PAT_CON { self.member(tok) } else { None };
+                let ctor = if matches!(tag, AST_PAT_CON | AST_PAT_RECORD) { self.member(tok) } else { None };
                 let record = ctor.and_then(|id| {
                     let def = self.hdr.defs[id as usize];
                     (def.decl_tag == AST_DECL_RECORD).then_some(GlobalId {
@@ -1444,9 +1462,9 @@ impl<'a> BodyChecker<'a> {
                 });
                 let variant = ctor.and_then(|id| self.hdr.variant_fields.get(&id));
                 for k in 0..(b as usize) {
-                    let projected = variant.and_then(|fields| fields.get(k)).copied()
+                    let Some((sub, field_idx)) = self.pattern_field(idx, k, expected_ty) else { continue; };
+                    let projected = variant.and_then(|fields| fields.get(field_idx)).copied()
                         .unwrap_or(crate::projections::Field::Unknown);
-                    let sub = self.ast.extra[a as usize + k];
                     if sub == NO_NODE || (sub as usize) >= self.ast.tag.len() {
                         continue;
                     }
@@ -1454,18 +1472,7 @@ impl<'a> BodyChecker<'a> {
                     if stag == AST_PAT_WILD {
                         continue;
                     }
-                    let field_idx = if tag == AST_PAT_RECORD {
-                        let stok = self.ast.tok[sub as usize];
-                        if (stok as usize) < self.tokens.hash.len() {
-                            self.field_slot(expected_ty, self.tokens.hash[stok as usize])
-                                .unwrap_or(k as u32) as u16
-                        } else {
-                            k as u16
-                        }
-                    } else {
-                        k as u16
-                    };
-                    let sub_ty = self.projected_type(expected_ty, field_idx as usize)
+                    let sub_ty = self.projected_type(expected_ty, field_idx)
                         .unwrap_or_else(|| self.cells.fresh_var());
                     let sub_slot = self.alloc_anon_slot();
                     // Guard and body share the projection and its nominal evidence.
@@ -1549,16 +1556,16 @@ impl<'a> BodyChecker<'a> {
     // Build tests from the inside out. A constructor must match before
     // projecting its fields, and every pattern must match before its guard.
     // Plain outer tags use the shared case dispatch, with no extra Core.
-    fn pattern_condition(&mut self, pat: u32, value: u32, mut tail: Option<u32>, outer: bool) -> Option<u32> {
+    fn pattern_condition(&mut self, pat: u32, value: u32, ty: u32, mut tail: Option<u32>, outer: bool) -> Option<u32> {
         let i = pat as usize;
         let kind = *self.ast.tag.get(i)?;
-        if matches!(kind, AST_PAT_CON | AST_PAT_TUPLE | AST_PAT_LIST) {
-            let start = self.ast.data_a[i] as usize;
-            for k in (0..self.ast.data_b[i]).rev() {
-                let sub = self.ast.extra[start + k as usize];
+        if matches!(kind, AST_PAT_CON | AST_PAT_TUPLE | AST_PAT_LIST | AST_PAT_RECORD) {
+            for k in (0..self.ast.data_b[i] as usize).rev() {
+                let Some((sub, slot)) = self.pattern_field(i, k, ty) else { continue; };
                 if matches!(self.ast.tag.get(sub as usize), Some(&AST_PAT_VAR) | Some(&AST_PAT_WILD)) { continue; }
-                let field = self.chunk.push(CORE_PROJ, CT_I64, 0, value, k);
-                tail = self.pattern_condition(sub, field, tail, false);
+                let field = self.chunk.push(CORE_PROJ, CT_I64, 0, value, slot as u32);
+                let child_ty = self.projected_type(ty, slot).unwrap_or(TID_ANY);
+                tail = self.pattern_condition(sub, field, child_ty, tail, false);
             }
         }
         let tok = self.ast.tok[i];
@@ -1605,7 +1612,7 @@ impl<'a> BodyChecker<'a> {
         // left to right before evaluating projections in the body.
         let mut condition = guard;
         for i in (0..patterns.len()).rev() {
-            condition = self.pattern_condition(patterns[i], inputs[i].3, condition, i == 0);
+            condition = self.pattern_condition(patterns[i], inputs[i].3, inputs[i].1, condition, i == 0);
         }
         let alt_c = if let Some(test) = condition {
             self.chunk.push(CORE_GUARDED_ALT, CT_I64, 0, test, cr)
@@ -1861,8 +1868,10 @@ impl<'a> BodyChecker<'a> {
         let tag = self.chunk.tag[head];
         let a = self.chunk.data_a[head];
         let b = self.chunk.data_b[head];
-        let local = tag == CORE_LOCAL;
-        let (total, name_tok) = if local {
+        let local = matches!(tag, CORE_LOCAL | CORE_PROJ);
+        let (total, name_tok) = if tag == CORE_PROJ {
+            (usize::from(self.chunk.aux[head]), 0)
+        } else if local {
             let Some(binding) = self.locals.iter().rev()
                 .find(|l| u32::from(l.slot) == a) else { return root };
             if let Some(index) = binding.closure {
@@ -2611,7 +2620,11 @@ impl<'a> BodyChecker<'a> {
                         (0, None)
                     })
                 };
-                let c = self.chunk.push(CORE_PROJ, CT_I64, 0, cb, slot);
+                // Keep the declared arity for partial calls through a record.
+                // The projected closure carries its own environment.
+                let arity = field.map_or(0, |(_, node)| count_ast_type_arrows(self.ast, node));
+                let rep = if arity == 0 { CT_I64 } else { CT_CLOSURE };
+                let c = self.chunk.push(CORE_PROJ, rep, arity, cb, slot);
                 let nominal = if let Some((owner, node)) = field {
                     if let Some(ty) = self.primitive_type(node) {
                         return (c, ty);

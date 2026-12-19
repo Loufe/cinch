@@ -2091,6 +2091,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn region_returns_the_evaluated_result_and_final_state() {
+        let exe = build_stdlib_fixture("region_result");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn checked_division_matches_erased_decisions() {
         let exe = build_stdlib_fixture("checked_division");
         let status = std::process::Command::new(&exe).status().unwrap();
@@ -2448,6 +2457,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
     #[test]
     fn lifted_callback_parameters_do_not_alias_enclosing_slots() {
         let exe = build_fixture("callback_input");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn named_record_patterns_use_declared_slots_for_tests_and_bindings() {
+        let exe = build_fixture("record_pattern");
         let status = std::process::Command::new(&exe).status().unwrap();
         std::fs::remove_file(exe).unwrap();
         assert_eq!(status.code(), Some(42));

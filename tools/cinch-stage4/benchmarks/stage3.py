@@ -214,7 +214,22 @@ def main():
                    "cinch/total-rules", "cinch/property-laws", "cinch/source-forward-fixtures",
                    "cinch/packed-body", "cinch/structural", "cinch/source-natural-witness", "cinch/lowering-scope",
                    "cinch/stage4/driver", "cinch/stage4/macho", "cinch/manifest")
+        # Exercise the worker with dependency layers as well as base-only
+        # requests. Each fixture supplies its prerequisites in load order.
+        documents = ("cinch/packed-body", "cinch/document")
+        dependencies = {
+            "cinch/interface": documents,
+            "cinch/package-write": documents,
+            "cinch/stage4/classes": ("cinch/soa/index", "cinch/soa/storable"),
+        }
+        modules += tuple(dependencies)
+        manifest = json.loads((stage / "modules.json").read_text())["modules"]
         for name in modules:
+            imports = []
+            for dependency in dependencies.get(name, ()):
+                folder = stage / "modules" / dependency.replace("/", "__")
+                imports.append(dict(cpk=str(folder / "layer.cpk"), delta=str(folder / "delta.json"),
+                                    key=manifest[dependency]["layer_sha256"]))
             module = stage / "modules" / name.replace("/", "__")
             ir = work / (module.name + ".ll")
             abi = ir.with_suffix(".cpk")
@@ -222,7 +237,7 @@ def main():
             layers[ir] = module / "unit.ll"
             layers[abi] = module / "layer.cpk"
             requests.append(json.dumps(dict(name=name, source=str(module / (name + ".cinch")),
-                                            ir=str(ir), abi=str(abi), layers=[],
+                                            ir=str(ir), abi=str(abi), layers=imports,
                                             roots=str(roots) if roots.exists() else "")))
         data = ("\n".join(requests) + "\nquit\n").encode()
         reference = None
