@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/ast/codec (source-expression-children)
 import cinch/type/syntax (IntrinsicOrigin, KType, Kind, Store, UApp, UArg, UCon, UForall, UFun, UFunEff, UIndex, UPi, UProofFun, URefine, URequire, USigma, UTuple, UType, UUsageArrow, add-error, store-error-count, type-text)
@@ -54,7 +55,7 @@ import cinch/elaboration (TemporalRow)
 import cinch/elaboration (contexts)
 import cinch/elaboration (env-body-context)
 import cinch/elaboration (env-guarded-bindings)
-import data/list (any, elem, filter, find, find-map, foldl, foldr)
+import data/list (any, elem, filter, find, foldl, foldr)
 import category/traversable (traverse)
 import cinch/elaboration (mutation-global-bindings, native-primitive-definitions)
 import cinch/elaboration (primitive-type)
@@ -66,16 +67,16 @@ import cinch/infer/promoted (convert, parameters)
 import cinch/infer/imports (env-givens, env-inventory, indexed, merge-mutation-state, normalized-intrinsic-origins)
 import cinch/infer/singleton (obligation-text)
 import cinch/infer/expr (check, infer-closed-quotation)
-import cinch/infer/proof (imported-carrier-kinds, retain-mutation-laws)
-import cinch/infer/body (checked-imported-classes, clause-index, decl-has-hint, prepare-import-syntax, prepare-instance-syntax)
+import cinch/infer/proof (imported-carrier-kinds)
+import cinch/infer/body (ContractCache, NominalIndex, project-interfaces, empty-contract-cache, checked-imported-classes, clause-index, decl-has-hint, prepare-import-syntax, prepare-instance-syntax)
 import cinch/infer/alloc (checked-export-declarations, find-core-definition, index-foreign-declarations, register, wrapped-interface-present)
 import cinch/infer/laws (ElaborationImports, InstanceBodyPlans, SourceBodyRun, SourceModuleRun, codata-cycle-member, collect-defs-proof-todos, data-graph, imported-families, native-source-headers)
-import cinch/infer/temporal (check-bodies, check-global-core, check-global-core-retaining, checked-nominal-data, collect-body-work, collect-usage, complete-runtime-data, conditional-declarations, finish-bindings, has-imported-method-body, instance-exports, module-has-jpl-profile, source-body-definition-order, source-check-declarations, source-complete-native, source-module-core, source-module-families)
-import cinch/infer/driver (LawSampling, PreparedContracts, PreparedModule, check-data-closed, check-imported-instance-laws, check-law-instances, check-source-laws, check-source-rewrites, check-upgrade-declarations, codata-cycle-index, collect-instances-proof-todos, core-args-list, core-max-nat, ctor-list-has, decl-callee-alloc-bound, ends-with-text, index-contract-nominals, index-nominal-plans, parse-alloc-bounded-hint, prepare-contract-usage, prepare-module-with-goals, prepared-usage-read, projected-nominals, source-native-proof-bounds, source-native-proof-type, unwrap-core-app)
+import cinch/infer/temporal (check-bodies, check-global-core, check-global-core-retaining, collect-body-work, collect-usage, complete-runtime-data, conditional-declarations, finish-bindings, has-imported-method-body, instance-exports, module-has-jpl-profile, source-body-definition-order, source-check-declarations, source-complete-native, source-module-core, source-module-families)
+import cinch/infer/driver (retain-mutation-laws, LawSampling, PreparedContracts, PreparedModule, check-data-closed, check-imported-instance-laws, check-law-instances, check-source-laws, check-source-rewrites, check-upgrade-declarations, codata-cycle-index, collect-instances-proof-todos, core-args-list, core-max-nat, ctor-list-has, decl-callee-alloc-bound, ends-with-text, parse-alloc-bounded-hint, prepare-contract-usage, prepare-module-with-goals, prepared-usage-read, projected-nominals, source-native-proof-bounds, source-native-proof-type, unwrap-core-app)
+import cinch/infer/termination (check-termination-and-redundant-diverges, def-owner-mod, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag, collect-initial-div, imported-diverging)
 import cinch/infer/termination/inhabited (check-inhabited)
-import cinch/infer/termination (check-termination-and-redundant-diverges, collect-initial-div, def-owner-mod, imported-diverging, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag)
 
-export elaborate-for-lsp, elaborate-program, elaborate-with-admitted-interfaces, elaborate-with-admitted-interfaces-tuned, elaborate-with-interfaces, elaborate-with-interfaces-tuned, infer-program, inspect-program-machines, prepare-admitted-elaboration, prepare-admitted-elaboration-dynamic, prepare-admitted-elaboration-tuned
+export elaborate-for-lsp, elaborate-program, elaborate-with-admitted-interfaces, elaborate-with-admitted-interfaces-tuned, elaborate-with-interfaces, elaborate-with-interfaces-tuned, infer-program, inspect-program-machines, prepare-admitted-elaboration, prepare-admitted-elaboration-cached, prepare-admitted-elaboration-dynamic, prepare-admitted-elaboration-tuned
 
 elaborate-module: Bool -> (List Decl -> (Result String InterfaceSet, Option PreparedContracts)) -> String -> Module -> Elaboration
 elaborate-module materialized load label m = elaborate-module-tuned default-tuning materialized load label m
@@ -389,7 +390,7 @@ check-value-term def-sp word-bits no-alloc no-raw-ptr datas term st =
           None -> add-error sp "FixedArray requires a POD (non-refcounted) element type" s0)
         None -> s0) in
       check-value-term sp word-bits no-alloc no-raw-ptr datas args s1
-    CQualifiedUse sp ty name role actuals evidence ->
+    CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence ->
       check-boxed-evidences datas evidence s0
     CMethod sp ty name owner slot actuals evidence ->
       check-boxed-evidences datas evidence s0
@@ -405,11 +406,11 @@ check-value-clauses word-bits no-alloc no-raw-ptr datas clauses st = foldl (\st 
 -- Compile-time `#[alloc("bounded(n)")]` and `#[fip]` safety checks
 -- ------------------------------------------------------------------
 
-decl-explicit-alloc-bound: String -> List Decl -> Option Nat
-decl-explicit-alloc-bound wanted decls =
-  find-map (\d -> case d of
-      DInlineHint sp name (Ok h) -> if name == wanted then parse-alloc-bounded-hint h else None
-      other -> None) decls
+-- Buckets are newest first. The first valid bound in source order wins.
+explicit-alloc-bound: List String -> Option Nat
+explicit-alloc-bound hints = foldl (\prior hint -> case parse-alloc-bounded-hint hint of
+  Some cap -> Some cap
+  None -> prior) None hints
 
 decl-is-in-place-or-no-alloc: String -> List Decl -> Bool
 decl-is-in-place-or-no-alloc wanted decls = any (\d -> case d of
@@ -421,7 +422,7 @@ is-elided-ctor-in-datas datas cname = any (\d ->
   let elided = (case core-data-layout d of
         ValueData repr sz al fs -> True
         UnboxedData _ _ _ _ -> True
-        NicheData _ _ -> True
+        NicheData _ _ _ -> True
         PolyNicheData _ _ -> True
         TransparentData _ _ _ -> True
         other -> False) in
@@ -505,8 +506,8 @@ cow-call-target-local: CoreTerm -> Option (Span, String, Nat, String)
 cow-call-target-local term =
   let (head, args) = unwrap-core-app term [] in
   let callee-info = (case head of
-    CUse hsp _ callee role _ -> if role /= "constructor" && core-cow-inplace-callee callee then Some (hsp, callee) else None
-    CQualifiedUse hsp _ callee role _ _ -> if role /= "constructor" && core-cow-inplace-callee callee then Some (hsp, callee) else None
+    CUse hsp _ (GlobalSymbol callee) role _ -> if role /= "constructor" && core-cow-inplace-callee callee then Some (hsp, callee) else None
+    CQualifiedUse hsp _ (GlobalSymbol callee) role _ _ -> if role /= "constructor" && core-cow-inplace-callee callee then Some (hsp, callee) else None
     other -> None) in
   case (callee-info, args) of
     (Some (hsp, callee), first : _) -> (case first of
@@ -592,7 +593,7 @@ eval-bounded-term def-name cap ds datas term st = case term of
   CRecursiveFunctions sp ty binds body ->
     let (nb, s1) = eval-bounded-term def-name cap ds datas body st in
     (nb + 1, s1)
-  CUse sp ty name role actuals ->
+  CUse sp ty (GlobalSymbol name) role actuals ->
     if name == def-name then
       (0, add-error sp ("`#[alloc \"bounded(" <> int-to-string (nat-to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: unbounded recursion is forbidden") st)
     else (0, st)
@@ -604,20 +605,20 @@ eval-bounded-app sp def-name cap ds datas term st =
   let (head, args) = unwrap-core-app term [] in
   let (na, s1) = eval-bounded-terms def-name cap ds datas args st in
   case head of
-    CUse hsp hty cname "constructor" actuals ->
+    CUse hsp hty (GlobalSymbol cname) "constructor" actuals ->
       let cost = if list-length args == 0 || is-elided-ctor-in-datas datas cname then 0 else 1 in
       (na + cost, s1)
-    CQualifiedUse hsp hty cname "constructor" actuals evs ->
+    CQualifiedUse hsp hty (GlobalSymbol cname) "constructor" actuals evs ->
       let cost = if list-length args == 0 || is-elided-ctor-in-datas datas cname then 0 else 1 in
       (na + cost, s1)
-    CUse hsp hty callee role actuals ->
+    CUse hsp hty (GlobalSymbol callee) role actuals ->
       if callee == def-name then
         (na, add-error hsp ("`#[alloc \"bounded(" <> int-to-string (nat-to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: unbounded recursion is forbidden") s1)
       else case decl-callee-alloc-bound callee ds of
         Some k -> (na + k, s1)
         None -> if core-zero-alloc-callee callee then (na, s1)
           else (na, add-error hsp ("`#[alloc \"bounded(" <> int-to-string (nat-to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: callee `" <> callee <> "` has no verified allocation bound") s1)
-    CQualifiedUse hsp hty callee role actuals evs ->
+    CQualifiedUse hsp hty (GlobalSymbol callee) role actuals evs ->
       if callee == def-name then
         (na, add-error hsp ("`#[alloc \"bounded(" <> int-to-string (nat-to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: unbounded recursion is forbidden") s1)
       else case decl-callee-alloc-bound callee ds of
@@ -757,7 +758,7 @@ check-in-place-app: Span -> String -> List Decl -> List CoreData -> CoreTerm -> 
 check-in-place-app sp def-name ds datas term credits st =
   let (head, args) = unwrap-core-app term [] in
   case head of
-    CUse hsp hty callee role actuals ->
+    CUse hsp hty (GlobalSymbol callee) role actuals ->
       if role /= "constructor" && core-cow-inplace-callee callee then
         check-in-place-cow-args def-name ds datas (core-cow-callback-index callee) 0 args credits st
       else
@@ -770,7 +771,7 @@ check-in-place-app sp def-name ds datas term credits st =
             None -> (c1, add-error hsp ("`#[alloc(\"in-place\")]` on " <> def-name <> " asserts in-place execution: constructor `" <> callee <> "` requires a matching in-place reuse credit") s1)
         else if callee == def-name || core-zero-alloc-callee callee || decl-is-in-place-or-no-alloc callee ds then (c1, s1)
         else (c1, add-error hsp ("`#[alloc(\"in-place\")]` on " <> def-name <> " asserts in-place execution: callee `" <> callee <> "` is not verified `#[no-alloc]` or `#[alloc(\"in-place\")]`") s1)
-    CQualifiedUse hsp hty callee role actuals evs ->
+    CQualifiedUse hsp hty (GlobalSymbol callee) role actuals evs ->
       if role /= "constructor" && core-cow-inplace-callee callee then
         check-in-place-cow-args def-name ds datas (core-cow-callback-index callee) 0 args credits st
       else
@@ -801,23 +802,24 @@ check-in-place-clauses def-name ds datas clauses st = case clauses of
     let (_, s1) = check-in-place-term def-name ds datas body earned st in
     check-in-place-clauses def-name ds datas rest s1
 
-check-value-defs: Nat -> List Decl -> List CoreData -> List CoreDefinition -> Store -> Store
-check-value-defs word-bits ds datas defs st = case defs of
+check-value-defs: Nat -> List Decl -> HashMap String (List String) -> List CoreData -> List CoreDefinition -> Store -> Store
+check-value-defs word-bits ds indexed datas defs st = case defs of
   [] -> st
   (CoreDefinition sp name sc openings givens private clauses) : rest ->
-    let no-alloc = decl-has-hint name "no-alloc" ds in
-    let no-raw-ptr = decl-has-hint name "no-raw-ptr" ds in
+    let hints = (case hash-map-lookup name indexed of Some rows -> rows; None -> []) in
+    let no-alloc = elem "no-alloc" hints in
+    let no-raw-ptr = elem "no-raw-ptr" hints in
     let s0 = if no-raw-ptr && type-has-raw-ptr (scheme-body sc) then add-error sp "`#[no-raw-ptr]` forbids raw pointers (`RawPtr`) in this function signature" st else st in
     let s1 = check-value-clauses word-bits no-alloc no-raw-ptr datas clauses s0 in
-    let s2 = (case decl-explicit-alloc-bound name ds of
+    let s2 = (case explicit-alloc-bound hints of
       Some cap ->
         let (measured, sb) = eval-bounded-clauses name cap ds datas clauses s1 in
         if measured > cap then
           add-error sp ("`#[alloc \"bounded(" <> int-to-string (nat-to-int cap) <> ")\"]` on " <> name <> " asserts bounded allocation: worst-case path allocates " <> int-to-string (nat-to-int measured) <> " site(s), above the bound of " <> int-to-string (nat-to-int cap)) sb
         else sb
       None -> s1) in
-    let s3 = if decl-has-hint name "alloc=in-place" ds then check-in-place-clauses name ds datas clauses s2 else s2 in
-    check-value-defs word-bits ds datas rest s3
+    let s3 = if elem "alloc=in-place" hints then check-in-place-clauses name ds datas clauses s2 else s2 in
+    check-value-defs word-bits ds indexed datas rest s3
 
 decl-is-foreign-import: String -> List Decl -> Bool
 decl-is-foreign-import wanted ds = any (\d -> case d of
@@ -863,11 +865,6 @@ collect-hook-global-alloc all-ds ds ha hf hr st = case ds of
     else collect-hook-global-alloc all-ds rest ha hf hr st
   other : rest -> collect-hook-global-alloc all-ds rest ha hf hr st
 
-find-main-def: List CoreDefinition -> Option (Span, String)
-find-main-def defs =
-  find-map (\d -> case d of
-      CoreDefinition sp name _ _ _ _ _ -> if name == "main" || ends-with-text name ".main" then Some (sp, name) else None) defs
-
 check-global-allocator-rules: List Decl -> List CoreDefinition -> Store -> Store
 check-global-allocator-rules ds defs st =
   let (mod-pol, s1) = collect-mod-global-alloc ds None st in
@@ -892,9 +889,9 @@ check-global-allocator-rules ds defs st =
         else s2 in
   case mod-pol of
     Some (msp, "global-allocator=pool") ->
-      (case find-main-def defs of
+      (case find (\d -> let name = (d: CoreDefinition).name in name == "main" || ends-with-text name ".main") defs of
         None -> s3
-        Some (main-sp, main-name) ->
+        Some (CoreDefinition main-sp main-name _ _ _ _ _) ->
           case decl-callee-alloc-bound main-name ds of
             Some _ -> s3
             None ->
@@ -904,7 +901,8 @@ check-global-allocator-rules ds defs st =
 
 check-value-rules: Nat -> List Decl -> List CoreData -> List CoreDefinition -> Store -> Store
 check-value-rules word-bits ds datas core st =
-  check-global-allocator-rules ds core (check-value-defs word-bits ds datas core st)
+  let indexed = safety-hint-index ds hash-map-empty in
+  check-global-allocator-rules ds core (check-value-defs word-bits ds indexed datas core st)
 
 finish-module-context-native-inner: Bool -> CompileTuning -> ElaborationImports -> Bool -> String -> PreparedModule -> (Elaboration, List McMachineReport, Option (Nat, String))
 finish-module-context-native-inner inspect-models tuning imports retain home (PreparedModule unkinded original-declarations original-specs original-clauses original-classes method-kinds method-store refinements repr-specs) =
@@ -936,8 +934,7 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
   let admitted = case store-errors (run.run-store) of [] -> check-source-laws classes kinds families env ds (run.run-store); other -> run.run-store in
   let initialized = case store-errors admitted of [] -> check-eager-values ordinary-core admitted; other -> admitted in
   let (declared-data, declared-store) = (run.run-data, initialized) in
-  let (nominal-data, nominal-store) = case store-errors declared-store of [] -> checked-nominal-data ds linked-kinds declared-data declared-store; other -> (declared-data, declared-store) in
-  let (runtime-data, sd) = case store-errors nominal-store of [] -> complete-runtime-data ds classes linked-kinds nominal-data nominal-store; other -> (nominal-data, nominal-store) in
+  let (runtime-data, sd) = case store-errors declared-store of [] -> complete-runtime-data ds classes linked-kinds declared-data declared-store; other -> (declared-data, declared-store) in
   let (usage, usage-store) = case store-errors sd of [] -> collect-usage nominals distinct read-usage ds (\name -> context-kind name linked-kinds) sd; other -> ([], sd) in
   let (datas, raw-layout-store) = case store-errors usage-store of [] -> check-unpacked-records ds (check-layouts-for word-bits ds runtime-data usage usage-store); other -> (runtime-data, usage-store) in
   let layout-store = case store-errors raw-layout-store of [] -> check-value-rules word-bits ds datas core raw-layout-store; other -> raw-layout-store in
@@ -1144,17 +1141,20 @@ prepare-admitted-elaboration-tuned tuning admitted label =
   let run = prepare-admitted-elaboration-dynamic admitted label in
   \retained program -> run tuning retained program
 prepare-admitted-elaboration-dynamic: ValidatedInterfaces -> String -> (CompileTuning -> Bool -> Program -> Elaboration)
-prepare-admitted-elaboration-dynamic admitted label =
+prepare-admitted-elaboration-dynamic admitted label = prepare-admitted-elaboration-cached empty-contract-cache admitted label
+prepare-admitted-elaboration-cached: ContractCache -> ValidatedInterfaces -> String -> (CompileTuning -> Bool -> Program -> Elaboration)
+prepare-admitted-elaboration-cached cache admitted label =
   let interfaces = admitted.interfaces-members in
   let declarations = map (\i -> let iface = (i: LoadedInterface) in DInterface zero iface.name iface.hash iface.doc) interfaces in
-  let nominals = (case index-contract-nominals declarations hash-map-empty of Some rows -> rows; None -> hash-map-empty) in
-  let (usage, distinct) = prepare-contract-usage declarations nominals (hash-map-empty, hash-map-empty) in
-  let planned = index-nominal-plans declarations nominals hash-map-empty in
+  let indexed = (case cache.request-nominals of Some index -> index; None -> project-interfaces interfaces) in
+  let nominals = indexed.nominal-rows in
+  let planned = indexed.nominal-plans in
+  let (usage, distinct) = prepare-contract-usage (cache.ownership-rows) declarations nominals (hash-map-empty, hash-map-empty) in
   let headers = imported-carrier-kinds declarations primitive-kinds in
   let foreign-rows = index-foreign-declarations declarations hash-map-empty in
   let classes = prepare-imported-class-methods (imported-classes declarations) in
   let (resident, load) = prepare-body-interface-load admitted in
-  let (instance-syntax, body-instances) = prepare-instance-imports resident declarations hash-map-empty (InstanceBodyPlans hash-map-empty hash-map-empty) in
+  let (instance-syntax, body-instances) = prepare-instance-imports resident declarations (cache.imported-syntax) (InstanceBodyPlans hash-map-empty hash-map-empty) in
   let total-instances = (case resident of Some ready -> Some body-instances; None -> None) in
   let facts = PreparedContracts (classes, classes.class-rows) (nominals, distinct) usage planned headers foreign-rows instance-syntax total-instances in
   let import-view = \declarations -> case load (total-interface-inputs declarations) of

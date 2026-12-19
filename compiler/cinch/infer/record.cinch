@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/type/syntax (KFun, KProp, KType, Kind, Store, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UFun, UFunEff, UIndex, UIndexForget, UIndexList, UIndexMath, UIndexPromote, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropNonZero, UPropNot, UPropOr, URefine, URequire, URigid, URow, UType, UUsageArrow, add-error, core-list-type, index-of-type, integer-carrier, integer-literal-valid, normalize-index, store-error-count, type-all-ids, type-free-bound, type-text)
 import cinch/type/pretty (display-type-text, fresh-id, unwrap-app-spine)
@@ -147,16 +148,16 @@ lookup-value sp name env st = case lookup-binding name env of
             term-error sp (string-concat (par-spelling symbol) " must be applied directly to check its parallel callback (design/parallel-evaluation.md section 4.1)") ss
           else term-error sp "kernel syntax is not a first-class function" ss
         MkMethodBinding method sc owner slot -> (CMethod sp ty name owner slot actuals evidence, ss)
-        MkGivenBinding source dict symbol -> (CUse sp ty symbol "dictionary" actuals, ss)
+        MkGivenBinding source dict symbol -> (CUse sp ty (GlobalSymbol symbol) "dictionary" actuals, ss)
         MkLocalBinding source sc id level -> case requirements of
           [] -> (CLocal sp ty id name actuals, ss)
           more -> term-error sp "local dictionary polymorphism needs explicit evidence" ss
         MkRefinedLocal source orig ref id level -> (CCast sp ty (CLocal sp orig id name actuals), ss)
         MkValueBinding source sc id level value -> (CLocal sp ty id name actuals, ss)
-        MkIntrinsicBinding source sc symbol -> (CUse sp ty symbol "intrinsic" actuals, record-intrinsic-origin sp symbol source ty ss)
+        MkIntrinsicBinding source sc symbol -> (CUse sp ty (GlobalSymbol symbol) "intrinsic" actuals, record-intrinsic-origin sp symbol source ty ss)
         other -> case requirements of
-          [] -> (CUse sp ty name (checked-role b) actuals, ss)
-          more -> (CQualifiedUse sp ty name (checked-role b) actuals evidence, ss)
+          [] -> (CUse sp ty (GlobalSymbol name) (checked-role b) actuals, ss)
+          more -> (CQualifiedUse sp ty (GlobalSymbol name) (checked-role b) actuals evidence, ss)
 needed-evidence: Span -> List CoreGiven -> List Requirement -> List CoreEvidence
 needed-evidence sp scope requirements = case requirements of
   [] -> []
@@ -789,11 +790,11 @@ proof-index-argument sp env st value = case normalize st value of
   UIndexMath operation first second -> case (typed-index-carrier value, proof-index-argument sp env st first, proof-index-argument sp env st second) of
     (Some carrier, Some left, Some right) -> proof-index-binary sp carrier operation left right
     other -> None
-  UIndexList element UEnd -> Some (CUse sp (core-list-type element) global-data-core-nil "constructor" [element])
+  UIndexList element UEnd -> Some (CUse sp (core-list-type element) (GlobalSymbol global-data-core-nil) "constructor" [element])
   UIndexList element (UArg first (UArg rest UEnd)) ->
     case (proof-index-argument sp env st first, proof-index-argument sp env st rest) of
       (Some head, Some tail) -> let list = core-list-type element in
-        let constructor = CUse sp (UFun element (UFun list list)) global-data-core-cons "constructor" [element] in
+        let constructor = CUse sp (UFun element (UFun list list)) (GlobalSymbol global-data-core-cons) "constructor" [element] in
         Some (CApply sp list (CApply sp (UFun list list) constructor head) tail)
       other -> None
   UIndexTuple carrier fields -> case core-tuple-fields carrier of
@@ -815,7 +816,7 @@ proof-index-argument sp env st value = case normalize st value of
             in case (scheme-params scheme, scheme-requirements scheme, typed-index-carrier value) of
               ([], [], Some carrier) | role == "value" || role == "external" ->
                 case proof-index-call-arguments sp env st
-                  (CUse sp (normalize st (scheme-body scheme)) (checked-name found) role []) arguments of
+                  (CUse sp (normalize st (scheme-body scheme)) (GlobalSymbol (checked-name found)) role []) arguments of
                   Some actual -> if body-types-equal carrier (core-type actual) then Some actual else None
                   None -> None
               other -> None
@@ -909,7 +910,7 @@ matched-proof-citation sp env name reversed goal st = case lookup-binding name e
     case matched of
       Some (types, arguments) -> instantiated-proof-citation sp env name scheme types arguments st
       None -> case (scheme-params scheme, proof-lemma-telescope (scheme-body scheme)) of
-        ([], Some ([], conclusion)) | body-types-equal (scheme-body scheme) conclusion -> (CUse sp conclusion name "value" [], st)
+        ([], Some ([], conclusion)) | body-types-equal (scheme-body scheme) conclusion -> (CUse sp conclusion (GlobalSymbol name) "value" [], st)
         other -> term-error sp ("rewrite lemma could not match the typed goal (citation " <> name <> "; checked scheme " <> proof-citation-shape (scheme-body scheme) <> "; actual target " <> proof-citation-shape goal <> ")") st
   other -> term-error sp "a computational value is not a checked proof citation" st
 -- Simp can use one checked theorem at several typed subterms. Retain its
@@ -920,14 +921,14 @@ simp-proof-citation sp env name reversed goal st = case lookup-binding name env 
   Some binding | checked-role binding == "closed-proof" ->
     let scheme = checked-scheme binding in
     case (scheme-params scheme, scheme-requirements scheme) of
-      ([], []) -> (CUse sp (scheme-body scheme) name "value" [], st)
+      ([], []) -> (CUse sp (scheme-body scheme) (GlobalSymbol name) "value" [], st)
       (parameters, []) ->
         let matched = case match-proof-lemma scheme reversed goal of
               Some found -> Some found
               None -> match-proof-fact scheme goal in
         case matched of
           Some (types, arguments) -> case local-actuals sp parameters types [] st of
-            (pairs, checked) -> (CUse sp (substitute-bound pairs (scheme-body scheme)) name "value" types, checked)
+            (pairs, checked) -> (CUse sp (substitute-bound pairs (scheme-body scheme)) (GlobalSymbol name) "value" types, checked)
           None -> term-error sp "rewrite lemma could not match the typed goal" st
       other -> term-error sp "rewrite theorem has unresolved dictionary obligations" st
   other -> term-error sp "a computational value is not a checked proof citation" st
@@ -935,7 +936,7 @@ instantiated-proof-citation: Span -> List CheckedBinding -> String -> Scheme -> 
 instantiated-proof-citation sp env name scheme types arguments st =
   case local-actuals sp (scheme-params scheme) types [] st of
     (pairs, checked) -> proof-index-arguments sp env
-      (CUse sp (substitute-bound pairs (scheme-body scheme)) name "value" types) arguments checked
+      (CUse sp (substitute-bound pairs (scheme-body scheme)) (GlobalSymbol name) "value" types) arguments checked
 env-proof-lemmas-go: List CheckedBinding -> HashMap String () -> List (String, Bool, Scheme) -> List (String, Bool, Scheme)
 env-proof-lemmas-go env seen acc = case env of
   [] -> reverse acc
@@ -1175,7 +1176,7 @@ conditional-function sp owner slot wanted member env st = case env of
       let trial = unify sp wanted head st in
       if store-error-count trial == store-error-count st
         && scheme-equivalent (mono (normalize trial member)) (mono (conditional-erasure (scheme-body sc))) then
-        (Some (CUse sp (scheme-body sc) name (conditional-role origin) []), trial)
+        (Some (CUse sp (scheme-body sc) (GlobalSymbol name) (conditional-role origin) []), trial)
       else conditional-function sp owner slot wanted member rest st
     else conditional-function sp owner slot wanted member rest st
   other : rest -> conditional-function sp owner slot wanted member rest st
@@ -1201,7 +1202,7 @@ conditional-prefix classes sp env term st = case term of
 #[diverges]
 performs-operation: CoreTerm -> Bool
 performs-operation term = case term of
-  CUse sp ty name role actuals -> role == "operation"
+  CUse sp ty _ role actuals -> role == "operation"
   CLambda sp ty pattern body -> False
   CHandler sp ty returned operations -> False
   CHandle sp ty label residual body handler -> False
@@ -1211,7 +1212,7 @@ any-operation: List CoreTerm -> Bool
 any-operation terms = case terms of [] -> False; term : rest -> performs-operation term || any-operation rest
 conditional-callee: List CheckedBinding -> CoreTerm -> Option CheckedBinding
 conditional-callee env fun = case fun of
-  CUse sp ty name role actuals -> lookup-binding name env
+  CUse sp ty (GlobalSymbol name) role actuals -> lookup-binding name env
   CApply sp ty function argument -> conditional-callee env function
   CApplyEff sp ty row function argument -> conditional-callee env function
   other -> None

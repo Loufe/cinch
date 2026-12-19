@@ -1,4 +1,5 @@
-import cinch/type/syntax (KFun, KType, Quant, UApp, UArg, UCompare, UCon, UEnd, UFun, UIndex, UIndexCall, UIndexMath, UPropAnd, URefine, URequire, UType, value-kind)
+import cinch/nominal (GlobalSymbol)
+import cinch/type/syntax (KFun, KType, QEnd, Quant, UForall, UPropImplies, UPropLit, UQCons, UQEnd, UQual, UVia, UApp, UArg, UCompare, UCon, UEnd, UFun, UIndex, UIndexCall, UIndexMath, UPropAnd, URefine, URequire, UType, value-kind)
 import cinch/type/pretty (empty-store)
 import cinch/type (Requirement, mono, qualified, scheme-body)
 import cinch/index
@@ -12,6 +13,7 @@ import cinch/typing/context (close-typing-context)
 import cinch/typing (typing-definition-closed)
 import cinch/body-contract
 import cinch/total
+import cinch/total-rules (decimal-number)
 import cinch/document
 import text/lex/token (Span)
 import text/parse (ParseOutcome, Parsed, Failed)
@@ -27,7 +29,7 @@ bounded: Nat -> Int -> Int -> UType
 bounded id low high = URefine id "result" nat (UPropAnd
   (UCompare ">=" (UIndex nat (IBound id "result")) (UIndex nat (IInteger low)))
   (UCompare "<=" (UIndex nat (IBound id "result")) (UIndex nat (IInteger high))))
-missing: Option BodyBinding -> Bool
+missing: forall a. Option a -> Bool
 missing value = case value of None -> True; other -> False
 read-function: Bytes -> Option TotalFunction
 read-function source = case parse-json "body-binding" source of
@@ -35,7 +37,7 @@ read-function source = case parse-json "body-binding" source of
   other -> None
 actual-call: Nat -> BodyBinding -> CoreTerm
 actual-call id binding = case scheme-body (binding-scheme binding) of
-  UFun domain result -> CApply sp result (CUse sp (scheme-body (binding-scheme binding)) (binding-name binding) (binding-role binding) Nil) (CLocal sp nat id "input" Nil)
+  UFun domain result -> CApply sp result (CUse sp (scheme-body (binding-scheme binding)) (GlobalSymbol (binding-name binding)) (binding-role binding) Nil) (CLocal sp nat id "input" Nil)
   other -> CError sp
 checked-definition: List CoreGlobal -> CoreDefinition -> Bool
 checked-definition globals definition = case close-typing-context [("Nat", KType), ("Int", KType)] globals of Some context -> typing-definition-closed context definition; None -> False
@@ -90,7 +92,12 @@ checked-context-authority id binding changed = case check-body-bindings [binding
     let observed = UIndexCall (binding-function binding) (UArg (UIndex nat (IRigid id "input" 0)) UEnd) in
     let plain = CoreDefinition sp "plain" (mono nat) Nil Nil Nil [CoreClause sp Nil (CInt sp nat "0")] in
     core-definition-checked-contracts-closed context Nil plain
-      && body-type-authorized (context.bindings-members) observed
+      && body-type-authorized context observed
+      && checked-body-type-authorized context (UForall QEnd observed)
+      && not (checked-body-type-authorized empty-body-bindings (UForall QEnd observed))
+      && not (checked-body-type-authorized empty-body-bindings (UQual (UQCons "dictionary" observed UQEnd) nat))
+      && not (checked-body-type-authorized empty-body-bindings (UPropImplies (UPropLit True) (UCompare "==" observed observed)))
+      && not (checked-body-type-authorized empty-body-bindings (UVia observed "witness"))
       && (case extend-body-bindings binding context of Some same -> list-length (same.bindings-members) == 1; None -> False)
       && (case check-body-binding "alias" (binding-native binding) "external" (binding-scheme binding) (binding-function binding) of
         Some alias -> (case extend-body-bindings alias context of Some more -> list-length (more.bindings-members) == 2; None -> False)
@@ -99,7 +106,7 @@ checked-context-authority id binding changed = case check-body-bindings [binding
         Some conflict -> (case check-body-bindings [binding, conflict] of None -> True; Some invalid -> False)
           && (case extend-body-bindings conflict context of None -> True; Some invalid -> False)
           && not (core-definition-contracts-closed [binding, conflict] Nil plain)
-          && body-type-authorized (context.bindings-members) observed
+          && body-type-authorized context observed
         None -> False)
 compatible-index: List TotalFunction -> TotalCompatibility -> Bool
 compatible-index functions context = case functions of
@@ -155,6 +162,19 @@ checks id function changed =
       , argument-identity id binding
       , checked-context-authority id binding next
       , compatibility-matrix function changed
+      , decimal-number "I64" "0009223372036854775807"
+      , decimal-number "I64" "-0009223372036854775808"
+      , not (decimal-number "I64" "9223372036854775808")
+      , not (decimal-number "I64" "-9223372036854775809")
+      , not (decimal-number "I64" "92233720368547758070")
+      , not (decimal-number "Nat" "-0")
+      , not (decimal-number "Int" "-")
+      , not (decimal-number "Int" "")
+      , not (decimal-number "Nat" "42é")
+      , decimal-number "Int" "-18446744073709551616"
+      , (case parse-decimal-value "-00018446744073709551616" of Some n -> n == 0 - 18446744073709551616; None -> False)
+      , missing (parse-decimal-value "-")
+      , missing (parse-decimal-value "123x")
       , missing (check-body-binding "width" "Main.other" "external" original function)
       , missing (check-body-binding "width" "Main.width" "external" original changed)
       , missing (check-body-binding "width" "Main.width" "external" (mono (UFun int nat)) function)
@@ -162,11 +182,11 @@ checks id function changed =
       , missing (check-body-binding "width" "Main.width" "constructor" original function)
       , missing (check-body-binding "width" "Main.width" "value" original function)
       , missing (check-body-binding "width" "Main.width" "intrinsic" original function)
-      , body-type-authorized [binding] claimed
-      , not (body-type-authorized [binding] altered)
-      , not (body-type-authorized Nil claimed)
-      , not (body-scheme-authorized Nil (qualified [Quant (id + 50) "carrier" (value-kind (URefine (id + 60) "value" nat (UCompare "==" (UIndex nat (IBound (id + 60) "value")) (UIndexCall function (UArg (UIndex nat (IInteger 7)) UEnd))))) False] Nil nat))
-      , not (body-scheme-authorized Nil (qualified Nil [Requirement "dictionary" (UApp (UCon "Witness" (KFun (value-kind nat) KType)) (UIndexCall function (UArg (UIndex nat (IInteger 7)) UEnd)))] nat))
+      , (case check-body-bindings [binding] of Some ctx -> body-type-authorized ctx claimed; None -> False)
+      , (case check-body-bindings [binding] of Some ctx -> not (body-type-authorized ctx altered); None -> False)
+      , not (body-type-authorized empty-body-bindings claimed)
+      , not (body-scheme-authorized empty-body-bindings (qualified [Quant (id + 50) "carrier" (value-kind (URefine (id + 60) "value" nat (UCompare "==" (UIndex nat (IBound (id + 60) "value")) (UIndexCall function (UArg (UIndex nat (IInteger 7)) UEnd))))) False] Nil nat))
+      , not (body-scheme-authorized empty-body-bindings (qualified Nil [Requirement "dictionary" (UApp (UCon "Witness" (KFun (value-kind nat) KType)) (UIndexCall function (UArg (UIndex nat (IInteger 7)) UEnd)))] nat))
       , not (body-bindings-closed [binding, next])
       , (case close-globals [GlobalBody (GlobalValue "other" "external" original) binding] of None -> True; other -> False)
       , (case close-globals [GlobalBody (GlobalValue "width" "external" original) binding, GlobalValue "width" "external" original] of None -> True; other -> False)
@@ -176,7 +196,7 @@ checks id function changed =
 verdict: List Bool -> Int -> Int
 verdict values next = case values of Nil -> 0; Cons True rest -> verdict rest (next + 1); Cons False rest -> next
 main: [IO r] Int
-main unit = with (io = newIO ()) in case (fs-read (path-from-string "bodies.json"), fs-read (path-from-string "changed.json"), fs-read (path-from-string "nonce.txt")) of
+main = case (fs-read (path-from-string "bodies.json"), fs-read (path-from-string "changed.json"), fs-read (path-from-string "nonce.txt")) of
   (Ok original, Ok replacement, Ok nonce) -> (case (read-function original, read-function replacement) of
     (Some function, Some changed) -> verdict (checks (bytes-len nonce + 340282366920938463463374607431768211456) function changed) 1
     other -> 91)

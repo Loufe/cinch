@@ -260,7 +260,7 @@ impl Checker {
             self.interface_method_schemes.get(implementation)?;
             let iface = self.fold_scx.as_ref()?.imported.get(&info.module)?;
             let table = iface.exports.extra.get("native_module")?;
-            crate::native_wire::guarded_method(table, &definition.id.0, method, |id| {
+            crate::native_wire::guarded_method(table, &definition.id.symbol(), method, |id| {
                 self.lookup_qualified_by_fn_id(id).is_some_and(|value| {
                     matches!(value.kind, ValueKind::Prim(PrimOp::Nat(NatOp::Sub)))
                         && value_index_id(value) == id
@@ -272,7 +272,7 @@ impl Checker {
         };
         Some(crate::interface::CheckedInstanceMethod {
             head: self.resolved_interface_scheme(&info.module, &format!("@conditional-head:{}", info.name))?,
-            implementation: implementation.0.to_string(),
+            implementation: implementation.to_string(),
             resolved: self.resolved_interface_scheme(&info.module, &format!("@conditional-method:{}:{slot}", info.name))?,
             body,
         })

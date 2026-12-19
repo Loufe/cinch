@@ -6,6 +6,14 @@ fn check_output(tag: &str, source: &str) -> Result<String, String> {
 }
 
 #[test]
+fn default_adt_columns_leave_later_patterns_decisive() {
+    let source = common::cinch_corpus::source("pattern_usefulness", "default_adt_columns");
+    let out = check_output("pat-use-default-adt", source).expect("the matches are exhaustive");
+    assert_eq!(out.matches("unreachable pattern arm").count(), 1, "{out}");
+    assert_eq!(common::source_frontend::run_source(source).unwrap(), 19);
+}
+
+#[test]
 fn case_redundant_pattern_warnings_and_clean_matches() {
     // 1. Clean exhaustive matches produce zero redundant-pattern warnings.
     let out = check_output(

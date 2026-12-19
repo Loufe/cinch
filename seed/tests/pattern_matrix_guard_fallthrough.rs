@@ -37,7 +37,7 @@ fn a_ready_guard_body_is_not_copied_into_later_column_combinations() {
     for arity in 2..=5 {
         let program = cinch::driver::check_sources(&boolean_matrix(arity), "<pattern-matrix>")
             .expect("the real source checker accepts a covered matrix");
-        let choose = program.fns.iter().find(|f| f.id.0 == "Main.choose")
+        let choose = program.fns.iter().find(|f| f.id.symbol() == "Main.choose")
             .expect("the checked function is present");
         // Inspect actual Core, including mathematical integer literals rather
         // than mistaking them for the raw machine-word Int representation.

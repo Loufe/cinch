@@ -1,7 +1,10 @@
+pub mod target;
 pub mod aarch64;
 pub mod ast_slab;
 pub mod bv_lower;
 pub mod check;
+mod inline_int;
+mod projections;
 pub mod classes;
 pub mod core_slab;
 pub mod cpu_lex;
@@ -38,20 +41,9 @@ mod tests {
 
     #[test]
     fn stage4_e2e_cinch_recursive_fib_and_let_jit_and_native_exec() {
-        let src = "\
-add3 : Int -> Int
-add3 x = let y = x + 1 in y + 2
-
-fact : Int -> Int
-fact n = if n <= 1 then 1 else n * fact (n - 1)
-
-fib : Int -> Int
-fib n = if n < 2 then n else fib (n - 1) + fib (n - 2)
-
-main : Int
-main = add3 (fib 9) + fact 4
-";
-        // fib 9 = 34 -> add3 34 = 37; fact 4 = 24; 37 + 24 = 61
+        let source = stage4_fixture("recursive_fib");
+        let src = source.as_str();
+        // fib 9 = 34 -> add3 34 = 37; factorial 4 = 24; 37 + 24 = 61
         let c_src = CString::new(src).unwrap();
         let c_entry = CString::new("main").unwrap();
         let mut out = 0i64;
@@ -239,6 +231,131 @@ main = double (fib 8)
             best_ms < 70.0,
             "cold stdlib recompile exceeded 70 ms target: best={best_ms:.2} ms"
         );
+    }
+
+    // Both front ends check these same packages. A global first-match lookup
+    // always finds the decoy, even when the import names the second module.
+    fn nominal_package(consumer: &'static str) -> [(&'static str, &'static str); 3] {
+        [
+            ("models/decoy", "data Item = { other: Int }\n"),
+            ("models/origin", "signature C a where\n  f : a -> Int\ndata Item = { number: Int }\ninstance First: C Item\n"),
+            ("consumer", consumer),
+        ]
+    }
+
+    const NOMINAL_CASES: &[(&str, bool)] = &[
+        ("import models/origin (C, Item as Renamed)\ninstance Second: C Renamed\n", true),
+        ("import models/origin (C)\ndata Item = { local: Int }\ninstance Second: C Item\n", false),
+        ("import models/origin (C)\nimport models/decoy (Item)\ninstance Second: C Item\n", false),
+        ("import models/origin (C, Item)\ninstance Second: C Item\n", true),
+        ("import models/origin (C)\nimport models/origin as X\ninstance Second: C X/Item\n", true),
+        ("import models/origin (C)\nimport models/decoy as X\ninstance Second: C X/Item\n", false),
+        ("import models/origin (Item)\nsignature C a where\n  g : a -> Int\ninstance Second: C Item\n", false),
+    ];
+
+    const RECORD_PACKAGE: [(&str, &str); 3] = [
+        ("models/decoy", "data Item = { number: Int, pad: Int }\ninfixl 5 <+>\n(<+>) x y = x - y\n"),
+        ("models/origin", "data Item = { pad: Int, number: Int }\ninfixl 5 <+>\n(<+>) x y = x + y\n"),
+        ("consumer", "import models/decoy as D\nimport models/origin as O\nimport models/origin ((<+>))\nleft: D/Item -> Int\nleft x = x.number\nright: O/Item -> Int\nright x = x.number\nmain = let l = D/Item { pad = 7, number = 20 } in let r = O/Item { number = 22, pad = 8 } in left l <+> right r\n"),
+    ];
+
+    #[test]
+    fn projections_and_operators_use_their_declaring_scope() {
+        let sources = slab::ingest_memory_modules(&RECORD_PACKAGE).unwrap();
+        let tokens = cpu_lex::lex_and_split_cpu(&sources);
+        let ast = parser::parse_all_decls_parallel(&tokens);
+        let (headers, core) = check::check_and_lower_all(&sources, &tokens, &ast);
+        let slots: Vec<_> = core.tag.iter().enumerate()
+            .filter(|&(_, tag)| *tag == core_slab::CORE_PROJ)
+            .map(|(i, _)| core.data_b[i]).collect();
+        assert_eq!(slots, [0, 1]);
+        let op = headers.mod_tables[1].get(parser::fnv1a(b"<+>")).unwrap();
+        assert!(core.tag.iter().enumerate().any(|(i, &tag)|
+            tag == core_slab::CORE_GLOBAL && core.data_a[i] == op));
+    }
+
+    #[test]
+    fn unqualified_lookup_respects_import_visibility_and_ambiguity() {
+        let modules = [
+            ("data/machine", "pick x = x\nsecret x = x\n"),
+            ("second", "pick x = x + 1\n"),
+            ("ambiguous", "import data/machine\nimport second\n"),
+            ("filtered", "import data/machine hiding (secret)\nimport second as S\n"),
+            ("implicit", "other = 1\n"),
+        ];
+        let sources = slab::ingest_memory_modules(&modules).unwrap();
+        let tokens = cpu_lex::lex_and_split_cpu(&sources);
+        let ast = parser::parse_all_decls_parallel(&tokens);
+        let headers = check::build_header_index(&sources, &tokens, &ast);
+        let pick = parser::fnv1a(b"pick");
+        let secret = parser::fnv1a(b"secret");
+        assert!(headers.mod_tables[0].get(pick).is_some());
+        assert_eq!(headers.resolve_global(2, pick), None);
+        assert_eq!(headers.resolve_global(3, secret), None);
+        let scope = &headers.scopes[3];
+        assert_eq!(scope.qualified(parser::fnv1a(b"machine"), secret), None);
+        assert_eq!(scope.qualified(parser::fnv1a(b"machine"), pick).unwrap().module, 0);
+        assert_eq!(headers.resolve_global(3, pick), headers.mod_tables[0].get(pick));
+        assert_eq!(headers.resolve_global(4, pick), None);
+        assert_eq!(headers.resolve_global(4, secret), headers.mod_tables[0].get(secret));
+    }
+
+    #[test]
+    fn nominal_unification_tracks_declarations_through_aliases() {
+        let modules = [
+            ("models/decoy", "data Item = { other: Int }\n"),
+            ("models/origin", "data Item = { number: Int }\n"),
+            ("consumer", "import models/decoy as D\nimport models/origin as O\nimport models/origin (Item as Renamed)\nf: D/Item -> O/Item\nf x = x\ng: Renamed -> O/Item\ng x = x\n"),
+        ];
+        let sources = slab::ingest_memory_modules(&modules).unwrap();
+        let tokens = cpu_lex::lex_and_split_cpu(&sources);
+        let ast = parser::parse_all_decls_parallel(&tokens);
+        let headers = check::build_header_index(&sources, &tokens, &ast);
+        let types = &headers.global_types;
+        for (name, same) in [(b"f", false), (b"g", true)] {
+            let def = headers.mod_tables[2].get(parser::fnv1a(name)).unwrap();
+            let id = headers.defs[def as usize].scheme_ty as usize;
+            assert_eq!(types.tag[id], type_slab::TY_ARROW);
+            let (arg, ret) = (types.data_a[id], types.data_b[id]);
+            for ty in [arg, ret] {
+                assert_eq!(types.tag[ty as usize], type_slab::TY_CON);
+                assert_ne!(types.data_a[ty as usize], u32::MAX);
+            }
+            let mut cells = type_slab::LocalCellStore::new();
+            assert_eq!(cells.unify(types, arg, ret, 0), same);
+        }
+    }
+
+    #[test]
+    fn qualified_references_preserve_definitions_and_shadowing() {
+        let modules = [
+            ("models/decoy", "pick x = x + 1\n"),
+            ("models/origin", "pick x = x + 2\n"),
+            ("consumer", "import models/decoy as D\nimport models/origin as O\nu8-to-u64 x = x + 1\nmain = let pick = 8 in D/pick 10 + O/pick 20 + u8-to-u64 pick\n"),
+        ];
+        let sources = slab::ingest_memory_modules(&modules).unwrap();
+        let tokens = cpu_lex::lex_and_split_cpu(&sources);
+        let ast = parser::parse_all_decls_parallel(&tokens);
+        let (headers, core) = check::check_and_lower_all(&sources, &tokens, &ast);
+        let callees: Vec<_> = core.tag.iter().enumerate()
+            .filter(|&(_, tag)| *tag == core_slab::CORE_GLOBAL)
+            .map(|(i, _)| headers.defs[core.data_a[i] as usize].mod_id).collect();
+        assert_eq!(callees, [0, 1, 2]);
+    }
+
+    #[test]
+    fn coherence_uses_nominal_owners_across_modules() {
+        for &(consumer, duplicate) in NOMINAL_CASES {
+            let modules = nominal_package(consumer);
+            let sources = slab::ingest_memory_modules(&modules).unwrap();
+            let tokens = cpu_lex::lex_and_split_cpu(&sources);
+            let ast = parser::parse_all_decls_parallel(&tokens);
+            let (headers, _) = check::check_and_lower_all(&sources, &tokens, &ast);
+            let classes = classes::build_and_check_classes(&tokens, &ast, &headers);
+            assert_eq!(classes.instances.len(), 2, "{consumer}");
+            assert_eq!(classes.coherence_errors.iter()
+                .any(|e| e.kind == classes::CoherenceErrorKind::OverlappingInstance), duplicate, "{consumer}");
+        }
     }
 
     #[test]
@@ -1141,6 +1258,27 @@ main =
         let pre_cpk_bytes = std::fs::read(&prelude_cpk).expect("read prelude.cpk");
         assert!(pre_cpk_bytes.starts_with(b"CINCHPK1") && pre_cpk_bytes.len() > 100_000);
 
+        // Check the range of a single qualified constructor. Give
+        // the malformed variant a valid digest to exercise range checking.
+        #[cfg(target_os = "macos")]
+        for start in [0u32, 1] {
+            let mut fixture = b"CINCHPK1".to_vec();
+            for value in [2, 1, 0, 1, 0, 0, start, 1] {
+                fixture.extend_from_slice(&value.to_le_bytes());
+            }
+            fixture.extend_from_slice(&parser::fnv1a(b"example").to_le_bytes());
+            fixture.extend_from_slice(&parser::fnv1a(b"Item").to_le_bytes());
+            fixture.extend_from_slice(&macho_link::sha256_hardware(&fixture));
+            let path = tmp_dir.join("fixture.cpk");
+            std::fs::write(&path, fixture).unwrap();
+            let output = std::process::Command::new(&s3_path)
+                .args(["build", "--check-only", "--import-cpk"]).arg(&path).arg(&prelude_dir)
+                .output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.success(), start == 0, "{stderr}");
+            assert_eq!(stderr.contains("invalid or corrupted CINCHPK1"), start != 0);
+        }
+
         let user_src_path = tmp_dir.join("user_e2e.cinch");
         let user_exe_path = tmp_dir.join("user_e2e_bin");
         std::fs::write(&user_src_path, user_src).unwrap();
@@ -1385,11 +1523,92 @@ main =
         // 10 + 42 + 11 + 17 + 20 + 21 = 121
         assert_eq!(run_m2.code(), Some(121), "M2 E2E exit code mismatch");
 
+        let package = tmp_dir.join("nominal");
+        std::fs::create_dir_all(package.join("models")).unwrap();
+        for &(consumer, duplicate) in NOMINAL_CASES {
+            let mut manifest = String::from("modules = [\n");
+            for (name, source) in nominal_package(consumer) {
+                std::fs::write(package.join(format!("{name}.cinch")), source).unwrap();
+                manifest.push_str(&format!("  {{ path = \"{name}.cinch\" }},\n"));
+            }
+            std::fs::write(package.join("package.toml"), manifest + "]\n").unwrap();
+            let output = std::process::Command::new(&s3_path)
+                .args(["build", "--check-only"]).arg(&package).output().unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(errors.contains("error[coherence]"), duplicate, "{consumer} {errors}");
+            assert_eq!(output.status.success(), !duplicate, "{consumer} {errors}");
+        }
+
+        for (name, source) in RECORD_PACKAGE {
+            std::fs::write(package.join(format!("{name}.cinch")), source).unwrap();
+        }
+        let executable = package.join("record-slots");
+        let records = package.join("records.cpk");
+        let output = std::process::Command::new(&s3_path).args(["build", "--import-cpk"]).arg(&prelude_cpk)
+            .arg("--emit-cpk").arg(&records).arg(&package)
+            .arg("-o").arg(&executable).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::process::Command::new(&executable).status().unwrap().code(), Some(42));
+
+        let bytes = std::fs::read(&records).unwrap();
+        let word = |i: usize| u32::from_le_bytes(bytes[i..i+4].try_into().unwrap());
+        let hash = |i: usize| u64::from_le_bytes(bytes[i..i+8].try_into().unwrap());
+        assert_eq!(word(8), 2);
+        let mut owners = Vec::new();
+        let mut signatures = 0;
+        for i in 0..word(16) as usize {
+            let pos = 32 + 24 * i;
+            let name = hash(pos + 8);
+            if name == parser::fnv1a(b"<+>") {
+                owners.push(hash(pos));
+            }
+            if name == parser::fnv1a(b"left") || name == parser::fnv1a(b"right") {
+                assert_ne!(word(pos + 20), u32::MAX);
+                signatures += 1;
+            }
+        }
+        assert_eq!(owners, [parser::fnv1a(b"models/decoy"), parser::fnv1a(b"models/origin")]);
+        assert_eq!(signatures, 2);
+
+        std::fs::write(package.join("consumer.cinch"),
+            "import models/decoy as D\nimport models/origin as O\nread-number x = x.number\nmain = read-number (O/Item { number = 42, pad = 8 })\n").unwrap();
+        let ambiguous = package.join("ambiguous");
+        let output = std::process::Command::new(&s3_path).args(["build", "--import-cpk"]).arg(&prelude_cpk)
+            .arg(&package).arg("-o").arg(&ambiguous).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("ambiguous record field"));
+        assert!(!ambiguous.exists());
+
+        // A lexical binder and two modules all provide the same spelling.
+        // Each qualified call must use the named module, regardless of order.
+        std::fs::write(package.join("models/decoy.cinch"), "pick x = x + 1\n").unwrap();
+        std::fs::write(package.join("models/origin.cinch"), "pick x = x + 2\n").unwrap();
+        std::fs::write(package.join("consumer.cinch"),
+            "import models/decoy as D\nimport models/origin as O\nu8-to-u64 x = x + 1\nmain = let pick = 8 in D/pick 10 + O/pick 20 + u8-to-u64 pick\n").unwrap();
+        let executable = package.join("qualified");
+        let output = std::process::Command::new(&s3_path).args(["build", "--import-cpk"]).arg(&prelude_cpk).arg(&package)
+            .arg("-o").arg(&executable).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::process::Command::new(&executable).status().unwrap().code(), Some(42));
+
+        std::fs::write(package.join("consumer.cinch"),
+            "import models/decoy as D\nmain = D/missing 42\n").unwrap();
+        let missing = package.join("missing");
+        let output = std::process::Command::new(&s3_path).args(["build", "--import-cpk"]).arg(&prelude_cpk)
+            .arg(&package).arg("-o").arg(&missing).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unresolved function target"));
+        assert!(!missing.exists());
+
         // Negative mutation tests: EVERY broken invariant MUST be rejected by S3!
         let neg_cases: &[(&str, &str)] = &[
             (
                 "neg_coherence",
                 "signature S a where\n  f : a -> Int\ninstance S Int where\n  f x = x\ninstance S Int where\n  f x = x + 1\nmain : Int\nmain = 0\n",
+            ),
+            (
+                "neg_named_coherence",
+                "signature S a where\n  f : a -> Int\ninstance A: S Int where\n  f x = x\ninstance B: S Int where\n  f x = x + 1\nmain : Int\nmain = 0\n",
             ),
             (
                 "neg_fundep",
@@ -1815,6 +2034,773 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
             lcpu_ms,
             lcpu_ms / lgpu.elapsed_ms.max(0.001)
         );
+    }
+
+    fn stage4_fixture(name: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../seed/tests/cinch/cinch_stage4").join(format!("{name}.cinch"));
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn build_fixture(name: &str) -> std::path::PathBuf {
+        let src = stage4_fixture(name);
+        build_modules(name, &[("Main", &src)])
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn fixture_ir(modules: &[(&str, &str)]) -> (check::HeaderIndex, ir_slab::IrSlab) {
+        let s = slab::ingest_memory_modules(modules).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        assert_eq!(a.error_count, 0);
+        let (h, c) = classes::check_for_codegen(&s, &t, &a);
+        let ir = ir_slab::lower_and_analyze_ir_with_src(&c, s.bytes.as_slice());
+        (h, ir)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn build_modules(name: &str, modules: &[(&str, &str)]) -> std::path::PathBuf {
+        let (h, ir) = fixture_ir(modules);
+        let code = aarch64::compile_aarch64_parallel(&ir, h.defs.len());
+        let main = code.fns.iter().find(|f| f.name_hash == parser::fnv1a(b"main")).unwrap();
+        let (img, st) = macho_link::build_standalone_macho_arm64(
+            &code, &ir.rodata, main.word_offset, "cinch.runtime.test",
+        );
+        let exe = std::env::temp_dir().join(format!("cinch-{name}-{}", std::process::id()));
+        macho_link::write_macho_image(&img, st, &exe).unwrap();
+        exe
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn mapped_input_preserves_bytes_and_checks_native_argument_ranges() {
+        let exe = build_fixture("package_mapping");
+        run_with_file(exe, &[65, 0, 128, 255]);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn build_stdlib_fixture(case: &str) -> std::path::PathBuf {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/stdlib");
+        let mut sources: Vec<_> = slab::discover_stdlib_modules(&root).unwrap().into_iter()
+            .map(|(name, path)| (name, std::fs::read_to_string(path).unwrap())).collect();
+        sources.push(("Main".to_owned(), stage4_fixture(case)));
+        let modules: Vec<_> = sources.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+        build_modules(case, &modules)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn checked_division_matches_erased_decisions() {
+        let exe = build_stdlib_fixture("checked_division");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn unsigned_comparisons_and_magnitude_limbs_preserve_high_bits() {
+        let exe = build_stdlib_fixture("unsigned_words");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn substring_scans_use_wide_values_across_calls() {
+        let exe = build_stdlib_fixture("substring");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn package_text_checks_utf8_bounds_and_mutable_ownership() {
+        let exe = build_stdlib_fixture("package_text");
+        // ASCII, é, overlong NUL, surrogate, above U+10FFFF.
+        run_with_file(exe, &[65, 0xc3, 0xa9, 0xc0, 0x80, 0xed, 0xa0, 0x80, 0xf4, 0x90, 0x80, 0x80]);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn run_with_file(exe: std::path::PathBuf, bytes: &[u8]) {
+        let file = exe.with_extension("bytes");
+        std::fs::write(&file, bytes).unwrap();
+        let status = std::process::Command::new(&exe)
+            .stdin(std::fs::File::open(&file).unwrap())
+            .status().unwrap();
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn packed_masks_preserve_byte_order_signedness_and_both_words() {
+        let exe = build_fixture("vector_masks");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn inline_loads_preserve_width_and_byte_offsets() {
+        let exe = build_fixture("inline_loads");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn nested_arenas_grow_restore_parents_and_enforce_exit_order() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("arenas");
+        let mut cmd = std::process::Command::new(&exe);
+        assert_eq!(cmd.env_remove("CINCH_ARENA").status().unwrap().code(), Some(42));
+        assert_eq!(cmd.env("CINCH_ARENA", "1").arg("nested").status().unwrap().code(), Some(42));
+        assert_eq!(cmd.env("CINCH_ARENA", "0").arg("off").status().unwrap().code(), Some(42));
+        assert_eq!(cmd.env("CINCH_ARENA", "1").arg("bad").status().unwrap().signal(), Some(5));
+        std::fs::remove_file(exe).unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn platform_paths_preserve_symlink_targets_and_report_errors() {
+        let exe = build_fixture("platform_paths");
+        let work = exe.with_extension("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(work.join("target")).unwrap();
+        std::fs::write(work.join("target/keep"), b"keep").unwrap();
+        std::os::unix::fs::symlink("target", work.join("link")).unwrap();
+        let out = std::process::Command::new(&exe)
+            .current_dir(&work).arg("link").output().unwrap();
+        let kept = work.join("target/keep").is_file();
+        let removed = !work.join("tree").exists() && !work.join("link").is_symlink();
+        std::fs::remove_dir_all(work).unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(out.status.code(), Some(42), "{out:?}");
+        assert!(kept && removed);
+        assert_eq!(out.stdout.len(), 64);
+        assert_ne!(out.stdout[..32], out.stdout[32..]);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn stdin_preserves_partial_reads_and_reports_eof() {
+        run_with_file(build_fixture("io_read"), &[255, 0, 65]);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn bytes_digest_returns_exact_binary_hashes() {
+        let exe = build_fixture("sha256_bytes");
+        let input = "digest".repeat(37);
+        let output = std::process::Command::new(&exe).arg(&input).output().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(output.status.code(), Some(42));
+        let mut expected = macho_link::sha256_hardware(b"").to_vec();
+        expected.extend_from_slice(&macho_link::sha256_hardware(input.as_bytes()));
+        assert_eq!(output.stdout, expected);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn io_write_emits_all_bytes_in_order_and_continues() {
+        let exe = build_fixture("io_write");
+        let output = std::process::Command::new(&exe).output().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(output.status.code(), Some(42));
+        assert_eq!(output.stdout, "ready\ncafé\n".as_bytes());
+        assert!(output.stderr.is_empty());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn suspended_bool_selectors_only_force_the_selected_arm() {
+        let exe = build_fixture("short_circuit");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn aligned_let_bindings_can_start_on_the_keyword_line() {
+        let exe = build_fixture("let_layout");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn partial_function_parameters_capture_the_callee() {
+        let exe = build_fixture("partial_parameter");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn single_worker_par_map_preserves_list_order() {
+        let src = stage4_fixture("par_map");
+        let exe = build_modules("par_map", &[
+            ("data/core", include_str!("../../../packages/stdlib/data/core.cinch")),
+            ("data/list", include_str!("../../../packages/stdlib/data/list.cinch")),
+            ("Main", &src),
+        ]);
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn sequencing_providers_unwrap_success_and_short_circuit_failure() {
+        let src = stage4_fixture("sequencing");
+        let exe = build_modules("sequencing", &[
+            ("data/core", include_str!("../../../packages/stdlib/data/core.cinch")),
+            ("effect/sequencing", include_str!("../../../packages/stdlib/effect/sequencing.cinch")),
+            ("Main", &src),
+        ]);
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[test]
+    fn indented_module_uses_first_token_column_across_slices() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../seed/tests/cinch/cinch_stage4/indented.cinch");
+        let s = slab::ingest_source_slab_with_slice_size(&[("Main".into(), path)], 32).unwrap();
+        assert!(s.slices.len() > 1);
+        let cpu = cpu_lex::lex_and_split_cpu(&s);
+        assert_eq!(cpu.decls.len(), 5);
+        #[cfg(target_os = "macos")]
+        {
+            let engine = metal_gpu::MetalFrontendEngine::new().unwrap();
+            let gpu = engine.lex_and_split_batch(&s).unwrap();
+            assert_eq!(&cpu.decls[..], &gpu.decls[..]);
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn nested_closures_forward_grandparent_captures() {
+        let exe = build_fixture("nested_capture");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn sigils_distinguish_functions_with_the_same_prefix() {
+        let exe = build_fixture("sigils");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn point_free_definitions_forward_missing_arguments() {
+        let exe = build_fixture("partial");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn partial_values_capture_supplied_constructor_and_function_arguments() {
+        let exe = build_fixture("partial_value");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn applied_instances_prefer_exact_heads_and_project_higher_kinded_arguments() {
+        let methods = stage4_fixture("methods");
+        let client = stage4_fixture("applied_instance");
+        let exe = build_modules("applied-instance", &[("methods", &methods), ("Main", &client)]);
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn constrained_calls_keep_distinct_receiver_instances_across_field_projections() {
+        let exe = build_fixture("constrained");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn typed_function_arguments_accept_named_functions_and_constructors() {
+        let exe = build_fixture("function_argument");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn exact_list_patterns_and_nested_inline_alternatives_preserve_fallthrough() {
+        let exe = build_fixture("list_pattern");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn record_updates_preserve_untouched_slots_through_constructor_patterns() {
+        let exe = build_fixture("record_spread");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn captured_callbacks_specialize_by_result_across_forwarders() {
+        let exe = build_fixture("captured_receiver");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn nested_methods_preserve_the_concrete_result_parameter() {
+        let exe = build_fixture("method_result");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn where_functions_capture_outer_arguments_and_local_values() {
+        let exe = build_fixture("where_closure");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn other_arguments_can_identify_a_generic_receiver() {
+        let exe = build_fixture("receiver_evidence");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn inline_and_foreign_results_supply_class_receivers() {
+        let exe = build_fixture("import_receiver");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn constructor_patterns_preserve_variant_specific_receiver_types() {
+        let exe = build_fixture("variant_receiver");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn tuple_result_fields_keep_separate_receiver_instances() {
+        let exe = build_fixture("tuple_receiver");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn contextual_words_remain_ordinary_pattern_variables() {
+        let exe = build_fixture("contextual");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn lifted_callback_parameters_do_not_alias_enclosing_slots() {
+        let exe = build_fixture("callback_input");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn generic_results_resolve_ambiguous_record_fields_by_owner() {
+        let exe = build_fixture("generic_record");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn callback_results_specialize_chained_and_return_only_methods() {
+        let exe = build_fixture("constructor_callback");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn captured_generic_equality_uses_the_selected_instance() {
+        let exe = build_fixture("captured_equality");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn constructor_payload_preserves_record_fields_across_branches() {
+        let exe = build_fixture("branch_payload");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn branch_result_projections_are_inferred_independently() {
+        let exe = build_fixture("branch_fields");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn case_guards_run_after_nested_tests_and_fall_through_on_false() {
+        let exe = build_fixture("guards");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn array_imports_preserve_order_and_use_the_resolved_option_layout() {
+        let exe = build_fixture("array");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn darwin_word_imports_preserve_file_offsets_and_negative_errors() {
+        let exe = build_fixture("native_file");
+        let input = exe.with_extension("data");
+        std::fs::write(&input, [3, 42]).unwrap();
+        let run = || std::process::Command::new(&exe).arg(&input).status().unwrap().code();
+        let present = run();
+        std::fs::remove_file(input.as_path()).unwrap();
+        let absent = run();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!((present, absent), (Some(42), Some(13)));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn character_literals_and_patterns_preserve_escaped_quotes_and_unicode() {
+        let exe = build_fixture("char_literals");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn equations_dispatch_in_order_across_all_arguments() {
+        let exe = build_fixture("equations");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn returned_lambdas_keep_parameter_types_and_receive_extra_arguments() {
+        let exe = build_fixture("returned_lambda");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn effect_result_projection() {
+        let exe = build_fixture("effect_result_projection");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn application_keeps_the_declared_result_record_for_projection() {
+        let exe = build_fixture("record_result");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn layout_keeps_nested_arms_and_do_bindings_in_scope() {
+        let exe = build_fixture("layout");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn stack_arguments_survive_nested_calls_and_tail_recursion() {
+        let exe = build_fixture("stack_args");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn string_patterns_compare_contents_in_both_literal_representations() {
+        let main = stage4_fixture("string_patterns");
+        let home = stage4_fixture("string");
+        for exe in [
+            build_modules("raw_patterns", &[("Main", &main)]),
+            build_modules("wrapped_patterns", &[("Main", &main), ("prelude", &home)]),
+        ] {
+            let status = std::process::Command::new(&exe).status().unwrap();
+            std::fs::remove_file(exe).unwrap();
+            assert_eq!(status.code(), Some(42));
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn literals_use_the_resolved_private_string_constructor() {
+        let home = stage4_fixture("string");
+        let main = stage4_fixture("literal");
+        let exe = build_modules("literal", &[("Main", &main), ("prelude", &home)]);
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn list_cons_and_tight_type_annotations_are_distinct() {
+        let exe = build_fixture("cons");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn inline_integer_fragments_observe_operand_width_and_signedness() {
+        let exe = build_fixture("integers");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn signed_word_imports_check_overflow_and_division() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("signed_words");
+        let mut cmd = std::process::Command::new(&exe);
+        assert_eq!(cmd.status().unwrap().code(), Some(42));
+        for n in 1..=6 {
+            assert_eq!(cmd.arg("x").status().unwrap().signal(), Some(5), "case {n}");
+        }
+        std::fs::remove_file(exe).unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn word_comparison_and_natural_division_check_the_divisor() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("naturals");
+        let valid = std::process::Command::new(&exe).args(["a", "b"]).status().unwrap();
+        let zero = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(valid.code(), Some(42));
+        assert_eq!(zero.signal(), Some(5));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn wide_comparisons_use_both_words_and_only_sign_the_high_word() {
+        let exe = build_fixture("wide_compare");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn wide_reads_capture_both_words_and_check_the_full_range() {
+        use std::os::unix::process::ExitStatusExt;
+        let (_, ir) = fixture_ir(&[("Main", &stage4_fixture("wide"))]);
+        let main = ir.fns.iter().find(|f| f.name_hash == parser::fnv1a(b"main")).unwrap();
+        let ops = &ir.op[main.inst_start as usize..][..main.inst_len as usize];
+        assert!(!ops.contains(&ir_slab::IR_ALLOC_OBJ));
+        let exe = build_fixture("wide");
+        let run = |arg| std::process::Command::new(&exe).arg(arg).status().unwrap();
+        let valid = run("a");
+        let overrun = run("ab");
+        let negative = run("abc");
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(valid.code(), Some(42));
+        assert_eq!(overrun.signal(), Some(5));
+        assert_eq!(negative.signal(), Some(5));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn word_slots_check_both_accesses_and_byte_size_overflow() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("slots");
+        let run = |arg| std::process::Command::new(&exe).arg(arg).status().unwrap();
+        let valid = run("a");
+        let write_overrun = run("ab");
+        let read_overrun = run("abc");
+        let overflow = run("abcd");
+        let take_overrun = run("abcde");
+        assert_eq!(take_overrun.signal(), Some(5));
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(overflow.signal(), Some(5));
+        assert_eq!(valid.code(), Some(42));
+        assert_eq!(write_overrun.signal(), Some(5));
+        assert_eq!(read_overrun.signal(), Some(5));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn detached_slot_slices_preserve_aliases_and_validate_capacity() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("slot_slice");
+        let run = |arg| std::process::Command::new(&exe).arg(arg).status().unwrap();
+        let valid = run("a");
+        let invalid_slice = run("ab");
+        let overflow = run("abc");
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(valid.code(), Some(42));
+        assert_eq!(invalid_slice.signal(), Some(5));
+        assert_eq!(overflow.signal(), Some(5));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn copy_range_preserves_overlap_and_checks_both_ranges() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("copy");
+        let run = |arg| std::process::Command::new(&exe).arg(arg).status().unwrap();
+        let valid = run("a");
+        let dst_overrun = run("ab");
+        let src_overrun = run("abc");
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(valid.code(), Some(42));
+        assert_eq!(dst_overrun.signal(), Some(5));
+        assert_eq!(src_overrun.signal(), Some(5));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn runtime_imports_use_link_symbols_and_check_the_entire_access() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("runtime");
+        let run = |arg| std::process::Command::new(&exe).arg(arg).status().unwrap();
+        let valid = run("a");
+        let overrun = run("ab");
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(valid.code(), Some(232));
+        assert_eq!(overrun.signal(), Some(5)); // BRK raises SIGTRAP on Darwin
+    }
+
+    #[test]
+    fn target_conditions_select_declarations_and_reexports_before_resolution() {
+        use target::TargetKind::*;
+        let main = stage4_fixture("target_main");
+        let facade = stage4_fixture("target_facade");
+        let apple = stage4_fixture("target_apple");
+        let penguin = stage4_fixture("target_penguin");
+        let slab = slab::ingest_memory_modules(&[
+            ("Main", &main), ("system", &facade), ("apple", &apple), ("penguin", &penguin),
+        ]).unwrap();
+        let tok = cpu_lex::lex_and_split_cpu(&slab);
+        let platform = parser::fnv1a(b"platform");
+        for (target, provider, selected) in [(MacosArm64, 2, 1), (LinuxX86_64, 3, 1), (LinuxArm64, 3, 2)] {
+            let ast = parser::parse_all_decls_for_target(&tok, target);
+            assert_eq!(ast.error_count, 0);
+            let hdr = check::build_header_index(&slab, &tok, &ast);
+            assert_eq!(hdr.resolve_global(0, platform), Some(hdr.mod_tables[provider].get(platform).unwrap()));
+            let mut defs = hdr.defs.iter().filter(|d| d.name_hash == parser::fnv1a(b"selected"));
+            let body = defs.next().unwrap().body_node as usize;
+            assert!(defs.next().is_none());
+            assert_eq!(tok.hash[ast.tok[body] as usize], parser::fnv1a(selected.to_string().as_bytes()));
+        }
+    }
+
+    #[test]
+    fn prelude_and_qualified_reexports_retain_definition_identity() {
+        let home = stage4_fixture("home");
+        let facade = stage4_fixture("facade");
+        let prelude = stage4_fixture("prelude");
+        let consumer = stage4_fixture("consumer");
+        let local = stage4_fixture("local");
+        let s = slab::ingest_memory_modules(&[
+            ("Main", &consumer), ("prelude", &prelude), ("facade", &facade),
+            ("data/home", &home), ("shadow", &local),
+        ]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        assert_eq!(a.error_count, 0);
+        let h = check::build_header_index(&s, &t, &a);
+        let chosen = parser::fnv1a(b"chosen");
+        let pick = parser::fnv1a(b"pick");
+        let expected = h.mod_tables[3].get(pick).unwrap();
+        assert_eq!(h.resolve_global(0, chosen), Some(expected));
+        assert_eq!(h.scopes[0].qualified(parser::fnv1a(b"F"), chosen),
+                   Some(check::GlobalId { module: 3, member: pick }));
+        assert_eq!(h.resolve_global(0, pick), None);
+        assert_eq!(h.resolve_global(4, parser::fnv1a(b"secret")), None);
+        assert!(h.resolve_global(4, parser::fnv1a(b"First")).is_some());
+        assert_eq!(h.resolve_global(4, chosen), Some(h.mod_tables[4].get(chosen).unwrap()));
     }
 
     fn dict_fixture(name: &str) -> String {

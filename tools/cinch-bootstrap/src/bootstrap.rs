@@ -94,6 +94,14 @@ pub struct LinkShardCache {
     pub files: Vec<(PathBuf, String)>,
 }
 
+/// A preceding build of the same sources can supply specialization requests
+/// even when a different seed means its generated IR may legitimately differ.
+#[derive(Clone, Copy)]
+pub enum PreviousStage<'a> {
+    RootsOnly(&'a Path),
+    Compare(&'a Path),
+}
+
 impl BootstrapContext {
     pub fn from_env() -> Self {
         let root = sys::find_repo_root();
@@ -937,12 +945,13 @@ impl BootstrapContext {
     }
 
     pub fn pgo_workload(&self) -> Result<(PathBuf, String), String> {
-        let data = pgo::workload_source(&self.root)?;
-        let workload = sha256::digest(&data);
+        let (data, workload) = pgo::workload_source(&self.root)?;
+        // A shared cache must never send the trainer into another checkout.
+        let manifest_id = sha256::digest(&data);
         let path = self
             .pgo_dir()
             .join("workload")
-            .join(format!("toolkit-{workload}.cinch"));
+            .join(format!("toolkit-{manifest_id}.cinch"));
         if !path.is_file() {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)
@@ -1539,10 +1548,11 @@ impl BootstrapContext {
             } else {
                 None
             };
-            let compare_ir_with = if stage == 3 && !n_minus_1 {
-                Some(self.build.join("stage2"))
-            } else {
-                None
+            let previous_dir = self.build.join(format!("stage{}", stage - 1));
+            let previous = match (stage, n_minus_1) {
+                (3, true) => Some(PreviousStage::RootsOnly(&previous_dir)),
+                (3, false) => Some(PreviousStage::Compare(&previous_dir)),
+                _ => None,
             };
             return self.build_self_checked(
                 builder,
@@ -1555,7 +1565,7 @@ impl BootstrapContext {
                 true,
                 Some(&selected),
                 seed_kind,
-                compare_ir_with.as_deref(),
+                previous,
             );
         }
         let stage_started = Instant::now();
@@ -1818,7 +1828,7 @@ impl BootstrapContext {
         publish_interfaces: bool,
         selected: Option<&crate::base_artifact::AdmittedSelectedProvider>,
         seed_kind: Option<&str>,
-        compare_ir_with: Option<&Path>,
+        previous: Option<PreviousStage<'_>>,
     ) -> Result<PathBuf, String> {
         let fallback;
         let provider = match selected {
@@ -1875,6 +1885,16 @@ impl BootstrapContext {
             "frontend_mode".into(),
             Json::Str("per-module-objects".into()),
         );
+        // A whole-stage hit bypasses the per-module root keys. Include
+        // the pinned requests here too, invalidating receipts produced
+        // before fresh and resumed passes used the same unit order.
+        let root_pin = self.root.join("compiler/pins/module-object-roots.json");
+        let roots_hash = if root_pin.is_file() {
+            Json::Str(sha256::file_hash(&root_pin).map_err(|e| format!("hash module roots: {e}"))?)
+        } else {
+            Json::Null
+        };
+        input_map.insert("module_object_roots_sha256".into(), roots_hash);
         input_map.insert(
             "interface_package_sha256".into(),
             Json::Str(package_hash.clone()),
@@ -1967,6 +1987,11 @@ impl BootstrapContext {
             .unwrap_or_else(|| self.build.join("shard-cache"));
         let cache = std::sync::Arc::new(shard_ir::ObjectCache::new(obj_cache_dir, &clang)?);
 
+        let (roots_from, compare_ir_with) = match previous {
+            Some(PreviousStage::Compare(dir)) => (Some(dir), Some(dir)),
+            Some(PreviousStage::RootsOnly(dir)) => (Some(dir), None),
+            None => (None, None),
+        };
         let (compare_modules, compare_main_ir) = if let Some(prev_dir) = compare_ir_with {
             let prev_manifest = prev_dir.join("modules.json");
             if prev_manifest.is_file() {
@@ -1998,7 +2023,7 @@ impl BootstrapContext {
         }
 
         let mut extra_roots = Vec::new();
-        if let Some(prev_dir) = compare_ir_with {
+        if let Some(prev_dir) = roots_from {
             let prev_roots = prev_dir.join("discovered-roots.json");
             if prev_roots.is_file() {
                 extra_roots.push(prev_roots);
@@ -2018,6 +2043,7 @@ impl BootstrapContext {
                 clang: clang.clone(),
                 clang_flags: gen_flags,
                 output_bin: Some(instrumented.clone()),
+                prebuilt_stage: None,
                 extra_roots: extra_roots.clone(),
                 compare_modules: None,
                 compare_main_ir: None,
@@ -2090,6 +2116,7 @@ impl BootstrapContext {
                 clang: clang.clone(),
                 clang_flags: use_fl,
                 output_bin: Some(exe.clone()),
+                prebuilt_stage: None,
                 extra_roots,
                 compare_modules,
                 compare_main_ir,
@@ -2613,7 +2640,7 @@ impl BootstrapContext {
                     true,
                     Some(&selected),
                     None,
-                    Some(&second),
+                    Some(PreviousStage::Compare(&second)),
                 )?;
                 converged = self.stages_match(&second, &third)?;
             }

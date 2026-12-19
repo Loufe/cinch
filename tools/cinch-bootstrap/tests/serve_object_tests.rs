@@ -1,0 +1,188 @@
+//! Exercise the bootstrap's persistent client protocol against an actual Stage 3.
+#[allow(dead_code)]
+#[path = "support/builtin_cli.rs"]
+mod support;
+
+use cinch_bootstrap::json::{self, Json};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use support::Suite;
+
+#[test]
+fn resident_clients_match_standalone_emission_across_requests() {
+    let suite = Suite::new();
+    let cases = [
+        ("ir", Some(("arrays", "array_test_interfaces")), "ir", 0),
+        (
+            "entry",
+            Some(("arrays", "array_test_interfaces")),
+            "interfaces",
+            0,
+        ),
+        // A failed read must leave the worker usable for the next client.
+        ("missing", None, "ir", 2),
+        (
+            "interfaces",
+            Some((
+                "salsa_compiler",
+                "cinch_build_default_query_cache_end_to_end",
+            )),
+            "interfaces",
+            0,
+        ),
+    ];
+    let mut requests = Vec::new();
+    for (id, fixture, mode, status) in cases {
+        let name = format!("{id}.cinch");
+        if let Some((group, case)) = fixture {
+            suite.source(&name, &suite.fixture(group, case));
+        }
+        let standalone = format!("standalone-{id}.ll");
+        let flag = if mode == "ir" {
+            "--emit-ir-only"
+        } else {
+            "--emit-ir-with-interfaces"
+        };
+        suite.raw(&[flag, &name, &standalone]).code(status);
+        let mut request = json::obj([
+            ("name", Json::Str(name.clone())),
+            ("source", Json::Str(name)),
+            ("ir", Json::Str(format!("resident-{id}.ll"))),
+            ("client", Json::Str(mode.into())),
+            ("layers", Json::Array(Vec::new())),
+        ]);
+        if id == "entry" {
+            request
+                .as_object_mut()
+                .unwrap()
+                .insert("save_build".into(), Json::Bool(false));
+        }
+        writeln!(requests, "{}", request.to_canonical()).unwrap();
+    }
+    // Keep the standalone outputs separate so they cannot mask a worker
+    // writing the full dependency package on the bootstrap path.
+    fs::rename(suite.path("build"), suite.path("standalone-build")).unwrap();
+    let mut child = worker(&suite);
+    child.stdin.take().unwrap().write_all(&requests).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies = String::from_utf8(output.stdout).unwrap();
+    let mut lines = replies.lines();
+    assert_eq!(lines.next(), Some("ready"));
+    for (id, _, mode, status) in cases {
+        let reply = json::parse_unique(lines.next().unwrap()).unwrap();
+        assert_eq!(
+            reply.get_i64("status"),
+            Some(i64::from(status)),
+            "{replies}"
+        );
+        for suffix in ["", ".diagnostics", ".cpk", ".manifest.json"] {
+            let path = |prefix| suite.path(&format!("{prefix}-{id}.ll{suffix}"));
+            if !path("standalone").exists() {
+                assert!(
+                    (status != 0 && suffix != ".diagnostics")
+                        || (mode == "ir" && matches!(suffix, ".cpk" | ".manifest.json"))
+                );
+                assert!(!path("resident").exists());
+                continue;
+            }
+            let expected = fs::read(path("standalone")).unwrap();
+            let actual = fs::read(path("resident")).unwrap();
+            assert!(actual == expected, "{id} output differs for {suffix:?}");
+        }
+    }
+    assert!(lines.next().is_none());
+    for suffix in ["cpk", "manifest.json"] {
+        assert!(suite
+            .path(&format!("standalone-build/entry.{suffix}"))
+            .is_file());
+        assert!(!suite.path(&format!("build/entry.{suffix}")).exists());
+        let ordinary = format!("interfaces.{suffix}");
+        let actual = fs::read(suite.path(&format!("build/{ordinary}"))).unwrap();
+        let expected = fs::read(suite.path(&format!("standalone-build/{ordinary}"))).unwrap();
+        assert!(
+            actual == expected,
+            "standalone artifact differs for {ordinary}"
+        );
+    }
+}
+
+fn worker(suite: &Suite) -> std::process::Child {
+    Command::new(&suite.compiler)
+        .current_dir(suite.temp.path())
+        .args([
+            "--serve-object",
+            "--interfaces",
+            "base.cpk",
+            "--objects",
+            "objects.json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn same_symbol_in_replaced_layer_uses_current_constructor_contract() {
+    use cinch_bootstrap::{module_build::delta_of, pack_interfaces::PackedInterfaces, sha256};
+    let suite = Suite::new();
+    let fixture = |name| suite.fixture("private_constructor_interfaces", name);
+    let base = fs::read(suite.path("provider.cpk")).unwrap();
+    let manifest = PackedInterfaces::parse(&base)
+        .unwrap()
+        .full_metadata()
+        .unwrap();
+    let mut child = worker(&suite);
+    let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(replies.next().unwrap().unwrap(), "ready");
+    let mut compile = |name: &str, file: &str, layers: Vec<Json>| {
+        let request = json::obj([
+            ("name", Json::Str(name.into())),
+            ("source", Json::Str(format!("{name}.cinch"))),
+            ("ir", Json::Str(format!("{file}.ll"))),
+            ("abi", Json::Str(format!("{file}.cpk"))),
+            ("layers", Json::Array(layers)),
+        ]);
+        writeln!(child.stdin.as_mut().unwrap(), "{}", request.to_canonical()).unwrap();
+        let reply = json::parse_unique(&replies.next().unwrap().unwrap()).unwrap();
+        reply.get_i64("status").unwrap()
+    };
+    suite.source("branch.cinch", &fixture("runtime_branch"));
+    let mut first = None;
+    for (id, variant, status) in [
+        ("initial", "runtime_leaf", 0),
+        ("changed", "runtime_leaf_bool", 4),
+        ("restored", "runtime_leaf", 0),
+    ] {
+        suite.source("leaf.cinch", &fixture(variant));
+        assert_eq!(compile("leaf", id, vec![]), 0);
+        let bytes = fs::read(suite.path(&format!("{id}.cpk"))).unwrap();
+        let mut package = PackedInterfaces::parse(&bytes).unwrap();
+        let identity = &package.documents().unwrap()[0].1;
+        let delta = delta_of("leaf", identity, &package.metadata().unwrap(), &manifest).unwrap();
+        suite.source(&format!("{id}.json"), &delta.to_canonical());
+        let layer = json::obj([
+            ("key", Json::Str(sha256::digest(&bytes))),
+            ("cpk", Json::Str(format!("{id}.cpk"))),
+            ("delta", Json::Str(format!("{id}.json"))),
+        ]);
+        let out = format!("branch-{id}");
+        let actual = compile("branch", &out, vec![layer]);
+        let diagnostics =
+            fs::read_to_string(suite.path(&format!("{out}.ll.diagnostics"))).unwrap_or_default();
+        assert_eq!(actual, status, "{id}: {diagnostics}");
+        if status == 0 {
+            let ir = fs::read(suite.path(&format!("{out}.ll"))).unwrap();
+            assert!(first.get_or_insert_with(|| ir.clone()) == &ir);
+        } else {
+            assert!(
+                diagnostics.contains("Bool") && diagnostics.contains("Int"),
+                "{diagnostics}"
+            );
+        }
+    }
+    child.stdin.take();
+    assert!(child.wait().unwrap().success());
+}

@@ -61,7 +61,7 @@ pub struct Instantiator {
 
 impl Instantiator {
     pub fn new(source: Program, templates: Vec<FnDef>, contracts: Vec<(String, String)>) -> Instantiator {
-        let template_ids = templates.iter().map(|f| f.id.0.to_string()).collect();
+        let template_ids = templates.iter().map(|f| f.id.to_string()).collect();
         Instantiator { source, templates, template_ids, contracts }
     }
 
@@ -82,12 +82,12 @@ impl Instantiator {
     /// name order: what its copies are made from.
     fn closure(&self, unit: &str) -> Vec<&FnDef> {
         let by_id: std::collections::HashMap<&str, &FnDef> =
-            self.templates.iter().map(|f| (&*f.id.0, f)).collect();
+            self.templates.iter().map(|f| (f.id.as_str(), f)).collect();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut work = vec![unit];
         while let Some(name) = work.pop() {
             let Some(f) = by_id.get(name) else { continue };
-            if !seen.insert(&*f.id.0) {
+            if !seen.insert(f.id.as_str()) {
                 continue;
             }
             let mut names = Vec::new();
@@ -119,7 +119,7 @@ impl Instantiator {
             }
             line(format!(
                 "template={}\ntparams={}\nparams={}\nresult={:?}\nctor={:?}\nfields={}\nbody={body}",
-                template.id.0,
+                template.id.symbol(),
                 template.repr.tparams,
                 crate::repr::letters(&template.repr.params),
                 template.repr.result,
@@ -205,7 +205,7 @@ pub(crate) fn bind_dictionary_slots(program: &mut Program, templates: &[FnDef]) 
         for method in &mut instance.methods {
             if present.contains(method) { continue; }
             let Some(template) = methods.get(method) else { continue };
-            let wrapper = GlobalId::new(format!("{}#dict-entry", method.0));
+            let wrapper = GlobalId::new(format!("{}#dict-entry", method.symbol()));
             if present.insert(wrapper) {
                 let classes = (0..template.repr.tparams).map(|i| Class::Param(i as u16)).collect();
                 let args = (0..template.params.len()).map(|i| Core::Var(LocalId(i))).collect();
@@ -230,8 +230,8 @@ pub(crate) fn bind_dictionary_slots(program: &mut Program, templates: &[FnDef]) 
 #[crate::grows_stack]
 fn referenced_units<'a>(e: &'a Core, out: &mut Vec<&'a str>) {
     match e {
-        Core::Global(g, _) | Core::Ctor(g, _) | Core::InstDict(g, _, _) => out.push(&g.0),
-        Core::Lam { fn_id, .. } => out.push(&fn_id.0),
+        Core::Global(g, _) | Core::Ctor(g, _) | Core::InstDict(g, _, _) => out.push(g.as_str()),
+        Core::Lam { fn_id, .. } => out.push(fn_id.as_str()),
         Core::App(head, _) => referenced_units(head, out),
         _ => {}
     }

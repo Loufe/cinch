@@ -387,3 +387,18 @@ fn the_body_loader_prunes_stale_importers_and_keeps_dependency_order() {
     assert_eq!(output.status.code(), Some(0), "body closure check failed in {}", dir.display());
     common::cleanup(&dir);
 }
+
+#[test]
+fn closure_slots_survive_extension() {
+    let mut loader = include_str!("../../compiler/cinch/load.cinch").to_owned();
+    loader.push_str(common::cinch_corpus::source("bootstrap_load", "closure_slots_survive_extension_2"));
+    let dir = common::project("closure_slots", &[
+        ("cinch/load.cinch", &loader),
+        ("Main.cinch", common::cinch_corpus::source("bootstrap_load", "closure_slots_survive_extension")),
+    ]);
+    let exe = common::build_executable(&dir, "Main.cinch", "closure-slots")
+        .expect("compile dependency closure checks");
+    let status = std::process::Command::new(exe).current_dir(&dir).status().unwrap();
+    assert!(status.success(), "dependency closure failure ({status}) in {}", dir.display());
+    common::cleanup(&dir);
+}

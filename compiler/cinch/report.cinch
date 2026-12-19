@@ -6,6 +6,9 @@
 -- A report is a `List Diagnostic`; `List` comes from the implicit surface.
 
 
+import cinch/parse/boundary (skip-line-comment)
+import data/array (array-from-list, array-length, array-get)
+import data/list (reverse)
 import text/lex (span-start, span-end, span-line, span-col, bytes-slice)
 import text/lex/token (Span)
 import data/machine (max-bound-u64, eq-u64, checked-u64-to-i64, wrapping-i64-to-u64)
@@ -98,8 +101,8 @@ render-diagnostics ds = case ds of
 -- `-- source: <escaped path>` comments. These affect presentation only:
 -- no source name or proof authority is obtained from a label. Preserve
 -- the phase and bundled position, adding the original file and line.
--- A newline and the label prefix are ASCII bytes. Scan forward once
--- per lookup, decoding only the path between the prefix and the newline.
+-- Scan the source once. Only labelled lines need entries, even if a
+-- project has hundreds of thousands of lines and no labels at all.
 origin-prefix: Bytes -> Bytes -> Nat -> Nat -> Bool
 origin-prefix prefix source offset index =
   if index < bytes-len prefix then
@@ -107,11 +110,6 @@ origin-prefix prefix source offset index =
       if bytes-get prefix index == bytes-get source offset then origin-prefix prefix source (offset + 1) (index + 1) else False
     else False
   else True
-origin-line-end: Bytes -> Nat -> Nat
-origin-line-end source offset =
-  if offset < bytes-len source then
-    if bytes-get source offset == 10 then offset else origin-line-end source (offset + 1)
-  else offset
 origin-label: Bytes -> Bytes -> Nat -> Nat -> Option String
 origin-label prefix source offset end =
   let start = offset + bytes-len prefix in
@@ -120,28 +118,43 @@ origin-label prefix source offset end =
       if origin-prefix prefix source offset 0 then string-from-bytes (bytes-slice source (report-nat-to-u64 start) (report-nat-to-u64 end)) else None
     else None
   else None
--- The scan advances `offset` to a line end and then past it, so it always
--- grows and stops at the source's end: the bytes left to read are the
--- measure. `origin-line-end` never reports a position before the one it
--- was given (it stops there or at the source's end), so the `end < offset`
--- arm is unreachable for a real source; it exists so the checker can see
--- the step strictly decreases, and it answers what the end of the source
--- answers.
+data Origins = {
+  last-line: Nat,
+  labels: Array (Nat, String),
+}
+
 #[decreases(bytes-len source - offset)]
-origin-at: Nat -> Bytes -> Bytes -> Nat -> Nat -> String -> Nat -> Option (String, Nat)
-origin-at wanted-line prefix source offset line label start =
-  if line == wanted-line then
-    if string-length label > 0 && wanted-line > start then Some (label, wanted-line - start) else None
-  else if offset >= bytes-len source then None
-  else let end = origin-line-end source offset in
-    if end < offset then None
+index-origins: Bytes -> Bytes -> Nat -> Nat -> List (Nat, String) -> Origins
+index-origins prefix source offset line acc =
+  if offset >= bytes-len source then Origins line (array-from-list (reverse acc))
+  else
+    let end = skip-line-comment source offset (bytes-len source) in
+    if end < offset then Origins line (array-from-list (reverse acc))
     else case origin-label prefix source offset end of
-      Some path -> origin-at wanted-line prefix source (end + 1) (line + 1) path line
-      None -> origin-at wanted-line prefix source (end + 1) (line + 1) label start
-push-source-diagnostic: Bytes -> Bytes -> Diagnostic -> StringBuilder %1 -> StringBuilder
-push-source-diagnostic prefix source diagnostic sb =
-  let sb1 = push-diagnostic diagnostic sb in
-  case origin-at (report-u64-to-nat (span-line (diagnostic.span))) prefix source 0 1 "" 0 of
+      Some path -> index-origins prefix source (end + 1) (line + 1) ((line, path) : acc)
+      None -> index-origins prefix source (end + 1) (line + 1) acc
+
+-- Find the last label strictly before the diagnostic. Diagnostics can
+-- arrive out of line order and a label applies only to following lines.
+#[decreases(hi - lo)]
+origin-before: Array (Nat, String) -> Nat -> Nat -> Nat -> Option (String, Nat)
+origin-before labels wanted lo hi =
+  if lo >= hi then
+    if lo == 0 then None else case array-get labels (lo - 1) of
+      Some (start, path) | wanted > start -> Some (path, wanted - start)
+      _ -> None
+  else
+    let mid = (lo + hi) / 2 in
+    if mid < lo || mid >= hi then None else case array-get labels mid of
+      Some (line, path) -> if line < wanted then origin-before labels wanted (mid + 1) hi
+        else origin-before labels wanted lo mid
+      None -> None
+
+push-source-diagnostic: Origins -> Diagnostic -> StringBuilder %1 -> StringBuilder
+push-source-diagnostic origins diagnostic sb =
+  let sb1 = push-diagnostic diagnostic sb
+      wanted = report-u64-to-nat (span-line (diagnostic.span)) in
+  case (if wanted > origins.last-line then None else origin-before origins.labels wanted 0 (array-length origins.labels)) of
     None -> sb1
     Some (path, line) ->
       let sb2 = sb-push-str sb1 " (in " in
@@ -153,16 +166,17 @@ push-source-diagnostic prefix source diagnostic sb =
       in sb-push-ascii sb7 41
 render-source-diagnostic: Bytes -> Bytes -> Diagnostic -> String
 render-source-diagnostic prefix source diagnostic =
-  sb-finish (push-source-diagnostic prefix source diagnostic (sb-with-capacity 160))
-push-source-diagnostics: Bytes -> Bytes -> List Diagnostic -> StringBuilder %1 -> StringBuilder
-push-source-diagnostics prefix source diagnostics sb = case diagnostics of
+  sb-finish (push-source-diagnostic (index-origins prefix source 0 1 []) diagnostic (sb-with-capacity 160))
+push-source-diagnostics: Origins -> List Diagnostic -> StringBuilder %1 -> StringBuilder
+push-source-diagnostics origins diagnostics sb = case diagnostics of
   [] -> sb
-  first : rest -> push-source-diagnostics prefix source rest (sb-push-ascii (push-source-diagnostic prefix source first sb) 10)
+  first : rest -> push-source-diagnostics origins rest (sb-push-ascii (push-source-diagnostic origins first sb) 10)
 render-source-diagnostics-from: Bytes -> Bytes -> List Diagnostic -> String
 render-source-diagnostics-from prefix source diagnostics = case diagnostics of
   [] -> empty-string
-  other -> sb-finish (push-source-diagnostics prefix source diagnostics (sb-with-capacity 256))
+  other -> sb-finish (push-source-diagnostics (index-origins prefix source 0 1 []) diagnostics (sb-with-capacity 256))
 render-source-diagnostics: Bytes -> List Diagnostic -> String
-render-source-diagnostics source diagnostics =
-  if utf8-valid-from source 0 then render-source-diagnostics-from (string-to-bytes "-- source: ") source diagnostics
-  else render-diagnostics diagnostics
+render-source-diagnostics source diagnostics = case diagnostics of
+  [] -> empty-string
+  _ -> if utf8-valid-from source 0 then render-source-diagnostics-from (string-to-bytes "-- source: ") source diagnostics
+    else render-diagnostics diagnostics

@@ -532,7 +532,7 @@ impl Checker {
             })
             .collect();
         for f in fns {
-            self.meta_state.site_fns.insert(f.id.0.to_string(), f);
+            self.meta_state.site_fns.insert(f.id.to_string(), f);
         }
         self.meta_state
             .rule_sites
@@ -657,7 +657,7 @@ impl Checker {
             .cloned()
             .flatten()
             .ok_or_else(|| format!("internal error: rule site {site} has no compiled closure"))?;
-        if !cx.fns.contains_key(s.fn_id.0.as_str()) {
+        if !cx.fns.contains_key(s.fn_id.as_str()) {
             for (k, f) in &self.meta_state.site_fns {
                 cx.fns.entry(k.clone()).or_insert_with(|| f.clone());
             }

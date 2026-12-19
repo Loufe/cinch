@@ -341,7 +341,7 @@ fn wire_actual_binding_observer_uses_checked_identities_and_refuses_memory() {
         let source = format!("{QUIC}{body}");
         let checked = check_actual_source(&source).expect("actual canonical module and appended observer controls");
         let context = checked.context();
-        let owner = GlobalId("Net.Quic.Varint.wire-binding-roundtrip".into());
+        let owner = GlobalId::new("Net.Quic.Varint.wire-binding-roundtrip");
         let local = |owner: &GlobalId, name: &str| {
             let mut ids: Vec<_> = context.original_bindings(owner).expect("actual checker inventory")
                 .filter(|binding| binding.name() == name).map(|binding| binding.original()).collect();
@@ -383,7 +383,7 @@ fn wire_actual_binding_observer_uses_checked_identities_and_refuses_memory() {
         assert!(matches!(status, VerificationStatus::Disproved { counterexample, .. } if counterexample.validated),
             "actual body mutation requires an independently replayed counterexample");
 
-        let observing = GlobalId("Net.Quic.Varint.wire-binding-observing".into());
+        let observing = GlobalId::new("Net.Quic.Varint.wire-binding-observing");
         let observed = local(&observing, "observed");
         let request = CoreBindingObservation { owner: observing, first: observed, last: observed,
             goal: PTerm::Eq(Box::new(ITerm::LocalValue(observed)), Box::new(ITerm::LocalValue(observed))) };

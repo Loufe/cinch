@@ -22,6 +22,8 @@ pub const IR_MOV: u8 = 5;          // dst = vreg, src_a = src_vreg
 pub const IR_ADD: u8 = 6;          // dst = src_a + src_b
 pub const IR_SUB: u8 = 7;
 pub const IR_MUL: u8 = 8;
+pub const IR_UMULH: u8 = 55;
+pub const IR_ASHR: u8 = 56;        // dst = (i64)src_a >> src_b
 pub const IR_DIV: u8 = 9;
 pub const IR_MOD: u8 = 10;
 pub const IR_NEG: u8 = 11;         // dst = -src_a
@@ -36,6 +38,7 @@ pub const IR_OR: u8 = 19;
 pub const IR_CALL_DIRECT: u8 = 20; // dst = vreg, src_a = target_def_id, src_b = arg_vreg (or NO_VREG)
 pub const IR_CALL_INDIRECT: u8 = 21; // dst = vreg, src_a = fn_vreg, src_b = arg_vreg
 pub const IR_ALLOC_OBJ: u8 = 22;   // dst = vreg, src_a = tag, src_b = nfields
+pub const IR_LOAD_RAW: u8 = 57;    // src_a = address, src_b = width in bits
 pub const IR_LOAD_FIELD: u8 = 23;  // dst = vreg, src_a = obj_vreg, src_b = field_idx
 pub const IR_STORE_FIELD: u8 = 24; // dst = obj_vreg, src_a = val_vreg, src_b = field_idx
 pub const IR_RC_DUP: u8 = 25;      // dst = NO_VREG, src_a = ptr_vreg
@@ -51,7 +54,7 @@ pub const IR_CALL_EXTERN: u8 = 34; // dst = vreg, src_a = extern_sym_id, src_b =
 pub const IR_PERFORM: u8 = 35;     // dst = vreg, src_a = eff_op_id, src_b = arg_vreg
 pub const IR_PUSH_HANDLER: u8 = 36;// dst = prompt_id, src_a = eff_id, src_b = handler_fn
 pub const IR_POP_HANDLER: u8 = 37; // dst = NO_VREG, src_a = prompt_id
-pub const IR_ARG: u8 = 38;         // dst = arg_idx (0..7), src_a = val_vreg, src_b = NO_VREG
+pub const IR_ARG: u8 = 38;         // dst = arg_idx, src_a = val_vreg, src_b = NO_VREG
 pub const IR_BIT_AND: u8 = 39;     // dst = src_a & src_b
 pub const IR_BIT_OR: u8 = 40;      // dst = src_a | src_b
 pub const IR_BIT_XOR: u8 = 41;     // dst = src_a ^ src_b
@@ -193,7 +196,46 @@ impl LocalIrChunk {
     }
 }
 
+// Keep checked pair loads in two registers until they escape. The
+// standalone functions still use the ordinary ABI for indirect calls.
+#[derive(Clone, Copy)]
+enum PairOp {
+    Checked(u32),
+    Field(usize),
+}
+
+fn pair_ops(core: &CoreSlab) -> Vec<Option<PairOp>> {
+    let mut ops = Vec::new();
+    for f in &core.fns {
+        let root = f.root_core as usize;
+        let op = match core.tag.get(root) {
+            Some(&CORE_PROJ) if f.arity == 1 && core.data_b[root] < 2 => {
+                let base = core.data_a[root] as usize;
+                if core.tag[base] != CORE_LOCAL || core.data_a[base] != 0 { continue; }
+                PairOp::Field(core.data_b[root] as usize)
+            }
+            Some(&CORE_IF) if f.arity == 2 && core.data_b[root] == 3 => {
+                let base = core.data_a[root] as usize;
+                let pair = core.extra[base + 1] as usize;
+                let fail = core.extra[base + 2] as usize;
+                if core.tag[pair] != CORE_TUPLE || core.data_b[pair] != 2
+                    || core.tag[fail] != CORE_INTRINSIC || core.aux[fail] != crate::runtime_abi::RT_TRAP {
+                    continue;
+                }
+                PairOp::Checked(core.data_a[root])
+            }
+            _ => continue,
+        };
+        let id = f.def_id as usize;
+        if id >= ops.len() { ops.resize(id + 1, None); }
+        ops[id] = Some(op);
+    }
+    ops
+}
+
 struct FnLowerer<'a> {
+    pair_ops: &'a [Option<PairOp>],
+    pairs: Vec<(u32, [u32; 2])>,
     core: &'a CoreSlab,
     src: &'a [u8],
     chunk: &'a mut LocalIrChunk,
@@ -221,6 +263,63 @@ impl<'a> FnLowerer<'a> {
         let l = self.next_label;
         self.next_label += 1;
         l
+    }
+
+    fn cons_cell(&mut self, head: u32, tail: u32) -> u32 {
+        self.is_leaf = false;
+        let cell = self.alloc_vreg();
+        self.chunk.emit(IR_ALLOC_OBJ, CT_PTR, cell, LIST_CONS_TAG, 2);
+        self.chunk.emit(IR_STORE_FIELD, CT_UNIT, cell, head, 0);
+        self.chunk.emit(IR_STORE_FIELD, CT_UNIT, cell, tail, 1);
+        cell
+    }
+
+    // Evaluate every operand before assigning call locations. Nested calls
+    // reuse the same scratch vector and may overwrite outgoing arguments.
+    fn emit_args(&mut self, base: usize, first: u32) {
+        for (i, &v) in self.scratch_u32[base..].iter().enumerate() {
+            self.chunk.emit(IR_ARG, CT_I64, first + i as u32, v, NO_VREG);
+        }
+    }
+
+    fn pair_local(&self, node: usize) -> Option<[u32; 2]> {
+        if self.pairs.is_empty() || self.core.tag[node] != CORE_LOCAL { return None; }
+        let v = *self.slot_to_vreg.get(self.core.data_a[node] as usize)?;
+        self.pairs.iter().rev().find(|p| p.0 == v).map(|p| p.1)
+    }
+
+    fn checked_pair(&mut self, node: usize, depth: u32) -> Option<u32> {
+        let c = self.core;
+        if c.tag.get(node) != Some(&CORE_APP) { return None; }
+        let app = c.data_a[node] as usize;
+        if c.tag.get(app) != Some(&CORE_APP) { return None; }
+        let head = c.data_a[app] as usize;
+        if c.tag.get(head) != Some(&CORE_GLOBAL) { return None; }
+        let PairOp::Checked(base) = (*self.pair_ops.get(c.data_a[head] as usize)?)? else { return None };
+        let args = [self.lower_node(c.data_b[app], depth, false), self.lower_node(c.data_b[node], depth, false)];
+        // Evaluate both arguments before entering the wrapper's local scope.
+        let old_len = self.slot_to_vreg.len();
+        if old_len < 2 { self.slot_to_vreg.resize(2, NO_VREG); }
+        let old = [self.slot_to_vreg[0], self.slot_to_vreg[1]];
+        self.slot_to_vreg[..2].copy_from_slice(&args);
+        let branches = &c.extra[base as usize..][..3];
+        let valid = self.lower_node(branches[0], depth, false);
+        let ok = self.alloc_label();
+        self.has_branches = true;
+        let fail = self.alloc_label();
+        self.chunk.emit(IR_BR_IF_ZERO, CT_UNIT, fail, valid, NO_VREG);
+        self.chunk.emit(IR_BR, CT_UNIT, ok, NO_VREG, NO_VREG);
+        self.chunk.emit(IR_LABEL, CT_UNIT, fail, NO_VREG, NO_VREG);
+        self.lower_node(branches[2], depth, false);
+        self.chunk.emit(IR_LABEL, CT_UNIT, ok, NO_VREG, NO_VREG);
+        let fields = c.data_a[branches[1] as usize] as usize;
+        let lo = self.lower_node(c.extra[fields], depth, false);
+        let hi = self.lower_node(c.extra[fields + 1], depth, false);
+        self.slot_to_vreg[..2].copy_from_slice(&old);
+        self.slot_to_vreg.truncate(old_len);
+        let id = self.alloc_vreg();
+        self.pairs.push((id, [lo, hi]));
+        Some(id)
     }
 
     fn lower_node(&mut self, node: u32, depth: u32, in_tail: bool) -> u32 {
@@ -269,6 +368,15 @@ impl<'a> FnLowerer<'a> {
             }
             CORE_LOCAL => {
                 let slot = a as usize;
+                if let Some(words) = self.pair_local(idx) {
+                    self.is_leaf = false;
+                    let obj = self.alloc_vreg();
+                    self.chunk.emit(IR_ALLOC_OBJ, CT_PTR, obj, 0, 2);
+                    for (i, word) in words.into_iter().enumerate() {
+                        self.chunk.emit(IR_STORE_FIELD, CT_UNIT, obj, word, i as u32);
+                    }
+                    return obj;
+                }
                 if slot < self.slot_to_vreg.len() && self.slot_to_vreg[slot] != NO_VREG {
                     self.slot_to_vreg[slot]
                 } else {
@@ -342,20 +450,21 @@ impl<'a> FnLowerer<'a> {
                     return res;
                 }
                 let vl = self.lower_node(a, depth + 1, false);
+                if (PRIM_LOAD_U8..=PRIM_LOAD_U64).contains(&aux) {
+                    let v = self.alloc_vreg();
+                    self.chunk.emit(IR_LOAD_RAW, rep, v, vl, 8 << (aux - PRIM_LOAD_U8));
+                    return v;
+                }
                 let vr = self.lower_node(b, depth + 1, false);
                 if aux == PRIM_CONS {
-                    self.is_leaf = false;
-                    let obj = self.alloc_vreg();
-                    self.chunk.emit(IR_ALLOC_OBJ, CT_PTR, obj, 1, 2);
-                    self.chunk.emit(IR_STORE_FIELD, CT_UNIT, obj, vl, 0);
-                    self.chunk.emit(IR_STORE_FIELD, CT_UNIT, obj, vr, 1);
-                    return obj;
+                    return self.cons_cell(vl, vr);
                 }
                 let v = self.alloc_vreg();
                 let irop = match aux {
                     PRIM_ADD => IR_ADD,
                     PRIM_SUB => IR_SUB,
                     PRIM_MUL => IR_MUL,
+                    PRIM_UMULH => IR_UMULH,
                     PRIM_DIV => IR_DIV,
                     PRIM_MOD => IR_MOD,
                     PRIM_EQ => IR_CMP_EQ,
@@ -371,6 +480,7 @@ impl<'a> FnLowerer<'a> {
                     PRIM_BIT_XOR => IR_BIT_XOR,
                     PRIM_SHL => IR_SHL,
                     PRIM_SHR => IR_SHR,
+                    PRIM_ASHR => IR_ASHR,
                     PRIM_ULT => IR_CMP_ULT,
                     PRIM_ULE => IR_CMP_ULE,
                     PRIM_UGT => IR_CMP_UGT,
@@ -388,17 +498,16 @@ impl<'a> FnLowerer<'a> {
             CORE_INTRINSIC => {
                 self.is_leaf = false;
                 let argc = b as usize;
-                let mut arg_vregs = [NO_VREG; 8];
-                let n = argc.min(8);
-                for k in 0..n {
+                let base = self.scratch_u32.len();
+                for k in 0..argc {
                     let arg_node = self.core.extra[a as usize + k];
-                    arg_vregs[k] = self.lower_node(arg_node, depth + 1, false);
+                    let av = self.lower_node(arg_node, depth + 1, false);
+                    self.scratch_u32.push(av);
                 }
-                for k in 0..n {
-                    self.chunk.emit(IR_ARG, CT_I64, k as u32, arg_vregs[k], NO_VREG);
-                }
+                self.emit_args(base, 0);
+                self.scratch_u32.truncate(base);
                 let v = self.alloc_vreg();
-                self.chunk.emit(IR_CALL_RT, rep, v, aux as u32, n as u32);
+                self.chunk.emit(IR_CALL_RT, rep, v, aux as u32, argc as u32);
                 v
             }
             CORE_APP => {
@@ -444,6 +553,14 @@ impl<'a> FnLowerer<'a> {
                     && self.core.tag[head as usize] == CORE_GLOBAL
                 {
                     let target = self.core.data_a[head as usize];
+                    if argc == 1 && !self.pairs.is_empty() {
+                        if let Some(Some(PairOp::Field(field))) = self.pair_ops.get(target as usize) {
+                            if let Some(pair) = self.pair_local(self.scratch_u32[rev_base] as usize) {
+                                self.scratch_u32.truncate(rev_base);
+                                return pair[*field];
+                            }
+                        }
+                    }
                     let vbase = self.scratch_u32.len();
                     for k in 0..argc {
                         let arg_node = self.scratch_u32[rev_base + argc - 1 - k];
@@ -480,23 +597,18 @@ impl<'a> FnLowerer<'a> {
                         self.scratch_u32.truncate(rev_base);
                         return v;
                     }
-                    let reg_argc = argc.min(8);
-                    for k in 0..reg_argc {
-                        let av = self.scratch_u32[vbase + k];
-                        self.chunk.emit(IR_ARG, CT_I64, k as u32, av, NO_VREG);
-                    }
+                    self.emit_args(vbase, 0);
                     self.scratch_u32.truncate(rev_base);
                     let v = self.alloc_vreg();
-                    self.chunk.emit(IR_CALL_DIRECT_N, rep, v, target, reg_argc as u32);
+                    self.chunk.emit(IR_CALL_DIRECT_N, rep, v, target, argc as u32);
                     return v;
                 }
 
                 // Case 3: Indirect closure call `clos a0 a1 ... a_{k-1}`!
                 self.is_leaf = false;
                 let vclos = self.lower_node(head, depth + 1, false);
-                let max_a = argc.min(7);
                 let vbase = self.scratch_u32.len();
-                for k in 0..max_a {
+                for k in 0..argc {
                     let arg_node = self.scratch_u32[rev_base + argc - 1 - k];
                     let av = self.lower_node(arg_node, depth + 1, false);
                     self.scratch_u32.push(av);
@@ -504,13 +616,10 @@ impl<'a> FnLowerer<'a> {
                 let vfn = self.alloc_vreg();
                 self.chunk.emit(IR_LOAD_FIELD, CT_PTR, vfn, vclos, 0);
                 self.chunk.emit(IR_ARG, CT_PTR, 0, vclos, NO_VREG);
-                for k in 0..max_a {
-                    let av = self.scratch_u32[vbase + k];
-                    self.chunk.emit(IR_ARG, CT_I64, (1 + k) as u32, av, NO_VREG);
-                }
+                self.emit_args(vbase, 1);
                 self.scratch_u32.truncate(rev_base);
                 let v = self.alloc_vreg();
-                self.chunk.emit(IR_CALL_INDIRECT_N, rep, v, vfn, (1 + max_a) as u32);
+                self.chunk.emit(IR_CALL_INDIRECT_N, rep, v, vfn, (1 + argc) as u32);
                 v
             }
             CORE_LET => {
@@ -524,7 +633,8 @@ impl<'a> FnLowerer<'a> {
                     let ca = self.core.data_a[cur as usize];
                     let cb = self.core.data_b[cur as usize];
                     let cslot = self.core.aux[cur as usize] as usize;
-                    let val_v = self.lower_node(ca, depth + 1, false);
+                    let val_v = self.checked_pair(ca as usize, depth + 1)
+                        .unwrap_or_else(|| self.lower_node(ca, depth + 1, false));
                     if cslot >= self.slot_to_vreg.len() {
                         self.slot_to_vreg.resize(cslot + 1, NO_VREG);
                     }
@@ -565,6 +675,12 @@ impl<'a> FnLowerer<'a> {
                 self.chunk.emit(IR_CONST_I64, CT_UNIT, v, 0, 0);
                 v
             }
+            CORE_CTOR_TAG => {
+                let value = self.lower_node(a, depth + 1, false);
+                let tag = self.alloc_vreg();
+                self.chunk.emit(IR_LOAD_TAG, CT_I64, tag, value, NO_VREG);
+                tag
+            }
             CORE_CASE => {
                 if b == 0 {
                     let v = self.alloc_vreg();
@@ -597,14 +713,18 @@ impl<'a> FnLowerer<'a> {
                 let mut any_returns = false;
                 for k in 1..(b as usize) {
                     let alt = self.core.extra[a as usize + k] as usize;
-                    if alt < self.core.tag.len() && self.core.tag[alt] == CORE_ALT {
+                    if alt < self.core.tag.len() && matches!(self.core.tag[alt], CORE_ALT | CORE_GUARDED_ALT) {
+                        let guarded = self.core.tag[alt] == CORE_GUARDED_ALT;
                         let alt_kind = self.core.aux[alt];
                         let ptag = self.core.data_a[alt];
                         let rhs = self.core.data_b[alt];
                         let is_last = k + 1 == b as usize;
                         let is_wild = alt_kind == ALT_KIND_WILDCARD;
                         let l_next = self.alloc_label();
-                        if !is_last && !is_wild {
+                        if guarded {
+                            let cmp = self.lower_node(ptag, depth + 1, false);
+                            self.chunk.emit(IR_BR_IF_ZERO, CT_UNIT, l_next, cmp, NO_VREG);
+                        } else if !is_last && !is_wild {
                             let ctag = self.alloc_vreg();
                             let cmp = self.alloc_vreg();
                             let lhs = if alt_kind == ALT_KIND_CTOR { vtag } else { vscrut };
@@ -618,8 +738,12 @@ impl<'a> FnLowerer<'a> {
                             self.chunk.emit(IR_MOV, rep, res, vr, NO_VREG);
                             self.chunk.emit(IR_BR, CT_UNIT, l_join, NO_VREG, NO_VREG);
                         }
-                        if !is_last && !is_wild {
+                        if guarded || (!is_last && !is_wild) {
                             self.chunk.emit(IR_LABEL, CT_UNIT, l_next, NO_VREG, NO_VREG);
+                            if is_last {
+                                let trap = self.alloc_vreg();
+                                self.chunk.emit(IR_CALL_RT, CT_UNIT, trap, crate::runtime_abi::RT_TRAP as u32, 0);
+                            }
                         }
                         if is_wild {
                             break;
@@ -631,18 +755,12 @@ impl<'a> FnLowerer<'a> {
             }
             CORE_TUPLE | CORE_LIST | CORE_RECORD => {
                 if tag == CORE_LIST {
-                    // Build right-nested Cons/Nil list (`Nil = 0`, `Cons = 1`)!
                     let mut acc = self.alloc_vreg();
-                    self.chunk.emit(IR_CONST_I64, CT_I64, acc, 0, 0);
+                    self.chunk.emit(IR_CONST_I64, CT_I64, acc, LIST_NIL_TAG, 0);
                     for k in (0..(b as usize)).rev() {
                         let elem = self.core.extra[a as usize + k];
                         let ve = self.lower_node(elem, depth + 1, false);
-                        self.is_leaf = false;
-                        let cell = self.alloc_vreg();
-                        self.chunk.emit(IR_ALLOC_OBJ, CT_PTR, cell, 1, 2);
-                        self.chunk.emit(IR_STORE_FIELD, CT_UNIT, cell, ve, 0);
-                        self.chunk.emit(IR_STORE_FIELD, CT_UNIT, cell, acc, 1);
-                        acc = cell;
+                        acc = self.cons_cell(ve, acc);
                     }
                     return acc;
                 }
@@ -709,6 +827,7 @@ fn is_pure_op(op: u8) -> bool {
             | IR_ADD
             | IR_SUB
             | IR_MUL
+            | IR_UMULH
             | IR_NEG
             | IR_CMP_EQ
             | IR_CMP_NE
@@ -723,6 +842,7 @@ fn is_pure_op(op: u8) -> bool {
             | IR_BIT_XOR
             | IR_SHL
             | IR_SHR
+            | IR_ASHR
             | IR_CMP_ULT
             | IR_CMP_ULE
             | IR_CMP_UGT
@@ -730,19 +850,21 @@ fn is_pure_op(op: u8) -> bool {
             | IR_NOT
             | IR_BNOT
             | IR_LOAD_FIELD
+            | IR_LOAD_RAW
             | IR_LOAD_TAG
             | IR_GLOBAL_ADDR
     )
 }
 
 #[inline(always)]
-fn op_uses_src_a_vreg(op: u8) -> bool {
+pub(crate) fn op_uses_src_a_vreg(op: u8) -> bool {
     matches!(
         op,
         IR_MOV
             | IR_ADD
             | IR_SUB
             | IR_MUL
+            | IR_UMULH
             | IR_DIV
             | IR_MOD
             | IR_UDIV
@@ -767,9 +889,11 @@ fn op_uses_src_a_vreg(op: u8) -> bool {
             | IR_BIT_XOR
             | IR_SHL
             | IR_SHR
+            | IR_ASHR
             | IR_CALL_INDIRECT
             | IR_CALL_INDIRECT_N
             | IR_LOAD_FIELD
+            | IR_LOAD_RAW
             | IR_LOAD_TAG
             | IR_ALLOC_CLOSURE
             | IR_STORE_FIELD
@@ -782,12 +906,13 @@ fn op_uses_src_a_vreg(op: u8) -> bool {
 }
 
 #[inline(always)]
-fn op_uses_src_b_vreg(op: u8) -> bool {
+pub(crate) fn op_uses_src_b_vreg(op: u8) -> bool {
     matches!(
         op,
         IR_ADD
             | IR_SUB
             | IR_MUL
+            | IR_UMULH
             | IR_DIV
             | IR_MOD
             | IR_UDIV
@@ -809,13 +934,15 @@ fn op_uses_src_b_vreg(op: u8) -> bool {
             | IR_BIT_XOR
             | IR_SHL
             | IR_SHR
+            | IR_ASHR
             | IR_CALL_DIRECT
+            | IR_CALL_EXTERN
             | IR_CALL_INDIRECT
     )
 }
 
 #[inline(always)]
-fn op_defines_dst_vreg(op: u8) -> bool {
+pub(crate) fn op_defines_dst_vreg(op: u8) -> bool {
     matches!(
         op,
         IR_CONST_I64
@@ -826,6 +953,7 @@ fn op_defines_dst_vreg(op: u8) -> bool {
             | IR_ADD
             | IR_SUB
             | IR_MUL
+            | IR_UMULH
             | IR_DIV
             | IR_MOD
             | IR_UDIV
@@ -850,7 +978,9 @@ fn op_defines_dst_vreg(op: u8) -> bool {
             | IR_BIT_XOR
             | IR_SHL
             | IR_SHR
+            | IR_ASHR
             | IR_CALL_DIRECT
+            | IR_CALL_EXTERN
             | IR_CALL_DIRECT_N
             | IR_CALL_INDIRECT
             | IR_CALL_INDIRECT_N
@@ -858,6 +988,7 @@ fn op_defines_dst_vreg(op: u8) -> bool {
             | IR_ALLOC_OBJ
             | IR_ALLOC_CLOSURE
             | IR_LOAD_FIELD
+            | IR_LOAD_RAW
             | IR_LOAD_TAG
             | IR_GLOBAL_ADDR
     )
@@ -1045,6 +1176,7 @@ pub fn lower_and_analyze_ir(core: &CoreSlab) -> IrSlab {
 
 pub fn lower_and_analyze_ir_with_src(core: &CoreSlab, src: &[u8]) -> IrSlab {
     let t_low = Instant::now();
+    let pair_ops = pair_ops(core);
     let total_fns = core.fns.len();
     let num_groups = 72usize.min(total_fns.max(1));
     let fns_per_group = (total_fns + num_groups - 1) / num_groups;
@@ -1068,10 +1200,12 @@ pub fn lower_and_analyze_ir_with_src(core: &CoreSlab, src: &[u8]) -> IrSlab {
                 slot_to_vreg.clear();
                 scratch_u32.clear();
                 let_saved.clear();
-                let arity = fm.arity.min(16) as usize;
+                let arity = fm.arity as usize;
                 slot_to_vreg.resize(arity, NO_VREG);
 
                 let mut low = FnLowerer {
+                    pair_ops: &pair_ops,
+                    pairs: Vec::new(),
                     core,
                     src,
                     chunk: &mut chunk,

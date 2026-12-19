@@ -1,7 +1,7 @@
 -- Checked association between one actual global declaration and a total body.
 -- The final global environment supplies these declarations; term annotations
 -- cannot replace them. No source names or private callees are introduced here.
-import cinch/type/syntax (KFun, KProp, KType, KValue, Kind, QCons, QEnd, Quant, Quants, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropAscii, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, carrier-tree, integer-literal-valid, quants-list, quants-of)
+import cinch/type/syntax (KFun, KProp, KType, KValue, Kind, QCons, QEnd, Quant, Quants, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropExists, UPropForall, UPropIff, UPropImplies, UPropAscii, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, carrier-tree, integer-literal-valid, kind-is-ground, quants-list, quants-of)
 import cinch/type/pretty (empty-store)
 import cinch/type/subst (kind-equal, refinement-view, same-shape, store-errors, structural-function-equal, type-kind, typed-index-admissible, unify, valid-type)
 import cinch/type (Requirement, Scheme, map-type-immediate, mono, open-qualified, pi-dependent, reduce-structural-type, scheme-body, scheme-params, scheme-requirements, structural-scheme-matches, uquals-of, without-index-levels)
@@ -444,151 +444,121 @@ extend-structural-body name sc function context =
         BodyBindings members names natives total structures indexed ->
           Some (BodyBindings members names natives total ((name, sc, function) : structures) (hash-map-insert name (sc, function) indexed)))
 
+-- Check both sorts of body in one walk. Normalization only resolves
+-- structural functions. Ordinary declarations cannot claim those bodies.
+data Authority
+  | TotalOnly: Authority
+  | StructuralOnly: Authority
+  | BothBodies: Authority
+
+call-allowed: Authority -> BodyBindings -> TotalFunction -> Bool
+call-allowed mode context function = case mode of
+  StructuralOnly -> True
+  other -> case hash-map-lookup (total-identity function) (context.natives) of
+    Some checked -> total-function-equal function checked
+    None -> False
+
+structural-allowed: Authority -> BodyBindings -> StructuralFunction Json -> Bool
+structural-allowed mode context function = case mode of
+  TotalOnly -> False
+  other -> structural-function-authorized function context
+
 checked-body-type-authorized: BodyBindings -> UType -> Bool
-checked-body-type-authorized context ty = structural-type-authorized context ty && body-type-authorized-in True (context.bindings-members) ty
-structural-type-authorized: BodyBindings -> UType -> Bool
-structural-type-authorized context ty = case ty of
-  UIndexStructural function actuals args -> structural-function-authorized function context && structural-type-authorized context actuals && structural-type-authorized context args
-  UCon name kind -> structural-kind-authorized context kind
-  UBound id name kind -> structural-kind-authorized context kind
-  URigid id name level kind -> structural-kind-authorized context kind
-  UMeta id kind -> structural-kind-authorized context kind
-  UIndex carrier value -> structural-type-authorized context carrier
-  UIndexConstructor name arrow input -> structural-type-authorized context arrow && structural-type-authorized context input
-  UIndexList element fields -> structural-type-authorized context element && structural-type-authorized context fields
-  UIndexTuple element fields -> structural-type-authorized context element && structural-type-authorized context fields
-  UIndexCall function args -> structural-type-authorized context args
-  UIndexForget input -> structural-type-authorized context input
-  UIndexPromote input -> structural-type-authorized context input
-  UIndexByteLength input -> structural-type-authorized context input
-  UIndexMeasure measure input -> structural-type-authorized context input
-  UIndexStringLength input -> structural-type-authorized context input
-  UIndexBorrowRead input -> structural-type-authorized context input
-  UIndexMath operation a b -> structural-type-authorized context a && structural-type-authorized context b
-  UCompare relation a b -> structural-type-authorized context a && structural-type-authorized context b
-  UPropAnd a b -> structural-type-authorized context a && structural-type-authorized context b
-  UPropOr a b -> structural-type-authorized context a && structural-type-authorized context b
-  UPropNot input -> structural-type-authorized context input
-  UPropNonZero input -> structural-type-authorized context input
-  UPropNonZeroPending input -> structural-type-authorized context input
-  UPropNotNull input -> structural-type-authorized context input
-  UPropAscii input -> structural-type-authorized context input
-  UPropOrdered input -> structural-type-authorized context input
-  UPropNotNaN input -> structural-type-authorized context input
-  UPropFinite input -> structural-type-authorized context input
-  UPropPositive input -> structural-type-authorized context input
-  UPropNonNegative input -> structural-type-authorized context input
-  URequire predicates body -> structural-type-authorized context predicates && structural-type-authorized context body
-  URefine id name carrier predicate -> structural-type-authorized context carrier && structural-type-authorized context predicate
-  URefineFormer name ids body -> structural-type-authorized context body
-  UPi id name domain row result -> structural-type-authorized context domain && structural-type-authorized context row && structural-type-authorized context result
-  UApp a b -> structural-type-authorized context a && structural-type-authorized context b
-  UFun a b -> structural-type-authorized context a && structural-type-authorized context b
-  UFunEff a row b -> structural-type-authorized context a && structural-type-authorized context row && structural-type-authorized context b
-  UUsageArrow usage arrow -> structural-type-authorized context arrow
-  UProofFun a row b -> structural-type-authorized context a && structural-type-authorized context row && structural-type-authorized context b
-  URow labels -> structural-type-authorized context labels
-  URowJoin a b -> structural-type-authorized context a && structural-type-authorized context b
-  UTuple fields -> structural-type-authorized context fields
-  USigma id name domain body -> structural-type-authorized context domain && structural-type-authorized context body
-  UForall quants body -> structural-quants-spine-authorized context quants && structural-type-authorized context body
-  UQual requirements body -> structural-quals-authorized context requirements && structural-type-authorized context body
-  UArg a b -> structural-type-authorized context a && structural-type-authorized context b
-  other -> True
-structural-kind-authorized: BodyBindings -> Kind -> Bool
-structural-kind-authorized context kind = case kind of KValue carrier -> structural-type-authorized context carrier; KFun a b -> structural-kind-authorized context a && structural-kind-authorized context b; other -> True
-structural-quants-spine-authorized: BodyBindings -> Quants -> Bool
-structural-quants-spine-authorized context quants = case quants of QEnd -> True; QCons first rest -> structural-kind-authorized context (first.kind) && structural-quants-spine-authorized context rest
-structural-quant-kind-authorized: BodyBindings -> Quant -> Bool
-structural-quant-kind-authorized context q = structural-kind-authorized context (q.kind)
-structural-quants-authorized: BodyBindings -> List Quant -> Bool
-structural-quants-authorized context quants = all (structural-quant-kind-authorized context) quants
-structural-quals-authorized: BodyBindings -> UQuals -> Bool
-structural-quals-authorized context requirements = case requirements of UQEnd -> True; UQCons name ty rest -> structural-type-authorized context ty && structural-quals-authorized context rest
+checked-body-type-authorized context ty = type-authorized-in BothBodies context ty
+body-type-authorized: BodyBindings -> UType -> Bool
+body-type-authorized context ty = type-authorized-in TotalOnly context ty
+body-kind-authorized: BodyBindings -> Kind -> Bool
+body-kind-authorized context kind = kind-authorized-in TotalOnly context kind
 
--- Carrier trees may contain calls too. Every claim is compared with the
--- actual context's function, not merely a body graph supplied by the type.
-body-kind-authorized: List BodyBinding -> Kind -> Bool
-body-kind-authorized = body-kind-authorized-in False
-body-type-authorized: List BodyBinding -> UType -> Bool
-body-type-authorized = body-type-authorized-in False
-body-kind-authorized-in: Bool -> List BodyBinding -> Kind -> Bool
-body-kind-authorized-in allow bindings kind = case kind of
-  KValue carrier -> body-type-authorized-in allow bindings carrier
-  KFun a b -> body-kind-authorized-in allow bindings a && body-kind-authorized-in allow bindings b
+type-authorized-in: Authority -> BodyBindings -> UType -> Bool
+type-authorized-in mode context ty = case ty of
+  UIndexStructural function actuals args -> structural-allowed mode context function && type-authorized-in mode context actuals && type-authorized-in mode context args
+  UCon name kind -> kind-authorized-in mode context kind
+  UBound id name kind -> kind-authorized-in mode context kind
+  URigid id name level kind -> kind-authorized-in mode context kind
+  UMeta id kind -> kind-authorized-in mode context kind
+  UIndex carrier value -> type-authorized-in mode context carrier
+  UIndexConstructor name arrow input -> type-authorized-in mode context arrow && type-authorized-in mode context input
+  UIndexList element fields -> type-authorized-in mode context element && type-authorized-in mode context fields
+  UIndexTuple element fields -> type-authorized-in mode context element && type-authorized-in mode context fields
+  UIndexCall function args -> call-allowed mode context function && type-authorized-in mode context args
+  UIndexForget input -> type-authorized-in mode context input
+  UIndexPromote input -> type-authorized-in mode context input
+  UIndexByteLength input -> type-authorized-in mode context input
+  UIndexMeasure measure input -> type-authorized-in mode context input
+  UIndexStringLength input -> type-authorized-in mode context input
+  UIndexBorrowRead input -> type-authorized-in mode context input
+  UIndexMath operation a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UCompare relation a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UPropAnd a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UPropOr a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UPropImplies a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UPropIff a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UPropForall name dom body -> type-authorized-in mode context dom && type-authorized-in mode context body
+  UPropExists name dom body -> type-authorized-in mode context dom && type-authorized-in mode context body
+  UPropApp name args -> type-authorized-in mode context args
+  UPropNot input -> type-authorized-in mode context input
+  UPropNonZero input -> type-authorized-in mode context input
+  UPropNonZeroPending input -> type-authorized-in mode context input
+  UPropNotNull input -> type-authorized-in mode context input
+  UPropAscii input -> type-authorized-in mode context input
+  UPropOrdered input -> type-authorized-in mode context input
+  UPropNotNaN input -> type-authorized-in mode context input
+  UPropFinite input -> type-authorized-in mode context input
+  UPropPositive input -> type-authorized-in mode context input
+  UPropNonNegative input -> type-authorized-in mode context input
+  URequire predicates body -> type-authorized-in mode context predicates && type-authorized-in mode context body
+  URefine id name carrier predicate -> type-authorized-in mode context carrier && type-authorized-in mode context predicate
+  URefineFormer name ids body -> type-authorized-in mode context body
+  UPi id name domain row result -> type-authorized-in mode context domain && type-authorized-in mode context row && type-authorized-in mode context result
+  UApp a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UVia inner _ -> type-authorized-in mode context inner
+  UFun a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UFunEff a row b -> type-authorized-in mode context a && type-authorized-in mode context row && type-authorized-in mode context b
+  UUsageArrow usage arrow -> type-authorized-in mode context arrow
+  UProofFun a row b -> type-authorized-in mode context a && type-authorized-in mode context row && type-authorized-in mode context b
+  URow labels -> type-authorized-in mode context labels
+  URowJoin a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UTuple fields -> type-authorized-in mode context fields
+  USigma id name domain body -> type-authorized-in mode context domain && type-authorized-in mode context body
+  UForall quants body -> quants-spine-authorized-in mode context quants && type-authorized-in mode context body
+  UQual requirements body -> quals-authorized-in mode context requirements && type-authorized-in mode context body
+  UArg a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UPropLit _ -> True
+  UEnd -> True
+  UError -> True
+kind-authorized-in: Authority -> BodyBindings -> Kind -> Bool
+kind-authorized-in mode context kind = case kind of
+  KValue carrier -> type-authorized-in mode context carrier
+  KFun a b -> kind-authorized-in mode context a && kind-authorized-in mode context b
   other -> True
-body-type-authorized-in: Bool -> List BodyBinding -> UType -> Bool
-body-type-authorized-in allow bindings ty = case ty of
-  UIndexConstructor name arrow input -> body-type-authorized-in allow bindings arrow && body-type-authorized-in allow bindings input
-  UIndexList element fields -> body-type-authorized-in allow bindings element && body-type-authorized-in allow bindings fields
-  UIndexTuple element fields -> body-type-authorized-in allow bindings element && body-type-authorized-in allow bindings fields
-  UIndexCall function args -> (case body-function function bindings of Some binding -> True; None -> False) && body-type-authorized-in allow bindings args
-  UIndexStructural function actuals args -> allow && body-type-authorized-in allow bindings actuals && body-type-authorized-in allow bindings args
-  UCon name kind -> body-kind-authorized-in allow bindings kind
-  UBound id name kind -> body-kind-authorized-in allow bindings kind
-  URigid id name level kind -> body-kind-authorized-in allow bindings kind
-  UMeta id kind -> body-kind-authorized-in allow bindings kind
-  UIndex carrier term -> body-type-authorized-in allow bindings carrier
-  UIndexForget input -> body-type-authorized-in allow bindings input
-  UIndexPromote input -> body-type-authorized-in allow bindings input
-  UIndexByteLength input -> body-type-authorized-in allow bindings input
-  UIndexMeasure measure input -> body-type-authorized-in allow bindings input
-  UIndexStringLength input -> body-type-authorized-in allow bindings input
-  UIndexBorrowRead input -> body-type-authorized-in allow bindings input
-  UIndexMath operation a b -> body-type-authorized-in allow bindings a && body-type-authorized-in allow bindings b
-  UCompare relation a b -> body-type-authorized-in allow bindings a && body-type-authorized-in allow bindings b
-  UPropAnd a b -> body-type-authorized-in allow bindings a && body-type-authorized-in allow bindings b
-  UPropOr a b -> body-type-authorized-in allow bindings a && body-type-authorized-in allow bindings b
-  UPropNot input -> body-type-authorized-in allow bindings input
-  UPropNonZero input -> body-type-authorized-in allow bindings input
-  UPropNotNull input -> body-type-authorized-in allow bindings input
-  UPropAscii input -> body-type-authorized-in allow bindings input
-  UPropOrdered input -> body-type-authorized-in allow bindings input
-  UPropNotNaN input -> body-type-authorized-in allow bindings input
-  UPropFinite input -> body-type-authorized-in allow bindings input
-  UPropPositive input -> body-type-authorized-in allow bindings input
-  UPropNonNegative input -> body-type-authorized-in allow bindings input
-  UPropNonZeroPending input -> body-type-authorized-in allow bindings input
-  URequire predicates body -> body-type-authorized-in allow bindings predicates && body-type-authorized-in allow bindings body
-  URefine id name carrier predicate -> body-type-authorized-in allow bindings carrier && body-type-authorized-in allow bindings predicate
-  URefineFormer name ids body -> body-type-authorized-in allow bindings body
-  UPi id name domain row result -> body-type-authorized-in allow bindings domain && body-type-authorized-in allow bindings row && body-type-authorized-in allow bindings result
-  UApp a b -> body-type-authorized-in allow bindings a && body-type-authorized-in allow bindings b
-  UFun a b -> body-type-authorized-in allow bindings a && body-type-authorized-in allow bindings b
-  UVia inner _ -> body-type-authorized-in allow bindings inner
-  UFunEff a row b -> body-type-authorized-in allow bindings a && body-type-authorized-in allow bindings row && body-type-authorized-in allow bindings b
-  UUsageArrow usage arrow -> body-type-authorized-in allow bindings arrow
-  UProofFun a row b -> body-type-authorized-in allow bindings a && body-type-authorized-in allow bindings row && body-type-authorized-in allow bindings b
-  URow labels -> body-type-authorized-in allow bindings labels
-  URowJoin a b -> body-type-authorized-in allow bindings a && body-type-authorized-in allow bindings b
-  UTuple fields -> body-type-authorized-in allow bindings fields
-  USigma id name domain body -> body-type-authorized-in allow bindings domain && body-type-authorized-in allow bindings body
-  UArg a b -> body-type-authorized-in allow bindings a && body-type-authorized-in allow bindings b
-  other -> True
+quants-spine-authorized-in: Authority -> BodyBindings -> Quants -> Bool
+quants-spine-authorized-in mode context quants = case quants of
+  QEnd -> True
+  QCons first rest -> kind-authorized-in mode context (first.kind) && quants-spine-authorized-in mode context rest
+quals-authorized-in: Authority -> BodyBindings -> UQuals -> Bool
+quals-authorized-in mode context requirements = case requirements of
+  UQEnd -> True
+  UQCons name ty rest -> type-authorized-in mode context ty && quals-authorized-in mode context rest
 
-body-parameter-kind-authorized: List BodyBinding -> Quant -> Bool
-body-parameter-kind-authorized bindings parameter = body-kind-authorized bindings (parameter.kind)
-body-parameters-authorized: List BodyBinding -> List Quant -> Bool
-body-parameters-authorized bindings parameters = all (body-parameter-kind-authorized bindings) parameters
-body-requirement-type-authorized: List BodyBinding -> Requirement -> Bool
-body-requirement-type-authorized bindings requirement = body-type-authorized bindings (requirement.ty)
-body-requirements-authorized: List BodyBinding -> List Requirement -> Bool
-body-requirements-authorized bindings requirements = all (body-requirement-type-authorized bindings) requirements
-body-scheme-authorized: List BodyBinding -> Scheme -> Bool
-body-scheme-authorized bindings scheme = body-parameters-authorized bindings (scheme-params scheme)
-  && body-requirements-authorized bindings (scheme-requirements scheme) && body-type-authorized bindings (scheme-body scheme)
+scheme-authorized-in: Authority -> BodyBindings -> Scheme -> Bool
+scheme-authorized-in mode context sc =
+  (case scheme-params sc of
+    [] -> True
+    params -> all (\q -> kind-authorized-in mode context (q.kind)) params)
+  && (case scheme-requirements sc of
+    [] -> True
+    requirements -> all (\r -> type-authorized-in mode context (r.ty)) requirements)
+  && type-authorized-in mode context (scheme-body sc)
+
+body-scheme-authorized: BodyBindings -> Scheme -> Bool
+body-scheme-authorized context sc = scheme-authorized-in TotalOnly context sc
+checked-body-scheme-authorized: BodyBindings -> Scheme -> Bool
+checked-body-scheme-authorized context sc = scheme-authorized-in BothBodies context sc
 
 normalize-authorized-structural: BodyBindings -> UType -> UType
-normalize-authorized-structural context ty = if structural-type-authorized context ty then
+normalize-authorized-structural context ty = if type-authorized-in StructuralOnly context ty then
   reduce-structural-type (\function -> structural-unguarded context function) ty else UError
-
-checked-body-scheme-authorized: BodyBindings -> Scheme -> Bool
-checked-body-scheme-authorized context sc = structural-quants-authorized context (scheme-params sc)
-  && checked-body-requirements-authorized context (scheme-requirements sc) && checked-body-type-authorized context (scheme-body sc)
-checked-body-requirement-type-authorized: BodyBindings -> Requirement -> Bool
-checked-body-requirement-type-authorized context requirement = checked-body-type-authorized context (requirement.ty)
-checked-body-requirements-authorized: BodyBindings -> List Requirement -> Bool
-checked-body-requirements-authorized context requirements = all (checked-body-requirement-type-authorized context) requirements
 
 body-scheme-parameters-equal: List Quant -> List Quant -> Bool
 body-scheme-parameters-equal first second = case (first, second) of
@@ -621,8 +591,20 @@ body-contract-shape ty = case map-type-immediate body-contract-shape ty of
   UFunEff domain (URow UEnd) result -> UFun domain result
   UVia inner _ -> inner
   other -> other
+-- These matching constructors survive both normalization passes and
+-- same-shape compares their children independently. Descend directly,
+-- leaving binder alignment and changes of head to the full comparison.
 body-types-equal: UType -> UType -> Bool
-body-types-equal first second = same-shape (body-contract-shape (without-index-levels first)) (body-contract-shape (without-index-levels second))
+body-types-equal first second = case (first, second) of
+  (UApp f x, UApp g y) -> body-types-equal f g && body-types-equal x y
+  (UFun a b, UFun c d) -> body-types-equal a c && body-types-equal b d
+  (UTuple a, UTuple b) -> body-types-equal a b
+  (UArg a b, UArg c d) -> body-types-equal a c && body-types-equal b d
+  (UEnd, UEnd) -> True
+  (UCon _ k, UCon _ l) | kind-is-ground k && kind-is-ground l -> same-shape first second
+  (UBound _ _ k, UBound _ _ l) | kind-is-ground k && kind-is-ground l -> same-shape first second
+  (URigid _ _ _ k, URigid _ _ _ l) | kind-is-ground k && kind-is-ground l -> same-shape first second
+  other -> same-shape (body-contract-shape (without-index-levels first)) (body-contract-shape (without-index-levels second))
 structural-scheme-has-guards: UType -> Bool
 structural-scheme-has-guards ty = case ty of
   URequire predicates body -> True

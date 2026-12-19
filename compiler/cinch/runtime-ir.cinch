@@ -1,6 +1,7 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/ast (Program, Module, module-decls, Decl, DExport, ExportItem, ExportName, ExportModule, TestSpec, test-spec-is-test, BenchSpec, bench-spec-is-bench)
-import cinch/check (CheckedProgram)
+import cinch/elaboration (CheckedProgram)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/elaboration (elaboration-core, elaboration-data, elaboration-effects, elaboration-classes, elaboration-instances, elaboration-bindings, elaboration-type-families, elaboration-promoted-fns, CheckedBinding, checked-name, checked-scheme, checked-foreign-plan, checked-c-exports, checked-intrinsic-symbol)
@@ -19,7 +20,7 @@ import cinch/nominal (global-data-core-list, global-data-core-result)
 import cinch/instance
 import cinch/type/syntax (KRegion, UApp, UCon, UFun, UFunEff, UPi, UType)
 import cinch/type/subst (kind-equal, type-kind)
-import cinch/type (arrow-shape, erased-value-arrow, scheme-body, scheme-params, scheme-requirements)
+import cinch/type (prepare-reduction, arrow-shape, erased-value-arrow, scheme-body, scheme-params, scheme-requirements)
 import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string)
@@ -276,9 +277,9 @@ library-intrinsic-definitions bindings = case bindings of
       other -> more
 library-primitive-use: CheckedBinding -> Span -> UType -> Option CoreTerm
 library-primitive-use binding sp ty = case checked-intrinsic-symbol binding of
-  Some symbol | builtin-known symbol -> Some (CUse sp ty symbol "intrinsic" [])
+  Some symbol | builtin-known symbol -> Some (CUse sp ty (GlobalSymbol symbol) "intrinsic" [])
   other -> (case checked-foreign-plan binding of
-    Some plan | primitive-object-callable plan -> Some (CUse sp ty (checked-name binding) "foreign" [])
+    Some plan | primitive-object-callable plan -> Some (CUse sp ty (GlobalSymbol (checked-name binding)) "foreign" [])
     other -> None)
 library-intrinsic-clause: Span -> Nat -> UType -> CoreTerm -> List CorePattern -> CoreClause
 library-intrinsic-clause sp id ty function patterns = case ty of
@@ -334,7 +335,7 @@ runtime-library-unit-roots checked demands =
   let typed = checked.elaboration
       base-definitions = elaboration-core typed <> library-intrinsic-definitions (elaboration-bindings typed)
       all-definitions = base-definitions <> instance-definitions (elaboration-instances typed)
-      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked all-definitions) [] None (Some []) (elaboration-effects typed) hash-map-empty True (target-caps-of-wasm False) (elaboration-type-families typed) (elaboration-promoted-fns typed) None
+      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked all-definitions) [] None (Some []) (elaboration-effects typed) hash-map-empty True (target-caps-of-wasm False) (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
       writer = empty-writer info
       instance-roots = library-default-instance-roots writer (elaboration-instances typed)
       export-filter = contexts-export-filter (typed.contexts) hash-map-empty hash-map-empty
@@ -533,7 +534,7 @@ library-emission source-request tuning caps inlining checked provider roots =
   let typed = checked.elaboration
       definitions = elaboration-core typed <> library-intrinsic-definitions (elaboration-bindings typed) <> instance-definitions (elaboration-instances typed)
       selected = library-selected-roots roots
-      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked definitions) [] provider (Some []) (elaboration-effects typed) hash-map-empty True caps (elaboration-type-families typed) (elaboration-promoted-fns typed) source-request
+      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked definitions) [] provider (Some []) (elaboration-effects typed) hash-map-empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
       plan = inline-plan inlining definitions info
       exports = checked-c-exports (elaboration-bindings typed)
       lss-map = lss-compute-export-summaries (elaboration-data typed) roots provider definitions
@@ -623,7 +624,7 @@ emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning
   let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map-empty in
   let (extra-datas, definitions, lss-stats, final-source) = partial-eval-program-with-scope-object-hints-stats-and-source scope spec-depths provider ad-source datas spec-instances opaque-roots ad-definitions in
   let all-datas = datas <> extra-datas in
-  let info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map-empty reclaim caps (elaboration-type-families typed) (elaboration-promoted-fns typed) final-source in
+  let info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map-empty reclaim caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) final-source in
   let roots = foreign-export-roots exports in
   let plan = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info in
   let concurrent = program-uses-concurrency definitions in
@@ -1042,7 +1043,7 @@ emit-runtime-test-harness-for-profile-tuned tuning profile inlining debug reclai
       let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map-empty in
       let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-hints-stats-and-source scope spec-depths provider None datas spec-instances opaque-roots ad-definitions in
       let all-datas = datas <> extra-datas
-          info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map-empty reclaim caps (elaboration-type-families typed) (elaboration-promoted-fns typed) None
+          info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map-empty reclaim caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
           roots = test-worker-roots tests
           plan = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info
           concurrent = program-uses-concurrency definitions
@@ -1164,7 +1165,7 @@ make-discovery-context checked profile =
       raw-definitions = elaboration-core typed <> instance-definitions (elaboration-instances typed)
       datas = elaboration-data typed
       caps = target-caps-of-profile profile
-      info = ProgramInfo (index-data datas) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked raw-definitions) [] None None (elaboration-effects typed) hash-map-empty True caps (elaboration-type-families typed) (elaboration-promoted-fns typed) None
+      info = ProgramInfo (index-data datas) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked raw-definitions) [] None None (elaboration-effects typed) hash-map-empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
   in RuntimeContext info [] [] empty-queue NoInline
 
 discover-benchmarks: TargetProfile -> CheckedProgram -> Result (List Diagnostic) (List DiscoveredBench)
@@ -1616,7 +1617,7 @@ emit-runtime-bench-harness-for-profile-tuned tuning profile inlining debug recla
       let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map-empty in
       let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-hints-stats-and-source scope spec-depths provider None datas spec-instances opaque-roots ad-definitions in
       let all-datas = datas <> extra-datas
-          info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map-empty reclaim caps (elaboration-type-families typed) (elaboration-promoted-fns typed) None
+          info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map-empty reclaim caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
           roots = bench-worker-roots benches definitions
           plan = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info
           concurrent = program-uses-concurrency definitions

@@ -89,19 +89,7 @@ pub(crate) unsafe fn alloc_uninit_packed(len: i64, format: i64) -> i64 {
     if len < 0 || format & 0x100 == 0 || !matches!(width(format), 1 | 2 | 4 | 8) {
         corrupt();
     }
-    let bytes = (len as usize)
-        .checked_mul(width(format))
-        .and_then(|n| n.checked_add(16))
-        .unwrap_or_else(|| crate::heap::request_too_large(usize::MAX));
-    let p =
-        unsafe { block::allocate(bytes, block::KIND_ARRAY, block::RC_FRESH, false) }.cast::<i64>();
-    unsafe {
-        p.write(format);
-        p.add(1).write(len);
-    }
-    #[cfg(test)]
-    crate::cycle::register_array(p as usize, format);
-    p as usize as i64
+    unsafe { array_uninit(len, format) }
 }
 
 pub(crate) unsafe fn format(a: i64) -> i64 {
@@ -114,46 +102,16 @@ pub unsafe extern "C" fn cinch_array_len(a: i64) -> i64 {
 }
 
 pub(crate) unsafe fn read(a: i64, i: i64) -> i64 {
-    let f = unsafe { format(a) };
-    let p = unsafe {
-        payload(a, block::KIND_ARRAY)
-            .add(2)
-            .cast::<u8>()
-            .add(i as usize * width(f))
-    };
-    let v = match width(f) {
-        1 => unsafe { p.read() as u64 },
-        2 => unsafe { p.cast::<u16>().read_unaligned() as u64 },
-        4 => unsafe { p.cast::<u32>().read_unaligned() as u64 },
-        8 => unsafe { p.cast::<u64>().read_unaligned() },
-        _ => corrupt(),
-    };
-    if f > 2 && f & 0x80 != 0 {
-        let shift = 64 - width(f) * 8;
-        ((v << shift) as i64) >> shift
-    } else {
-        v as i64
-    }
+    let base = unsafe { payload(a, block::KIND_ARRAY) };
+    unsafe { read_raw(base, base.read(), i as usize) }
 }
 
 // The destination owns this word. Only unpublished fresh arrays are
 // written; the parallel entries write distinct slots of one such array
 // from several participants before their join publishes it.
 pub(crate) unsafe fn write(a: i64, i: i64, value: i64) {
-    let f = unsafe { format(a) };
-    let p = unsafe {
-        payload(a, block::KIND_ARRAY)
-            .add(2)
-            .cast::<u8>()
-            .add(i as usize * width(f))
-    };
-    match width(f) {
-        1 => unsafe { p.write(value as u8) },
-        2 => unsafe { p.cast::<u16>().write_unaligned(value as u16) },
-        4 => unsafe { p.cast::<u32>().write_unaligned(value as u32) },
-        8 => unsafe { p.cast::<i64>().write_unaligned(value) },
-        _ => corrupt(),
-    }
+    let base = unsafe { payload(a, block::KIND_ARRAY) };
+    unsafe { write_raw(base, base.read(), i as usize, value) }
 }
 
 #[unsafe(no_mangle)]
@@ -166,12 +124,13 @@ pub unsafe extern "C" fn cinch_array_from_list(xs: i64, f: i64) -> i64 {
             .unwrap_or_else(|| crate::heap::request_too_large(usize::MAX));
         at = unsafe { (at as usize as *const i64).add(1).read() };
     }
-    let out = unsafe { array(n, f) };
+    let out = unsafe { array_uninit(n, f) };
+    let base = out as usize as *mut i64;
     at = xs;
     for i in 0..n {
         let value = unsafe { (at as usize as *const i64).read() };
         unsafe {
-            write(out, i, keep(value, f));
+            write_raw(base, f, i as usize, keep(value, f));
         }
         at = unsafe { (at as usize as *const i64).add(1).read() };
     }
@@ -180,9 +139,10 @@ pub unsafe extern "C" fn cinch_array_from_list(xs: i64, f: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_array_replicate(n: i64, value: i64, f: i64) -> i64 {
-    let out = unsafe { array(n, f) };
+    let out = unsafe { array_uninit(n, f) };
+    let base = out as usize as *mut i64;
     for i in 0..n {
-        unsafe { write(out, i, keep(value, f)) };
+        unsafe { write_raw(base, f, i as usize, keep(value, f)) };
     }
     out
 }

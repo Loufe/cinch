@@ -1,6 +1,7 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/ast (Module, module-decls, Decl, DDataMult, DExternal, DInlineHint, DInterface, DUnrollHint, DModuleProfile, DForeign, TestSpec, declaration-test-attrs, BenchSpec, declaration-bench-attrs)
-import cinch/check (CheckedProgram)
+import cinch/elaboration (CheckedProgram)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/elaboration (elaboration-core, elaboration-data, elaboration-declarations, elaboration-effects, elaboration-classes, elaboration-instances, elaboration-bindings, elaboration-type-families, elaboration-promoted-fns, CheckedBinding, checked-name, checked-scheme, checked-role, checked-foreign-plan, checked-c-exports, checked-body-binding)
@@ -16,7 +17,7 @@ import cinch/export-type (export-global)
 import cinch/instance
 import cinch/type/syntax (KType, Quant, UCon, UFun, UFunEff, UPi, UProofFun, UType, UsageAffine, UsageOne)
 import cinch/type/subst (foreign-pointer)
-import cinch/type (arrow-shape, erased-value-arrow, scheme-body, scheme-params, scheme-requirements, thunk-parts)
+import cinch/type (prepare-reduction, arrow-shape, erased-value-arrow, scheme-body, scheme-params, scheme-requirements, thunk-parts)
 import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string)
@@ -127,8 +128,8 @@ index-bindings checked definitions =
   in BindingIndex callable foreigns (collect-function-hints (checked.surface.modules) None) (index-definitions (reverse definitions) hash-map-empty) init-own
 with-ownership-plan: OwnershipPlan -> ProgramInfo -> ProgramInfo
 with-ownership-plan plan info = case info of
-  ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions old) versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request ->
-    ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions plan) versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request
+  ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions old) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request ->
+    ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions plan) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request
 program-uses-view-proxies: List CoreDefinition -> Bool
 program-uses-view-proxies defs = any (\d -> clauses-use-view-proxies (d.clauses)) defs
 clauses-use-view-proxies: List CoreClause -> Bool
@@ -250,9 +251,9 @@ propagate-isa-pass definitions prev acc changed = case definitions of
 term-isa-mask-flat: HashMap String Nat -> CoreTerm -> Nat
 term-isa-mask-flat masks term =
   let here = case term of
-        CUse sp ty name role actuals ->
+        CUse sp ty (GlobalSymbol name) role actuals ->
           (case hash-map-lookup name masks of Some m -> m; None -> 0)
-        CQualifiedUse sp ty name role actuals evidence ->
+        CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence ->
           (case hash-map-lookup name masks of Some m -> m; None -> 0)
         other -> 0 in
   isa-mask-union here (terms-isa-mask-flat masks (runtime-term-children term) 0)
@@ -271,8 +272,8 @@ add-pointer-types params tail = foldr add-pointer-type tail params
 
 with-tail-groups: HashMap String (Nat, Nat) -> ProgramInfo -> ProgramInfo
 with-tail-groups groups info = case info of
-  ProgramInfo datas descriptions instances bindings versions provider exposed effects old reclaim wasm32 families promoted source-request ->
-    ProgramInfo datas descriptions instances bindings versions provider exposed effects groups reclaim wasm32 families promoted source-request
+  ProgramInfo datas descriptions instances bindings versions provider exposed effects old reclaim wasm32 reduction source-request ->
+    ProgramInfo datas descriptions instances bindings versions provider exposed effects groups reclaim wasm32 reduction source-request
 is-indirect-value: RuntimeContext -> UType -> Bool
 is-indirect-value context ty = case type-value-size-align context ty of
   Some (sz, al) -> sz > 16 || al > 16
@@ -281,7 +282,7 @@ data-word-class: CoreData -> Nat
 data-word-class d = case core-data-layout d of
   UnboxedData label word bytes align -> word
   ValueData repr sz al fs -> encode-val-class sz al
-  NicheData word ctors -> word
+  NicheData word ctors _ -> word
   other -> 1
 count-call-local: Bool -> String -> String
 count-call-local duplicate value = cat ["  call void @cinch.typed.rc.", if duplicate then "dup" else "drop", ".local(i64 ", value, ")"]
@@ -466,8 +467,8 @@ inline-remove-referenced definitions names admitted kept = case names of
 #[diverges]
 term-refers: List String -> CoreTerm -> Bool
 term-refers names term = case term of
-  CUse sp ty name role actuals -> name-listed name names || term-refers-any names (runtime-term-children term)
-  CQualifiedUse sp ty name role actuals evidence -> name-listed name names || term-refers-any names (runtime-term-children term)
+  CUse sp ty (GlobalSymbol name) role actuals -> name-listed name names || term-refers-any names (runtime-term-children term)
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> name-listed name names || term-refers-any names (runtime-term-children term)
   other -> term-refers-any names (runtime-term-children term)
 #[diverges]
 term-refers-any: List String -> List CoreTerm -> Bool
@@ -500,8 +501,8 @@ unfold-shape term = case term of
   CChar sp ty text -> Some (UnfoldShape False 0)
   CUnit sp ty -> Some (UnfoldShape False 0)
   -- A constructor use is a block build: one allocation per copy.
-  CUse sp ty name role actuals -> if role == "constructor" then None else Some (UnfoldShape False 0)
-  CQualifiedUse sp ty name role actuals evidence -> if role == "constructor" then None else Some (UnfoldShape False 0)
+  CUse sp ty _ role actuals -> if role == "constructor" then None else Some (UnfoldShape False 0)
+  CQualifiedUse sp ty _ role actuals evidence -> if role == "constructor" then None else Some (UnfoldShape False 0)
   CLocal sp ty key name actuals -> Some (UnfoldShape False 0)
   CProofRef sp ty index name -> Some (UnfoldShape False 0)
   CProofRefl sp ty -> Some (UnfoldShape False 0)
@@ -534,8 +535,8 @@ unfold-merge a b = case a of
 -- expand. It only widens the cap, so a false positive costs nothing.
 is-unit-spine: CoreTerm -> Bool
 is-unit-spine term = case term of
-  CUse sp ty name role actuals -> True
-  CQualifiedUse sp ty name role actuals evidence -> True
+  CUse sp ty _ role actuals -> True
+  CQualifiedUse sp ty _ role actuals evidence -> True
   CApply sp ty f x -> is-unit-spine f
   CApplyEff sp ty row f x -> is-unit-spine f
   CErasedApply sp ty row f witness -> is-unit-spine f
@@ -1487,23 +1488,17 @@ record-tail-group members group width groups = case members of
   [] -> groups
   name : rest -> record-tail-group rest group width (hash-map-insert name (group, width) groups)
 
-source-tail-groups: HashMap String Nat -> HashMap String (List String) -> HashMap String (List String) -> List String -> HashMap String (List String) -> Nat -> HashMap String (Nat, Nat) -> HashMap String (Nat, Nat)
-source-tail-groups arities graph reversed order seen group groups = case order of
-  [] -> groups
-  name : rest -> case hash-map-lookup name seen of
-    Some ignored -> source-tail-groups arities graph reversed rest seen group groups
-    None -> case graph-finish-order reversed [name] seen [] of
-      (visited, members) ->
-        let cyclic = case members of [member] -> exposed-worker member (graph-neighbors graph member); other -> True in
-        let planned = if cyclic then record-tail-group members group (tail-group-width arities members) groups else groups in
-        source-tail-groups arities graph reversed rest visited (group + 1) planned
+source-tail-group: HashMap String Nat -> HashMap String (List String) -> Nat -> String -> List String -> HashMap String (Nat, Nat) -> HashMap String (Nat, Nat)
+source-tail-group arities graph group _ members groups =
+  let cyclic = case members of [member] -> exposed-worker member (graph-neighbors graph member); other -> True in
+  if cyclic then record-tail-group members group (tail-group-width arities members) groups else groups
 
 plan-tail-groups: List CoreDefinition -> ProgramInfo -> ProgramInfo
 plan-tail-groups definitions info =
   let arities = source-tail-arities definitions (empty-writer info) in
   case source-tail-graphs definitions arities hash-map-empty hash-map-empty [] of
-    (graph, reversed, vertices) -> case graph-finish-order graph vertices hash-map-empty [] of
-      (seen, order) -> with-tail-groups (source-tail-groups arities graph reversed order hash-map-empty 0 hash-map-empty) info
+    (graph, reversed, vertices) ->
+      with-tail-groups (fold-graph-components graph reversed vertices (source-tail-group arities graph) hash-map-empty) info
 
 -- The caller selects checked definitions and explicit Raw/Obj/TObj
 -- specializations. Every root and reached helper uses the same checked
@@ -1520,7 +1515,7 @@ emit-runtime-library-with-object-mode: Bool -> CheckedProgram -> Option RuntimeO
 emit-runtime-library-with-object-mode inlining checked provider roots =
   let typed = checked.elaboration
       definitions = elaboration-core typed <> instance-definitions (elaboration-instances typed)
-      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked definitions) [] provider (Some (root-symbols roots)) (elaboration-effects typed) hash-map-empty True (target-caps-of-wasm False) (elaboration-type-families typed) (elaboration-promoted-fns typed) None
+      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked definitions) [] provider (Some (root-symbols roots)) (elaboration-effects typed) hash-map-empty True (target-caps-of-wasm False) (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
       plan = inline-plan inlining definitions info
       exports = checked-c-exports (elaboration-bindings typed)
   in case workers definitions (foreign-export-bridges exports (settled-workers-with-plan plan definitions (roots <> foreign-export-roots exports) info)) of
@@ -1538,10 +1533,10 @@ index-test-names attrs acc = foldl (\acc triple -> case triple of (sp, name, tsp
 
 term-test-boundary-errors: String -> HashMap String Bool -> CoreTerm -> List Diagnostic
 term-test-boundary-errors caller test-set term = case term of
-  CUse sp ty name role actuals -> case hash-map-lookup name test-set of
+  CUse sp ty (GlobalSymbol name) role actuals -> case hash-map-lookup name test-set of
     Some _ -> [Diagnostic "bootstrap.check" sp (cat ["production definition `", display-global-name caller, "` cannot reference test-only definition `", display-global-name name, "`"])]
     None -> []
-  CQualifiedUse sp ty name role actuals evs -> case hash-map-lookup name test-set of
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evs -> case hash-map-lookup name test-set of
     Some _ -> [Diagnostic "bootstrap.check" sp (cat ["production definition `", display-global-name caller, "` cannot reference test-only definition `", display-global-name name, "`"])]
     None -> []
   CApply sp ty f x -> term-test-boundary-errors caller test-set f <> term-test-boundary-errors caller test-set x
@@ -1612,10 +1607,10 @@ index-bench-names attrs acc = foldl (\acc triple -> case triple of (sp, name, bs
 
 term-bench-boundary-errors: String -> HashMap String Bool -> CoreTerm -> List Diagnostic
 term-bench-boundary-errors caller bench-set term = case term of
-  CUse sp ty name role actuals -> case hash-map-lookup name bench-set of
+  CUse sp ty (GlobalSymbol name) role actuals -> case hash-map-lookup name bench-set of
     Some _ -> [Diagnostic "bootstrap.check" sp (cat ["production definition `", display-global-name caller, "` cannot reference bench-only definition `", display-global-name name, "`"])]
     None -> []
-  CQualifiedUse sp ty name role actuals evs -> case hash-map-lookup name bench-set of
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evs -> case hash-map-lookup name bench-set of
     Some _ -> [Diagnostic "bootstrap.check" sp (cat ["production definition `", display-global-name caller, "` cannot reference bench-only definition `", display-global-name name, "`"])]
     None -> []
   CApply sp ty f x -> term-bench-boundary-errors caller bench-set f <> term-bench-boundary-errors caller bench-set x

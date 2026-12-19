@@ -1197,8 +1197,12 @@ mod tests {
             // across four threads: address-ordered locking prevents AB-BA deadlock,
             // every message is either delivered once or returned once, and zero
             // stale waiters remain afterwards.
+            rc::cinch_reclaim_enable();
             let c1 = cinch_channel_new(0, block::SCAN_RAW as i64);
             let c2 = cinch_channel_new(0, block::SCAN_RAW as i64);
+            // These native test threads bypass Cinch's task publication path.
+            rc::cinch_mark_mt(c1);
+            rc::cinch_mark_mt(c2);
             let received_sum = Arc::new(AtomicI64::new(0));
             let returned_sum = Arc::new(AtomicI64::new(0));
 

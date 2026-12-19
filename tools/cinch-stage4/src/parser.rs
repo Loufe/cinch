@@ -98,6 +98,7 @@ pub const H_DOLLAR: u64 = fnv1a(b"$");
 pub const H_DOTDOT: u64 = fnv1a(b"..");
 pub const H_UNDERSCORE: u64 = fnv1a(b"_");
 pub const H_COLON_EQ: u64 = fnv1a(b":=");
+pub const H_LIST_CONS: u64 = fnv1a(b":");
 pub const H_DOUBLE_COLON: u64 = fnv1a(b"::");
 
 // ── Node child layout table (for 100% airtight parallel chunk rebasing) ─────
@@ -147,11 +148,12 @@ pub const NODE_LAYOUT: [u8; 128] = {
     t[AST_EXPR_RECORD as usize] = LAY_EXTRA;
     t[AST_EXPR_PROJ as usize] = LAY_NODE_A;
     t[AST_EXPR_ANN as usize] = LAY_NODE_AB;
-    t[AST_EXPR_WHERE as usize] = LAY_NODE_AB;
     t[AST_EXPR_NEG as usize] = LAY_NODE_A;
     t[AST_EXPR_CASE_ALT as usize] = LAY_NODE_AB;
+    t[AST_EXPR_GUARDED as usize] = LAY_NODE_AB;
     t[AST_EXPR_DO_BIND as usize] = LAY_NODE_AB;
     t[AST_EXPR_FIELD_INIT as usize] = LAY_NODE_B;
+    t[AST_EXPR_SPREAD as usize] = LAY_NODE_B;
 
     // Types
     t[AST_TY_APP as usize] = LAY_NODE_AB;
@@ -208,7 +210,7 @@ fn op_prec(h: u64) -> (u8, bool) {
         H_OR => (3, true),
         H_AND => (4, true),
         H_EQEQ | H_NEQ | H_LT | H_LE | H_GT | H_GE => (5, false),
-        H_CONS | H_APPEND | H_SEMI_OP => (6, true),
+        H_LIST_CONS | H_CONS | H_APPEND | H_SEMI_OP => (6, true),
         H_FMAP | H_AP => (6, false),
         H_PLUS | H_MINUS => (7, false),
         H_STAR | H_SLASH | H_MOD => (8, false),
@@ -221,6 +223,8 @@ struct DeclParser<'a> {
     kind: &'a [u8],
     flags: &'a [u8],
     col: &'a [u16],
+    off: &'a [u32],
+    len: &'a [u16],
     hash: &'a [u64],
     pos: usize,
     end: usize,
@@ -301,7 +305,7 @@ impl<'a> DeclParser<'a> {
 
     #[inline(always)]
     fn is_word(&self, h: u64) -> bool {
-        self.peek_kind() == TOK_WORD && self.peek_hash() == h
+        matches!(self.peek_kind(), TOK_WORD | TOK_VAR) && self.peek_hash() == h
     }
 
     #[inline(always)]
@@ -418,7 +422,8 @@ impl<'a> DeclParser<'a> {
         }
 
         // Keyword-headed declarations
-        if k0 == TOK_WORD {
+        // Contextual declaration heads remain identifiers in bodies.
+        if k0 == TOK_WORD || (k0 == TOK_VAR && !matches!(self.peek_kind_at(1), TOK_COLON | TOK_OP)) {
             match h0 {
                 H_IMPORT => return self.parse_import_decl(mod_id, decl_idx),
                 H_EXPORT => return self.parse_export_decl(mod_id, decl_idx),
@@ -461,7 +466,8 @@ impl<'a> DeclParser<'a> {
         while !self.at_end() {
             let k = self.peek_kind();
             let h = self.peek_hash();
-            if k == TOK_CON || k == TOK_VAR {
+            // Keywords may be path components in an import.
+            if matches!(k, TOK_CON | TOK_VAR | TOK_WORD) {
                 mod_hash = (mod_hash ^ h).wrapping_mul(1099511628211);
                 self.pos += 1;
                 if self.peek_kind() == TOK_PROJ_DOT || self.peek_kind() == TOK_QUAL_SLASH {
@@ -580,7 +586,12 @@ impl<'a> DeclParser<'a> {
             }
         }
 
-        // Cinch record syntax `data Foo = { f1: T1, f2: T2 }`
+        // Both `data Foo = Foo { ... }` and `data Foo = { ... }`
+        // introduce the same record and constructor.
+        if self.peek_kind() == TOK_CON && self.peek_hash() == name_hash
+            && self.pos + 1 < self.end && self.hash[self.pos + 1] == H_LBRACE {
+            self.pos += 1;
+        }
         if self.eat_punct(H_LBRACE) {
             let base_scratch = self.scratch.len();
             while !self.at_end() {
@@ -812,7 +823,20 @@ impl<'a> DeclParser<'a> {
 
     fn parse_foreign_decl(&mut self, mod_id: u32, decl_idx: u32) -> ParsedDeclMeta {
         let kw = self.bump();
-        let _ = self.eat_word(H_IMPORT) || self.eat_word(H_EXPORT);
+        let imported = self.eat_word(H_IMPORT);
+        if !imported {
+            self.eat_word(H_EXPORT);
+        }
+        // Keep the link name separate from the local binding. Token indices
+        // are already global, so only the signature is rebased (LAY_NODE_B).
+        let symbol = if imported && self.is_word(fnv1a(b"ccall"))
+            && self.peek_kind_at(1) == TOK_STR
+        {
+            self.pos as u32 + 1
+        } else {
+            NO_NODE
+        };
+        self.eat_word(fnv1a(b"ccall"));
         // Optional ABI/calling convention / symbol string
         while !self.at_end() && (self.peek_kind() == TOK_STR || self.peek_kind() == TOK_VAR) {
             if self.peek_kind() == TOK_VAR && self.peek_kind_at(1) == TOK_COLON {
@@ -829,7 +853,7 @@ impl<'a> DeclParser<'a> {
             NO_NODE
         };
         self.pos = self.end;
-        let root = self.chunk.push_node(AST_DECL_FOREIGN, 0, NO_NODE, ty, kw);
+        let root = self.chunk.push_node(AST_DECL_FOREIGN, 0, symbol, ty, kw);
         ParsedDeclMeta {
             mod_id,
             decl_idx,
@@ -931,22 +955,19 @@ impl<'a> DeclParser<'a> {
 
         let mut sig_node = NO_NODE;
         let mut body_node = NO_NODE;
+        while !self.at_end() && !self.is_op(H_EQ) && self.peek_kind() != TOK_COLON {
+            if (self.peek_flags() & FLAG_OPEN_DELIM) != 0 {
+                self.skip_balanced();
+            } else {
+                self.pos += 1;
+            }
+        }
         if self.peek_kind() == TOK_COLON {
             self.pos += 1;
-            sig_node = self.parse_type_until_op(H_EQ);
-        } else {
-            // Skip parameters until `:` or `=`
-            while !self.at_end() && !self.is_op(H_EQ) && self.peek_kind() != TOK_COLON {
-                if (self.peek_flags() & FLAG_OPEN_DELIM) != 0 {
-                    self.skip_balanced();
-                } else {
-                    self.pos += 1;
-                }
-            }
-            if self.peek_kind() == TOK_COLON {
-                self.pos += 1;
-                sig_node = self.parse_type_until_op(H_EQ);
-            }
+            sig_node = self.parse_type_until(|kind, hash| {
+                (kind == TOK_OP && hash == H_EQ) ||
+                    (tag == AST_DECL_PRIM && (hash == fnv1a(b"llvm") || hash == fnv1a(b"unsafe")))
+            });
         }
         if self.eat_op(H_EQ) {
             body_node = self.parse_expr(0);
@@ -1110,9 +1131,24 @@ impl<'a> DeclParser<'a> {
                     }
                     let saved_end = self.end;
                     self.end = scan;
-                    let sub = self.parse_value_decl_node();
-                    if sub != NO_NODE {
-                        self.scratch.push(sub);
+                    let decl = self.parse_value_decl(0, 0);
+                    if decl.decl_tag == AST_DECL_VAL_DEF && decl.body_node != NO_NODE {
+                        // Lower local equations through the same bindings and
+                        // closure conversion as explicit let-bound lambdas.
+                        let tok = decl.name_tok;
+                        let params = self.chunk.data_a[decl.root_node as usize];
+                        let mut rhs = decl.body_node;
+                        if params != NO_NODE {
+                            let start = self.chunk.data_a[params as usize];
+                            let count = self.chunk.data_b[params as usize];
+                            for i in (start..start + count).rev() {
+                                let arg = self.chunk.extra[i as usize];
+                                rhs = self.chunk.push_node(AST_EXPR_LAM, 0, arg, rhs, tok);
+                            }
+                        }
+                        let pat = self.chunk.push_node(AST_PAT_VAR, 0, NO_NODE, NO_NODE, tok);
+                        let bind = self.chunk.push_node(AST_EXPR_DO_BIND, 0, pat, rhs, tok);
+                        self.scratch.push(bind);
                     }
                     self.pos = scan;
                     self.end = saved_end;
@@ -1121,7 +1157,7 @@ impl<'a> DeclParser<'a> {
             let (es, el) = self.chunk.push_extra_slice(&self.scratch[base..]);
             self.scratch.truncate(base);
             let wlist = self.chunk.push_node(AST_EXPR_DO, 0, es, el, wtok);
-            return self.chunk.push_node(AST_EXPR_WHERE, AST_FLAG_HAS_WHERE, e, wlist, wtok);
+            return self.chunk.push_node(AST_EXPR_LET, AST_FLAG_HAS_WHERE, wlist, e, wtok);
         }
         e
     }
@@ -1145,6 +1181,13 @@ impl<'a> DeclParser<'a> {
         lhs
     }
 
+    // A type annotation touches the preceding token. The same colon after
+    // whitespace is right-associative list construction in terms and patterns.
+    fn list_cons(&self) -> bool {
+        self.peek_kind() == TOK_COLON && self.pos > 0
+            && self.off[self.pos - 1] + u32::from(self.len[self.pos - 1]) < self.off[self.pos]
+    }
+
     fn parse_expr(&mut self, min_prec: u8) -> u32 {
         let mut lhs = self.parse_app_expr();
         if lhs == NO_NODE {
@@ -1154,14 +1197,14 @@ impl<'a> DeclParser<'a> {
             if self.at_end() {
                 break;
             }
-            // Type annotation `e : T`
-            if self.peek_kind() == TOK_COLON && min_prec == 0 {
+            // Type annotation `e: T`
+            if self.peek_kind() == TOK_COLON && !self.list_cons() && min_prec == 0 {
                 let ctok = self.bump();
                 let ty = self.parse_type_full();
                 lhs = self.chunk.push_node(AST_EXPR_ANN, 0, lhs, ty, ctok);
                 continue;
             }
-            if self.peek_kind() != TOK_OP && self.peek_kind() != TOK_QUAL_SLASH {
+            if self.peek_kind() != TOK_OP && self.peek_kind() != TOK_QUAL_SLASH && !self.list_cons() {
                 break;
             }
             let h = self.peek_hash();
@@ -1358,7 +1401,11 @@ impl<'a> DeclParser<'a> {
                     let base = self.scratch.len();
                     while !self.at_end() && !self.is_punct(H_RBRACE) {
                         let ftok = self.pos as u32;
-                        if matches!(self.peek_kind(), TOK_VAR | TOK_CON) && self.peek_hash_at(1) == H_EQ {
+                        if self.eat_op(H_DOTDOT) {
+                            let value = self.parse_expr(0);
+                            let spread = self.chunk.push_node(AST_EXPR_SPREAD, 0, NO_NODE, value, ftok);
+                            self.scratch.push(spread);
+                        } else if matches!(self.peek_kind(), TOK_VAR | TOK_CON) && self.peek_hash_at(1) == H_EQ {
                             self.pos += 2;
                             let val = self.parse_expr(0);
                             let finit = self.chunk.push_node(AST_EXPR_FIELD_INIT, 0, NO_NODE, val, ftok);
@@ -1420,95 +1467,74 @@ impl<'a> DeclParser<'a> {
             }
         }
         let _ = self.eat_op(H_ARROW);
-        let pat = if self.scratch.len() == base + 1 {
-            self.scratch.pop().unwrap()
-        } else {
-            let (es, el) = self.chunk.push_extra_slice(&self.scratch[base..]);
-            self.scratch.truncate(base);
-            self.chunk.push_node(AST_PAT_TUPLE, 0, es, el, bs)
-        };
+        // A sequence of parameters is curried. Only an explicit tuple
+        // pattern destructures one argument.
+        if self.scratch.len() == base {
+            let unit = self.chunk.push_node(AST_PAT_TUPLE, 0, 0, 0, bs);
+            self.scratch.push(unit);
+        }
         let body = self.parse_expr(0);
-        self.chunk.push_node(AST_EXPR_LAM, 0, pat, body, bs)
+        self.curry_parameters(base, body, bs)
     }
 
-    fn parse_let_expr(&mut self) -> u32 {
-        let kw = self.bump();
-        let base = self.scratch.len();
-        let is_block_let = !self.at_end() && (self.peek_flags() & FLAG_LINE_START) != 0;
-        let block_col = if is_block_let { self.peek_col() } else { 0 };
+    fn curry_parameters(&mut self, base: usize, mut body: u32, bs: u32) -> u32 {
+        while self.scratch.len() > base {
+            let pat = self.scratch.pop().unwrap();
+            body = self.chunk.push_node(AST_EXPR_LAM, 0, pat, body, bs);
+        }
+        body
+    }
+
+    // Both expression lets and pure groups in do blocks establish
+    // layout at the first pattern. Append every binding to the caller's
+    // scratch range so a do block keeps its flat statement array.
+    fn parse_let_bindings(&mut self, in_do: bool) {
+        // A first binding on the same line as `let` establishes layout
+        // just like one on the following line.
+        let block_col = self.peek_col();
         while !self.at_end() && !self.is_word(H_IN) {
             let btok = self.pos as u32;
             let pat = self.parse_pat_atom();
+            // A named local function binds the name to a lambda. The
+            // parameters belong to that lambda, not the surrounding let.
+            let params = self.scratch.len();
+            if self.chunk.tag.get(pat as usize) == Some(&AST_PAT_VAR) {
+                while self.starts_pat_atom() && !self.is_word(H_IN)
+                    && (self.peek_flags() & FLAG_LINE_START == 0 || self.peek_col() > block_col) {
+                    let arg = self.parse_pat_atom();
+                    if arg == NO_NODE { break; }
+                    self.scratch.push(arg);
+                }
+            }
             if self.peek_kind() == TOK_COLON {
                 self.pos += 1;
                 let _ = self.parse_type_until_op(H_EQ);
             }
             if self.eat_op(H_EQ) {
-                if is_block_let {
-                    // Multi-line offside `let` block: stop RHS at next binding (`col <= block_col`) or `in`!
-                    // Track nested `if/else` and `let/in` so `else` or inner `in` at `col == block_col` does not truncate the RHS.
-                    let rhs_start = self.pos;
-                    let mut scan = rhs_start;
-                    let mut depth = 0i32;
-                    let mut if_depth = 0i32;
-                    let mut let_depth = 0i32;
-                    while scan < self.end {
-                        let fl = unsafe { *self.flags.get_unchecked(scan) };
-                        let h = unsafe { *self.hash.get_unchecked(scan) };
-                        let k = unsafe { *self.kind.get_unchecked(scan) };
-                        if depth == 0 {
-                            if k == TOK_WORD && h == H_IN && let_depth == 0 {
-                                break;
-                            }
-                            if k == TOK_PUNCT && (h == H_SEMI || h == H_RPAREN || h == H_RBRACK || h == H_RBRACE) {
-                                break;
-                            }
-                            if scan > rhs_start
-                                && (fl & FLAG_LINE_START) != 0
-                                && unsafe { *self.col.get_unchecked(scan) } <= block_col
-                                && if_depth == 0
-                                && let_depth == 0
-                            {
-                                break;
-                            }
-                            if k == TOK_WORD {
-                                if h == H_IF {
-                                    if_depth += 1;
-                                } else if h == H_ELSE && if_depth > 0 {
-                                    if_depth -= 1;
-                                } else if h == H_LET {
-                                    let_depth += 1;
-                                } else if h == H_IN && let_depth > 0 {
-                                    let_depth -= 1;
-                                }
-                            }
-                        }
-                        if (fl & FLAG_OPEN_DELIM) != 0 {
-                            depth += 1;
-                        } else if (fl & FLAG_CLOSE_DELIM) != 0 && depth > 0 {
-                            depth -= 1;
-                        }
-                        scan += 1;
-                    }
-                    let saved_end = self.end;
-                    self.end = scan;
-                    let rhs = self.parse_expr(0);
-                    self.pos = scan;
-                    self.end = saved_end;
-                    let bind = self.chunk.push_node(AST_EXPR_DO_BIND, 0, pat, rhs, btok);
-                    self.scratch.push(bind);
-                } else {
-                    let rhs = self.parse_expr(0);
-                    let bind = self.chunk.push_node(AST_EXPR_DO_BIND, 0, pat, rhs, btok);
-                    self.scratch.push(bind);
-                }
+                let (scan, _) = self.layout_end(block_col, false);
+                let saved_end = self.end;
+                self.end = scan;
+                let rhs = self.parse_expr(0);
+                let rhs = self.curry_parameters(params, rhs, btok);
+                // Nested cases consume their own semicolons. Leave a
+                // separator between bindings for the enclosing loop.
+                self.end = saved_end;
+                let bind = self.chunk.push_node(AST_EXPR_DO_BIND, u8::from(in_do), pat, rhs, btok);
+                self.scratch.push(bind);
             } else if pat != NO_NODE {
+                self.scratch.truncate(params);
                 self.scratch.push(pat);
             } else {
                 self.pos += 1;
             }
             let _ = self.eat_punct(H_SEMI);
         }
+    }
+
+    fn parse_let_expr(&mut self) -> u32 {
+        let kw = self.bump();
+        let base = self.scratch.len();
+        self.parse_let_bindings(false);
         let _ = self.eat_word(H_IN);
         let (es, el) = self.chunk.push_extra_slice(&self.scratch[base..]);
         self.scratch.truncate(base);
@@ -1528,6 +1554,68 @@ impl<'a> DeclParser<'a> {
         self.chunk.push_node(AST_EXPR_IF, 0, es, el, kw)
     }
 
+    // Bound a let binding, case arm or do statement at its enclosing layout. A semicolon
+    // inside a let RHS belongs to that expression until the matching "in".
+    fn layout_end(&self, column: u16, stop_at_semi: bool) -> (usize, Option<usize>) {
+        let mut bind = None;
+        let mut pattern_prefix = true;
+        let mut nested_block = false;
+        let rhs_start = self.pos;
+        let mut scan = rhs_start;
+        let mut depth = 0i32;
+        let mut if_depth = 0i32;
+        let mut let_depth = 0i32;
+        while scan < self.end {
+            let fl = unsafe { *self.flags.get_unchecked(scan) };
+            let h = unsafe { *self.hash.get_unchecked(scan) };
+            let k = unsafe { *self.kind.get_unchecked(scan) };
+            if depth == 0 {
+                if k == TOK_PUNCT && (h == H_RPAREN || h == H_RBRACK || h == H_RBRACE || (stop_at_semi && !nested_block && h == H_SEMI && let_depth == 0)) {
+                    break;
+                }
+                if k == TOK_WORD && h == H_IN && let_depth == 0 {
+                    break;
+                }
+                if (fl & FLAG_LINE_START) != 0 && scan > rhs_start && if_depth == 0 && let_depth == 0 {
+                    if unsafe { *self.col.get_unchecked(scan) } <= column {
+                        break;
+                    }
+                }
+                // An inline case or do owns its separators up to the
+                // enclosing layout boundary. Its parser splits the arms.
+                if k == TOK_WORD && let_depth == 0 && matches!(h, H_CASE | H_DO) {
+                    nested_block = true;
+                }
+                // Only a pattern prefix may introduce a bind. An arrow in
+                // a nested case arm or do block belongs to that expression.
+                if pattern_prefix && k == TOK_OP && h == H_LARROW {
+                    bind = Some(scan);
+                    pattern_prefix = false;
+                } else if k == TOK_WORD || (k == TOK_OP && h == H_ARROW) {
+                    pattern_prefix = false;
+                }
+                if k == TOK_WORD {
+                    if h == H_IF {
+                        if_depth += 1;
+                    } else if h == H_ELSE && if_depth > 0 {
+                        if_depth -= 1;
+                    } else if h == H_LET {
+                        let_depth += 1;
+                    } else if h == H_IN && let_depth > 0 {
+                        let_depth -= 1;
+                    }
+                }
+            }
+            if (fl & FLAG_OPEN_DELIM) != 0 {
+                depth += 1;
+            } else if (fl & FLAG_CLOSE_DELIM) != 0 && depth > 0 {
+                depth -= 1;
+            }
+            scan += 1;
+        }
+        (scan, bind)
+    }
+
     fn parse_case_expr(&mut self) -> u32 {
         let kw = self.bump();
         let scrut = self.parse_expr(0);
@@ -1545,53 +1633,17 @@ impl<'a> DeclParser<'a> {
                 }
                 let atok = self.pos as u32;
                 let pat = self.parse_pat_full();
+                let guard = if self.eat_op(H_PIPE) { self.parse_expr(0) } else { NO_NODE };
                 if self.eat_op(H_ARROW) {
-                    // Bound RHS to offside layout of this arm (stop at next line with col <= alt_col at depth 0!)
-                    let rhs_start = self.pos;
-                    let mut scan = rhs_start;
-                    let mut depth = 0i32;
-                    let mut if_depth = 0i32;
-                    let mut let_depth = 0i32;
-                    while scan < self.end {
-                        let fl = unsafe { *self.flags.get_unchecked(scan) };
-                        let h = unsafe { *self.hash.get_unchecked(scan) };
-                        let k = unsafe { *self.kind.get_unchecked(scan) };
-                        if depth == 0 {
-                            if k == TOK_PUNCT && (h == H_RPAREN || h == H_RBRACK || h == H_RBRACE || h == H_SEMI) {
-                                break;
-                            }
-                            if k == TOK_WORD && h == H_IN && let_depth == 0 {
-                                break;
-                            }
-                            if (fl & FLAG_LINE_START) != 0 && scan > rhs_start && if_depth == 0 && let_depth == 0 {
-                                if unsafe { *self.col.get_unchecked(scan) } <= alt_col {
-                                    break;
-                                }
-                            }
-                            if k == TOK_WORD {
-                                if h == H_IF {
-                                    if_depth += 1;
-                                } else if h == H_ELSE && if_depth > 0 {
-                                    if_depth -= 1;
-                                } else if h == H_LET {
-                                    let_depth += 1;
-                                } else if h == H_IN && let_depth > 0 {
-                                    let_depth -= 1;
-                                }
-                            }
-                        }
-                        if (fl & FLAG_OPEN_DELIM) != 0 {
-                            depth += 1;
-                        } else if (fl & FLAG_CLOSE_DELIM) != 0 && depth > 0 {
-                            depth -= 1;
-                        }
-                        scan += 1;
-                    }
+                    let (scan, _) = self.layout_end(alt_col, true);
                     let saved_end = self.end;
                     self.end = scan;
                     let rhs = self.parse_expr(0);
                     self.pos = scan;
                     self.end = saved_end;
+                    let rhs = if guard == NO_NODE { rhs } else {
+                        self.chunk.push_node(AST_EXPR_GUARDED, 0, guard, rhs, atok)
+                    };
                     let alt = self.chunk.push_node(AST_EXPR_CASE_ALT, 0, pat, rhs, atok);
                     self.scratch.push(alt);
                 } else if pat == NO_NODE {
@@ -1618,24 +1670,27 @@ impl<'a> DeclParser<'a> {
                     break;
                 }
                 let stok = self.pos as u32;
-                if self.is_word(H_LET) {
-                    self.pos += 1;
-                    let pat = self.parse_pat_atom();
-                    let rhs = if self.eat_op(H_EQ) { self.parse_expr(0) } else { NO_NODE };
-                    let b = self.chunk.push_node(AST_EXPR_DO_BIND, 1, pat, rhs, stok);
-                    self.scratch.push(b);
+                let is_let = self.eat_word(H_LET);
+                let (end, bind) = self.layout_end(stmt_col, true);
+                if self.pos >= end { break; }
+                let saved_end = self.end;
+                self.end = end;
+                let stmt = if is_let {
+                    self.parse_let_bindings(true);
+                    NO_NODE
+                } else if let Some(arrow) = bind {
+                    self.end = arrow;
+                    let pat = self.parse_pat_full();
+                    self.end = end;
+                    self.pos = arrow + 1;
+                    let rhs = self.parse_expr(0);
+                    self.chunk.push_node(AST_EXPR_DO_BIND, 0, pat, rhs, stok)
                 } else {
-                    let lhs = self.parse_expr(0);
-                    if self.eat_op(H_LARROW) {
-                        let rhs = self.parse_expr(0);
-                        let b = self.chunk.push_node(AST_EXPR_DO_BIND, 0, lhs, rhs, stok);
-                        self.scratch.push(b);
-                    } else if lhs != NO_NODE {
-                        self.scratch.push(lhs);
-                    } else {
-                        break;
-                    }
-                }
+                    self.parse_expr(0)
+                };
+                self.end = saved_end;
+                self.pos = end;
+                if stmt != NO_NODE { self.scratch.push(stmt); }
                 let _ = self.eat_punct(H_SEMI);
             }
         }
@@ -1660,43 +1715,20 @@ impl<'a> DeclParser<'a> {
     }
 
     fn parse_type_until_op(&mut self, stop_op: u64) -> u32 {
-        let saved_end = self.end;
-        let mut depth = 0i32;
-        let mut scan = self.pos;
-        while scan < saved_end {
-            let fl = unsafe { *self.flags.get_unchecked(scan) };
-            if depth == 0
-                && unsafe { *self.kind.get_unchecked(scan) } == TOK_OP
-                && unsafe { *self.hash.get_unchecked(scan) } == stop_op
-            {
-                break;
-            }
-            if (fl & FLAG_OPEN_DELIM) != 0 {
-                depth += 1;
-            } else if (fl & FLAG_CLOSE_DELIM) != 0 && depth > 0 {
-                depth -= 1;
-            }
-            scan += 1;
-        }
-        self.end = scan;
-        let ty = self.parse_type_full();
-        self.pos = scan;
-        self.end = saved_end;
-        ty
+        self.parse_type_until(|kind, hash| kind == TOK_OP && hash == stop_op)
     }
 
     fn parse_type_until_kw(&mut self, stop_kw: u64) -> u32 {
+        self.parse_type_until(|kind, hash| kind == TOK_WORD && hash == stop_kw)
+    }
+
+    fn parse_type_until(&mut self, stop: impl Fn(u8, u64) -> bool) -> u32 {
         let saved_end = self.end;
         let mut depth = 0i32;
         let mut scan = self.pos;
         while scan < saved_end {
-            let fl = unsafe { *self.flags.get_unchecked(scan) };
-            if depth == 0
-                && unsafe { *self.kind.get_unchecked(scan) } == TOK_WORD
-                && unsafe { *self.hash.get_unchecked(scan) } == stop_kw
-            {
-                break;
-            }
+            let fl = self.flags[scan];
+            if depth == 0 && stop(self.kind[scan], self.hash[scan]) { break; }
             if (fl & FLAG_OPEN_DELIM) != 0 {
                 depth += 1;
             } else if (fl & FLAG_CLOSE_DELIM) != 0 && depth > 0 {
@@ -1795,6 +1827,9 @@ impl<'a> DeclParser<'a> {
         if self.is_op(H_ARROW) || self.is_op(H_FAT_ARROW) {
             let atok = self.bump();
             let rhs = self.parse_type_arrow();
+            if self.hash[atok as usize] == H_FAT_ARROW {
+                return self.chunk.push_node(AST_TY_USING, 0, rhs, lhs, atok);
+            }
             return self.chunk.push_node(AST_TY_ARROW, 0, lhs, rhs, atok);
         }
         if self.is_word(H_USING) {
@@ -1809,6 +1844,18 @@ impl<'a> DeclParser<'a> {
         let mut head = self.parse_type_atom();
         if head == NO_NODE {
             return NO_NODE;
+        }
+        // [E] F a is a suspended (F a), never ([E] F) a. Keep the
+        // bracket node for effect checks and group the entire application
+        // so constructor projections see the original type arguments.
+        if self.chunk.tag[head as usize] == AST_TY_LIST && !self.at_end()
+            && (matches!(self.peek_kind(), TOK_CON | TOK_VAR | TOK_INT | TOK_STR)
+                || self.is_punct(H_LPAREN) || self.is_punct(H_LBRACE) || self.is_punct(H_LBRACK))
+            && !self.is_word(H_USING) && !self.is_word(H_WHERE)
+        {
+            let atok = self.pos as u32;
+            let result = self.parse_type_app();
+            return self.chunk.push_node(AST_TY_APP, AST_FLAG_EFFECTFUL, head, result, atok);
         }
         while !self.at_end() {
             if self.is_op(H_ARROW)
@@ -1828,6 +1875,15 @@ impl<'a> DeclParser<'a> {
             head = self.chunk.push_node(AST_TY_APP, 0, head, arg, atok);
         }
         head
+    }
+
+    // Each named domain (x: T) contributes its type, including every
+    // element of a tuple of constraints.
+    fn parse_domain(&mut self) -> u32 {
+        if self.peek_kind() == TOK_VAR && self.peek_kind_at(1) == TOK_COLON {
+            self.pos += 2;
+        }
+        self.parse_type_arrow()
     }
 
     fn parse_type_atom(&mut self) -> u32 {
@@ -1859,7 +1915,7 @@ impl<'a> DeclParser<'a> {
                     if self.eat_punct(H_RPAREN) {
                         return self.chunk.push_node(AST_TY_TUPLE, 0, 0, 0, lp);
                     }
-                    let first = self.parse_type_arrow();
+                    let first = self.parse_domain();
                     if !self.is_punct(H_COMMA) {
                         let _ = self.eat_punct(H_RPAREN);
                         return first;
@@ -1870,7 +1926,7 @@ impl<'a> DeclParser<'a> {
                         if self.is_punct(H_RPAREN) {
                             break;
                         }
-                        let elem = self.parse_type_arrow();
+                        let elem = self.parse_domain();
                         if elem != NO_NODE {
                             self.scratch.push(elem);
                         }
@@ -1883,13 +1939,27 @@ impl<'a> DeclParser<'a> {
                 if h == H_LBRACK {
                     let lb = self.bump();
                     let elem = self.parse_type_arrow();
-                    let _ = self.eat_punct(H_RBRACK);
+                    if !self.eat_punct(H_RBRACK) {
+                        // Consume additional labels and open row tails.
+                        self.pos = lb as usize;
+                        self.skip_balanced();
+                    }
                     return self.chunk.push_node(AST_TY_LIST, 0, elem, NO_NODE, lb);
                 }
                 if h == H_LBRACE {
-                    let lb = self.bump();
+                    // Preserve the carrier of { x: T | predicate }. Skip
+                    // the predicate from the opening brace so nested groups
+                    // cannot leak into the rest of the signature.
+                    let lb = self.pos;
                     self.skip_balanced();
-                    return self.chunk.push_node(AST_TY_REFINE, 0, NO_NODE, NO_NODE, lb);
+                    let after = self.pos;
+                    let saved_end = self.end;
+                    self.pos = lb + 1;
+                    self.end = after.saturating_sub(1);
+                    let carrier = self.parse_domain();
+                    self.pos = after;
+                    self.end = saved_end;
+                    return self.chunk.push_node(AST_TY_REFINE, 0, carrier, NO_NODE, lb as u32);
                 }
                 NO_NODE
             }
@@ -1931,7 +2001,7 @@ impl<'a> DeclParser<'a> {
             p = self.chunk.push_node(AST_PAT_CON, 0, es, el, ctok);
         }
         // Infix cons pattern `x :: xs`
-        if self.is_op(H_DOUBLE_COLON) {
+        if self.is_op(H_DOUBLE_COLON) || self.list_cons() {
             let ctok = self.bump();
             let rhs = self.parse_pat_full();
             let (es, el) = self.chunk.push_extra_slice(&[p, rhs]);
@@ -2027,9 +2097,15 @@ impl<'a> DeclParser<'a> {
                         let _ = self.eat_punct(H_COMMA);
                     }
                     let _ = self.eat_punct(H_RBRACK);
-                    let (es, el) = self.chunk.push_extra_slice(&self.scratch[base..]);
+                    // Match each cell before accessing its payload, including
+                    // the final Nil. Reuse the same projection path as cons.
+                    let mut tail = self.chunk.push_node(AST_PAT_LIST, 0, 0, 0, lb);
+                    for &head in self.scratch[base..].iter().rev() {
+                        let (es, el) = self.chunk.push_extra_slice(&[head, tail]);
+                        tail = self.chunk.push_node(AST_PAT_LIST, 0, es, el, lb);
+                    }
                     self.scratch.truncate(base);
-                    return self.chunk.push_node(AST_PAT_LIST, 0, es, el, lb);
+                    return tail;
                 }
                 if h == H_LBRACE {
                     let lb = self.bump();
@@ -2058,7 +2134,12 @@ impl<'a> DeclParser<'a> {
 /// Parse ALL ~82,033 declarations of all 524 stdlib modules in parallel across 18 cores
 /// into ONE flat SoA `AstSlab` (zero pointers, zero `Box`, zero String allocations!).
 pub fn parse_all_decls_parallel(tokens: &CpuTokenSlab) -> AstSlab {
+    parse_all_decls_for_target(tokens, crate::target::TargetKind::host_default())
+}
+
+pub fn parse_all_decls_for_target(tokens: &CpuTokenSlab, target: crate::target::TargetKind) -> AstSlab {
     let t_parse = Instant::now();
+    let (active, condition_errors) = target.select_declarations(tokens);
     let total_decls = tokens.decls.len();
     let num_groups = 72usize.min(total_decls.max(1));
     let decls_per_group = (total_decls + num_groups - 1) / num_groups;
@@ -2079,10 +2160,21 @@ pub fn parse_all_decls_parallel(tokens: &CpuTokenSlab) -> AstSlab {
             let mut scratch = Vec::with_capacity(64);
             for d_idx in d0..d1 {
                 let d = tokens.decls[d_idx];
+                if !active[d_idx] {
+                    // Preserve source declaration IDs, including across worker boundaries.
+                    chunk.decl_metas.push(ParsedDeclMeta {
+                        mod_id: d.mod_id, decl_idx: d_idx as u32, decl_tag: AST_INACTIVE,
+                        root_node: NO_NODE, name_tok: NO_NODE, body_node: NO_NODE, sig_node: NO_NODE,
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 let mut parser = DeclParser {
                     kind: &tokens.kind,
                     flags: &tokens.flags,
                     col: &tokens.col,
+                    off: &tokens.off,
+                    len: &tokens.len,
                     hash: &tokens.hash,
                     pos: d.tok_start as usize,
                     end: (d.tok_start + d.tok_len) as usize,
@@ -2107,7 +2199,7 @@ pub fn parse_all_decls_parallel(tokens: &CpuTokenSlab) -> AstSlab {
     let mut total_nodes = 0usize;
     let mut total_extra = 0usize;
     let mut total_metas = 0usize;
-    let mut error_count = 0usize;
+    let mut error_count = condition_errors;
     for ch in &chunks {
         node_bases.push(total_nodes as u32);
         extra_bases.push(total_extra as u32);
@@ -2207,6 +2299,7 @@ pub fn parse_all_decls_parallel(tokens: &CpuTokenSlab) -> AstSlab {
     let merge_ms = t_merge.elapsed().as_secs_f64() * 1000.0;
 
     AstSlab {
+        target,
         tag,
         flags,
         data_a,

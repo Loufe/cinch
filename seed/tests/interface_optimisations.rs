@@ -47,7 +47,7 @@ fn calls_to(program: &Program, prefixes: &[&str]) -> usize {
     fn walk(e: &Core, prefixes: &[&str], out: &mut usize) {
         if let Core::App(head, _) = e {
             if let Core::Global(g, _) = &**head {
-                if prefixes.iter().any(|p| g.0.starts_with(p)) {
+                if prefixes.iter().any(|p| g.as_str().starts_with(p)) {
                     *out += 1;
                 }
             }
@@ -152,7 +152,7 @@ fn a_foreign_body_replaces_the_same_call_a_local_body_does() {
     // Separate compilation: the consumer has the contract and the artifact,
     // not the body. Removing the units is what the driver's
     // `--interface-optimisations` path does after checking.
-    program.fns.retain(|f: &FnDef| !f.id.0.starts_with("Data.Bool."));
+    program.fns.retain(|f: &FnDef| !f.id.as_str().starts_with("Data.Bool."));
 
     let mut report = SimplifyReport::default();
     simplify_with_foreign(&mut program, &foreign, &SimplifyOptions::default(), &mut report);
@@ -262,7 +262,7 @@ fn cross_object_census_and_unfolding() {
         fn walk(e: &Core, unit: &str, out: &mut usize) {
             if let Core::App(head, _) = e {
                 if let Core::Global(g, _) = &**head {
-                    if g.0 == unit {
+                    if g.symbol() == unit {
                         *out += 1;
                     }
                 }
@@ -322,8 +322,8 @@ fn cross_object_census_and_unfolding() {
     println!("nodes before: {}", count_nodes(&program));
 
     let mut separate = program.clone();
-    separate.fns.retain(|f: &FnDef| !prefix_refs.iter().any(|p| f.id.0.starts_with(p)));
-    separate.instances.retain(|i| !prefix_refs.iter().any(|p| i.id.0.starts_with(p)));
+    separate.fns.retain(|f: &FnDef| !prefix_refs.iter().any(|p| f.id.as_str().starts_with(p)));
+    separate.instances.retain(|i| !prefix_refs.iter().any(|p| i.id.as_str().starts_with(p)));
 
     let mut without = separate.clone();
     let mut report = SimplifyReport::default();

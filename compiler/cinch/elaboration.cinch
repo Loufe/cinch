@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/type/syntax (IntrinsicOrigin, KType, Quant, TypeFamilyRuleSet, UCon, UEnd, UError, UFun, UIndex, UPi, URefine, URow, UType)
 import cinch/type/pretty (empty-store)
@@ -25,9 +26,8 @@ import cinch/core/bytes (scoped-prove-refinement)
 import cinch/core (core-definition-typed-contracts-closed, core-definition-typed-contracts-refusal, total-core-sources-with-declarations)
 import cinch/instance
 import cinch/global
-import cinch/export-type (export-global)
-import cinch/typing/context (TypingContext)
-import cinch/typing (mutation-copyable)
+import cinch/export-type (defining-identity, export-global)
+import cinch/typing/context (TypingContext, copyable-type, scoped-copy, with-copy-givens)
 import cinch/builtin (intrinsic-contract, ScalarOperation)
 import cinch/builtin/names (ScalarShape)
 import cinch/runtime-abi (runtime-abi-int)
@@ -48,11 +48,12 @@ import data/hash-map (
   hash-map-insert-str, hash-map-lookup-str
 )
 import cinch/target (TargetProfile)
-import cinch/mutation-core (CheckedMutationLaw, MutationGlobal, defining-identity)
 import cinch/closed-mutation (ClosedMutationQuote)
 import cinch/native-primitive (checked-native-primitive)
 import data/list (all, any, elem, filter, filter-map, find, foldl, reverse)
 
+export CheckedMutationLaw (..), MutationGlobal (..)
+export CheckedProgram (..), with-generated
 export BindingTable (..), CheckedBinding, CheckedRewrite (..), ConditionalOrigin, ConstructorFamilies (..), DataFamilyInfo (..), Elaboration (..)
 export EnvCache (..), FamilyContext (..), FamilyIndex (..), ImportedMethod, MkBodyBinding
 export MkBodyContext, MkBvContext, MkCapabilityBinding, MkCheckedBinding, MkCheckedBodies
@@ -363,6 +364,17 @@ data TemporalRow = {
   row-result: String,
 
 }
+-- The checker's result pairs the resolved source with its retained
+-- elaboration. Backends consume this contract independently of inference.
+data CheckedProgram = {
+  surface: Program,
+  elaboration: Elaboration,
+  generated: List (String, List String),
+
+}
+with-generated: List (String, List String) -> CheckedProgram -> CheckedProgram
+with-generated names checked = case checked of CheckedProgram surface typed generated -> CheckedProgram surface typed names
+
 data Elaboration = {
   errors: List Diagnostic,
   source-bindings: List CheckedBinding,
@@ -382,6 +394,22 @@ data Elaboration = {
   mutation-state: MutationState,
   source-profile: Option TargetProfile,
 }
+data MutationGlobal = {
+  identity: String,
+  term: CoreTerm,
+  scheme: Scheme,
+
+}
+-- These are checked equations, not the observational sample report. A
+-- dictionary and its private self binding remain attached to the equation.
+data CheckedMutationLaw = {
+  identity: String,
+  dictionary: CoreInstance,
+  equation: CoreDefinition,
+  proof-todos: Result String (List String),
+
+}
+
 data MutationState = {
   laws: List CheckedMutationLaw,
   origins: List IntrinsicOrigin,
@@ -430,10 +458,10 @@ mutation-global-binding: CheckedBinding -> Option MutationGlobal
 mutation-global-binding binding =
   let scheme = checked-scheme binding in
   case binding of
-    MkIntrinsicBinding name sc runtime -> Some (MutationGlobal name (CUse zero (scheme-body sc) runtime "intrinsic" []) sc)
-    MkCheckedBinding name sc role -> if role == "compiler-core-value" || role == "closed-proof" then None else Some (MutationGlobal name (CUse zero (scheme-body sc) name role []) sc)
-    MkForeignBinding name sc plan -> Some (MutationGlobal name (CUse zero (scheme-body sc) name "foreign" []) sc)
-    MkBodyBinding body -> Some (MutationGlobal (checked-name binding) (CUse zero (scheme-body scheme) (checked-name binding) (checked-role binding) []) scheme)
+    MkIntrinsicBinding name sc runtime -> Some (MutationGlobal name (CUse zero (scheme-body sc) (GlobalSymbol runtime) "intrinsic" []) sc)
+    MkCheckedBinding name sc role -> if role == "compiler-core-value" || role == "closed-proof" then None else Some (MutationGlobal name (CUse zero (scheme-body sc) (GlobalSymbol name) role []) sc)
+    MkForeignBinding name sc plan -> Some (MutationGlobal name (CUse zero (scheme-body sc) (GlobalSymbol name) "foreign" []) sc)
+    MkBodyBinding body -> Some (MutationGlobal (checked-name binding) (CUse zero (scheme-body scheme) (GlobalSymbol (checked-name binding)) (checked-role binding) []) scheme)
     other -> None
 mutation-global-bindings: List CheckedBinding -> List MutationGlobal
 mutation-global-bindings bindings = filter-map mutation-global-binding bindings
@@ -746,3 +774,9 @@ selected-mutation-copy-context owner contexts found = case contexts of
     Some previous -> Err "mutation target has ambiguous retained ordinary typing contexts"
     None -> selected-mutation-copy-context owner rest (Some context))
     else selected-mutation-copy-context owner rest found
+
+-- Reuse the exact ordinary ownership world, including hidden usage facts
+-- and lexical checked Copy dictionaries. This is not an instance claim.
+mutation-copyable: TypingContext -> List CoreGiven -> UType -> Bool
+mutation-copyable context givens carrier = let scoped = with-copy-givens context givens in
+  scoped-copy scoped carrier || copyable-type scoped [] 64 carrier

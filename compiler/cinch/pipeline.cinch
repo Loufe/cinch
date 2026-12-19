@@ -1,6 +1,7 @@
 
 import cinch/ast (Program, Module, module-decls, module-name-index, decl-spine, Decl, DFun, DTestAttr, TestSpec, TestCaseKind)
-import cinch/check (CheckedProgram, check-and-retain-with-interfaces-tuned, check-and-retain-with-admitted-interfaces-tuned)
+import cinch/check (check-and-retain-with-interfaces-tuned, check-and-retain-with-admitted-interfaces-tuned)
+import cinch/elaboration (CheckedProgram)
 import cinch/core/ops (CoreDefinition)
 import cinch/elaboration (elaboration-core, elaboration-method-scope)
 import cinch/type/syntax (Quant, KType, KFun)
@@ -13,15 +14,16 @@ import cinch/runtime-ir (emit-runtime-library-artifact-for-profile-tuned-with-so
 import cinch/parallel (Throughput, CompileTuning, default-tuning, tuning-with-strategy, tuning-is-latency, tuning-is-release)
 import cinch/test-runner (TestCliConfig, parse-test-cli-args, run-mutation-suite, list-tests-output, run-test-suite)
 import cinch/bench-runner (BenchCliConfig, list-benchmarks-output, run-benchmark-suite)
-import cinch/object (RuntimeObject, RuntimeObjectConfig, read-object-unit-roots, read-runtime-object-publication, read-runtime-object-config, runtime-object-input-files, read-runtime-object-client-mode, object-has-unit-symbol)
-import cinch/object (read-object-runtime-artifact)
+import cinch/object (RuntimeObject, read-object-unit-roots, object-has-unit-symbol)
+import cinch/object/admission (RuntimeObjectConfig, read-runtime-object-publication, read-runtime-object-config, runtime-object-input-files, read-runtime-object-client-mode)
+import cinch/object/admission (read-object-runtime-artifact)
 import cinch/runtime-abi (SelectedRuntimeArtifact)
 import cinch/package-write (encode-object-package)
 import cinch/parse (parse-program-with-index-tuned)
 import cinch/load (LoadedInterface, ValidatedInterfaces, canonical-interface-validation)
 import cinch/inputs (InterfaceInputs, read-validated-interfaces, read-interface-inputs, interface-package-file)
 import cinch/epoch (compiler-epoch)
-import cinch/object (PackedClient, read-packed-client, packed-client-key, admit-packed-client)
+import cinch/object/admission (PackedClient, read-packed-client, packed-client-key, admit-packed-client)
 import cinch/contracts (interface-fixity-headers)
 import cinch/resolve (resolve-program-with, resolve-admitted-signature-overlays)
 import cinch/report (Diagnostic, render-diagnostics, render-source-diagnostics)
@@ -53,7 +55,7 @@ import text/parse (Bundle, Failed, ParseOutcome, Parsed, render-bundle)
 import text/show (nat-to-string)
 import cinch/pipeline/cli (IrOnly, PipelineMode, RuntimeOutput, ServeEnv, after-check-artifacts-tuned, after-check-tuned)
 import cinch/pipeline/cli (after-object-client-tuned, after-parse-tuned, after-parse-with-tuned, after-resolve-tuned, arena-leave, arena-new)
-import cinch/pipeline/cli (check-expanded-source, check-expanded-source-raw, check-object-client-tuned)
+import cinch/pipeline/cli (check-expanded-source, check-expanded-source-raw, check-object-client-tuned, prepare-object-client)
 import cinch/pipeline/cli (checked-admitted-source-tuned, checked-object-bytes, checked-source-tuned, target-and-meta-view-io)
 import cinch/pipeline/cli (compile-source-interfaces-tuned, complete-build-interfaces-hashed, effective-inlining)
 import cinch/pipeline/cli (emit-object-client-query-cached, emit-object-client-tuned, emit-source-interfaces-tuned, emit-target-program-tuned, failure-output)
@@ -514,9 +516,9 @@ compile-source-library-object-roots-tuned tuning inlining profile requested mani
                   Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
                   Parsed program [] -> case target-and-meta-view-io source profile bytes program of
                     Err message -> write-failure ir message pipeline-check-refused
-                    Ok view -> (case check-object-client-tuned tuning profile bytes view admitted of
+                    Ok view -> (let check = prepare-object-client tuning profile admitted bytes in case check view of
                       Err message -> write-failure ir message pipeline-check-refused
-                      Ok checked -> prepare-library-object-tuned-with-view tuning profile inlining requested view (\next-view -> check-object-client-tuned tuning profile bytes next-view admitted) checked interfaces bytes provider document provider-code ir object abi)
+                      Ok checked -> prepare-library-object-tuned-with-view tuning profile inlining requested view check checked interfaces bytes provider document provider-code ir object abi)
                   Parsed program errors -> write-failure ir (render-bundle (Bundle source bytes errors)) pipeline-parse-failed
 check-served-export-collisions: List (String, Json) -> HashMap String LoadedInterface -> Result String Unit
 check-served-export-collisions rows indexed = case rows of
@@ -722,7 +724,7 @@ test-source-with-object-tuned tuning cfg inlining debug reclaim profile manifest
                     let interfaces = admitted.interfaces-members
                         headers = module-name-index (interface-fixity-headers interfaces)
                         parse = \name input -> parse-program-with-index-tuned test-tuning name input headers
-                        check = \bytes program -> check-object-client-tuned test-tuning profile bytes program admitted
+                        check = prepare-object-client test-tuning profile admitted
                     in case checked-object-bytes profile parse check source src of
                       Err (msg, status) -> report-test-failure ir msg status
                       Ok (view, checked) ->
@@ -737,7 +739,7 @@ test-source-with-object-tuned tuning cfg inlining debug reclaim profile manifest
                   let interfaces = admitted.interfaces-members
                       headers = module-name-index (interface-fixity-headers interfaces)
                       parse = \name input -> parse-program-with-index-tuned test-tuning name input headers
-                      check = \bytes program -> check-object-client-tuned test-tuning profile bytes program admitted
+                      check = prepare-object-client test-tuning profile admitted
                   in case checked-object-bytes profile parse check source src of
                     Err (msg, status) -> report-test-failure ir msg status
                     Ok (view, checked) ->
@@ -752,7 +754,7 @@ test-source-with-object-tuned tuning cfg inlining debug reclaim profile manifest
                 let interfaces = admitted.interfaces-members
                     headers = module-name-index (interface-fixity-headers interfaces)
                     parse = \name input -> parse-program-with-index-tuned test-tuning name input headers
-                    check = \bytes program -> check-object-client-tuned test-tuning profile bytes program admitted
+                    check = prepare-object-client test-tuning profile admitted
                 in case checked-object-bytes profile parse check source src of
                   Err (msg, status) -> report-test-failure ir msg status
                   Ok (view, checked) ->
@@ -782,7 +784,7 @@ test-source-standalone-tuned tuning cfg inlining debug reclaim profile manifest-
           let interfaces = admitted.interfaces-members
               headers = module-name-index (interface-fixity-headers interfaces)
               parse = \name input -> parse-program-with-index-tuned test-tuning name input headers
-              check = \bytes program -> check-object-client-tuned test-tuning profile bytes program admitted
+              check = prepare-object-client test-tuning profile admitted
           in case checked-object-bytes profile parse check source src of
             Err (msg, status) -> report-test-failure ir msg status
             Ok (view, checked) ->
@@ -899,7 +901,7 @@ bench-source-with-object-tuned tuning cfg inlining debug reclaim profile manifes
                     let interfaces = admitted.interfaces-members
                         headers = module-name-index (interface-fixity-headers interfaces)
                         parse = \name input -> parse-program-with-index-tuned bench-tuning name input headers
-                        check = \bytes program -> check-object-client-tuned bench-tuning profile bytes program admitted
+                        check = prepare-object-client bench-tuning profile admitted
                     in case checked-object-bytes profile parse check source src of
                       Err (msg, status) -> report-bench-failure ir msg status
                       Ok (view, checked) ->
@@ -914,7 +916,7 @@ bench-source-with-object-tuned tuning cfg inlining debug reclaim profile manifes
                   let interfaces = admitted.interfaces-members
                       headers = module-name-index (interface-fixity-headers interfaces)
                       parse = \name input -> parse-program-with-index-tuned bench-tuning name input headers
-                      check = \bytes program -> check-object-client-tuned bench-tuning profile bytes program admitted
+                      check = prepare-object-client bench-tuning profile admitted
                   in case checked-object-bytes profile parse check source src of
                     Err (msg, status) -> report-bench-failure ir msg status
                     Ok (view, checked) ->
@@ -929,7 +931,7 @@ bench-source-with-object-tuned tuning cfg inlining debug reclaim profile manifes
                 let interfaces = admitted.interfaces-members
                     headers = module-name-index (interface-fixity-headers interfaces)
                     parse = \name input -> parse-program-with-index-tuned bench-tuning name input headers
-                    check = \bytes program -> check-object-client-tuned bench-tuning profile bytes program admitted
+                    check = prepare-object-client bench-tuning profile admitted
                 in case checked-object-bytes profile parse check source src of
                   Err (msg, status) -> report-bench-failure ir msg status
                   Ok (view, checked) ->
@@ -961,7 +963,7 @@ bench-source-standalone-tuned tuning cfg inlining debug reclaim profile manifest
             let interfaces = admitted.interfaces-members
                 headers = module-name-index (interface-fixity-headers interfaces)
                 parse = \name input -> parse-program-with-index-tuned bench-tuning name input headers
-                check = \bytes program -> check-object-client-tuned bench-tuning profile bytes program admitted
+                check = prepare-object-client bench-tuning profile admitted
             in case checked-object-bytes profile parse check source src of
               Err (msg, status) -> report-bench-failure ir msg status
               Ok (view, checked) ->
@@ -1043,7 +1045,7 @@ verify-codegen-source-tuned tuning profile manifest-opt object-opt module-name l
             let interfaces = admitted.interfaces-members
                 headers = module-name-index (interface-fixity-headers interfaces)
                 parse = \name input -> parse-for-tuning tuning name input headers
-                check = \bytes program -> check-object-client-tuned tuning profile bytes program admitted
+                check = prepare-object-client tuning profile admitted
             in case checked-object-bytes profile parse check source src of
               Err (msg, _) -> do
                 _ <- ioWrite (string-to-bytes ("cinch verify-codegen: check failed:\n" <> msg <> "\n"))
@@ -1060,7 +1062,7 @@ verify-codegen-source-tuned tuning profile manifest-opt object-opt module-name l
             let interfaces = admitted.interfaces-members
                 headers = module-name-index (interface-fixity-headers interfaces)
                 parse = \name input -> parse-for-tuning tuning name input headers
-                check = \bytes program -> check-object-client-tuned tuning profile bytes program admitted
+                check = prepare-object-client tuning profile admitted
             in case checked-object-bytes profile parse check source src of
               Err (msg, _) -> do
                 _ <- ioWrite (string-to-bytes ("cinch verify-codegen: check failed:\n" <> msg <> "\n"))

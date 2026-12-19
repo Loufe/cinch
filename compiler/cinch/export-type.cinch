@@ -5,55 +5,62 @@ import cinch/type/syntax (ArrowUsage, KEffect, KFun, KProp, KRegion, KRow, KType
 import cinch/type/subst (kind-equal, type-kind, valid-type)
 import cinch/type (Requirement, Scheme, lazy-parts, scheme-body, scheme-params, scheme-requirements, sing-type-parts, thunk-parts)
 import cinch/promote (is-promoted-fn-name, strip-promoted-fn-name)
-import cinch/nominal (decode-identity)
+import cinch/nominal (decode-defining-global)
+import cinch/builtin/names (portable-builtin-bindings)
 import cinch/ast
 import cinch/index
 import cinch/total (total-identity, total-source-projection)
 import cinch/structural (structural-identity)
 import data/list (any, elem, foldl, reverse, lookup, map-accum)
-import category/traversable (sequence)
+import data/nat (checked-nat-to-i64)
 import data/string
 import text/scan (string-starts-with, string-drop)
 import text/show (nat-to-string, int-to-string)
 
-export export-global, export-type, export-scheme, export-value-scheme, export-display-scheme, export-kind
+export defining-identity, export-global, export-type, export-scheme, export-value-scheme, export-display-scheme, export-kind
 export export-parameters, export-constructor-fields, export-constructor-display, export-instance-scheme
 export constructor-field-erasure
 export export-resolved-value-scheme, export-equation-display
 export diagnostic-member-name
 
+-- Check for the first export error while sizing the output. Keep the
+-- original parts for the copy pass instead of allocating a List String.
+join-size: List (Result String String) -> Nat -> Result String Nat
+join-size parts size = case parts of
+  [] -> Ok size
+  (Err error) : rest -> Err error
+  (Ok value) : rest -> join-size rest (size + string-byte-length value)
+
+join-copy: List (Result String String) -> StringBuilder %1 -> String
+join-copy parts out = case parts of
+  [] -> sb-finish out
+  (Ok value) : rest -> join-copy rest (sb-push-str out value)
+  (Err error) : rest -> sb-finish out
+
 join: List (Result String String) -> Result String String
-join parts = case sequence parts of
+join parts = case join-size parts 0 of
   Err error -> Err error
-  Ok strs -> Ok (string-concat-all strs)
--- The whole identity, or a refusal. The grammar is cinch/nominal's
--- `decode-identity`; a spelling is an identity only when it decodes
--- completely and canonically, so a trailing character or an escape that
--- does not spell one scalar is not a source name to compare against.
-decode: List Char -> Result String String
-decode input = case decode-identity input of
-  Some (value, []) -> if string-length value > 0 then Ok value else Err "empty encoded defining identity"
-  other -> Err "invalid encoded defining identity"
-split-owner: List Char -> List Char -> Result String (String, String)
-split-owner input prefix = case input of
-  [] -> Err "source defining identity has no member"
-  c : rest -> if char-code c == 46 then
-    (case (decode (reverse prefix), decode rest) of
-      (Ok owner, Ok member) -> Ok (owner, member)
-      (Err error, other) -> Err error
-      (other, Err error) -> Err error)
-    else split-owner rest (c : prefix)
+  Ok size -> case checked-nat-to-i64 size of
+    Some capacity -> Ok (join-copy parts (sb-with-capacity capacity))
+    None -> Err "exported type exceeds the maximum string size"
+
 #[diverges]
 export-global: String -> Result String String
 -- Resolve reserves the unencoded runtime entry spelling for Main.main.
 -- Interfaces still record its defining source identity, like every value.
-export-global name = if string-starts-with "#effect." name then export-global (string-drop 8 name) else if name == "#kernel.MVar" then Ok "MVar" else if name == "#kernel.Channel" then Ok "Channel" else if name == "#kernel.STM" then Ok "STM" else if name == "#kernel.ForeignIO" then Ok "IO" else if name == "main" then Ok "Main.main" else case unpack name of
-  prefix : dot : rest -> if char-code dot == 46 && char-code prefix == 105 then decode rest
-    else if char-code dot == 46 && char-code prefix == 109 then
-      (case split-owner rest [] of Err error -> Err error; Ok (owner, member) -> Ok (string-concat-all [owner, ".", member]))
-    else if name == "b.Io" then Ok "Io" else if name == "b.Dec" then Ok "Dec" else if name == "b.Fin" then Ok "Fin" else if name == "b.Vec" then Ok "Vec" else if name == "b.Box" then Ok "Box" else if name == "b.Scope" then Ok "Scope" else if name == "b.Task" then Ok "Task" else if name == "b.Represent" then Ok "Represent" else if name == "b.represent-to" then Ok "represent-to" else if name == "b.represent-from" then Ok "represent-from"
-    else if char-code dot == 46 && char-code prefix == 98 then Err "unported kernel defining identity" else Ok name
-  other -> Ok name
+export-global name = if string-starts-with "#effect." name then export-global (string-drop 8 name) else if name == "#kernel.MVar" then Ok "MVar" else if name == "#kernel.Channel" then Ok "Channel" else if name == "#kernel.STM" then Ok "STM" else if name == "#kernel.ForeignIO" then Ok "IO" else if name == "main" then Ok "Main.main" else
+  if string-starts-with "i." name then decode-defining-global False name
+  else if string-starts-with "m." name then decode-defining-global True name
+  else if string-starts-with "b." name then
+    if name == "b.Io" then Ok "Io" else case find-builtin-name name portable-builtin-bindings of
+      Some member -> Ok member
+      None -> Err "unported kernel defining identity"
+  else Ok name
+
+find-builtin-name: String -> List (String, String) -> Option String
+find-builtin-name symbol bindings = case bindings of
+  [] -> None
+  (name, key) : rest -> if symbol == key then Some name else find-builtin-name symbol rest
 
 -- Linkage identities stay encoded. Diagnostics use the source spelling.
 diagnostic-member-name: String -> String
@@ -202,7 +209,7 @@ export-constructor-display hidden scheme = let quants = scheme-params scheme in 
     [] -> case constructor-quantifiers [] quants of
       (names, scope) -> (ordinary-fields scope body, case names of
         [] -> constructor-type scope body
-        other -> join [Ok "forall ", Ok (string-join names " "), Ok " . ", constructor-type scope body])
+        other -> join [Ok "forall ", Ok (string-join names " "), Ok ". ", constructor-type scope body])
 index-in: List (Nat, String) -> IndexTerm -> Result String String
 index-in scope index = case index of
   IInteger n -> Ok (int-to-string n)
@@ -385,7 +392,7 @@ quantifiers scope quants = case quants of
   [] -> Ok ("", scope)
   q : rest -> let name = fresh-name "q" (list-length scope) in
     (case (kind-in scope (q.kind), quantifiers ((q.id, name) : scope) rest) of
-      (Ok kind, Ok (more, bound)) -> Ok (string-concat-all [if q.only then "{" else "(", name, ": ", kind, if q.only then "} " else ") ", more], bound)
+      (Ok kind, Ok (more, bound)) -> Ok (string-concat-all [if q.only then "{" else "(", name, ": ", kind, if q.only then "}" else ")", (case rest of [] -> ""; _ -> " "), more], bound)
       (Err error, other) -> Err error
       (other, Err error) -> Err error)
 requirements: List (Nat, String) -> Nat -> List Requirement -> Result String String
@@ -581,3 +588,6 @@ value-scheme-style display positions scheme = case value-quantifiers [] (scheme-
       let contexts = (if string-length dictionaries == 0 then [] else [dictionaries]) <> predicates in
       let constrained = case contexts of [] -> Ok body; more -> join [Ok "(", Ok (string-join more ", "), Ok ") => ", Ok body] in
       if string-length prefix == 0 then constrained else join [Ok "forall ", Ok prefix, Ok ". ", constrained]
+
+defining-identity: String -> String
+defining-identity name = case export-global name of Ok identity -> identity; Err _ -> name

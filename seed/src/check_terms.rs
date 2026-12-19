@@ -1767,7 +1767,7 @@ impl Checker {
             }
             return self.operation_function_value(env, p, &v, p.span()).map(|(core, ty)| (core, ty, Vec::new(), None));
         }
-        let callee_id = fn_id(&v.module, &v.name).0;
+        let callee_id = fn_id(&v.module, &v.name).symbol();
         let is_self_or_scc = callee_id.as_str() == self.cur_def_name
             || self.cur_scc_peers.contains(callee_id.as_str());
         if self.is_opaque_diverging_id(callee_id.as_str()) {
@@ -5992,7 +5992,7 @@ impl Checker {
                 .with_declarations(g.declarations.clone().unwrap_or_default())));
         }
         let ty = rest;
-        let id = GlobalId(format!("{}.{}", v.module, v.name).into());
+        let id = GlobalId::from_interned(format!("{}.{}", v.module, v.name).into());
         // A macro is monomorphic (rejected above otherwise).
         Ok((app_spine(ECore::Global(id, Vec::new()), arg_cores), ty))
     }
@@ -7429,11 +7429,11 @@ impl Checker {
         }
         fn comp_of(c: ECore) -> Comp {
             match c {
-                ECore::Ctor(g, _) if g.0 == "<builtin>.Yes" => Comp::Yes,
-                ECore::Ctor(g, _) if g.0 == "<builtin>.No" => Comp::No,
+                ECore::Ctor(g, _) if g.symbol() == "<builtin>.Yes" => Comp::Yes,
+                ECore::Ctor(g, _) if g.symbol() == "<builtin>.No" => Comp::No,
                 ECore::If(test, y, n)
-                    if matches!(&*y.body, ECore::Ctor(g, _) if g.0 == "<builtin>.Yes")
-                        && matches!(&*n.body, ECore::Ctor(g, _) if g.0 == "<builtin>.No") =>
+                    if matches!(&*y.body, ECore::Ctor(g, _) if g.symbol() == "<builtin>.Yes")
+                        && matches!(&*n.body, ECore::Ctor(g, _) if g.symbol() == "<builtin>.No") =>
                 {
                     Comp::Test(test)
                 }
@@ -8073,7 +8073,7 @@ impl Checker {
         let ECore::Global(gid, _) = &mut **head else {
             return;
         };
-        let (target, need_nonzero) = match gid.0.as_str() {
+        let (target, need_nonzero) = match gid.as_str() {
             "data/machine.add-f64" => ("add-finite-f64", false),
             "data/machine.sub-f64" => ("sub-finite-f64", false),
             "data/machine.mul-f64" => ("mul-finite-f64", false),
@@ -8093,7 +8093,7 @@ impl Checker {
             && self.term_proves_float_pred(env, &ev, &args[1], PredFn::Finite, is_f32, span)
             && (!need_nonzero || self.term_proves_float_pred(env, &ev, &args[1], PredFn::NonZero, is_f32, span))
         {
-            gid.0 = format!("data/machine.{target}").into();
+            *gid = crate::core::GlobalId::new(format!("data/machine.{target}"));
         }
     }
 
@@ -8122,9 +8122,9 @@ impl Checker {
         let ECore::Global(gid, _) = &**head else {
             return None;
         };
-        let is_f32 = gid.0.ends_with("-f32");
+        let is_f32 = gid.as_str().ends_with("-f32");
         let z = ITerm::Var(name.to_string().into());
-        let prop = match gid.0.as_str() {
+        let prop = match gid.as_str() {
             "data/machine.add-finite-f64"
             | "data/machine.sub-finite-f64"
             | "data/machine.mul-finite-f64"
@@ -8220,8 +8220,8 @@ impl Checker {
             _ => return Ok(None),
         };
         let test = match core {
-            ECore::Ctor(g, _) if g.0 == "<builtin>.Yes" => ECore::Bool(true),
-            ECore::Ctor(g, _) if g.0 == "<builtin>.No" => ECore::Bool(false),
+            ECore::Ctor(g, _) if g.symbol() == "<builtin>.Yes" => ECore::Bool(true),
+            ECore::Ctor(g, _) if g.symbol() == "<builtin>.No" => ECore::Bool(false),
             ECore::If(test, _, _) => *test,
             _ => return Ok(None),
         };
@@ -8463,7 +8463,7 @@ impl Checker {
         let [k, x, y] = args.as_slice() else { return None };
         let ECore::App(helper, arguments) = core else { return None };
         let ECore::Global(id, _) = &**helper else { return None };
-        if id.0 != crate::known::COMPARING { return None; }
+        if id.symbol() != crate::known::COMPARING { return None; }
         let [ECore::Hole(want), key, _, _] = arguments.as_slice() else { return None };
         let want = self.wants.iter().find(|entry| entry.id == *want)?;
         if want.class.class != crate::known::ORD { return None; }
@@ -9206,7 +9206,7 @@ impl Checker {
     /// module arguments).
     fn idx_ref(&self, v: &ValueInfo, span: ast::Span) -> Result<ITerm> {
         let id = fn_id(&v.module, &v.name);
-        if self.is_opaque_diverging_id(id.0.as_str()) {
+        if self.is_opaque_diverging_id(id.as_str()) {
             return Err(Error::at(
                 span,
                 format!(
@@ -9813,7 +9813,7 @@ impl Checker {
             head = identity_let_value(function);
         }
         match head {
-            ECore::Global(id, _) => match self.lookup_qualified_by_fn_id(&id.0) {
+            ECore::Global(id, _) => match self.lookup_qualified_by_fn_id(&id.symbol()) {
                 Some(value) if matches!(value.kind, ValueKind::TopFn) => concurrent_positions(&value.scheme),
                 _ => Vec::new(),
             },
@@ -9923,7 +9923,7 @@ impl Checker {
             head = identity_let_value(function);
         }
         let ECore::Global(id, _) = head else { return false };
-        let Some(value) = self.lookup_qualified_by_fn_id(&id.0).cloned() else { return false };
+        let Some(value) = self.lookup_qualified_by_fn_id(&id.symbol()).cloned() else { return false };
         match value.kind {
             ValueKind::Prim(PrimOp::Conc(
                 ConcOp::Spawn
@@ -9989,7 +9989,7 @@ impl Checker {
     /// (its definition checked the result's captures), `None` otherwise (the
     /// result is whatever the body made).
     fn global_application_reach(&self, id: &GlobalId, arguments: usize) -> Option<bool> {
-        let value = self.lookup_qualified_by_fn_id(&id.0)?;
+        let value = self.lookup_qualified_by_fn_id(&id.symbol())?;
         if !matches!(value.kind, ValueKind::TopFn) {
             return None;
         }
@@ -10000,7 +10000,7 @@ impl Checker {
         // placeholder without patterns) once its bodies are done, so the
         // arity is the one recorded at registration. A native unit
         // without source equations falls back to its runtime arity.
-        let arity = match self.top_visible_arity.get(id.0.as_str()) {
+        let arity = match self.top_visible_arity.get(id.as_str()) {
             Some(&arity) => arity,
             None => self.native_unit_arity(id).and_then(|runtime| self.native_visible_arity(id, runtime))?,
         };
@@ -11353,7 +11353,7 @@ impl Checker {
                 matches!(v.kind, ValueKind::BoolLit(found) if found == value))
                 .ok_or_else(|| Error::at(span, "missing checked Bool constructor"))?;
             self.refine_proof_rows(rows, column,
-                ITerm::Fn(fn_id(&constructor.module, &constructor.name).0.into()), &[]);
+                ITerm::Fn(fn_id(&constructor.module, &constructor.name).symbol().into()), &[]);
         }
         Ok(())
     }
@@ -14606,7 +14606,7 @@ impl Checker {
                     args.iter().map(|a| self.reduce_idx_fuel(a, fuel - 1)).collect();
                 if let ITerm::Fn(k) = &*f {
                     if let Some(reduced) = self.reduce_checked_index_application(
-                        &GlobalId(k.to_string().into()), &[], &args, fuel - 1,
+                        &GlobalId::from_interned(k.to_string().into()), &[], &args, fuel - 1,
                     ) {
                         return reduced;
                     }
@@ -14625,11 +14625,11 @@ impl Checker {
                             }
                         }
                         applied.extend(args.iter().cloned());
-                        if let Some(projected) = self.reduce_checked_index_projection(&GlobalId(id.clone().into()), &applied, fuel - 1) {
+                        if let Some(projected) = self.reduce_checked_index_projection(&GlobalId::from_interned(id.clone().into()), &applied, fuel - 1) {
                             return projected;
                         }
                         if let Some(reduced) = self.reduce_checked_index_application(
-                            &GlobalId(id.clone().into()), &instantiation.types, &applied, fuel - 1,
+                            &GlobalId::from_interned(id.clone().into()), &instantiation.types, &applied, fuel - 1,
                         ) {
                             return reduced;
                         }
@@ -14725,7 +14725,7 @@ impl Checker {
                 _ => true,
             }
         }
-        let Some((_, body)) = self.erasure_bodies.get(&GlobalId(gid.to_string().into())) else {
+        let Some((_, body)) = self.erasure_bodies.get(&GlobalId::from_interned(gid.to_string().into())) else {
             return false;
         };
         walk(body)
@@ -14748,7 +14748,7 @@ impl Checker {
         let by_symbol = self.top_eqs_by_symbol.get_or_init(|| {
             let mut index: HashMap<_, Vec<_>> = HashMap::new();
             for (position, (module, name, _)) in self.top_eqs.iter().enumerate() {
-                index.entry(fn_id(module, name).0.to_string()).or_default().push(position);
+                index.entry(fn_id(module, name).to_string()).or_default().push(position);
             }
             index
         });
@@ -14808,7 +14808,7 @@ impl Checker {
         let by_symbol = self.top_eqs_by_symbol.get_or_init(|| {
             let mut index: HashMap<_, Vec<_>> = HashMap::new();
             for (position, (module, name, _)) in self.top_eqs.iter().enumerate() {
-                index.entry(fn_id(module, name).0.to_string()).or_default().push(position);
+                index.entry(fn_id(module, name).to_string()).or_default().push(position);
             }
             index
         });
@@ -14867,7 +14867,7 @@ impl Checker {
                                 (b && t.as_str() == crate::promote::PROMOTED_TRUE)
                                     || (!b && t.as_str() == crate::promote::PROMOTED_FALSE)
                             }
-                            ITerm::Fn(id) => id.as_str() == fn_id(&v.module, &v.name).0,
+                            ITerm::Fn(id) => id.as_str() == fn_id(&v.module, &v.name).symbol(),
                             _ => false,
                         };
                         if !ok {
@@ -14875,7 +14875,7 @@ impl Checker {
                         }
                         continue;
                     }
-                    let gid = fn_id(&v.module, &v.name).0;
+                    let gid = fn_id(&v.module, &v.name).symbol();
                     let (head, cargs) = match self.idx_ctor(a) {
                         Some(x) => x,
                         None => return false,
@@ -14966,7 +14966,7 @@ impl Checker {
         }
         let span = self.top_eqs.iter().find(|(module, name, _)|
             fn_id(module, name) == *id)?.2.span;
-        self.check_termination(id, parameters, body, span, &id.0).ok()?;
+        self.check_termination(id, parameters, body, span, &id.symbol()).ok()?;
         self.erased_computation(body, &HashMap::new(), &mut vec![id.clone()], span).ok()?;
         let locals = parameters.iter().copied().zip(arguments.iter().cloned()).collect();
         let types = type_params.iter().cloned().zip(types.iter().cloned()).collect();
@@ -14975,7 +14975,7 @@ impl Checker {
 
     fn checked_index_core_head(&self, id: &GlobalId, types: &[Ty],
         substitution: &HashMap<String, Ty>) -> Option<ITerm> {
-        let value = self.lookup_qualified_by_fn_id(&id.0)?;
+        let value = self.lookup_qualified_by_fn_id(&id.symbol())?;
         let scheme = &value.scheme;
         // ECore does not retain these erased namespaces. Refuse rather than
         // manufacture an incompletely instantiated index head.
@@ -14986,9 +14986,9 @@ impl Checker {
             || !scheme.ctx.is_empty() || !scheme.obligs.is_empty() {
             return None;
         }
-        if types.is_empty() { return Some(ITerm::Fn(id.0.clone().into())); }
+        if types.is_empty() { return Some(ITerm::Fn(id.symbol().clone().into())); }
         Some(ITerm::Inst(Box::new(IndexInstantiation {
-            head: IndexHead::Function(id.0.to_string()),
+            head: IndexHead::Function(id.to_string()),
             types: types.iter().map(|ty| Self::subst_full(&self.uni.zonk(ty), substitution, &HashMap::new(), &HashMap::new())).collect(),
             dictionaries: Vec::new(), arguments: Vec::new(),
         })))
@@ -15020,13 +15020,13 @@ impl Checker {
                     if let IndexHead::Function(id) = &call.head {
                         if call.dictionaries.is_empty() && call.arguments.is_empty() {
                             if let Some(reduced) = self.reduce_checked_index_application(
-                                &GlobalId(id.clone().into()), &call.types, &arguments, fuel - 1,
+                                &GlobalId::from_interned(id.clone().into()), &call.types, &arguments, fuel - 1,
                             ) { return Some(reduced); }
                         }
                     }
                 } else if let ITerm::Fn(id) = &head {
                     if let Some(reduced) = self.reduce_checked_index_application(
-                        &GlobalId(id.to_string().into()), &[], &arguments, fuel - 1,
+                        &GlobalId::from_interned(id.to_string().into()), &[], &arguments, fuel - 1,
                     ) { return Some(reduced); }
                 }
                 Some(ITerm::App(Box::new(head), arguments))
@@ -15104,7 +15104,7 @@ impl Checker {
                     (true, Some(it)) => it.clone(),
                     _ => {
                         if let Ok(v) = self.resolve_var(p, p.span()) {
-                            let gid = fn_id(&v.module, &v.name).0;
+                            let gid = fn_id(&v.module, &v.name).symbol();
                             if let Some((self_gid, orig_head)) = self_head {
                                 if gid == self_gid {
                                     return Some(orig_head.clone());
@@ -15119,7 +15119,7 @@ impl Checker {
             }
             ast::Term::Con(p) => {
                 let v = self.resolve_con(p, p.span()).ok()?;
-                ITerm::Fn(fn_id(&v.module, &v.name).0.into())
+                ITerm::Fn(fn_id(&v.module, &v.name).symbol().into())
             }
             ast::Term::Proj(base, field, _) => {
                 let b = self.reduce_eq_body_ctx(base, bind, self_head, allow_exact_arith, fuel - 1)?;
@@ -16427,7 +16427,7 @@ impl Checker {
     }
 
     fn make_mutable_cell(&mut self, value: ECore, payload: Ty, span: ast::Span) -> Result<ECore> {
-        let id = self.word_block_ctor(GlobalId(crate::core::MUTABLE_CELL.into()), 1, span)?;
+        let id = self.word_block_ctor(GlobalId::from_interned(crate::core::MUTABLE_CELL.into()), 1, span)?;
         Ok(app_spine(ECore::Ctor(id, vec![payload]), vec![value]))
     }
 
@@ -19181,6 +19181,14 @@ impl Checker {
                                     }
                                 }
                             }
+                            // With no constructor in the column's signature, Maranget's
+                            // default matrix suffices. No index trials can make a
+                            // constructor appear in the signature.
+                            // https://cambium.inria.fr/~maranget/papers/warn/warn004.html
+                            if seen_ctors.is_empty() {
+                                let defs = Self::default_pattern_rows(rows);
+                                return self.is_pattern_useful(&defs, q_tail, ty_tail);
+                            }
                             let mut active: Vec<(String, Vec<bool>, Vec<Ty>)> = Vec::new();
                             let mut all_possible_ok = true;
                             for (cname, _) in &info.ctors {
@@ -20919,7 +20927,7 @@ impl Checker {
                 if self.poly_niche_plan(&info).is_some() {
                     let wrapped = ECore::App(
                         Box::new(ECore::Global(
-                            GlobalId(format!("$poly_niche_scrut${}", info.identity).into()),
+                            GlobalId::from_interned(format!("$poly_niche_scrut${}", info.identity).into()),
                             ty_args.clone(),
                         )),
                         vec![observed],
@@ -28028,7 +28036,7 @@ impl<'a> KnotFlow<'a> {
                 let callee = self.value(head)?;
                 let arguments = self.values(args)?;
                 match &**head {
-                    ECore::Ctor(id, ..) if id.0 != crate::core::MUTABLE_CELL => arguments,
+                    ECore::Ctor(id, ..) if id.symbol() != crate::core::MUTABLE_CELL => arguments,
                     ECore::Prim(PrimOp::Delay) => arguments,
                     ECore::Prim(PrimOp::Force) => self.force_result(arguments, args)?,
                     ECore::Prim(op) if op.is_pure_arith() => None,

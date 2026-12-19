@@ -922,9 +922,9 @@ fn uses_world_constructor(body: &crate::core::Core, checker: &Checker) -> bool {
     while let Some(term) = stack.pop() {
         match term {
             Core::Global(id, _) | Core::Ctor(id, _) => {
-                let Some((home, _)) = id.0.split_once('.') else { continue };
+                let Some((home, _)) = id.as_str().split_once('.') else { continue };
                 if checker.meta_open_variants.get(home).is_some_and(|variants| variants.iter().any(|v|
-                    v.ctor_symbol == id.0.as_str()
+                    v.ctor_symbol == id.as_str()
                         && checker.open_type_scopes.get(&v.type_identity) == Some(&ast::OpenScope::World)))
                 {
                     return true;
@@ -3020,7 +3020,7 @@ impl Checker {
                 Ty::Param("a".to_string().into()),
             ),
         }.sync_legacy_quantifiers();
-        let unbox_gid = GlobalId("<builtin>.unbox".to_string().into());
+        let unbox_gid = GlobalId::from_interned("<builtin>.unbox".to_string().into());
         self.add_value(
             ValueInfo {
                 module: "<builtin>".to_string(),
@@ -4035,7 +4035,7 @@ impl Checker {
                 ctx: Vec::new(),
                 ty,
             };
-            let gid = GlobalId(format!("<builtin>.{cname}").into());
+            let gid = GlobalId::new(format!("<builtin>.{cname}"));
             self.add_value(
                 ValueInfo {
                     module: "<builtin>".to_string(),
@@ -4104,7 +4104,7 @@ impl Checker {
         self.add_value(to_nat.clone(), ast::Span::new(0, 0))
             .expect("builtin");
         self.fns.push(FnDef {
-            id: GlobalId("<builtin>.toNat".to_string().into()),
+            id: GlobalId::from_interned("<builtin>.toNat".to_string().into()),
             params: vec!["x".to_string()],
             body: crate::core::Core::App(
                 Box::new(crate::core::Core::Prim(PrimOp::Nat(NatOp::FromI64))),
@@ -4125,7 +4125,7 @@ impl Checker {
         self.add_value(length, ast::Span::new(0, 0))
             .expect("builtin");
         self.fns.push(FnDef {
-            id: GlobalId("<builtin>.length".to_string().into()),
+            id: GlobalId::from_interned("<builtin>.length".to_string().into()),
             params: vec!["b".to_string()],
             body: crate::core::Core::App(
                 Box::new(crate::core::Core::Prim(PrimOp::Bytes(BytesOp::Len))),
@@ -4188,7 +4188,7 @@ impl Checker {
         };
         // The qualified spelling `Vec.getCopy` of the acceptance probes.
         self.insert_qualified(("Vec".to_string(), "getCopy".to_string()), get_copy);
-        let go = GlobalId("<builtin>.getCopy.go".to_string().into());
+        let go = GlobalId::from_interned("<builtin>.getCopy.go".to_string().into());
         // go (v, i): if i == 0 take the head, else walk the tail with
         // i - 1. The subtraction sits in the `i /= 0` branch of that very
         // test, so it cannot go below zero (the `b <= a` the surface
@@ -4253,7 +4253,7 @@ impl Checker {
             },
         });
         self.fns.push(FnDef {
-            id: GlobalId("<builtin>.getCopy".to_string().into()),
+            id: GlobalId::from_interned("<builtin>.getCopy".to_string().into()),
             params: vec!["_d".to_string(), "v".to_string(), "fin".to_string()],
             body: crate::core::Core::Let(
                 LocalId(3),
@@ -4264,7 +4264,7 @@ impl Checker {
                 )),
                 Box::new(crate::core::Core::App(
                     Box::new(crate::core::Core::Global(
-                        GlobalId("<builtin>.getCopy.go".to_string().into()),
+                        GlobalId::from_interned("<builtin>.getCopy.go".to_string().into()),
                         vec![Class::Param(0)],
                     )),
                     vec![crate::core::Core::Var(LocalId(1)), crate::core::Core::Var(LocalId(3))],
@@ -4286,11 +4286,11 @@ impl Checker {
         // `Vec` for the target library's scalar sum. The step is the same
         // block walk as `Vec.getCopy`, producing the step form of
         // modules and compilation specification section 6.
-        let step_gid = GlobalId("<builtin>.vecStreamStep".to_string().into());
+        let step_gid = GlobalId::from_interned("<builtin>.vecStreamStep".to_string().into());
         // The step form's constructors live with their type
         // (Data.Producer after the prelude split).
-        let done_gid = GlobalId(crate::known::STEP_DONE.to_string().into());
-        let yield_gid = GlobalId(crate::known::STEP_YIELD.to_string().into());
+        let done_gid = GlobalId::from_interned(crate::known::STEP_DONE.to_string().into());
+        let yield_gid = GlobalId::from_interned(crate::known::STEP_YIELD.to_string().into());
         let step_walk = crate::core::Core::Case {
             scrut: Box::new(crate::core::Core::Var(LocalId(0))),
             alts: vec![
@@ -4799,7 +4799,7 @@ impl Checker {
         // attribute annotations specification section 5 and
         // the safety assertions of section 10.
         let set = self.validate_attr_site(decl_attrs, AttrSite::FnDecl)?;
-        let fn_key = fn_id(&module, &name.text).0;
+        let fn_key = fn_id(&module, &name.text).symbol();
         self.record_wrap_attrs(&fn_key, &set);
         self.record_fn_hints(
             &fn_key,
@@ -7953,7 +7953,7 @@ impl Checker {
                     // clause sits between the name and its patterns
                     // (section 2).
                     let set = self.validate_attr_site(decl_attrs, AttrSite::FnDecl)?;
-                    let fn_key = fn_id(&module, &eq.name.text).0;
+                    let fn_key = fn_id(&module, &eq.name.text).symbol();
                     self.record_wrap_attrs(&fn_key, &set);
                     self.record_fn_hints(
                         &fn_key,
@@ -8362,7 +8362,7 @@ impl Checker {
                             ));
                         }
                         self.check_foreign_envelope(f, &s.ty)?;
-                        let unit = fn_id(&module, &f.name.text).0;
+                        let unit = fn_id(&module, &f.name.text).symbol();
                         let arity = arity_of_arrows(&s.ty);
                         if f.is_import {
                             self.add_value(
@@ -8500,7 +8500,7 @@ impl Checker {
                     // `prim` must not claim an intrinsic family's name
                     // (primitive operations and inline target IR
                     // specification section 7).
-                    let unit = fn_id(&module, &p.name.text).0;
+                    let unit = fn_id(&module, &p.name.text).symbol();
                     self.record_wrap_attrs(&unit, &set);
                     self.record_fn_hints(&unit, set.inline, set.unroll, set.fn_cold, set.multiversion, set.specialize, p.span)?;
                     if unit.starts_with("cinch.prim.") || unit.starts_with("cinch.runtime.") {
@@ -11354,7 +11354,7 @@ impl Checker {
         for (name, eq) in eqs {
             let position = self.top_eqs.len();
             equations.push(&name, position);
-            let symbol = fn_id(module, &name).0;
+            let symbol = fn_id(module, &name).symbol();
             if let Some(index) = self.top_eqs_by_symbol.get_mut() {
                 index.entry(symbol.to_string()).or_default().push(position);
             }
@@ -11629,7 +11629,7 @@ impl Checker {
             let stage_calls_before = self.stage_calls.borrow().len();
             self.record_top_value = true;
             let todos_before = self.proof_todos.len();
-            let prev_check_fn = std::mem::replace(&mut self.current_check_fn, id.0.to_string());
+            let prev_check_fn = std::mem::replace(&mut self.current_check_fn, id.to_string());
             let r = self.check_equations(name, &id, &scheme, &eqs, Vec::new());
             self.current_check_fn = prev_check_fn;
             self.record_top_value = false;
@@ -11642,7 +11642,7 @@ impl Checker {
                 if let Some((home, lemma)) = self.logical_refs.get(&key).into_iter().flatten()
                     .find(|target| self.assumed_proofs.contains(*target)) {
                     self.proof_todos.push((module.to_string(),
-                        format!("proof-todo {}: uses assumed lemma {home}.{lemma}", id.0)));
+                        format!("proof-todo {}: uses assumed lemma {home}.{lemma}", id.symbol())));
                 }
             }
             let has_todo = self.proof_todos.len() != todos_before;
@@ -11763,7 +11763,7 @@ impl Checker {
         loop {
             let mut newly: Vec<(GlobalId, usize)> = Vec::new();
             for (gid, (params, body)) in &self.erasure_bodies {
-                if gid.0.starts_with(&prefix)
+                if gid.as_str().starts_with(&prefix)
                     && !self.byte_free_units.contains_key(gid)
                     && self.unit_is_byte_free(gid, params.len(), body, false, Some(module), None)
                 {
@@ -12112,7 +12112,7 @@ impl Checker {
                     .find(|(m, _)| m == mname)
                     .map(|(_, s)| s.clone())
                     .expect("a default names a declared method (checked at collection)");
-                let gid = GlobalId(format!("{module}.{}.{mname}.default", sig.name).into());
+                let gid = GlobalId::from_interned(format!("{module}.{}.{mname}.default", sig.name).into());
                 let equation_refs: Vec<_> = eqs.iter().collect();
                 self.check_equations(mname, &gid, &scheme, &equation_refs, Vec::new())?;
                 let body = self.portable_default_body(eqs).ok_or_else(|| {
@@ -12180,7 +12180,7 @@ impl Checker {
 
     fn check_instance_for(&mut self, module: &str, inst: &ast::InstDecl, evaluating: bool) -> Result<()> {
         let declaration = fn_id(module, &inst_decl_name(inst));
-        let saved_declaration = self.enter_declaration(&declaration.0);
+        let saved_declaration = self.enter_declaration(&declaration.symbol());
         let imported = self.imported_modules.contains(module);
         let result = self.check_instance_inner(module, inst, &declaration, imported, evaluating);
         self.current_declaration = saved_declaration;
@@ -12299,9 +12299,9 @@ impl Checker {
             defaults
         });
         for (mname, mscheme) in &sig.methods {
-            let gid = GlobalId(format!("{module}.{inst_name}.{mname}").into());
+            let gid = GlobalId::new(format!("{module}.{inst_name}.{mname}"));
             let template = if imported {
-                self.world_methods.get_mut(module).and_then(|methods| methods.remove(gid.0.as_str()))
+                self.world_methods.get_mut(module).and_then(|methods| methods.remove(gid.as_str()))
             } else {
                 None
             };
@@ -12397,7 +12397,7 @@ impl Checker {
                 &empty_ev,
             );
             if transfer {
-                pres_methods.push((mname.clone(), GlobalId(format!("{module}.{inst_name}.{mname}").into()), ty.clone()));
+                pres_methods.push((mname.clone(), GlobalId::new(format!("{module}.{inst_name}.{mname}")), ty.clone()));
             }
             // The body checks at the container's method type (the
             // transfer rule); the dictionary presents the refined one
@@ -12672,7 +12672,7 @@ impl Checker {
                 let equation_refs: Vec<_> = eqs.iter().collect();
                 let checked = self.check_equations(mname, &gid, &scheme, &equation_refs, Vec::new());
                 if !imported && !from_default {
-                    if let Some(clauses) = self.world_methods.get_mut(module).and_then(|m| m.get_mut(gid.0.as_str())) {
+                    if let Some(clauses) = self.world_methods.get_mut(module).and_then(|m| m.get_mut(gid.as_str())) {
                         *clauses = eqs;
                     }
                 }
@@ -13117,7 +13117,7 @@ impl Checker {
                 resolve_idx_words(&mut c, &idx_vals);
                 // Module arguments are closed: no type parameters.
                 let own = HashSet::new();
-                let lcx = LowerCx::new(self, &[], &own).for_unit(GlobalId(format!("{module}.{}", unit.text).into()));
+                let lcx = LowerCx::new(self, &[], &own).for_unit(GlobalId::from_interned(format!("{module}.{}", unit.text).into()));
                 let low = lower(&c, &lcx);
                 lcx.finish()?;
                 arg_ids.push(arg_identity(&low, &text));
@@ -13217,7 +13217,7 @@ impl Checker {
                 .collect();
             let mut unit_insts = Vec::new();
             for bi in base_insts {
-                let uid = GlobalId(format!("{}.{}", unit.text, bi.name).into());
+                let uid = GlobalId::from_interned(format!("{}.{}", unit.text, bi.name).into());
                 self.register_instance(InstanceInfo {
                     module: unit.text.clone(),
                     name: bi.name.clone(),
@@ -13354,12 +13354,12 @@ impl Checker {
                     let fd = functions.get(mth).ok_or_else(|| {
                         Error::plain(format!(
                             "internal error: instance method {} has no unit",
-                            mth.0
+                            mth.symbol()
                         ))
                     })?;
                     let n = fd.arity() - k;
-                    let suffix = mth.0.strip_prefix(&prefix).unwrap_or(&mth.0);
-                    let wid = GlobalId(format!("{}.{}.{}", u.name, ui.inst_name, suffix).into());
+                    let suffix = mth.as_str().strip_prefix(&prefix).unwrap_or(mth.as_str());
+                    let wid = GlobalId::from_interned(format!("{}.{}.{}", u.name, ui.inst_name, suffix).into());
                     let mut args = u.args.clone();
                     for i in 0..n {
                         args.push(crate::core::Core::Var(LocalId(i)));
@@ -13386,7 +13386,7 @@ impl Checker {
                     methods.push(wid);
                 }
                 self.instance_defs.push(InstanceDef {
-                    id: GlobalId(format!("{}.{}", u.name, ui.inst_name).into()),
+                    id: GlobalId::from_interned(format!("{}.{}", u.name, ui.inst_name).into()),
                     method_count: base.method_count,
                     subdict_count: base.subdict_count - k,
                     methods,
@@ -13516,12 +13516,12 @@ impl Checker {
     /// pairwise inside `verify_decreases_attribute`; mixed SCCs (where some
     /// members carry `#[decreases]` and others do not) are rejected.
     fn mark_uncancellable_def(&mut self, id: &GlobalId) {
-        self.reaches_uncancellable_diverges.insert(id.0.to_string());
-        self.diverges_has_cancel.remove(id.0.as_str());
-        self.uni.unregister_promoted_fn(id.0.as_str());
+        self.reaches_uncancellable_diverges.insert(id.to_string());
+        self.diverges_has_cancel.remove(id.as_str());
+        self.uni.unregister_promoted_fn(id.as_str());
         self.erasure_bodies.remove(id);
         self.erasure_type_params.remove(id);
-        let facts = self.safety_facts.entry(id.0.to_string()).or_default();
+        let facts = self.safety_facts.entry(id.to_string()).or_default();
         facts.retain(|f| f != "diverges=cancellable");
         if !facts.iter().any(|f| f == "diverges=uncancellable") {
             facts.push("diverges=uncancellable".to_string());
@@ -13570,9 +13570,9 @@ impl Checker {
             if targets.contains(&i) {
                 let id = fn_id(&names[i].0, &names[i].1);
                 let self_edge = (names[i].clone(), names[i].clone());
-                if self.diverges_defs.contains(id.0.as_str())
+                if self.diverges_defs.contains(id.as_str())
                     && (self.unguarded_div_refs.contains(&self_edge)
-                        || (!self.defs_with_cancel_checkpoint.contains(id.0.as_str())
+                        || (!self.defs_with_cancel_checkpoint.contains(id.as_str())
                             && !self.guarded_propagated_edges.contains(&self_edge)))
                 {
                     to_mark_uncancellable.push(id);
@@ -13595,7 +13595,7 @@ impl Checker {
                 .iter()
                 .map(|&m| {
                     let id = fn_id(&names[m].0, &names[m].1);
-                    self.diverges_defs.contains(id.0.as_str())
+                    self.diverges_defs.contains(id.as_str())
                 })
                 .collect();
             if div_flags.iter().all(|&d| d) {
@@ -13607,7 +13607,7 @@ impl Checker {
                 let mut has_self_unguarded = false;
                 for &u_global in &members {
                     let u_id = fn_id(&names[u_global].0, &names[u_global].1);
-                    let u_has_ckpt = self.defs_with_cancel_checkpoint.contains(u_id.0.as_str());
+                    let u_has_ckpt = self.defs_with_cancel_checkpoint.contains(u_id.as_str());
                     let mut row = Vec::new();
                     for &v_global in &edges[u_global] {
                         let Some(&v_sub) = sub_index.get(&v_global) else { continue };
@@ -13639,12 +13639,12 @@ impl Checker {
             }
             if let Some(&div_m) = members.iter().find(|&&m| {
                 self.diverges_defs
-                    .contains(fn_id(&names[m].0, &names[m].1).0.as_str())
+                    .contains(fn_id(&names[m].0, &names[m].1).as_str())
             }) {
                 let any_cancel_div = members.iter().any(|&m| {
                     let id = fn_id(&names[m].0, &names[m].1);
-                    self.diverges_defs.contains(id.0.as_str())
-                        && self.diverges_has_cancel.contains(id.0.as_str())
+                    self.diverges_defs.contains(id.as_str())
+                        && self.diverges_has_cancel.contains(id.as_str())
                 });
                 if any_cancel_div {
                     let unannotated = members
@@ -13653,7 +13653,7 @@ impl Checker {
                         .find(|&m| {
                             !self
                                 .diverges_defs
-                                .contains(fn_id(&names[m].0, &names[m].1).0.as_str())
+                                .contains(fn_id(&names[m].0, &names[m].1).as_str())
                         })
                         .unwrap_or(members[0]);
                     return Err(Error::plain(format!(
@@ -13667,7 +13667,7 @@ impl Checker {
                 .iter()
                 .map(|&m| {
                     let id = fn_id(&names[m].0, &names[m].1);
-                    self.decreases_attrs.contains_key(id.0.as_str())
+                    self.decreases_attrs.contains_key(id.as_str())
                 })
                 .collect();
             if dec_flags.iter().all(|&d| d) {
@@ -13684,7 +13684,7 @@ impl Checker {
                         continue;
                     }
                     let id = fn_id(mod_m, name_m);
-                    if let Some((measures, dec_span)) = self.decreases_attrs.get(id.0.as_str()).cloned() {
+                    if let Some((measures, dec_span)) = self.decreases_attrs.get(id.as_str()).cloned() {
                         let eq_arcs: Vec<Arc<ast::Equation>> = self
                             .top_eqs_by_module
                             .get(mod_m)
@@ -13721,7 +13721,7 @@ impl Checker {
             if dec_flags.iter().any(|&d| d) {
                 let mut member_names: Vec<String> = members
                     .iter()
-                    .map(|&m| format!("{} ({})", names[m].1, if self.decreases_attrs.contains_key(fn_id(&names[m].0, &names[m].1).0.as_str()) { "has #[decreases]" } else { "missing #[decreases]" }))
+                    .map(|&m| format!("{} ({})", names[m].1, if self.decreases_attrs.contains_key(fn_id(&names[m].0, &names[m].1).as_str()) { "has #[decreases]" } else { "missing #[decreases]" }))
                     .collect();
                 member_names.sort();
                 return Err(Error::plain(format!(
@@ -13732,7 +13732,7 @@ impl Checker {
             // A cycle an earlier pass gave a measure to is proved: its measures
             // were verified in the module that owns it.
             if members.iter().all(|&m| {
-                self.synth_decreases.contains_key(fn_id(&names[m].0, &names[m].1).0.as_str())
+                self.synth_decreases.contains_key(fn_id(&names[m].0, &names[m].1).as_str())
             }) {
                 continue;
             }
@@ -13923,7 +13923,7 @@ impl Checker {
         let mut group: Vec<Member> = Vec::with_capacity(members.len());
         for &m in members {
             let (module, name) = &names[m];
-            let id = fn_id(module, name).0.to_string();
+            let id = fn_id(module, name).as_str().to_string();
             if self.decreases_attrs.contains_key(id.as_str()) {
                 return false;
             }
@@ -14190,9 +14190,9 @@ impl Checker {
         let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
         for (i, n) in names.iter().enumerate() {
             let id = fn_id(&n.0, &n.1);
-            if self.diverges_defs.contains(id.0.as_str())
-                || self.reaches_uncancellable_diverges.contains(id.0.as_str())
-                || self.diverges_has_cancel.contains(id.0.as_str())
+            if self.diverges_defs.contains(id.as_str())
+                || self.reaches_uncancellable_diverges.contains(id.as_str())
+                || self.diverges_has_cancel.contains(id.as_str())
             {
                 reaches_any_div[i] = true;
                 queue.push_back(i);
@@ -14362,8 +14362,8 @@ impl Checker {
         let edges: Vec<(&(String, String), String, Vec<String>)> = refs
             .chain(sites)
             .map(|(key, callees)| {
-                let caller = fn_id(&key.0, &key.1).0.to_string();
-                let callees = callees.into_iter().map(|c| fn_id(&c.0, &c.1).0.to_string()).collect();
+                let caller = fn_id(&key.0, &key.1).as_str().to_string();
+                let callees = callees.into_iter().map(|c| fn_id(&c.0, &c.1).as_str().to_string()).collect();
                 (key, caller, callees)
             })
             .collect();
@@ -14467,7 +14467,7 @@ impl Checker {
         }
         if self
             .unboxed_ctors
-            .contains_key(&GlobalId(gid_str.into()))
+            .contains_key(&GlobalId::from_interned(gid_str.into()))
         {
             return CtorFlowRepr::TransparentPayload;
         }
@@ -14528,7 +14528,7 @@ impl Checker {
         }
         self.fns
             .iter()
-            .find(|f| f.id.0.as_str() == gid_str)
+            .find(|f| f.id.as_str() == gid_str)
             .and_then(|f| {
                 f.ctor
                     .map(|(tag, arity)| CtorFlowRepr::Normal { tag: tag as u16, arity: arity as u16 })
@@ -14540,23 +14540,23 @@ impl Checker {
         let mut ids = HashSet::new();
         for sm in self.module_surface.values() {
             for d in sm.values() {
-                ids.insert(fn_id(&d.module, &d.name).0.to_string());
+                ids.insert(fn_id(&d.module, &d.name).to_string());
             }
         }
         for (m, n) in self.declared_name_rows() {
             if !self.module_surface.contains_key(m) {
-                ids.insert(fn_id(m, n).0.to_string());
+                ids.insert(fn_id(m, n).to_string());
             }
         }
         let exported_insts: HashSet<&str> = self
             .instance_list
             .iter()
-            .map(|info| info.base_id.0.as_str())
+            .map(|info| info.base_id.as_str())
             .collect();
         for def in &self.instance_defs {
-            if exported_insts.contains(def.id.0.as_str()) {
+            if exported_insts.contains(def.id.as_str()) {
                 for m in &def.methods {
-                    ids.insert(m.0.to_string());
+                    ids.insert(m.to_string());
                 }
             }
         }
@@ -14578,28 +14578,28 @@ impl Checker {
         loop {
             let is_uncancellable = |callee: &(String, String)| {
                 let cid = fn_id(&callee.0, &callee.1);
-                self.reaches_uncancellable_diverges.contains(cid.0.as_str())
-                    && !self.diverges_has_cancel.contains(cid.0.as_str())
+                self.reaches_uncancellable_diverges.contains(cid.as_str())
+                    && !self.diverges_has_cancel.contains(cid.as_str())
             };
             let mut newly_added: Vec<String> = Vec::new();
             for ((caller_mod, caller_name), callees) in &self.runtime_refs {
                 let caller_id = fn_id(caller_mod, caller_name);
-                if self.reaches_uncancellable_diverges.contains(caller_id.0.as_str()) {
+                if self.reaches_uncancellable_diverges.contains(caller_id.as_str()) {
                     continue;
                 }
                 if callees.iter().any(&is_uncancellable) {
-                    newly_added.push(caller_id.0.to_string());
+                    newly_added.push(caller_id.to_string());
                 }
             }
             for ((caller_mod, caller_name), (_, sites)) in &self.runtime_call_sites {
                 let caller_id = fn_id(caller_mod, caller_name);
-                if self.reaches_uncancellable_diverges.contains(caller_id.0.as_str())
-                    || newly_added.iter().any(|c| c == caller_id.0.as_str())
+                if self.reaches_uncancellable_diverges.contains(caller_id.as_str())
+                    || newly_added.iter().any(|c| c == caller_id.as_str())
                 {
                     continue;
                 }
                 if sites.iter().any(|site| is_uncancellable(&site.callee)) {
-                    newly_added.push(caller_id.0.to_string());
+                    newly_added.push(caller_id.to_string());
                 }
             }
             if newly_added.is_empty() {
@@ -14609,7 +14609,7 @@ impl Checker {
                 self.reaches_uncancellable_diverges.insert(cid.clone());
                 self.diverges_has_cancel.remove(cid.as_str());
                 self.uni.unregister_promoted_fn(cid.as_str());
-                let gid = GlobalId(cid.clone().into());
+                let gid = GlobalId::from_interned(cid.clone().into());
                 self.erasure_bodies.remove(&gid);
                 self.erasure_type_params.remove(&gid);
                 let facts = self.safety_facts.entry(cid.clone()).or_default();
@@ -14662,14 +14662,14 @@ impl Checker {
         logical_keys.sort();
         for (m, n) in &logical_keys {
             let id = fn_id(m, n);
-            if self.reaches_uncancellable_diverges.contains(id.0.as_str()) {
+            if self.reaches_uncancellable_diverges.contains(id.as_str()) {
                 return Err(Error::plain(format!(
                     "`{n}` in `{m}` is logical (`proof`/`spec`) and cannot reach uncancellable `#[diverges]`"
                 )));
             }
             let check_ref = |cm: &str, cn: &str| -> Result<()> {
                 let cid = fn_id(cm, cn);
-                if self.reaches_uncancellable_diverges.contains(cid.0.as_str()) {
+                if self.reaches_uncancellable_diverges.contains(cid.as_str()) {
                     return Err(Error::plain(format!(
                         "`{n}` in `{m}` cannot reference `{cn}` which reaches uncancellable `#[diverges]`"
                     )));
@@ -14775,8 +14775,8 @@ impl Checker {
             .iter()
             .enumerate()
             .filter(|(_, f)| {
-                !self.cancel_fns.contains_key(f.id.0.as_str())
-                    && !f.id.0.rsplit_once('.').is_some_and(|(m, n)| {
+                !self.cancel_fns.contains_key(f.id.as_str())
+                    && !f.id.parts().is_some_and(|(m, n)| {
                         self.logical.contains(&(m.to_string(), n.to_string()))
                     })
             })
@@ -14784,11 +14784,11 @@ impl Checker {
             .collect();
         for idx in missing_core {
             let f = &self.fns[idx];
-            let suspended = self.cancel_suspended_fns.contains(f.id.0.as_str());
+            let suspended = self.cancel_suspended_fns.contains(f.id.as_str());
             let cfn = crate::cancellable::lower_core_fn(f, suspended, &|gid_str| {
                 self.lookup_cancel_ctor_repr(gid_str)
             });
-            let fid = f.id.0.to_string();
+            let fid = f.id.to_string();
             let is_local_gen = self.ev_poly_emitted.contains(&f.id)
                 || self.specialization_owners.contains_key(&f.id);
             let is_imported = !is_local_gen
@@ -14827,17 +14827,17 @@ impl Checker {
                 }
                 for (name, gid) in candidates {
                     let wid = fn_id(&u.name, &name);
-                    if self.cancel_fns.contains_key(wid.0.as_str()) {
+                    if self.cancel_fns.contains_key(wid.as_str()) {
                         continue;
                     }
-                    let known_target = self.cancel_fns.contains_key(gid.0.as_str())
-                        || self.reaches_uncancellable_diverges.contains(gid.0.as_str());
+                    let known_target = self.cancel_fns.contains_key(gid.as_str())
+                        || self.reaches_uncancellable_diverges.contains(gid.as_str());
                     if !known_target {
                         continue;
                     }
                     let total_arity = self
                         .cancel_fns
-                        .get(gid.0.as_str())
+                        .get(gid.as_str())
                         .map(|c| usize::from(c.arity))
                         .unwrap_or(u.args.len());
                     let n = total_arity.saturating_sub(u.args.len());
@@ -14862,7 +14862,7 @@ impl Checker {
                         self.lookup_cancel_ctor_repr(gid_str)
                     });
                     let is_imported = self.is_imported_unit(&(u.name.clone(), name));
-                    synth_entries.push((wid.0.to_string(), gid.0.to_string(), cfn, !is_imported));
+                    synth_entries.push((wid.to_string(), gid.to_string(), cfn, !is_imported));
                 }
             }
             for (wid, _, cfn, owned) in synth_entries {
@@ -14875,8 +14875,8 @@ impl Checker {
         let mut inst_methods: HashMap<String, Vec<String>> = HashMap::new();
         for def in &self.instance_defs {
             inst_methods.insert(
-                def.id.0.to_string(),
-                def.methods.iter().map(|m| m.0.to_string()).collect(),
+                def.id.to_string(),
+                def.methods.iter().map(|m| m.to_string()).collect(),
             );
         }
         for (inst_id, ms) in &self.cancel_imported_inst_methods {
@@ -14885,7 +14885,7 @@ impl Checker {
                 .or_insert_with(|| ms.clone());
         }
         for info in &self.instance_list {
-            let iid = info.base_id.0.to_string();
+            let iid = info.base_id.to_string();
             if inst_methods.contains_key(&iid) {
                 continue;
             }
@@ -14913,7 +14913,7 @@ impl Checker {
                 .into_iter()
                 .map(|d| d.1.class.clone())
                 .collect();
-            if let Some(ms) = inst_methods.get(info.base_id.0.as_str()) {
+            if let Some(ms) = inst_methods.get(info.base_id.as_str()) {
                 let dst = class_all_methods
                     .entry(info.target.class.clone())
                     .or_default();
@@ -14943,7 +14943,7 @@ impl Checker {
             if caller_key.1.contains('#') {
                 continue;
             }
-            let cid = fn_id(&caller_key.0, &caller_key.1).0.to_string();
+            let cid = fn_id(&caller_key.0, &caller_key.1).to_string();
             let facts = self.safety_facts.entry(cid).or_default();
             for &(pos, _) in positions {
                 let tag = format!("cancellable-param={pos}");
@@ -14957,7 +14957,7 @@ impl Checker {
             if caller_key.1.contains('#') {
                 continue;
             }
-            let cid = fn_id(&caller_key.0, &caller_key.1).0.to_string();
+            let cid = fn_id(&caller_key.0, &caller_key.1).to_string();
             let facts = self.safety_facts.entry(cid).or_default();
             for (cls, slot, _) in classes {
                 let tag = match slot {
@@ -14974,14 +14974,14 @@ impl Checker {
         let exported_insts: HashSet<&str> = self
             .instance_list
             .iter()
-            .map(|info| info.base_id.0.as_str())
+            .map(|info| info.base_id.as_str())
             .collect();
         let mut local_inst_methods: HashMap<String, Vec<String>> = HashMap::new();
         for def in &self.instance_defs {
-            if !exported_insts.contains(def.id.0.as_str()) {
+            if !exported_insts.contains(def.id.as_str()) {
                 local_inst_methods.insert(
-                    def.id.0.to_string(),
-                    def.methods.iter().map(|m| m.0.to_string()).collect(),
+                    def.id.to_string(),
+                    def.methods.iter().map(|m| m.to_string()).collect(),
                 );
             }
         }
@@ -15063,14 +15063,14 @@ impl Checker {
         for &(span, ref class, slot) in &self.cancellable_scope_classes {
             for (owner, member) in self.all_class_methods(class, slot.as_ref().map(std::slice::from_ref)) {
                 let callee_id = fn_id(&owner, &member);
-                if self.reaches_uncancellable_diverges.contains(callee_id.0.as_str())
-                    && !self.diverges_has_cancel.contains(callee_id.0.as_str())
+                if self.reaches_uncancellable_diverges.contains(callee_id.as_str())
+                    && !self.diverges_has_cancel.contains(callee_id.as_str())
                 {
                     return Err(Error::at(
                         span,
                         format!(
                             "cannot run `{}` inside `cancellable scope`: `{}` reaches uncancellable `#[diverges]`",
-                            callee_id.0, callee_id.0
+                            callee_id.symbol(), callee_id.symbol()
                         ),
                     ));
                 }
@@ -15240,21 +15240,21 @@ impl Checker {
         let mut register = |gid: GlobalId, facts: &[String]| {
             let has_diverges = facts.iter().any(|f| f == "diverges" || f.starts_with("diverges="));
             if has_diverges {
-                self.diverges_defs.insert(gid.0.to_string());
+                self.diverges_defs.insert(gid.to_string());
             }
             if facts.iter().any(|f| f == "diverges=cancellable") {
-                self.diverges_has_cancel.insert(gid.0.to_string());
+                self.diverges_has_cancel.insert(gid.to_string());
             }
             if facts.iter().any(|f| f == DIVERGES_REACHED) {
-                self.diverges_reached.insert(gid.0.to_string());
+                self.diverges_reached.insert(gid.as_str().to_string());
             }
             if facts.iter().any(|f| f == "diverges=uncancellable") {
-                self.reaches_uncancellable_diverges.insert(gid.0.to_string());
-                self.uni.unregister_promoted_fn(gid.0.as_str());
+                self.reaches_uncancellable_diverges.insert(gid.to_string());
+                self.uni.unregister_promoted_fn(gid.as_str());
                 self.erasure_bodies.remove(&gid);
                 self.erasure_type_params.remove(&gid);
             }
-            if let Some((owner, name)) = gid.0.rsplit_once('.') {
+            if let Some((owner, name)) = gid.parts() {
                 let key = (owner.to_string(), name.to_string());
                 for f in facts {
                     if let Some(pos) = f
@@ -15279,12 +15279,12 @@ impl Checker {
                         }
                     } else if let Some(encoded) = f.strip_prefix("cancellable-flow=") {
                         if let Some(cfn) = crate::cancellable::decode_cfn(encoded) {
-                            self.cancel_fns.insert(gid.0.to_string(), cfn);
+                            self.cancel_fns.insert(gid.to_string(), cfn);
                         }
                     }
                 }
             }
-            let entry = self.safety_facts.entry(gid.0.to_string()).or_default();
+            let entry = self.safety_facts.entry(gid.to_string()).or_default();
             for f in facts {
                 if !entry.contains(f) {
                     entry.push(f.clone());
@@ -15300,7 +15300,7 @@ impl Checker {
                 }
                 if let crate::interface::JsonValue::Num(arity) = value {
                     self.byte_free_units
-                        .insert(GlobalId(symbol.clone().into()), *arity as usize);
+                        .insert(GlobalId::from_interned(symbol.clone().into()), *arity as usize);
                 }
             }
         }
@@ -15315,7 +15315,7 @@ impl Checker {
             } else {
                 let id = fn_id(&iface.module, &fact.name);
                 if iface.exports.instances.iter().any(|inst| {
-                    inst.methods.iter().any(|m| m == id.0.as_str())
+                    inst.methods.iter().any(|m| m == id.as_str())
                 }) {
                     register(id, &fact.facts);
                 }
@@ -17702,7 +17702,7 @@ impl Checker {
                         )
                     } else {
                         let callee_id = fn_id(module, callee_name);
-                        let Some((c_measures, _)) = checker.decreases_for(callee_id.0.as_str())
+                        let Some((c_measures, _)) = checker.decreases_for(callee_id.as_str())
                         else {
                             return Err(Error::at(
                                 term.span(),
@@ -19094,7 +19094,7 @@ impl Checker {
         if eqs.is_empty() || !self.produces_codata(scheme, eqs) {
             return Ok(());
         }
-        let diverge = self.diverges_defs.contains(fn_id(&self.current_module, name).0.as_str());
+        let diverge = self.diverges_defs.contains(fn_id(&self.current_module, name).as_str());
         let _ = scheme;
         let group = self.rec_group(name);
         for e in eqs {
@@ -19904,7 +19904,7 @@ impl Checker {
         let annotation_aliases = self.method_annotation_aliases.take();
         let saved_concurrent_params = std::mem::take(&mut self.concurrent_params);
         if self.compile_time {
-            self.stage_definition_scopes.insert(id.0.to_string(), (scheme.clone(), Scheme::mono(Ty::Unit)));
+            self.stage_definition_scopes.insert(id.to_string(), (scheme.clone(), Scheme::mono(Ty::Unit)));
         }
         let saved_tparams = std::mem::take(&mut self.body_tparams);
         // Folding a literal can check an imported method on demand. Restore
@@ -19916,7 +19916,7 @@ impl Checker {
         // dependencies (design/compilation-speed.md section 3): a negative
         // lookup recorded here has to invalidate when a matching instance
         // is added later.
-        let saved_declaration = self.enter_declaration(&id.0);
+        let saved_declaration = self.enter_declaration(&id.symbol());
         let saved_proof_value_scopes = std::mem::take(&mut self.proof_value_scopes);
         let saved_value_aliases = std::mem::take(&mut self.value_aliases);
         let saved_comparison_facts = std::mem::take(&mut self.comparison_facts);
@@ -19930,9 +19930,9 @@ impl Checker {
         let saved_family_eq_span = self.uni.set_family_eq_span(eqs.first().map(|e| e.span));
         self.uni.set_defer_stuck_families(true);
         self.checking_definitions.push(id.clone());
-        trace_checker_phase(self.declaration_trace, "declaration", "body.begin", Some(&id.0));
+        trace_checker_phase(self.declaration_trace, "declaration", "body.begin", Some(&id.symbol()));
         let result = self.check_equations_inner(name, id, scheme, eqs, extra_dicts, annotation_aliases);
-        trace_checker_phase(self.declaration_trace, "declaration", "body.end", Some(&id.0));
+        trace_checker_phase(self.declaration_trace, "declaration", "body.end", Some(&id.symbol()));
         self.checking_definitions.pop();
         self.uni.set_defer_stuck_families(saved_defer_families);
         self.uni.set_pending_family_eqs(saved_pending_family_eqs);
@@ -20038,10 +20038,10 @@ impl Checker {
         self.cur_constructor_allocations.clear();
         self.cur_def_deny = self
             .safety_attrs
-            .get(id.0.as_str())
+            .get(id.as_str())
             .map(|s| s.deny_warnings.is_some())
             .unwrap_or(false);
-        self.cur_def_name = id.0.to_string();
+        self.cur_def_name = id.to_string();
         let mut env = Env::default();
         let mut param_ids = Vec::new();
         // Optimizer metadata (supercompilation and JIT specification
@@ -20080,7 +20080,7 @@ impl Checker {
         // Host entrypoints (`main: [IO r] Int` in an entry module, `#[test]`)
         // receive an implicit rigid root region `r` and host `Runtime r` capability.
         let is_test_attr = eqs.iter().any(|e| e.attrs.iter().any(|a| a.name() == "test"))
-            || self.safety_attrs.get(id.0.as_str()).is_some_and(|s| s.test);
+            || self.safety_attrs.get(id.as_str()).is_some_and(|s| s.test);
         if is_test_attr && map.regions.len() > 1 {
             return Err(Error::at(
                 eqs[0].span,
@@ -20425,7 +20425,7 @@ impl Checker {
             .collect();
         let outer_facts = std::mem::replace(&mut self.param_facts, own_facts);
         let outer_result_params = std::mem::replace(&mut self.result_params, value_params.clone());
-        let outer_def_name = std::mem::replace(&mut self.cur_def_name, id.0.to_string());
+        let outer_def_name = std::mem::replace(&mut self.cur_def_name, id.to_string());
         let outer_def_id = std::mem::replace(&mut self.cur_def_id, Some(id.clone()));
         let mut init_formal_origins: HashMap<LocalId, Vec<usize>> = HashMap::new();
         for (i, &param) in value_params.iter().enumerate() {
@@ -20442,7 +20442,7 @@ impl Checker {
         let outer_def_edges = std::mem::take(&mut self.cur_def_formal_edges);
         let outer_diverges_span = std::mem::replace(
             &mut self.cur_def_diverges_span,
-            self.safety_attrs.get(id.0.as_str()).and_then(|s| s.diverges),
+            self.safety_attrs.get(id.as_str()).and_then(|s| s.diverges),
         );
         let outer_cancel_branch = std::mem::replace(&mut self.branch_has_cancel_checkpoint, false);
         let outer_def_saw_cancel = std::mem::replace(&mut self.cur_def_saw_cancel_checkpoint, false);
@@ -20454,7 +20454,7 @@ impl Checker {
         let scc_peers: HashSet<String> = self
             .rec_group(name)
             .iter()
-            .map(|n| fn_id(&self.current_module, n).0.to_string())
+            .map(|n| fn_id(&self.current_module, n).to_string())
             .collect();
         let outer_scc_peers = std::mem::replace(&mut self.cur_scc_peers, scc_peers);
         let main_root_region = if main_root_rt_local.is_some() {
@@ -20532,7 +20532,7 @@ impl Checker {
         self.branch_has_cancel_checkpoint = outer_cancel_branch;
         let my_saw_cancel = std::mem::replace(&mut self.cur_def_saw_cancel_checkpoint, outer_def_saw_cancel);
         if my_saw_cancel {
-            self.defs_with_cancel_checkpoint.insert(id.0.to_string());
+            self.defs_with_cancel_checkpoint.insert(id.to_string());
         }
         self.cur_def_name = outer_def_name;
         self.cur_def_id = outer_def_id;
@@ -20567,7 +20567,7 @@ impl Checker {
         // rather than running it, so a `Fun`/`Pi` parameter's uses are judged
         // by the task-builtin and global-position rules alone.
         if called_through_scheme {
-            let unit = fn_id(&self.current_module, name).0.to_string();
+            let unit = fn_id(&self.current_module, name).to_string();
             for (i, local) in value_params.iter().enumerate() {
                 let Some(domain) = param_domains.get(i) else { continue };
                 let domain = self.uni.zonk(domain);
@@ -20591,7 +20591,7 @@ impl Checker {
         // group, which no body-level walk can see.
         let local_rec_members: Vec<(GlobalId, ECore)> = self.pending_rec
             .iter()
-            .filter(|(mid, _)| mid.0.starts_with(&format!("{}.letrec#", self.current_module)))
+            .filter(|(mid, _)| mid.as_str().starts_with(&format!("{}.letrec#", self.current_module)))
             .cloned()
             .collect();
         if name.starts_with('$') {
@@ -20725,6 +20725,7 @@ impl Checker {
             let mut sig_tys: Vec<Ty> = doms_safety.iter().map(|t| self.uni.zonk(t)).collect();
             sig_tys.push(self.uni.zonk(&rest));
             if erased_suffix.is_none() {
+                meta.contract.result_niche = sig_tys.last().and_then(|ty| self.specialized_result_niche(ty, eqs[0].span));
                 meta.contract.result_range = sig_tys.last().and_then(|t| t.value_range());
                 meta.contract.result_narrow = sig_tys.last().and_then(|t| crossing(t, self));
             }
@@ -20761,7 +20762,7 @@ impl Checker {
             // Resolve cancellation before safety records are emitted.
             // Otherwise a provisional uncancellable status survives next
             // to the checked cancellable status on the same declaration.
-            let is_diverges = self.diverges_defs.contains(id.0.as_str());
+            let is_diverges = self.diverges_defs.contains(id.as_str());
             let mut local_has_unguarded = false;
             if is_diverges {
                 self.check_diverges_nonempty(&rest, &scheme, eqs[0].span, name)?;
@@ -20774,16 +20775,16 @@ impl Checker {
                     eqs[0].span,
                 );
                 if my_unguarded.is_empty() && !my_reaches && !local_has_unguarded {
-                    self.diverges_has_cancel.insert(id.0.to_string());
-                    if let Some(entry) = self.safety_attrs.get_mut(id.0.as_str()) {
+                    self.diverges_has_cancel.insert(id.to_string());
+                    if let Some(entry) = self.safety_attrs.get_mut(id.as_str()) {
                         entry.diverges_cancellable = true;
                     }
                 } else {
-                    self.reaches_uncancellable_diverges.insert(id.0.to_string());
+                    self.reaches_uncancellable_diverges.insert(id.to_string());
                 }
             }
             self.verify_definition_safety(
-                &id.0,
+                &id.symbol(),
                 &module,
                 name,
                 eqs,
@@ -20800,7 +20801,7 @@ impl Checker {
                 || self.corec_proofs.contains(&(module.clone(), name.to_string()));
             if is_diverges {
                 if jpl_here {
-                    let attrs_here = self.safety_attrs.get(id.0.as_str()).cloned().unwrap_or_default();
+                    let attrs_here = self.safety_attrs.get(id.as_str()).cloned().unwrap_or_default();
                     let has_tail = matches!(attrs_here.recursion, Some((RecursionSpec::Tail, _)));
                     let has_const_stack = matches!(attrs_here.stack, Some((StackSpec::Constant, _)));
                     if !(has_tail && has_const_stack && !my_reaches && !local_has_unguarded) {
@@ -20818,10 +20819,10 @@ impl Checker {
                     && !self.imported_modules.contains(&module)
                     && self
                         .safety_attrs
-                        .get(id.0.as_str())
+                        .get(id.as_str())
                         .is_some_and(|a| a.diverges.is_some())
                 {
-                    if let Some((owner, member)) = id.0.rsplit_once('.') {
+                    if let Some((owner, member)) = id.parts() {
                         let (term_params, term_body) = if param_ids.is_empty() {
                             peel_ecore_lams(&body)
                         } else {
@@ -20838,7 +20839,7 @@ impl Checker {
                         let mut self_ok = false;
                         let mut probe_calls: Option<Vec<LogicalCallSite>> = None;
                         if !eager_self_cycle {
-                            if let Some((measures, dec_span)) = self.decreases_attrs.get(id.0.as_str()).cloned() {
+                            if let Some((measures, dec_span)) = self.decreases_attrs.get(id.as_str()).cloned() {
                                 if self.verify_decreases_attribute(&module, name, eqs, &doms_safety, &measures, dec_span).is_ok()
                                     && self.verify_local_cycles_after_self_proof(id, name, &term_params, term_body, &local_rec_members, eqs[0].span).is_ok()
                                 {
@@ -20881,12 +20882,12 @@ impl Checker {
                         }
                         let div_span = self
                             .safety_attrs
-                            .get(id.0.as_str())
+                            .get(id.as_str())
                             .and_then(|a| a.diverges)
                             .unwrap_or(eqs[0].span);
-                        if !self.redundant_diverges_candidates.iter().any(|c| c.key == id.0.as_str()) {
+                        if !self.redundant_diverges_candidates.iter().any(|c| c.key == id.as_str()) {
                             self.redundant_diverges_candidates.push(RedundantDivergesCandidate {
-                                key: id.0.to_string(),
+                                key: id.to_string(),
                                 unit_key: (owner.to_owned(), member.to_owned()),
                                 module: module.clone(),
                                 name: name.to_string(),
@@ -20901,9 +20902,9 @@ impl Checker {
                 }
             } else {
                 if my_reaches {
-                    self.reaches_uncancellable_diverges.insert(id.0.to_string());
-                    self.uni.unregister_promoted_fn(id.0.as_str());
-                    let facts = self.safety_facts.entry(id.0.to_string()).or_default();
+                    self.reaches_uncancellable_diverges.insert(id.to_string());
+                    self.uni.unregister_promoted_fn(id.as_str());
+                    let facts = self.safety_facts.entry(id.to_string()).or_default();
                     if !facts.iter().any(|s| s == "diverges=uncancellable") {
                         facts.push("diverges=uncancellable".to_string());
                         facts.sort();
@@ -20928,13 +20929,13 @@ impl Checker {
                     } else {
                         (param_ids.clone(), &body)
                     };
-                    if let Some((measures, dec_span)) = self.decreases_attrs.get(id.0.as_str()).cloned() {
+                    if let Some((measures, dec_span)) = self.decreases_attrs.get(id.as_str()).cloned() {
                         self.verify_decreases_attribute(&module, name, eqs, &doms_safety, &measures, dec_span)?;
                         self.verify_local_cycles_after_self_proof(id, name, &term_params, term_body, &local_rec_members, eqs[0].span)?;
                     } else {
                         match self.check_termination_with_group(id, &term_params, term_body, eqs[0].span, name, false, &local_rec_members) {
                             Ok(calls) => {
-                                if let Some((owner, member)) = id.0.rsplit_once('.') {
+                                if let Some((owner, member)) = id.parts() {
                                     self.runtime_call_sites.insert(
                                         (owner.to_owned(), member.to_owned()),
                                         (term_params.len(), calls.clone()),
@@ -21045,7 +21046,7 @@ impl Checker {
         }
         // Instance/default source spellings are not their checked unit ids.
         // The tuple is storage for the exact id, not a lexical module lookup.
-        let (owner, member) = id.0.rsplit_once('.').ok_or_else(|| {
+        let (owner, member) = id.parts().ok_or_else(|| {
             Error::plain("checked proof dependency caller has no defining global identity")
         })?;
         // Merge: a method-dispatch edge for this definition was recorded while
@@ -21088,7 +21089,7 @@ impl Checker {
                 // Instance method units have an independently checked,
                 // instantiated scheme, not their class's generic signature.
                 // Retain that ordinary declaration in the same scheme table.
-                let key = (self.current_module.clone(), id.0.to_string());
+                let key = (self.current_module.clone(), id.to_string());
                 self.top_schemes.entry(key.clone()).or_insert_with(|| Arc::new(scheme.clone()));
                 key
             };
@@ -21182,12 +21183,12 @@ impl Checker {
         let (_, calls) = self.termination_sites_in_group(
             id, params, rewritten_body, id, &group, 0, &mut ignored_bad,
         )?;
-        let self_key = id.0.rsplit_once('.').map(|(m, n)| (m.to_string(), n.to_string()));
+        let self_key = id.parts().map(|(m, n)| (m.to_string(), n.to_string()));
         let peer_calls: Vec<LogicalCallSite> = calls
             .into_iter()
             .filter(|site| self_key.as_ref().is_none_or(|sk| site.callee != *sk))
             .collect();
-        if let Some((owner, member)) = id.0.rsplit_once('.') {
+        if let Some((owner, member)) = id.parts() {
             self.runtime_call_sites.insert(
                 (owner.to_owned(), member.to_owned()),
                 (params.len(), peer_calls.clone()),
@@ -21583,7 +21584,7 @@ impl Checker {
         let mut index: HashMap<(String, String), usize> = ids
             .iter()
             .enumerate()
-            .filter_map(|(i, gid)| gid.0.rsplit_once('.').map(|(m, n)| ((m.to_string(), n.to_string()), i)))
+            .filter_map(|(i, gid)| gid.parts().map(|(m, n)| ((m.to_string(), n.to_string()), i)))
             .collect();
         // A method unit a site names is a node too: its own body is a separate
         // definition, so it contributes no sites here, but without the node the
@@ -21596,7 +21597,7 @@ impl Checker {
             }
             if let Some(method_arity) = self.method_unit_arity(&callee) {
                 index.insert(callee.clone(), ids.len());
-                ids.push(GlobalId(format!("{}.{}", callee.0, callee.1).into()));
+                ids.push(GlobalId::from_interned(format!("{}.{}", callee.0, callee.1).into()));
                 arities.push(method_arity);
                 sites.push(Vec::new());
             }
@@ -21636,7 +21637,7 @@ impl Checker {
             }
         }
         if let Err(failure) = crate::sct::verify_sct(&arities, &graphs) {
-            let names: Vec<String> = ids.iter().map(|gid| gid.0.to_string()).collect();
+            let names: Vec<String> = ids.iter().map(|gid| gid.to_string()).collect();
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
             return Err(Error::at(
                 span,
@@ -21656,7 +21657,7 @@ impl Checker {
     /// this definition. A site with no argument descent fails closed when it
     /// closes a cycle and costs nothing otherwise.
     fn note_param_dictionaries(&mut self, id: &GlobalId, dicts: &[(LocalId, String)]) {
-        let Some((module, name)) = id.0.rsplit_once('.') else { return };
+        let Some((module, name)) = id.parts() else { return };
         self.param_dictionary_order
             .insert((module.to_string(), name.to_string()), dicts.to_vec());
     }
@@ -21832,8 +21833,8 @@ impl Checker {
                 let caller_id = fn_id(&caller.0, &caller.1);
                 let src_edge = (caller.clone(), src_unit.clone());
                 let caller_unguarded = self.unguarded_div_refs.contains(&src_edge)
-                    || (self.diverges_defs.contains(caller_id.0.as_str())
-                        && !self.defs_with_cancel_checkpoint.contains(caller_id.0.as_str())
+                    || (self.diverges_defs.contains(caller_id.as_str())
+                        && !self.defs_with_cancel_checkpoint.contains(caller_id.as_str())
                         && !self.guarded_propagated_edges.contains(&src_edge));
                 for method_unit in self.all_class_methods(class, slots) {
                     if caller_unguarded && src_slot_unguarded {
@@ -21842,7 +21843,7 @@ impl Checker {
                         new_guarded.push((caller.clone(), method_unit.clone()));
                     }
                     if let Some(sp) = cancel_span {
-                        new_cancel_callees.push((sp, fn_id(&method_unit.0, &method_unit.1).0.to_string()));
+                        new_cancel_callees.push((sp, fn_id(&method_unit.0, &method_unit.1).to_string()));
                     }
                     added.push((caller.clone(), method_unit.clone(), Vec::new()));
                     let sub_count = self.instance_sub_dict_count(&method_unit);
@@ -21861,10 +21862,10 @@ impl Checker {
                 let callee_id = fn_id(&site.callee.0, &site.callee.1);
                 let caller_edge = (caller.clone(), site.callee.clone());
                 let caller_unguarded = self.unguarded_div_refs.contains(&caller_edge)
-                    || (self.diverges_defs.contains(caller_id.0.as_str())
-                        && !self.defs_with_cancel_checkpoint.contains(caller_id.0.as_str())
+                    || (self.diverges_defs.contains(caller_id.as_str())
+                        && !self.defs_with_cancel_checkpoint.contains(caller_id.as_str())
                         && !self.guarded_propagated_edges.contains(&caller_edge));
-                let callee_unguarded = !self.defs_with_cancel_checkpoint.contains(callee_id.0.as_str());
+                let callee_unguarded = !self.defs_with_cancel_checkpoint.contains(callee_id.as_str());
                 if let Some(list) = dispatch {
                     for opaque_entry in list.iter().filter(|d| d.position == usize::MAX) {
                         let slot_ids: Vec<usize> = opaque_entry.slots.iter().map(|(s, _)| *s).collect();
@@ -21903,7 +21904,7 @@ impl Checker {
                                         new_guarded.push((caller.clone(), method_unit.clone()));
                                     }
                                     if let Some(sp) = cancel_span {
-                                        new_cancel_callees.push((sp, fn_id(&method_unit.0, &method_unit.1).0.to_string()));
+                                        new_cancel_callees.push((sp, fn_id(&method_unit.0, &method_unit.1).to_string()));
                                     }
                                     added.push((caller.clone(), method_unit.clone(), Vec::new()));
                                     if !subs.is_empty() {
@@ -22045,7 +22046,7 @@ impl Checker {
                                         new_guarded.push((caller.clone(), method_unit.clone()));
                                     }
                                     if let Some(sp) = cancel_span {
-                                        new_cancel_callees.push((sp, fn_id(&method_unit.0, &method_unit.1).0.to_string()));
+                                        new_cancel_callees.push((sp, fn_id(&method_unit.0, &method_unit.1).to_string()));
                                     }
                                     added.push((caller.clone(), method_unit.clone(), outer_to_m.clone()));
                                     if !subs.is_empty() {
@@ -22078,10 +22079,10 @@ impl Checker {
                 let m_id = fn_id(&m_unit.0, &m_unit.1);
                 let outer_edge = (outer_caller.clone(), m_unit.clone());
                 let outer_unguarded = self.unguarded_div_refs.contains(&outer_edge)
-                    || (self.diverges_defs.contains(outer_caller_id.0.as_str())
-                        && !self.defs_with_cancel_checkpoint.contains(outer_caller_id.0.as_str())
+                    || (self.diverges_defs.contains(outer_caller_id.as_str())
+                        && !self.defs_with_cancel_checkpoint.contains(outer_caller_id.as_str())
                         && !self.guarded_propagated_edges.contains(&outer_edge));
-                let m_unguarded = !self.defs_with_cancel_checkpoint.contains(m_id.0.as_str());
+                let m_unguarded = !self.defs_with_cancel_checkpoint.contains(m_id.as_str());
                 let sub_i_any_unguarded = m_unguarded
                     || self.unguarded_param_dispatches.iter().any(|(u, p, _)| u == &m_unit && *p == sub_i);
                 if let Some(list) = m_dispatch {
@@ -22120,7 +22121,7 @@ impl Checker {
                                     new_guarded.push((outer_caller.clone(), sub_method.clone()));
                                 }
                                 if let Some(sp) = eff_cancel {
-                                    new_cancel_callees.push((sp, fn_id(&sub_method.0, &sub_method.1).0.to_string()));
+                                    new_cancel_callees.push((sp, fn_id(&sub_method.0, &sub_method.1).to_string()));
                                 }
                                 added.push((outer_caller.clone(), sub_method.clone(), next_outer.clone()));
                                 if !next_subs.is_empty() {
@@ -22139,7 +22140,7 @@ impl Checker {
                                 new_guarded.push((outer_caller.clone(), sub_method.clone()));
                             }
                             if let Some(sp) = eff_cancel {
-                                new_cancel_callees.push((sp, fn_id(&sub_method.0, &sub_method.1).0.to_string()));
+                                new_cancel_callees.push((sp, fn_id(&sub_method.0, &sub_method.1).to_string()));
                             }
                             added.push((outer_caller.clone(), sub_method.clone(), Vec::new()));
                             if !next_subs.is_empty() {
@@ -22634,7 +22635,7 @@ impl Checker {
         // arrive here rather than as a walk self-graph. Convert each into the
         // self-graph the single-function check reads; an empty-argument one
         // descends nowhere and contributes an all-`None` graph, which fails.
-        let self_key = id.0.rsplit_once('.').map(|(m, n)| (m.to_string(), n.to_string()));
+        let self_key = id.parts().map(|(m, n)| (m.to_string(), n.to_string()));
         if let Some(self_key) = &self_key {
             for site in &calls {
                 if site.callee != *self_key {
@@ -22682,7 +22683,7 @@ impl Checker {
             // site into the definition's row, descent-less, so the global
             // cycle through that unit is not cut.
             for site in &member_sites {
-                if group.iter().any(|(gid, _, _)| gid.0 == format!("{}.{}", site.callee.0, site.callee.1)) {
+                if group.iter().any(|(gid, _, _)| gid.symbol() == format!("{}.{}", site.callee.0, site.callee.1)) {
                     continue;
                 }
                 // Push unconditionally: the body's own site to the same callee
@@ -22699,7 +22700,7 @@ impl Checker {
         let mut index: HashMap<(String, String), usize> = ids
             .iter()
             .enumerate()
-            .filter_map(|(i, gid)| gid.0.rsplit_once('.').map(|(m, n)| ((m.to_string(), n.to_string()), i)))
+            .filter_map(|(i, gid)| gid.parts().map(|(m, n)| ((m.to_string(), n.to_string()), i)))
             .collect();
         // A method unit a site names is a node too: its own body is a separate
         // definition, so it contributes no sites here, but without the node the
@@ -22712,7 +22713,7 @@ impl Checker {
             }
             if let Some(method_arity) = self.method_unit_arity(&callee) {
                 index.insert(callee.clone(), ids.len());
-                ids.push(GlobalId(format!("{}.{}", callee.0, callee.1).into()));
+                ids.push(GlobalId::from_interned(format!("{}.{}", callee.0, callee.1).into()));
                 arities.push(method_arity);
                 sites.push(Vec::new());
             }
@@ -22751,7 +22752,7 @@ impl Checker {
             return Err(refusal(&bad[0]));
         }
         if let Err(failure) = crate::sct::verify_sct(&arities, &graphs) {
-            let names: Vec<String> = ids.iter().map(|gid| gid.0.to_string()).collect();
+            let names: Vec<String> = ids.iter().map(|gid| gid.to_string()).collect();
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
             return Err(refusal(&failure.describe(&refs)));
         }
@@ -22844,7 +22845,7 @@ impl Checker {
                         let is_nonzero = matches!(
                             head,
                             ECore::Ctor(gid, _)
-                                if gid.0 == "algebra/arithmetic.NonZero" || gid.0 == "data/nonzero.NonZero"
+                                if gid.symbol() == "algebra/arithmetic.NonZero" || gid.symbol() == "data/nonzero.NonZero"
                         );
                         if is_nonzero {
                             if let Some(val) = args.iter().find(|a| !is_erased_prefix_arg(a)) {
@@ -22898,8 +22899,8 @@ impl Checker {
             }
             match dict {
                 ECore::InstDict(gid, _, tys, _) => {
-                    gid.0.ends_with("_Nat")
-                        || gid.0.contains("Nat")
+                    gid.as_str().ends_with("_Nat")
+                        || gid.as_str().contains("Nat")
                         || tys.iter().any(|t| matches!(checker.uni.zonk(t), Ty::Nat))
                 }
                 _ => false,
@@ -22972,7 +22973,7 @@ impl Checker {
                 ECore::Prim(PrimOp::Nat(NatOp::Sub)) => Some(("-", lhs, rhs)),
                 ECore::Prim(PrimOp::Nat(NatOp::Div)) => Some(("/", lhs, rhs)),
                 ECore::Prim(PrimOp::Nat(NatOp::Rem)) => Some(("%", lhs, rhs)),
-                ECore::Global(gid, _) => match gid.0.as_str() {
+                ECore::Global(gid, _) => match gid.as_str() {
                     "data/nat.nat-sub" => Some(("-", lhs, rhs)),
                     "data/nat.nat-div" => Some(("/", lhs, rhs)),
                     "data/nat.nat-rem" => Some(("%", lhs, rhs)),
@@ -22980,7 +22981,7 @@ impl Checker {
                 },
                 ECore::DictProj(dict, slot, _, ty) => {
                     let unit = selected_concrete_method_unit(checker, dict, *slot)?;
-                    if !is_canonical_nat_method(unit.0.as_str()) {
+                    if !is_canonical_nat_method(unit.as_str()) {
                         return None;
                     }
                     let (method, is_nat_dict) = dict_proj_info(checker, dict, *slot)?;
@@ -23034,7 +23035,7 @@ impl Checker {
                 }
                 ECore::DictProj(dict, slot, _, _) => {
                     let unit = selected_concrete_method_unit(checker, dict, *slot)?;
-                    if !is_canonical_nat_method(unit.0.as_str()) {
+                    if !is_canonical_nat_method(unit.as_str()) {
                         return None;
                     }
                     let (method, _) = dict_proj_info(checker, dict, *slot)?;
@@ -23048,8 +23049,8 @@ impl Checker {
                         _ => None,
                     }
                 }
-                ECore::Global(gid, _) if gid.0.starts_with("data/nat.") => {
-                    let tail = gid.0.rsplit('.').next().unwrap_or(&gid.0);
+                ECore::Global(gid, _) if gid.as_str().starts_with("data/nat.") => {
+                    let tail = gid.as_str().rsplit('.').next().unwrap_or(gid.as_str());
                     match tail {
                         "==" => Some(("==", lhs, rhs)),
                         "/=" => Some(("/=", lhs, rhs)),
@@ -23093,7 +23094,7 @@ impl Checker {
             }
             let (head, args) = flatten_app(cond);
             if let ECore::Global(gid, _) = head {
-                if gid.0 == "data/bool.not" && args.len() == 1 {
+                if gid.symbol() == "data/bool.not" && args.len() == 1 {
                     let (t, f) = extract_nat_guards(checker, args[0], aliases);
                     return (f, t);
                 }
@@ -23214,7 +23215,7 @@ impl Checker {
                     }
                     match cur {
                         ECore::Ctor(gid, _)
-                            if gid.0 == "algebra/arithmetic.NonZero" || gid.0 == "data/nonzero.NonZero" =>
+                            if gid.symbol() == "algebra/arithmetic.NonZero" || gid.symbol() == "data/nonzero.NonZero" =>
                         {
                             if let Some(val) = flat.iter().find(|a| !is_erased_prefix_arg(a)) {
                                 return term_origins(checker, val, origins, aliases, ctors, positive_vars, depth + 1);
@@ -23224,8 +23225,8 @@ impl Checker {
                         ECore::Ctor(gid, _) => {
                             ctor_reconstruction_origins(checker, gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
-                        ECore::Global(gid, _) if gid.0 == "data/list.:" => {
-                            let cons_gid = GlobalId("data/core.Cons".into());
+                        ECore::Global(gid, _) if gid.symbol() == "data/list.:" => {
+                            let cons_gid = GlobalId::new("data/core.Cons");
                             ctor_reconstruction_origins(checker, &cons_gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
                         _ => Vec::new(),
@@ -23258,8 +23259,8 @@ impl Checker {
                         ECore::Ctor(gid, _) => {
                             ctor_reconstruction_origins(checker, gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
-                        ECore::Global(gid, _) if gid.0 == "data/list.:" => {
-                            let cons_gid = GlobalId("data/core.Cons".into());
+                        ECore::Global(gid, _) if gid.symbol() == "data/list.:" => {
+                            let cons_gid = GlobalId::new("data/core.Cons");
                             ctor_reconstruction_origins(checker, &cons_gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
                         _ => return false,
@@ -23281,7 +23282,7 @@ impl Checker {
             positive_vars: &PositiveVars,
             depth: usize,
         ) -> Vec<(usize, SizeRel)> {
-            let Some((module, cname)) = gid.0.rsplit_once('.') else {
+            let Some((module, cname)) = gid.parts() else {
                 return Vec::new();
             };
             let Some(val) = checker.qualified.get(&(module.to_string(), cname.to_string())) else {
@@ -23345,14 +23346,14 @@ impl Checker {
                         return None;
                     };
                     let (tag_opt, val_args): (Option<usize>, Vec<&ECore>) =
-                        if gid.0.starts_with("Tuple.") || gid.0.starts_with("#Tuple") || gid.0.starts_with("(,") {
+                        if gid.as_str().starts_with("Tuple.") || gid.as_str().starts_with("#Tuple") || gid.as_str().starts_with("(,") {
                             let args: Vec<&ECore> = flat
                                 .iter()
                                 .copied()
                                 .filter(|a| !is_erased_prefix_arg(a))
                                 .collect();
                             (Some(0), args)
-                        } else if let Some((module, cname)) = gid.0.rsplit_once('.') {
+                        } else if let Some((module, cname)) = gid.parts() {
                             let val = checker.qualified.get(&(module.to_string(), cname.to_string()))?;
                             let ValueKind::Ctor { tag, runtime_arity, .. } = &val.kind else {
                                 return None;
@@ -23473,7 +23474,7 @@ impl Checker {
                                 let class = info.target.class.rsplit_once('.')?;
                                 let sig = checker.qualified_sigs.get(&(class.0.to_string(), class.1.to_string()))?;
                                 let (method, _) = sig.methods.get(slot)?;
-                                Some(GlobalId(format!("{}.{}.{method}", info.module, info.name).into()))
+                                Some(GlobalId::from_interned(format!("{}.{}.{method}", info.module, info.name).into()))
                             });
                     }
                     checker.live_dispatch(&want)?.base_id.clone()
@@ -23484,7 +23485,7 @@ impl Checker {
             let class = info.target.class.rsplit_once('.')?;
             let sig = checker.qualified_sigs.get(&(class.0.to_string(), class.1.to_string()))?;
             let (method, _) = sig.methods.get(slot)?;
-            Some(GlobalId(format!("{}.{}.{method}", info.module, info.name).into()))
+            Some(GlobalId::from_interned(format!("{}.{}.{method}", info.module, info.name).into()))
         }
 
         fn selected_method_unit(checker: &Checker, dict: &ECore, slot: usize) -> Option<GlobalId> {
@@ -23540,7 +23541,7 @@ impl Checker {
             let class = info.target.class.rsplit_once('.')?;
             let sig = checker.qualified_sigs.get(&(class.0.to_string(), class.1.to_string()))?;
             let (method, _) = sig.methods.get(slot)?;
-            Some(GlobalId(format!("{}.{}.{method}", info.module, info.name).into()))
+            Some(GlobalId::from_interned(format!("{}.{}.{method}", info.module, info.name).into()))
         }
 
         /// The base definitions that really visit a container's elements one
@@ -23604,17 +23605,17 @@ impl Checker {
                 matches!(unit, "category/foldable.any" | "category/foldable.all" | "category/foldable.find")
             };
             match head {
-                ECore::Global(gid, _) => meaning(gid.0.as_str()).or_else(|| {
-                    if !generic_over_foldable(gid.0.as_str()) {
+                ECore::Global(gid, _) => meaning(gid.as_str()).or_else(|| {
+                    if !generic_over_foldable(gid.as_str()) {
                         return None;
                     }
                     let dict = arguments.first()?;
                     let fold = selected_concrete_method_unit(checker, dict, 0)?;
-                    matches!(meaning(fold.0.as_str()), Some("foldr")).then_some("map")
+                    matches!(meaning(fold.as_str()), Some("foldr")).then_some("map")
                 }),
                 ECore::DictProj(dict, slot, _, _) => {
                     let unit = selected_concrete_method_unit(checker, dict, *slot)?;
-                    meaning(unit.0.as_str())
+                    meaning(unit.as_str())
                 }
                 _ => None,
             }
@@ -23672,7 +23673,7 @@ impl Checker {
                         } else {
                             bad.push("a recursive use with no decreasing argument".to_string());
                         }
-                    } else if let Some((m, n)) = g.0.rsplit_once('.') {
+                    } else if let Some((m, n)) = g.parts() {
                         // A reference that is not the head of a direct
                         // application (`apply vb n`, `let g = vb`, a tuple or
                         // record field, `list/map vb`) still reaches the unit
@@ -23791,7 +23792,7 @@ impl Checker {
                                                 walk(checker, xs_arg, id, origins, aliases, ctors, positive_vars, params, group, offset, None, in_cancel_scope, self_graphs, peer_calls, bad);
                                                 return;
                                             }
-                                        } else if let Some((m, n)) = callee_gid.0.rsplit_once('.') {
+                                        } else if let Some((m, n)) = callee_gid.parts() {
                                             let key = (m.to_string(), n.to_string());
                                             if checker.logical.contains(&key) {
                                                 let mut recorded: Vec<(bool, Vec<(usize, SizeRel)>)> = f_args
@@ -23850,7 +23851,7 @@ impl Checker {
                             for argument in arguments {
                                 walk(checker, argument, id, origins, aliases, ctors, positive_vars, params, group, offset, None, in_cancel_scope, self_graphs, peer_calls, bad);
                             }
-                        } else if let Some((m, n)) = g.0.rsplit_once('.') {
+                        } else if let Some((m, n)) = g.parts() {
                             // A direct application of any unit is a call into
                             // it, with this call's own arguments: a group
                             // member, a top-level definition, and a
@@ -23925,7 +23926,7 @@ impl Checker {
                             if let ECore::Hole(want_id) = &**dict {
                                 checker.walk_resolved_wants.borrow_mut().insert(*want_id);
                             }
-                            if let Some((m, n)) = unit.0.rsplit_once('.') {
+                            if let Some((m, n)) = unit.parts() {
                                 let mut dict_actuals = sub_dict_actuals(checker, dict);
                                 let sub_count = dict_actuals.len();
                                 let mut dict_wants = Vec::new();
@@ -23969,7 +23970,7 @@ impl Checker {
                 // that turns on one is refused.
                 ECore::DictProj(dict, slot, _, _) => {
                     if let Some(unit) = selected_method_unit(checker, dict, *slot) {
-                        if let Some((m, n)) = unit.0.rsplit_once('.') {
+                        if let Some((m, n)) = unit.parts() {
                             peer_calls.push(LogicalCallSite {
                                 callee: (m.to_string(), n.to_string()),
                                 args: Vec::new(), dict_actuals: Vec::new(), dict_wants: Vec::new(), span: None, in_cancellable_scope: in_cancel_scope });
@@ -24005,7 +24006,7 @@ impl Checker {
                         } else {
                             bad.push("a recursive closure value with no decreasing argument".to_string());
                         }
-                    } else if let Some((m, n)) = fn_id.0.rsplit_once('.') {
+                    } else if let Some((m, n)) = fn_id.parts() {
                         let key = (m.to_string(), n.to_string());
                         if group.iter().any(|(mid, _, _)| mid == fn_id)
                             || checker.logical.contains(&key)
@@ -24319,10 +24320,10 @@ impl Checker {
         // fixed and before lambdas hoist.
         if !erased {
             for (mid, core) in recs.iter_mut() {
-                let mid = mid.0.clone();
+                let mid = mid.symbol().clone();
                 self.fold_pass(core, &mid, true);
             }
-            self.fold_pass(&mut body, &id.0.clone(), true);
+            self.fold_pass(&mut body, &id.symbol().clone(), true);
         }
         if !erased && prim.is_none() && ctor.is_none() && !meta.prim_body {
             let tparams_snap = self.cur_tparams.clone();
@@ -24345,7 +24346,7 @@ impl Checker {
                 }
             }
         }
-        let is_diverges = self.is_opaque_diverging_id(id.0.as_str());
+        let is_diverges = self.is_opaque_diverging_id(id.as_str());
         if !is_diverges && prim.is_none() && ctor.is_none() {
             let (my_formal_origins, my_formal_reads, my_def_edges, erased_stages) =
                 self.pending_fn_formals.remove(&id).unwrap_or_default();
@@ -24406,7 +24407,7 @@ impl Checker {
         }
         let mut hoisted = Vec::new();
         let definition_tparams = self.cur_tparams.clone();
-        hoist_lambdas_in(&mut body, &id.0, self.hoist_counter(&id.0), &mut hoisted, &definition_tparams, &mut Vec::new());
+        hoist_lambdas_in(&mut body, &id.symbol(), self.hoist_counter(&id.symbol()), &mut hoisted, &definition_tparams, &mut Vec::new());
         // `letrec` member units (surface grammar local amendments
         // section 9): their bodies arrive with their final unit ids, so
         // only their nested lambdas hoist like any others.
@@ -24420,7 +24421,7 @@ impl Checker {
                 }
             };
             let mut mbody = mbody;
-            hoist_lambdas_in(&mut mbody, &id.0, self.hoist_counter(&id.0), &mut hoisted, &definition_tparams, &mut Vec::new());
+            hoist_lambdas_in(&mut mbody, &id.symbol(), self.hoist_counter(&id.symbol()), &mut hoisted, &definition_tparams, &mut Vec::new());
             let mut free = Vec::new();
             free_locals(&mbody, &mut Vec::new(), &mut free);
             let mut env: Vec<LocalId> =
@@ -24451,7 +24452,7 @@ impl Checker {
             || self.embedded_modules.contains(&self.current_module)
             || self.self_instance.is_some()
             || self.current_logical.is_some()
-            || self.interface_total_bodies.contains_key(id.0.as_str());
+            || self.interface_total_bodies.contains_key(id.as_str());
         if !is_diverges && prim.is_none() && ctor.is_none() && meta.pure && !meta.prim_body {
             self.note_released_byte_free(&id, param_ids.len(), &body);
         }
@@ -24475,7 +24476,7 @@ impl Checker {
         if !erased || retain_erased_proof {
             // Hint attributes ride the function's code generation unit
             // (attribute annotations specification section 5).
-            let hints = self.fn_hints.get(id.0.as_str()).copied().unwrap_or_default();
+            let hints = self.fn_hints.get(id.as_str()).copied().unwrap_or_default();
             // The definition, its hoisted lambdas and its `letrec` members
             // share the definition's type parameters.
             let mut own: HashSet<GlobalId> = hoisted.iter().map(|h| h.id.clone()).collect();
@@ -24566,11 +24567,11 @@ impl Checker {
                 own = hoisted.iter().map(|h| h.id.clone()).collect();
             }
             if self.compile_time {
-                if let Some((source, _)) = self.stage_definition_scopes.get(id.0.as_str()).cloned() {
+                if let Some((source, _)) = self.stage_definition_scopes.get(id.as_str()).cloned() {
                     let scope = (source, self.code_quantifiers.clone());
-                    self.stage_definition_scopes.insert(id.0.to_string(), scope.clone());
+                    self.stage_definition_scopes.insert(id.to_string(), scope.clone());
                     for unit in &hoisted {
-                        self.stage_definition_scopes.insert(unit.id.0.to_string(), scope.clone());
+                        self.stage_definition_scopes.insert(unit.id.to_string(), scope.clone());
                     }
                 }
             }
@@ -24617,23 +24618,23 @@ impl Checker {
                         let poly_id = unit
                             .poly
                             .is_some()
-                            .then(|| crate::check::poly_instance_id(&unit.id).0.to_string());
-                        items.push((unit.id.0.to_string(), suspended, u_cfn, unit_span, poly_id));
+                            .then(|| crate::check::poly_instance_id(&unit.id).to_string());
+                        items.push((unit.id.to_string(), suspended, u_cfn, unit_span, poly_id));
                     }
                     (main_cfn, items)
                 };
                 let is_local_gen = self.ev_poly_emitted.contains(&id)
                     || self.specialization_owners.contains_key(&id);
                 let is_imported = !is_local_gen
-                    && id.0.rsplit_once('.').is_some_and(|(m, n)| {
+                    && id.parts().is_some_and(|(m, n)| {
                         self.is_imported_unit(&(m.to_string(), n.to_string()))
                     });
-                if !is_imported || !self.cancel_fns.contains_key(id.0.as_str()) {
-                    self.cancel_fns.insert(id.0.to_string(), main_cfn);
+                if !is_imported || !self.cancel_fns.contains_key(id.as_str()) {
+                    self.cancel_fns.insert(id.to_string(), main_cfn);
                 }
-                self.cancel_spans.insert(id.0.to_string(), fn_span);
+                self.cancel_spans.insert(id.to_string(), fn_span);
                 if !is_imported {
-                    self.cancel_owned_fns.insert(id.0.to_string());
+                    self.cancel_owned_fns.insert(id.to_string());
                 }
                 for (uid, suspended, u_cfn, unit_span, poly_id) in unit_items {
                     if !is_imported || !self.cancel_fns.contains_key(uid.as_str()) {
@@ -24702,7 +24703,7 @@ impl Checker {
                         }
                         has_counted && all_ok
                     };
-                    let hid_str = h.id.0.to_string();
+                    let hid_str = h.id.to_string();
                     let result = h.result.as_ref().map(|ty| crate::repr::repr_of(&self.uni.zonk(ty), &unit_tparams, self, &mut |_| {}));
                     let (mut unit, inferred_result) = if h.extra.is_empty() {
                         let inf = if result.is_none() { cx.expr_class(&h.body) } else { None };
@@ -24737,13 +24738,13 @@ impl Checker {
             if !erased && !self.meta_open_variants.is_empty()
                 && done.iter().any(|f| uses_world_constructor(&f.body, self))
             {
-                if let Some((module, member)) = done[0].id.0.split_once('.') {
+                if let Some((module, member)) = done[0].id.as_str().split_once('.') {
                     if !self.imported_modules.contains(module)
                         && !self.staging.contains(&(module.into(), member.into()))
                     {
                         if self.self_instance.is_some() && member.contains('.') {
                             self.world_methods.entry(module.to_owned()).or_default()
-                                .entry(done[0].id.0.to_string()).or_default();
+                                .entry(done[0].id.to_string()).or_default();
                         } else if let Some(groups) = self.top_eqs_by_module.get_mut(module) {
                             if let Some(&group) = groups.by_name.get(member) {
                                 groups.world_groups.insert(group);
@@ -24799,8 +24800,8 @@ impl Checker {
                 }
                 let tag = crate::types::effect_label_hash(&hash_key, None) as u64;
                 let suffix = format!("$ev_{tag:x}");
-                let spec_id = GlobalId(format!("{}{}", g.0, suffix).into());
-                self.record_body_dependency(&g.0, None);
+                let spec_id = GlobalId::from_interned(format!("{}{}", g.symbol(), suffix).into());
+                self.record_body_dependency(&g.symbol(), None);
                 if self.ev_poly_emitted.insert(spec_id.clone()) {
                     if let Some(reason) = self.emit_specialized_copy(g, &spec_id, &def, &map, &suffix)? {
                         return Err(Error::plain(family_layout_rank_n_refusal(g, &reason)));
@@ -24928,7 +24929,7 @@ impl Checker {
             };
             let eff_size = layout.size.max(1);
             let eff_align = layout.align.max(1).max(req_align as u64);
-            let symbol = fn_id(&module, &st.name.text).0;
+            let symbol = fn_id(&module, &st.name.text).symbol();
             let id = self.statics.len() as u32;
             self.statics.push(crate::core::StaticDef {
                 symbol: symbol.to_string(),
@@ -24943,7 +24944,7 @@ impl Checker {
             let mut hints = crate::core::FnHints::default();
             hints.inline = Some(crate::core::InlineHint::Always);
             self.fns.push(FnDef {
-                id: GlobalId(symbol),
+                id: GlobalId::from_interned(symbol),
                 params: vec!["_unit".into()],
                 body: crate::core::Core::App(
                     Box::new(crate::core::Core::Prim(PrimOp::Value(
@@ -25001,7 +25002,7 @@ impl Checker {
                 self.set_scope(&module);
                 active_module = Some(module.clone());
             }
-            let unit = fn_id(&module, &p.name.text).0;
+            let unit = fn_id(&module, &p.name.text).symbol();
             let arity = arity_of_arrows(&s.ty);
             let (arg_tys, res_ty) = self.check_prim_envelope(&p, &s.ty)?;
             let pure = !prim_effectful(&s.ty);
@@ -25390,10 +25391,10 @@ impl Checker {
             }
             let source_key = (module.clone(), p.name.text.clone());
             self.prim_source_shapes
-                .insert(GlobalId(unit.clone()), (source_key, Arc::new(s), arg_tys.clone()));
-            self.capture_prim_source(&GlobalId(unit.clone()));
+                .insert(GlobalId::from_interned(unit.clone()), (source_key, Arc::new(s), arg_tys.clone()));
+            self.capture_prim_source(&GlobalId::from_interned(unit.clone()));
             self.fns.push(crate::core::FnDef {
-                id: crate::core::GlobalId(unit.clone()),
+                id: crate::core::GlobalId::from_interned(unit.clone()),
                 params: (0..arity).map(|i| format!("p{i}")).collect(),
                 body: crate::core::Core::Unit,
                 prim: None,
@@ -26045,7 +26046,7 @@ impl Checker {
                         || !value.scheme.quantifiers.is_empty() {
                         return Err(shape_err("a proof justification cannot require additional premises"));
                     }
-                    proof = Some(fn_id(&key.0, &key.1).0.to_string());
+                    proof = Some(fn_id(&key.0, &key.1).to_string());
                     None
                 }
             };
@@ -26428,7 +26429,7 @@ impl Checker {
                 .push(row("not checked (the instance's class does not resolve)".to_string()));
             return Ok(());
         };
-        let head = fn_id(&sig.module, &ob.method).0;
+        let head = fn_id(&sig.module, &ob.method).symbol();
         // Every ordered sample assignment (the cross product, capped),
         // named positionally for the method application's equation.
         let mut assignments: Vec<LawFrame> = vec![LawFrame::default()];
@@ -26696,7 +26697,7 @@ impl Checker {
                 assignments.truncate(256);
             }
         }
-        let head = fn_id(&sig.module, &ob.method).0;
+        let head = fn_id(&sig.module, &ob.method).symbol();
         let scx = self.fold_scx.as_ref().map(std::sync::Arc::clone).unwrap_or_default();
         let mut cx = StageCx::new(&scx);
         let conj = pred_conjuncts(&ob.pred);
@@ -27169,7 +27170,7 @@ impl Checker {
             let Some(gid) = ob.method_units.get(mi) else {
                 return Ok(None);
             };
-            out.insert(fn_id(&sig.module, mname).0.to_string(), (gid.clone(), subs.clone()));
+            out.insert(fn_id(&sig.module, mname).to_string(), (gid.clone(), subs.clone()));
         }
         let closes = ob
             .method_units
@@ -27270,7 +27271,7 @@ impl Checker {
                     IndexHead::Marker => Value::Unit,
                     IndexHead::DeclarationPending(_) => return Err(Error::plain("provisional declaration evidence cannot be evaluated by a law")),
                     IndexHead::Dictionary(head) => {
-                        let dictionary = ECore::InstDict(GlobalId(head.clone().into()),
+                        let dictionary = ECore::InstDict(GlobalId::from_interned(head.clone().into()),
                             (0..arguments.len()).map(|i| ECore::Var(LocalId(i))).collect(), call.types.clone(), false);
                         let own = HashSet::new();
                         let core = lower(&dictionary, &LowerCx::compile_time(self, &[], &own));
@@ -27620,7 +27621,7 @@ impl Checker {
                     }
                     for fields in combos {
                         out.push(Value::Adt {
-                            ctor: storage.0.to_string(),
+                            ctor: storage.to_string(),
                             tag: *tag,
                             fields,
                         });
@@ -27926,7 +27927,7 @@ impl Checker {
             };
             let user_module = main_info.module.clone();
             let main_id = fn_id(&user_module, "main");
-            let exit_id = GlobalId(format!("{user_module}.main.exit").into());
+            let exit_id = GlobalId::new(format!("{user_module}.main.exit"));
             let entry = crate::core::Core::Global(main_id, Vec::new());
             let main_word = match entry_kind {
                 MainEntryKind::Pure => entry,
@@ -28028,7 +28029,7 @@ impl Checker {
             program.poly_niche.insert(format!("{m}.{n}"), plan);
         }
         for (gid, entry) in self.poly_niche_ctors {
-            program.poly_niche_ctors.insert(gid.0.to_string(), entry);
+            program.poly_niche_ctors.insert(gid.to_string(), entry);
         }
         program.statics = self.statics;
         // This is the original complete checked constructor inventory,
@@ -29261,9 +29262,9 @@ impl Checker {
             ));
         }
         let unit = if f.is_import {
-            fn_id(module, &f.name.text).0
+            fn_id(module, &f.name.text).symbol()
         } else {
-            fn_id(module, &f.name.text).0
+            fn_id(module, &f.name.text).symbol()
         };
         let effects: Vec<String> = rows
             .iter()
@@ -29665,7 +29666,7 @@ impl Checker {
                     continue;
                 }
                 plans.insert(
-                    fn_id(&t.module, cname).0.to_string(),
+                    fn_id(&t.module, cname).to_string(),
                     CtorLayout { payload: layout.size, fields },
                 );
             }
@@ -35422,12 +35423,12 @@ impl Checker {
             }
         }
         for id in self.niche_ctors.keys() {
-            if let Some(short) = id.0.rsplit('.').next() {
+            if let Some(short) = id.as_str().rsplit('.').next() {
                 marks.elided_ctors.insert(short.to_string());
             }
         }
         for id in self.poly_niche_ctors.keys() {
-            if let Some(short) = id.0.rsplit('.').next() {
+            if let Some(short) = id.as_str().rsplit('.').next() {
                 marks.elided_ctors.insert(short.to_string());
             }
         }
@@ -35665,7 +35666,7 @@ impl Checker {
             None => Ok(None),
             Some(StaticMetaParam::Symbol) => Ok(crate::wrap_fn::symbol_meta_arg(row)),
             Some(StaticMetaParam::MetaDyn) => {
-                let string_ctor = self.string_ctor_id().0;
+                let string_ctor = self.string_ctor_id().symbol();
                 let value = meta_dyn_constant(&row.static_meta_value, &string_ctor);
                 let ty = Ty::Adt(crate::known::META_DYN.into(), Vec::new());
                 let constant = self.reify_constant(&value, &ty, &string_ctor).ok_or_else(|| {
@@ -35678,7 +35679,7 @@ impl Checker {
                     )
                 })?;
                 let own = HashSet::new();
-                let lcx = LowerCx::new(self, &[], &own).for_unit(GlobalId(row.target.clone().into()));
+                let lcx = LowerCx::new(self, &[], &own).for_unit(GlobalId::from_interned(row.target.clone().into()));
                 let core = lower(&constant, &lcx);
                 lcx.finish()?;
                 Ok(Some(core))
@@ -35689,12 +35690,12 @@ impl Checker {
     /// The structural facts the wrap consumer reads about the assembled
     /// units.
     fn build_wrap_env(&self, program: &Program) -> crate::wrap_fn::WrapEnv {
-        let defined: HashSet<String> = program.fns.iter().map(|f| f.id.0.to_string()).collect();
+        let defined: HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
         let imported: HashSet<String> = program.imported_units.keys().cloned().collect();
         let dependency_exports: HashSet<String> = imported.clone();
         let prim_units: HashSet<String> = program.fns.iter()
             .filter(|f| f.prim.is_some() || f.meta.prim_body)
-            .map(|f| f.id.0.to_string())
+            .map(|f| f.id.to_string())
             .chain(self.prims.iter().map(|p| p.unit.clone()))
             .collect();
         let erased_units: HashSet<String> = self.logical.iter()
@@ -36615,17 +36616,17 @@ fn contract_facts(records: &[SafetyRecord], program: &mut Program) {
     for rec in records {
         let subs = format!("{}.", rec.key);
         for f in program.fns.iter_mut() {
-            if f.id.0 != rec.key && !f.id.0.starts_with(&subs) {
+            if f.id.symbol() != rec.key && !f.id.as_str().starts_with(&subs) {
                 continue;
             }
             for fact in &rec.fact_strings {
                 match fact.as_str() {
                     "no-alloc" => f.meta.contract.no_alloc = true,
-                    "checked-params" if f.id.0 == rec.key => {
+                    "checked-params" if f.id.symbol() == rec.key => {
                         f.meta.contract.checked_params = true
                     }
                     other
-                        if f.id.0 == rec.key
+                        if f.id.symbol() == rec.key
                             && (other.starts_with("recursion=bounded(")
                                 || other == "recursion=none") =>
                     {
@@ -36971,8 +36972,8 @@ pub(crate) fn verify_safety_groups(
         let prefix = format!("{unit}.");
         let mut subs: Vec<String> = Vec::new();
         for f in &program.fns {
-            if f.id.0.starts_with(&prefix) {
-                subs.push(f.id.0.to_string());
+            if f.id.as_str().starts_with(&prefix) {
+                subs.push(f.id.to_string());
             }
         }
         let hidden_call = rec.facts.self_calls.iter().find(|c| c.closure);
@@ -37489,9 +37490,9 @@ pub(crate) fn finalize_global_allocator(
                     return Ok(());
                 };
                 let main_key = main_exit
-                    .0
+                    .as_str()
                     .strip_suffix(".exit")
-                    .unwrap_or(&main_exit.0);
+                    .unwrap_or(main_exit.as_str());
                 let rec = records.iter().find(|r| r.key == main_key);
                 let bound_info = rec.and_then(|r| {
                     if r.attrs.no_alloc.is_some() {
@@ -38068,7 +38069,7 @@ impl Checker {
             return None;
         }
         stack.push(key.clone());
-        let computed = self.compute_niche_plan(module, name, span, stack);
+        let computed = self.compute_niche_plan(module, name, span, stack, None);
         stack.pop();
         match computed {
             Ok(plan) => {
@@ -38196,7 +38197,7 @@ impl Checker {
             if recipe.record {
                 return Err(err("repr(niche) applies only to data declarations".into()));
             }
-            let plan = self.compute_niche_plan(&recipe.module, &recipe.name, span, stack)?;
+            let plan = self.compute_niche_plan(&recipe.module, &recipe.name, span, stack, None)?;
             let carrier = plan.carrier;
             for (_, cname, cplan) in &plan.by_tag {
                 self.niche_ctors.insert(fn_id(&recipe.module, cname), (carrier, cplan.clone()));
@@ -38280,6 +38281,11 @@ impl Checker {
         let mut out: Vec<AbiField> = Vec::new();
         for (n, t, fr) in &fields {
             let (size, nat) = self.field_size_align(t, span, stack)?;
+            let (size, nat) = if repr.value {
+                self.pod_value_layout(t).map_or((size, nat), |layout| (layout.size, layout.align))
+            } else {
+                (size, nat)
+            };
             let mut align = nat;
             if let Some(raise) = fr.align {
                 if raise < nat {
@@ -38862,6 +38868,41 @@ impl Checker {
         }
     }
 
+    /// Re-run the layout recipe at the applied type, before its arguments
+    /// lose their domains to representation classes. Never install this
+    /// result in the declaration-wide table: another use may have no niche.
+    fn specialized_result_niche(&mut self, ty: &Ty, span: ast::Span) -> Option<(usize, i64)> {
+        let Ty::Adt(owner, args) = ty else { return None };
+        let kind = self.known_type(owner)?;
+        if kind.arity != args.len() || args.is_empty() || kind.ctors.len() != 2
+            || kind.opaque || self.open_data_families.contains(owner.as_str())
+        {
+            return None;
+        }
+        // A single reserved word can only replace the tag for a
+        // nullary/unary pair. Skip lists, results and indexed families
+        // before substituting or computing any nested layouts.
+        if !kind.param_kinds.iter().all(|k| matches!(k, ParamKind::Type)) {
+            return None;
+        }
+        let mut arities = [0; 2];
+        for (i, (name, _)) in kind.ctors.iter().enumerate() {
+            let ctor = self.qualified.get(&(kind.module.clone(), name.clone()))?;
+            let ValueKind::Ctor { runtime_arity, .. } = &ctor.kind else { return None };
+            arities[i] = *runtime_arity;
+        }
+        if !matches!(arities, [0, 1] | [1, 0]) {
+            return None;
+        }
+        let key = (kind.module.clone(), kind.name.clone());
+        let plan = self.compute_niche_plan(&key.0, &key.1, span, &mut vec![key.clone()], Some(args)).ok()?;
+        match plan.by_tag.as_slice() {
+            [(tag, _, NicheCtorPlan::Nullary { sentinel }), (_, _, NicheCtorPlan::Payload { range: None, .. })]
+                if plan.carrier == Class::Raw => Some((*tag, *sentinel)),
+            _ => None,
+        }
+    }
+
     #[crate::grows_stack]
     fn compute_niche_plan(
         &mut self,
@@ -38869,6 +38910,7 @@ impl Checker {
         name: &str,
         span: ast::Span,
         stack: &mut Vec<(String, String)>,
+        actuals: Option<&[Ty]>,
     ) -> Result<NichePlan> {
         let err = |m: String| Error::at(span, m);
         let kind = self
@@ -38892,12 +38934,18 @@ impl Checker {
                 .get(&(module.to_string(), cname.clone()))
                 .ok_or_else(|| err(format!("constructor {cname} not found")))?;
             let runtime_fields: Vec<Ty> = match &v.kind {
-                ValueKind::Ctor { field_tys, field_erased, .. } => field_tys
-                    .iter()
-                    .zip(field_erased.iter())
-                    .filter(|(_, e)| !**e)
-                    .map(|(t, _)| t.clone())
-                    .collect(),
+                ValueKind::Ctor { field_tys, field_erased, ty_params, .. } => {
+                    let subst = actuals.map(|args| ty_params.iter().cloned().zip(args.iter().cloned()).collect());
+                    field_tys
+                        .iter()
+                        .zip(field_erased.iter())
+                        .filter(|(_, e)| !**e)
+                        .map(|(t, _)| match &subst {
+                            Some(env) => Self::subst_ty(t, env),
+                            None => t.clone(),
+                        })
+                        .collect()
+                }
                 _ => Vec::new(),
             };
             if runtime_fields.is_empty() {
@@ -40973,7 +41021,7 @@ impl Checker {
                             self.push_dispatch_facts(&local, callee_arity, dispatch, &mut iface);
                         }
                         if let Some(facts) =
-                            self.safety_facts.get(fn_id(&d.module, &d.name).0.as_str())
+                            self.safety_facts.get(fn_id(&d.module, &d.name).as_str())
                         {
                             iface.assertions.push(crate::interface::AssertionFact {
                                 name: local.clone(),
@@ -40989,7 +41037,7 @@ impl Checker {
                         // manifest identifies what claimed guarantees
                         // rely on).
                         if let Some(facts) =
-                            self.contract_facts.get(fn_id(&d.module, &d.name).0.as_str())
+                            self.contract_facts.get(fn_id(&d.module, &d.name).as_str())
                         {
                             for f in facts {
                                 iface.contracts.push(crate::interface::ContractFact {
@@ -41315,7 +41363,7 @@ impl Checker {
             });
             let definition = members.definitions.get(&i.base_id).copied();
             iface.exports.instances.push(InstanceExport {
-                id: i.base_id.0.to_string(),
+                id: i.base_id.to_string(),
                 class,
                 target,
                 method_bodies: if resolved.is_some() {
@@ -41331,17 +41379,17 @@ impl Checker {
                     })
                 }).collect(),
                 ctx: context,
-                methods: definition.map(|definition| definition.methods.iter().map(|method| method.0.to_string()).collect())
+                methods: definition.map(|definition| definition.methods.iter().map(|method| method.to_string()).collect())
                     .unwrap_or_default(),
                 implicit: i.implicit,
             });
             if let Some(definition) = definition {
                 let mod_prefix = format!("{module}.");
                 for method_gid in &definition.methods {
-                    let Some((owner, method_name)) = method_gid.0.rsplit_once('.') else { continue };
+                    let Some((owner, method_name)) = method_gid.parts() else { continue };
                     let unit_key = (owner.to_string(), method_name.to_string());
                     let export_name = method_gid
-                        .0
+                        .symbol()
                         .strip_prefix(&mod_prefix)
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("{}.{}", i.name, method_name));
@@ -41353,8 +41401,8 @@ impl Checker {
                             .unwrap_or_else(|| self.method_unit_arity(&unit_key).unwrap_or(0) as u32);
                         self.push_dispatch_facts(&export_name, callee_arity, dispatch, &mut iface);
                     }
-                    if method_gid.0.starts_with(&mod_prefix) {
-                        if let Some(facts) = self.safety_facts.get(method_gid.0.as_str()) {
+                    if method_gid.as_str().starts_with(&mod_prefix) {
+                        if let Some(facts) = self.safety_facts.get(method_gid.as_str()) {
                             if !iface.assertions.iter().any(|a| a.name == export_name) {
                                 iface.assertions.push(crate::interface::AssertionFact {
                                     name: export_name,
@@ -41852,10 +41900,6 @@ fn interface_module_order<'a>(
     }
     let mut ordered_sccs = Vec::new();
     let plan_names: Vec<String> = plans.iter().map(|p| p.module.name.text.clone()).collect();
-    let plan_owners: Vec<&str> = plan_names
-        .iter()
-        .map(|n| module_owners.get(n).map(String::as_str).unwrap_or("__root__"))
-        .collect();
     let mut plan_slots: Vec<Option<InterfacePlan<'a>>> = plans.into_iter().map(Some).collect();
     for mut component in crate::core::strongly_connected(&edges) {
         if component.len() > 1 {
@@ -41864,8 +41908,11 @@ fn interface_module_order<'a>(
             let same_family = component.iter().all(|&idx| {
                 family_root_of(&parent_of, plan_names[idx].as_str()) == root0
             });
-            let owner0 = plan_owners[component[0]];
-            let same_pkg = component.iter().all(|&idx| plan_owners[idx] == owner0);
+            // Only a known common package can admit a cross-family cycle.
+            // Two loose files have no package identity to compare.
+            let same_pkg = module_owners.get(first_name).is_some_and(|owner| {
+                component.iter().all(|&idx| module_owners.get(&plan_names[idx]) == Some(owner))
+            });
             if !same_family && !same_pkg {
                 return Err(Error::plain(format!(
                     "interface import cycle through {}",
@@ -43869,7 +43916,7 @@ fn check_program_multi_full_prepared_core(
                     let identity = fn_id(module, name);
                     bindings.push(crate::native_wire::NativeBinding {
                         mutator: c.mutation_plugin_ids.contains(&identity),
-                        identity: identity.0.to_string(),
+                        identity: identity.to_string(),
                         resolved,
                     });
                 }
@@ -44028,17 +44075,17 @@ fn check_program_multi_full_prepared_core(
             let prefix = format!("{module}.");
             let mut byte_free = std::collections::BTreeMap::new();
             for (gid, &arity) in &c.byte_free_units {
-                if gid.0.starts_with(&prefix) {
+                if gid.as_str().starts_with(&prefix) {
                     byte_free.insert(
-                        gid.0.to_string(),
+                        gid.to_string(),
                         crate::interface::JsonValue::Num(arity as u64),
                     );
                 }
             }
             let mut newly_byte_free: Vec<(GlobalId, usize)> = Vec::new();
             for (gid, (params, body)) in &c.erasure_bodies {
-                if gid.0.starts_with(&prefix)
-                    && !byte_free.contains_key(gid.0.as_str())
+                if gid.as_str().starts_with(&prefix)
+                    && !byte_free.contains_key(gid.as_str())
                     && c.unit_is_byte_free(
                         gid,
                         params.len(),
@@ -44049,7 +44096,7 @@ fn check_program_multi_full_prepared_core(
                     )
                 {
                     byte_free.insert(
-                        gid.0.to_string(),
+                        gid.to_string(),
                         crate::interface::JsonValue::Num(params.len() as u64),
                     );
                     newly_byte_free.push((gid.clone(), params.len()));
@@ -45291,15 +45338,15 @@ impl Checker {
     #[crate::grows_stack]
     fn compile_unit(&mut self, cx: &mut StageCx, module: &str, name: &str) -> Result<()> {
         let id = fn_id(module, name);
-        if cx.fns.contains_key(id.0.as_str()) {
+        if cx.fns.contains_key(id.as_str()) {
             return Ok(());
         }
         // Compiled already, for another evaluation context (a literal fold
         // or a quotation hole checked while the rule was typed): its units
         // are kept, so this context gets the same code.
-        if let Some(units) = self.staging_fns.get(id.0.as_str()) {
+        if let Some(units) = self.staging_fns.get(id.as_str()) {
             for f in units {
-                cx.fns.insert(f.id.0.to_string(), f.clone());
+                cx.fns.insert(f.id.to_string(), f.clone());
             }
             return Ok(());
         }
@@ -45318,9 +45365,9 @@ impl Checker {
         r?;
         let units: Vec<crate::core::FnDef> = self.fns.drain(before..).collect();
         for f in &units {
-            cx.fns.insert(f.id.0.to_string(), f.clone());
+            cx.fns.insert(f.id.to_string(), f.clone());
         }
-        self.staging_fns.insert(id.0.to_string(), units);
+        self.staging_fns.insert(id.to_string(), units);
         self.checked_early.insert((module.to_string(), name.to_string()));
         Ok(())
     }
@@ -45942,7 +45989,7 @@ impl Checker {
         self.compile_time = false;
         r?;
         for f in self.fns.drain(before..) {
-            cx.fns.insert(f.id.0.to_string(), f);
+            cx.fns.insert(f.id.to_string(), f);
         }
         // Interpretation: the generator's own scope.
         cx.def_module = module.clone();
@@ -47482,7 +47529,7 @@ impl Checker {
     /// Evaluate a compiled function at compile time, applied to `args`.
     #[crate::grows_stack]
     fn eval_fn(&mut self, cx: &mut StageCx, id: &GlobalId, args: Vec<Value>) -> Result<Value> {
-        let f = self.global_value(cx, &id.0)?;
+        let f = self.global_value(cx, &id.symbol())?;
         self.apply_value(cx, f, args)
     }
 
@@ -47491,9 +47538,9 @@ impl Checker {
     fn global_value(&mut self, cx: &mut StageCx, id: &str) -> Result<Value> {
         let call = self.stage_calls.borrow().get(id).cloned();
         if let Some(call) = call {
-            self.ensure_fn(cx, &call.target.0)?;
+            self.ensure_fn(cx, &call.target.symbol())?;
             let types = self.stage_call_bindings(cx, &call)?;
-            let mut value = self.global_value(cx, &call.target.0)?;
+            let mut value = self.global_value(cx, &call.target.symbol())?;
             if let Value::Clos { fn_id, .. } = &mut value {
                 *fn_id = self.stage_invocation(cx, fn_id.clone(), types);
             }
@@ -47538,7 +47585,7 @@ impl Checker {
     fn closure_of(&self, f: &crate::core::FnDef) -> Value {
         if let Some((tag, arity)) = f.ctor {
             return Value::CtorFn {
-                unit: f.id.0.to_string(),
+                unit: f.id.to_string(),
                 tag,
                 arity,
                 args: Vec::new(),
@@ -47566,7 +47613,7 @@ impl Checker {
         if cx.fns.contains_key(id) {
             return Ok(());
         }
-        if let Some(f) = self.fns.iter().find(|f| f.id.0 == id).cloned() {
+        if let Some(f) = self.fns.iter().find(|f| f.id.symbol() == id).cloned() {
             cx.fns.insert(id.to_string(), f);
             return Ok(());
         }
@@ -47582,7 +47629,7 @@ impl Checker {
             // An instance method: compile the instance on demand.
             let (module, inst) = (parts[0].to_string(), parts[1].to_string());
             self.ensure_instance(cx, &module, &inst)?;
-            if let Some(f) = self.fns.iter().find(|f| f.id.0 == id).cloned() {
+            if let Some(f) = self.fns.iter().find(|f| f.id.symbol() == id).cloned() {
                 cx.fns.insert(id.to_string(), f);
                 return Ok(());
             }
@@ -47594,7 +47641,7 @@ impl Checker {
         if cx.fns.contains_key(id) {
             return Ok(());
         }
-        if let Some(f) = self.fns.iter().find(|f| f.id.0 == id).cloned() {
+        if let Some(f) = self.fns.iter().find(|f| f.id.symbol() == id).cloned() {
             cx.fns.insert(id.to_string(), f);
             return Ok(());
         }
@@ -47633,7 +47680,7 @@ impl Checker {
         if self.checking_definitions.contains(&id) {
             return Err(Error::plain(format!(
                 "compile-time evaluation needs `{}`, whose definition is still being checked (a definition cannot run itself at compile time from its own body)",
-                id.0
+                id.symbol()
             )));
         }
         let mut eqs: Vec<_> = self.top_equations(module, name)
@@ -47664,7 +47711,7 @@ impl Checker {
             checker.check_equations(name, &id, &scheme, &equation_refs, Vec::new())
         })?;
         for f in self.fns[before..].iter() {
-            cx.fns.insert(f.id.0.to_string(), f.clone());
+            cx.fns.insert(f.id.to_string(), f.clone());
         }
         self.checked_early.insert(key);
         Ok(())
@@ -47711,7 +47758,7 @@ impl Checker {
             checker.check_instance_for(module, &inst, true)
         })?;
         for f in self.fns[before..].iter() {
-            cx.fns.insert(f.id.0.to_string(), f.clone());
+            cx.fns.insert(f.id.to_string(), f.clone());
         }
         Ok(())
     }
@@ -47726,7 +47773,7 @@ impl Checker {
     ) -> Result<Value> {
         use crate::core::Core;
         if let Core::InstDict(symbol, arguments, _) = dictionary {
-            if let Some(identity) = symbol.0.strip_suffix("#self") {
+            if let Some(identity) = symbol.as_str().strip_suffix("#self") {
                 // Runtime lowering turns a callable self projection into
                 // this exact instance's method over its captured context.
                 // Interpret that same operation instead of searching for
@@ -47736,7 +47783,7 @@ impl Checker {
                 }
                 let (module, name) = identity.rsplit_once('.').unwrap_or(("", identity));
                 self.ensure_instance(cx, module, name)?;
-                let definition = self.instance_defs.iter().find(|instance| instance.id.0 == identity)
+                let definition = self.instance_defs.iter().find(|instance| instance.id.symbol() == identity)
                     .cloned().ok_or_else(|| Error::plain("dictionary self projection has no checked instance"))?;
                 for method in &definition.methods {
                     let function = self.fns.iter().find(|function| function.id == *method)
@@ -47747,8 +47794,8 @@ impl Checker {
                 }
                 let method = definition.methods.get(slot).cloned()
                     .ok_or_else(|| Error::plain("dictionary self slot is absent from the actual instance"))?;
-                self.ensure_fn(cx, &method.0)?;
-                let arity = cx.fns.get(method.0.as_str()).unwrap().params.len();
+                self.ensure_fn(cx, &method.symbol())?;
+                let arity = cx.fns.get(method.as_str()).unwrap().params.len();
                 let mut captured = Vec::new();
                 for argument in arguments {
                     captured.push(self.eval_core(cx, argument, frame)?);
@@ -47818,7 +47865,7 @@ impl Checker {
                 // The representation constructor applied to a buffer
                 // word: the same `Value` shape a constructor call
                 // produces, so the `String` patterns match it.
-                let cv = self.global_value(cx, &ctor.0)?;
+                let cv = self.global_value(cx, &ctor.symbol())?;
                 let buf =
                     std::rc::Rc::new(std::cell::RefCell::new(bytes.clone()));
                 self.apply_value(cx, cv, vec![Value::Bytes(buf)])?
@@ -47830,18 +47877,18 @@ impl Checker {
                 Error::plain(format!("internal error: unbound local {} at compile time", l.0))
             })?,
             Core::Global(g, _) => {
-                let v = self.global_value(cx, &g.0)?;
+                let v = self.global_value(cx, &g.symbol())?;
                 self.deref_value(cx, v)?
             }
             Core::Ctor(g, _) => {
-                let v = self.global_value(cx, &g.0)?;
+                let v = self.global_value(cx, &g.symbol())?;
                 self.deref_value(cx, v)?
             }
             Core::Foreign(unit) => match meta_builtin_arity(unit) {
                 // A relational primitive or context function is a builtin of
                 // the compile-time interpreter, applied like a closure.
                 Some(arity) => {
-                    let v = Value::Clos { fn_id: GlobalId(unit.clone().into()), env: Vec::new(), args: Vec::new(), arity };
+                    let v = Value::Clos { fn_id: GlobalId::from_interned(unit.clone().into()), env: Vec::new(), args: Vec::new(), arity };
                     self.deref_value(cx, v)?
                 }
                 None => {
@@ -47881,16 +47928,16 @@ impl Checker {
                 // interpreter builds the same method closures from the
                 // base factory and captured dictionaries; the marker is
                 // not a separately declared source instance.
-                let base = g.0.strip_suffix("#self").unwrap_or(&g.0);
+                let base = g.as_str().strip_suffix("#self").unwrap_or(g.as_str());
                 let (module, name) = base.rsplit_once('.').unwrap_or(("", base));
                 self.ensure_instance(cx, module, name)?;
                 let def = self
                     .instance_defs
                     .iter()
-                    .find(|i| i.id.0 == base)
+                    .find(|i| i.id.symbol() == base)
                     .cloned()
                     .ok_or_else(|| {
-                        Error::plain(format!("internal error: no instance code for {}", g.0))
+                        Error::plain(format!("internal error: no instance code for {}", g.symbol()))
                     })?;
                 let mut subs = Vec::new();
                 for a in args {
@@ -47904,7 +47951,7 @@ impl Checker {
                         .find(|f| f.id == *m)
                         .cloned()
                         .ok_or_else(|| {
-                            Error::plain(format!("internal error: no method code for {}", m.0))
+                            Error::plain(format!("internal error: no method code for {}", m.symbol()))
                         })?;
                     let arity = f.params.len();
                     methods.push(Value::Clos {
@@ -47929,7 +47976,7 @@ impl Checker {
                 for a in env {
                     captured.push(self.eval_core(cx, a, frame)?);
                 }
-                let arity = match cx.fns.get(fn_id.0.as_str()) {
+                let arity = match cx.fns.get(fn_id.as_str()) {
                     // Hoisted units include their captured environment in
                     // params; those slots are already supplied by this closure.
                     Some(f) => f.params.len() - captured.len(),
@@ -48202,12 +48249,12 @@ impl Checker {
         }
         match f {
             Value::Clos { fn_id, mut env, args: mut acc, arity } => {
-                let (body_id, mut types) = cx.invocations.get(fn_id.0.as_str()).cloned()
+                let (body_id, mut types) = cx.invocations.get(fn_id.as_str()).cloned()
                     .unwrap_or_else(|| (fn_id.clone(), StageTypeBindings::default()));
                 acc.append(&mut args);
                 let arity = if arity == usize::MAX {
-                    self.ensure_fn(cx, &body_id.0)?;
-                    cx.fns.get(body_id.0.as_str()).map(|f| f.params.len() - env.len()).unwrap_or(0)
+                    self.ensure_fn(cx, &body_id.symbol())?;
+                    cx.fns.get(body_id.as_str()).map(|f| f.params.len() - env.len()).unwrap_or(0)
                 } else {
                     arity
                 };
@@ -48215,8 +48262,8 @@ impl Checker {
                     return Ok(Value::Clos { fn_id, env, args: acc, arity });
                 }
                 let (now, rest) = acc.split_at(arity);
-                if meta_builtin_arity(&fn_id.0).is_some() {
-                    let r = self.eval_meta_builtin(&fn_id.0)?;
+                if meta_builtin_arity(&fn_id.symbol()).is_some() {
+                    let r = self.eval_meta_builtin(&fn_id.symbol())?;
                     return if rest.is_empty() {
                         Ok(r)
                     } else {
@@ -48224,23 +48271,23 @@ impl Checker {
                     };
                 }
                 env.extend(now.iter().cloned());
-                self.ensure_fn(cx, &body_id.0)?;
-                if cx.fns.get(body_id.0.as_str()).is_some_and(|f| f.meta.prim_body) {
-                    let r = self.eval_prim_plan(&body_id.0, now)?;
+                self.ensure_fn(cx, &body_id.symbol())?;
+                if cx.fns.get(body_id.as_str()).is_some_and(|f| f.meta.prim_body) {
+                    let r = self.eval_prim_plan(&body_id.symbol(), now)?;
                     return if rest.is_empty() {
                         Ok(r)
                     } else {
                         self.apply_value(cx, r, rest.to_vec())
                     };
                 }
-                if let Some((_, scope)) = self.stage_definition_scopes.get(body_id.0.as_str()).cloned() {
+                if let Some((_, scope)) = self.stage_definition_scopes.get(body_id.as_str()).cloned() {
                     self.fill_stage_scope(&mut types, &scope);
                 }
                 let body = cx
                     .fns
-                    .get(body_id.0.as_str())
+                    .get(body_id.as_str())
                     .map(|f| f.body.clone())
-                    .ok_or_else(|| Error::plain(format!("internal error: no code for {}", fn_id.0)))?;
+                    .ok_or_else(|| Error::plain(format!("internal error: no code for {}", fn_id.symbol())))?;
                 // A function's templates resolve at its definition site,
                 // and its literal syntax was written in its module. The
                 // unit name carries into expansion provenance.
@@ -48252,14 +48299,14 @@ impl Checker {
                 {
                     // Strip a hoisted-lambda suffix, then the name.
                     let base = if body_id
-                        .0
+                        .symbol()
                         .rsplit_once('.')
                         .map(|(_, last)| last.starts_with("lam"))
                         .unwrap_or(false)
                     {
-                        body_id.0.rsplit_once('.').map(|(p, _)| p.to_string()).unwrap_or_default()
+                        body_id.parts().map(|(p, _)| p.to_string()).unwrap_or_default()
                     } else {
-                        body_id.0.to_string()
+                        body_id.to_string()
                     };
                     if let Some((m, n)) = base.rsplit_once('.') {
                         cx.def_module = m.to_string();
@@ -52024,19 +52071,19 @@ impl Checker {
         // Elaborate to code exactly like a definition body (dictionary
         // solving, literal resolution, the collection fold, lambda
         // hoisting) and run it through the evaluator.
-        let id = GlobalId(format!("{}.probe", p.module).into());
+        let id = GlobalId::from_interned(format!("{}.probe", p.module).into());
         let mut body = ecore;
         self.fill_evidence(&mut body, &sol)?;
         let lits = self.resolved_literals()?;
         let vals = self.resolved_idx_args()?;
         resolve_lit_words(&mut body, &lits);
         resolve_idx_words(&mut body, &vals);
-        self.fold_pass(&mut body, &id.0.clone(), true);
+        self.fold_pass(&mut body, &id.symbol().clone(), true);
         let mut hoisted = Vec::new();
-        hoist_lambdas(&mut body, &id.0, self.hoist_counter(&id.0), &mut hoisted);
+        hoist_lambdas(&mut body, &id.symbol(), self.hoist_counter(&id.symbol()), &mut hoisted);
         if hoisted.iter().any(|h| h.poly.is_some()) {
             return Err(Error::plain(format!(
-                "{} builds a polymorphic value at compile time, which staging does not support yet (design/rank-n-polymorphism.md section 7)", id.0)));
+                "{} builds a polymorphic value at compile time, which staging does not support yet (design/rank-n-polymorphism.md section 7)", id.symbol())));
         }
         let before = self.fns.len();
         // A probe runs at compile time only; its classes are never read.
@@ -54420,7 +54467,7 @@ impl Checker {
         // would apply the hint to every same-named function in every package,
         // beyond what `authorize_meta_sink_write` authorized.
         for f in &mut self.fns {
-            if f.id.0 != qualified {
+            if f.id.symbol() != qualified {
                 continue;
             }
             match hint_kind {
@@ -56556,7 +56603,7 @@ impl Checker {
             use crate::core::Core;
             match e {
                 Core::Global(g, _) => {
-                    let full = g.0.as_ref();
+                    let full = g.as_str();
                     let key = full
                         .rsplit_once('.')
                         .map(|(m, n)| (m.to_string(), n.to_string()))
@@ -56691,7 +56738,7 @@ impl Checker {
                         || checker.values.get(s).is_some_and(|vs| !vs.is_empty())
                     {
                         return Some(Core::Global(
-                            GlobalId(checker.qualify_rewrite_global(s, module).into()),
+                            GlobalId::from_interned(checker.qualify_rewrite_global(s, module).into()),
                             Vec::new(),
                         ));
                     }
@@ -56713,7 +56760,7 @@ impl Checker {
                 }
                 ITerm::Num(s) => s.as_str().parse::<i64>().ok().map(Core::Int),
                 ITerm::Fn(f) => Some(Core::Global(
-                    GlobalId(checker.qualify_rewrite_global(f.as_str(), module).into()),
+                    GlobalId::from_interned(checker.qualify_rewrite_global(f.as_str(), module).into()),
                     Vec::new(),
                 )),
                 ITerm::Inst(inst) => {
@@ -56722,7 +56769,7 @@ impl Checker {
                         _ => return None,
                     };
                     let head = Core::Global(
-                        GlobalId(checker.qualify_rewrite_global(head_name, module).into()),
+                        GlobalId::from_interned(checker.qualify_rewrite_global(head_name, module).into()),
                         Vec::new(),
                     );
                     let mut args = Vec::new();
@@ -57847,16 +57894,16 @@ impl Checker {
 
         fn arg_passed_fn(e: &Core) -> Option<String> {
             match summary_value(e) {
-                Core::Global(gid, _) => Some(gid.0.to_string()),
-                Core::Lam { fn_id, .. } => Some(fn_id.0.to_string()),
+                Core::Global(gid, _) => Some(gid.to_string()),
+                Core::Lam { fn_id, .. } => Some(fn_id.to_string()),
                 _ => None,
             }
         }
 
         fn dict_head_opt(e: &Core) -> Option<String> {
             match e {
-                Core::InstDict(gid, _, _) => Some(gid.0.to_string()),
-                Core::Global(gid, _) => Some(gid.0.to_string()),
+                Core::InstDict(gid, _, _) => Some(gid.to_string()),
+                Core::Global(gid, _) => Some(gid.to_string()),
                 _ => None,
             }
         }
@@ -57874,7 +57921,7 @@ impl Checker {
                             tid,
                             &[
                                 MetaValue::global_symbol(cx.caller_sym),
-                                MetaValue::global_symbol(gid.0.as_str()),
+                                MetaValue::global_symbol(gid.as_str()),
                                 MetaValue::Symbol("Ctor".to_string()),
                                 sp.clone(),
                             ],
@@ -57889,7 +57936,7 @@ impl Checker {
                     if let Some(tid) = cx.calls_tid {
                         let call_sp = cx
                             .call_spans
-                            .get_mut(&(cx.caller_sym.to_string(), fn_id.0.to_string()))
+                            .get_mut(&(cx.caller_sym.to_string(), fn_id.to_string()))
                             .and_then(|q| q.pop_front())
                             .map(|s| MetaValue::Span(s.line(), s.col()))
                             .unwrap_or_else(|| sp.clone());
@@ -57897,20 +57944,20 @@ impl Checker {
                             tid,
                             &[
                                 MetaValue::global_symbol(cx.caller_sym),
-                                MetaValue::global_symbol(fn_id.0.as_str()),
+                                MetaValue::global_symbol(fn_id.as_str()),
                                 MetaValue::Bool(cx.in_loop),
                                 MetaValue::Bool(false),
                                 call_sp,
                             ],
                         );
                     }
-                    cx.cs.calls.push((cx.caller_sym.to_string(), fn_id.0.to_string(), is_tail));
+                    cx.cs.calls.push((cx.caller_sym.to_string(), fn_id.to_string(), is_tail));
                     for a in env {
                         walk_core(cx, a, false);
                     }
                 }
                 Core::Global(gid, _) => {
-                    if let Some((eff_sym, op_name)) = cx.op_to_effect.get(gid.0.as_str()) {
+                    if let Some((eff_sym, op_name)) = cx.op_to_effect.get(gid.as_str()) {
                         if let Some(tid) = cx.eff_ops_tid {
                             cx.engine.insert_fact(
                                 tid,
@@ -57929,7 +57976,7 @@ impl Checker {
                             tid,
                             &[
                                 MetaValue::global_symbol(cx.caller_sym),
-                                MetaValue::global_symbol(gid.0.as_str()),
+                                MetaValue::global_symbol(gid.as_str()),
                                 MetaValue::Symbol("Call".to_string()),
                                 sp.clone(),
                             ],
@@ -57942,7 +57989,7 @@ impl Checker {
                             tid,
                             &[
                                 MetaValue::global_symbol(cx.caller_sym),
-                                MetaValue::global_symbol(gid.0.as_str()),
+                                MetaValue::global_symbol(gid.as_str()),
                                 MetaValue::Symbol("Instance".to_string()),
                                 sp.clone(),
                             ],
@@ -57982,11 +58029,11 @@ impl Checker {
                     let (head, args) = call.unwrap();
                     match head {
                         Core::Global(gid, _) => {
-                            let target_in_loop = cx.in_loop || gid.0.as_str() == cx.caller_sym;
+                            let target_in_loop = cx.in_loop || gid.as_str() == cx.caller_sym;
                             if let Some(tid) = cx.calls_tid {
                                 let call_sp = cx
                                     .call_spans
-                                    .get_mut(&(cx.caller_sym.to_string(), gid.0.to_string()))
+                                    .get_mut(&(cx.caller_sym.to_string(), gid.to_string()))
                                     .and_then(|q| q.pop_front())
                                     .map(|s| MetaValue::Span(s.line(), s.col()))
                                     .unwrap_or_else(|| sp.clone());
@@ -57994,7 +58041,7 @@ impl Checker {
                                     tid,
                                     &[
                                         MetaValue::global_symbol(cx.caller_sym),
-                                        MetaValue::global_symbol(gid.0.as_str()),
+                                        MetaValue::global_symbol(gid.as_str()),
                                         MetaValue::Bool(target_in_loop),
                                         MetaValue::Bool(is_tail),
                                         call_sp,
@@ -58006,14 +58053,14 @@ impl Checker {
                                     tid,
                                     &[
                                         MetaValue::global_symbol(cx.caller_sym),
-                                        MetaValue::global_symbol(gid.0.as_str()),
+                                        MetaValue::global_symbol(gid.as_str()),
                                         MetaValue::Symbol("Call".to_string()),
                                         sp.clone(),
                                     ],
                                 );
                             }
-                            cx.cs.calls.push((cx.caller_sym.to_string(), gid.0.to_string(), is_tail));
-                            if let Some((eff_sym, op_name)) = cx.op_to_effect.get(gid.0.as_str()) {
+                            cx.cs.calls.push((cx.caller_sym.to_string(), gid.to_string(), is_tail));
+                            if let Some((eff_sym, op_name)) = cx.op_to_effect.get(gid.as_str()) {
                                 if let Some(tid) = cx.eff_ops_tid {
                                     cx.engine.insert_fact(
                                         tid,
@@ -58035,7 +58082,7 @@ impl Checker {
                                             tid,
                                             &[
                                                 MetaValue::global_symbol(cx.caller_sym),
-                                                MetaValue::global_symbol(gid.0.as_str()),
+                                                MetaValue::global_symbol(gid.as_str()),
                                                 MetaValue::Nat(arg_idx as u128),
                                                 MetaValue::global_symbol(&passed),
                                                 sp.clone(),
@@ -58044,7 +58091,7 @@ impl Checker {
                                     }
                                     cx.cs.arg_fns.push((
                                         cx.caller_sym.to_string(),
-                                        gid.0.to_string(),
+                                        gid.to_string(),
                                         arg_idx as u16,
                                         passed.clone(),
                                     ));
@@ -58054,7 +58101,7 @@ impl Checker {
                                                 tid,
                                                 &[
                                                     MetaValue::global_symbol(cx.caller_sym),
-                                                    MetaValue::global_symbol(gid.0.as_str()),
+                                                    MetaValue::global_symbol(gid.as_str()),
                                                     MetaValue::String(format!("arg_{arg_idx}")),
                                                     MetaValue::global_symbol(&passed),
                                                     sp.clone(),
@@ -58063,7 +58110,7 @@ impl Checker {
                                         }
                                         cx.cs.handler_bindings.push((
                                             cx.caller_sym.to_string(),
-                                            gid.0.to_string(),
+                                            gid.to_string(),
                                             passed,
                                         ));
                                     }
@@ -58512,7 +58559,7 @@ impl Checker {
                     return out;
                 }
                 if let Core::Global(callee_gid, _) = head {
-                    let callee_s = callee_gid.0.as_ref();
+                    let callee_s = callee_gid.as_str();
                     if known_summarized.known.contains(callee_s) {
                         let Some(cal_edges) = fn_summaries.get(callee_s) else {
                             return Vec::new();
@@ -58843,7 +58890,7 @@ impl Checker {
             while let Some(node) = stack.pop() {
                 match node {
                     Core::Global(gid, _) => {
-                        let s = gid.0.as_str();
+                        let s = gid.as_str();
                         if known.contains(s) {
                             out.insert(s);
                         }
@@ -58939,7 +58986,7 @@ impl Checker {
         let summary_owner = |id: GlobalId| {
             if self.source_captures.get(&id).is_some_and(|s| s.is_proof_only()) { return None; }
             let owner = self.specialization_owners.get(&id).map(String::as_str)
-                .unwrap_or_else(|| id.0.as_str().rsplit_once('.').map(|(m, _)| m).unwrap_or(""));
+                .unwrap_or_else(|| id.as_str().rsplit_once('.').map(|(m, _)| m).unwrap_or(""));
             (owner != "<builtin>" && !self.embedded_modules.contains(owner)).then_some(owner)
         };
         let mut summary_fns: Vec<&crate::core::FnDef> = self
@@ -58947,9 +58994,9 @@ impl Checker {
             .iter()
             .filter(|f| summary_owner(f.id).is_some())
             .collect();
-        summary_fns.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+        summary_fns.sort_by(|a, b| a.id.symbol().cmp(&b.id.symbol()));
         for f in &summary_fns {
-            known_summarized.insert(f.id.0.to_string());
+            known_summarized.insert(f.id.to_string());
         }
         let mut rev_deps: HashMap<&str, Vec<usize>> = HashMap::with_capacity(summary_fns.len());
         let mut callees_scratch: HashSet<&str> = HashSet::new();
@@ -58980,15 +59027,15 @@ impl Checker {
                     &mut interner,
                     &mut f_edges,
                 );
-                let prev = compact_summaries.get(f.id.0.as_str());
+                let prev = compact_summaries.get(f.id.as_str());
                 let differs = match prev {
                     None => !f_edges.is_empty(),
                     Some(p) => p != &f_edges,
                 };
                 if differs {
-                    compact_summaries.insert(f.id.0.to_string(), f_edges);
+                    compact_summaries.insert(f.id.to_string(), f_edges);
                     changed = true;
-                    if let Some(callers) = rev_deps.get(f.id.0.as_str()) {
+                    if let Some(callers) = rev_deps.get(f.id.as_str()) {
                         for &caller_idx in callers {
                             next_dirty[caller_idx] = true;
                         }
@@ -59027,7 +59074,7 @@ impl Checker {
             let (alloc_sites, core_nodes) = {
                 let mut cx = WalkCx {
                     capture: capture(f.id),
-                    caller_sym: &f.id.0,
+                    caller_sym: &f.id.symbol(),
                     caller_mod: fn_mod,
                     param_locals: &param_locals,
                     op_to_effect: &op_to_effect,
@@ -59050,7 +59097,7 @@ impl Checker {
                 (cx.alloc_sites, cx.core_nodes)
             };
             let f_edges = flow_summaries_map
-                .get(f.id.0.as_ref())
+                .get(f.id.symbol().as_ref())
                 .cloned()
                 .unwrap_or_default();
             if !f_edges.is_empty() {
@@ -59069,7 +59116,7 @@ impl Checker {
                         engine.insert_fact(
                             df_sum_tid,
                             &[
-                                MetaValue::global_symbol(f.id.0.as_str()),
+                                MetaValue::global_symbol(f.id.as_str()),
                                 MetaValue::String(in_p),
                                 MetaValue::String(out_p),
                                 MetaValue::Symbol(fe.kind.clone()),
@@ -59077,15 +59124,15 @@ impl Checker {
                         );
                     }
                 }
-                cs.flow_summary.push((f.id.0.to_string(), f_edges));
+                cs.flow_summary.push((f.id.to_string(), f_edges));
             }
             let allocates = alloc_sites > 0;
-            cs.fn_allocs.push((f.id.0.to_string(), allocates));
+            cs.fn_allocs.push((f.id.to_string(), allocates));
             if let Some(tid) = fn_allocs_tid {
                 engine.insert_fact(
                     tid,
                     &[
-                        MetaValue::global_symbol(f.id.0.as_str()),
+                        MetaValue::global_symbol(f.id.as_str()),
                         MetaValue::Bool(allocates),
                         MetaValue::Nat(alloc_sites as u128),
                     ],
@@ -59095,7 +59142,7 @@ impl Checker {
                 engine.insert_fact(
                     tid,
                     &[
-                        MetaValue::global_symbol(f.id.0.as_str()),
+                        MetaValue::global_symbol(f.id.as_str()),
                         MetaValue::Nat(core_nodes as u128),
                         MetaValue::Nat((core_nodes * 16) as u128),
                         MetaValue::Nat(0),
@@ -60775,9 +60822,9 @@ impl Checker {
         if self.step3_demand.any_core() {
             let mut fns_by_sym = HashMap::new();
             for f in &self.fns {
-                let fn_mod = f.id.0.rsplit_once('.').map(|(m, _)| m).unwrap_or("");
+                let fn_mod = f.id.parts().map(|(m, _)| m).unwrap_or("");
                 if fn_mod != "<builtin>" && !self.embedded_modules.contains(fn_mod) {
-                    fns_by_sym.insert(f.id.0.to_string(), f.clone());
+                    fns_by_sym.insert(f.id.to_string(), f.clone());
                 }
             }
             let provider = CheckerCoreProvider {
@@ -61768,7 +61815,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.main"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.main"));
     }
 
     #[test]
@@ -61785,8 +61832,8 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "parent/child.child-val"));
-        assert!(prog.fns.iter().any(|f| f.id.0 == "parent/child/leaf.leaf-val"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "parent/child.child-val"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "parent/child/leaf.leaf-val"));
     }
 
     #[test]
@@ -61808,7 +61855,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.main"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.main"));
     }
 
     #[test]
@@ -61820,7 +61867,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "parent/word/le.le-fn"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "parent/word/le.le-fn"));
     }
 
     #[test]
@@ -61834,7 +61881,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog1.fns.iter().any(|f| f.id.0 == "app/main.main"));
+        assert!(prog1.fns.iter().any(|f| f.id.symbol() == "app/main.main"));
 
         // 2. 3-level downward inheritance closure (`parent2` -> `pub-sub` -> `pub-sub/deep`).
         let three_level_src = crate::cinch_corpus::source("src_check_decls", "m1_2a_mutual_parent_child_3level_closure_parent_sig_child_type_and_selective_import_export_module_3");
@@ -61872,7 +61919,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog1.fns.iter().any(|f| f.id.0 == "app/main.main"));
+        assert!(prog1.fns.iter().any(|f| f.id.symbol() == "app/main.main"));
 
         let prog2 = check_draft_03_units(
             &[
@@ -61883,7 +61930,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog2.fns.iter().any(|f| f.id.0 == "app/main.unbox-u"));
+        assert!(prog2.fns.iter().any(|f| f.id.symbol() == "app/main.unbox-u"));
     }
 
     #[test]
@@ -61897,8 +61944,8 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.unbox-q"));
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.use-co"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.unbox-q"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.use-co"));
     }
 
     #[test]
@@ -61910,8 +61957,8 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "parent.use-grand"));
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.use-parent-g"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "parent.use-grand"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.use-parent-g"));
     }
 
     #[test]
@@ -61929,7 +61976,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog1.fns.iter().any(|f| f.id.0 == "app/main.use-q"));
+        assert!(prog1.fns.iter().any(|f| f.id.symbol() == "app/main.use-q"));
 
         let prog2 = check_draft_03_units(
             &[
@@ -61940,7 +61987,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog2.fns.iter().any(|f| f.id.0 == "app/main.use-u"));
+        assert!(prog2.fns.iter().any(|f| f.id.symbol() == "app/main.use-u"));
     }
 
     #[test]
@@ -61962,7 +62009,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog1.fns.iter().any(|f| f.id.0 == "app/main.run-q"));
+        assert!(prog1.fns.iter().any(|f| f.id.symbol() == "app/main.run-q"));
 
         let prog2 = check_draft_03_units(
             &[
@@ -61973,7 +62020,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog2.fns.iter().any(|f| f.id.0 == "app/main.run-u"));
+        assert!(prog2.fns.iter().any(|f| f.id.symbol() == "app/main.run-u"));
     }
 
     #[test]
@@ -61993,7 +62040,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.use-all"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.use-all"));
     }
 
     #[test]
@@ -62005,7 +62052,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.main"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.main"));
     }
 }
 
@@ -62147,14 +62194,14 @@ mod m1_2b_tests {
     fn ctors_methods_effects_and_let_locals_support_explicit_apps() {
         let src = crate::cinch_corpus::source("src_check_decls", "ctors_methods_effects_and_let_locals_support_explicit_apps");
         let (prog, _) = check_d03(src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.use-all"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.use-all"));
     }
 
     #[test]
     fn effect_row_explicit_apps_and_named_supplies() {
         let src = crate::cinch_corpus::source("src_check_decls", "effect_row_explicit_apps_and_named_supplies");
         let (prog, _) = check_d03(src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.wrap-named"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.wrap-named"));
     }
 
     #[test]
@@ -62218,7 +62265,7 @@ mod m1_2b_tests {
     fn effect_op_indexed_ctor_total_parity_and_capability_supplies() {
         let src = crate::cinch_corpus::source("src_check_decls", "effect_op_indexed_ctor_total_parity_and_capability_supplies");
         let (prog, ifaces) = check_d03(src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.use-effects"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.use-effects"));
         let iface = ifaces.iter().find(|i| i.module == "Main").unwrap();
         let val = iface.exports.values.iter().find(|v| v.name == "use-effects").unwrap();
         assert!(!val.scheme.contains("::"));
@@ -62282,7 +62329,7 @@ mod m1_2b_tests {
             "main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "main.main"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "main.main"));
         let lib_iface = ifaces.iter().find(|i| i.module == "lib").unwrap();
         assert!(
             lib_iface.exports.instances.len() >= 7,
@@ -62330,7 +62377,7 @@ mod m1_2b_tests {
         // 2. Positive: Prop, Val(Bytes), and callback [..e] Row classification without duplication
         let ok_kinds = crate::cinch_corpus::source("src_check_decls", "data_ctor_omitted_forall_kind_validation_and_ordering_2");
         let (prog, _) = check_d03(ok_kinds).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.use-cb"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.use-cb"));
 
         // 3. Complete explicit ctor `forall` overrides quantifier order (`[k, a]` -> `VCons @2 @Int`),
         //    while partial ctor `forall` keeps header-first (`[a, k]` -> `VCons @Int @2`).
@@ -62348,8 +62395,8 @@ mod m1_2b_tests {
     fn handle_cps_typeapp_capapply_and_curried_named_supplies() {
         let src = crate::cinch_corpus::source("src_check_decls", "handle_cps_typeapp_capapply_and_curried_named_supplies");
         let (prog, _) = check_d03(src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.test-cps"));
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.test-echo"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.test-cps"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.test-echo"));
 
         // Linear `%1` captured across `(higher (ask ())) @Int` inside an aborting handler must be rejected
         let linear_abort = crate::cinch_corpus::source("src_check_decls", "handle_cps_typeapp_capapply_and_curried_named_supplies_2");
@@ -62374,7 +62421,7 @@ mod m1_2b_tests {
             "main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "main.run"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "main.run"));
         let mod_iface = ifaces.iter().find(|i| i.module == "mod").unwrap();
         for p in &mod_iface.params {
             assert!(!p.contains("::"), "ModParam.sig used `::`: {p}");
@@ -62452,7 +62499,7 @@ mod draft_03_m1_2c_tests {
         // Draft 0.3 Ty::Display & analysis row-tail `..e` formatting.
         let src = crate::cinch_corpus::source("src_check_decls", "effect_thunk_auto_thunking_forcing_and_nullary_ops");
         let (prog, ifaces) = check_d03_m12c(src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.read-nullary"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.read-nullary"));
         let iface = ifaces.iter().find(|i| i.module == "Main").unwrap();
         let read_val = iface.exports.values.iter().find(|v| v.name == "read-nullary").unwrap();
         assert!(!read_val.scheme.contains("Thunk"), "{}", read_val.scheme);
@@ -62490,7 +62537,7 @@ mod draft_03_m1_2c_tests {
     fn evidence_carrying_io_and_retired_io_newio() {
         let ok_src = crate::cinch_corpus::source("src_check_decls", "evidence_carrying_io_and_retired_io_newio");
         let (prog, _) = check_d03_m12c(ok_src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.main"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.main"));
 
         // Retired `Io r` class must be rejected outright.
         let bad_io_class = crate::cinch_corpus::source("src_check_decls", "evidence_carrying_io_and_retired_io_newio_2");
@@ -62861,7 +62908,7 @@ world app {
         let delays1: usize = prog1
             .fns
             .iter()
-            .filter(|f| f.id.0.as_str().starts_with("Main."))
+            .filter(|f| f.id.as_str().starts_with("Main."))
             .map(|f| count_delays(&f.body))
             .sum();
         assert_eq!(delays1, 1, "expected exactly 1 Delay for `(42: [] Int)`, got {delays1}");
@@ -62872,7 +62919,7 @@ world app {
         let delays2: usize = prog2
             .fns
             .iter()
-            .filter(|f| f.id.0.as_str().starts_with("Main."))
+            .filter(|f| f.id.as_str().starts_with("Main."))
             .map(|f| count_delays(&f.body))
             .sum();
         assert_eq!(delays2, 1, "expected exactly 1 Delay inside `wrap-thunk`, got {delays2}");
@@ -62883,7 +62930,7 @@ world app {
         let id_get_fn = prog3
             .fns
             .iter()
-            .find(|f| f.id.0.as_str() == "Main.id-get")
+            .find(|f| f.id.as_str() == "Main.id-get")
             .expect("Main.id-get");
         assert_eq!(
             count_delays(&id_get_fn.body),
@@ -63139,7 +63186,7 @@ mod draft_03_m1_2d_tests {
     fn unified_data_codata_explicit_record_ctors_and_interface_roundtrip() {
         let src = crate::cinch_corpus::source("src_check_decls", "unified_data_codata_explicit_record_ctors_and_interface_roundtrip");
         let (prog, ifaces) = check_d03_m12d(src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.make-span"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.make-span"));
         let iface = ifaces.iter().find(|i| i.module == "Main").unwrap();
         assert_eq!(iface.schema, crate::interface::SCHEMA_VERSION);
         let doc = iface.artifact_document();
@@ -63227,7 +63274,7 @@ mod draft_03_m1_2d_tests {
     fn deep_record_updates_prefix_grouping_poly_and_guards() {
         let ok_src = crate::cinch_corpus::source("src_check_decls", "deep_record_updates_prefix_grouping_poly_and_guards");
         let (prog, _) = check_d03_m12d(ok_src).unwrap();
-        let upd_fn = prog.fns.iter().find(|f| f.id.0 == "Main.update-order").unwrap();
+        let upd_fn = prog.fns.iter().find(|f| f.id.symbol() == "Main.update-order").unwrap();
         // Multi-segment shared prefix grouping: `o` unpacked once + `user` unpacked once + `addr` unpacked once = 3 Cases (NOT 6!).
         let cases = count_cases(&upd_fn.body);
         assert_eq!(cases, 3, "expected 3 grouped Case unpacks for 2 shared deep paths, got {cases}");
@@ -63252,7 +63299,7 @@ mod draft_03_m1_2d_tests {
         let ok_src = crate::cinch_corpus::source("src_check_decls", "optic_lattice_forms_combinators_rc_and_diagnostics");
         let (prog, _) = check_d03_m12d(ok_src).unwrap();
         // Verify zero-closure direct fusion on `read-city` (`get (.addr >>> .city) u` produces 0 `Core::Lam` allocations!).
-        let read_city = prog.fns.iter().find(|f| f.id.0 == "Main.read-city").unwrap();
+        let read_city = prog.fns.iter().find(|f| f.id.symbol() == "Main.read-city").unwrap();
         assert_eq!(count_lams(&read_city.body), 0, "saturated `get (.addr >>> .city)` should fuse with 0 closures");
 
         // `get` on Prism must fail with helpful lattice diagnostic mentioning Prism/preview.
@@ -63335,16 +63382,16 @@ mod draft_03_m1_2d_tests {
         }
 
         // Pure plain `do` inside `plain-pure` should have 0 closure lambdas!
-        let plain_pure_fn = prog.fns.iter().find(|f| f.id.0 == "Main.plain-pure").unwrap();
+        let plain_pure_fn = prog.fns.iter().find(|f| f.id.symbol() == "Main.plain-pure").unwrap();
         assert_eq!(count_lams(&plain_pure_fn.body), 0, "pure plain `do` must lower to flat Let with 0 closures");
         // Effectful plain `do` has at most the single CPS continuation for `ask ()`, zero bind closures!
-        let plain_fn = prog.fns.iter().find(|f| f.id.0 == "Main.plain-step").unwrap();
+        let plain_fn = prog.fns.iter().find(|f| f.id.symbol() == "Main.plain-step").unwrap();
         assert!(count_lams(&plain_fn.body) <= 1, "effectful plain `do` should have <= 1 CPS lambda, got {}", count_lams(&plain_fn.body));
 
         // Flat `<-?` in `try-res` & `try-opt` should have 0 closure lambdas!
-        let try_res_fn = prog.fns.iter().find(|f| f.id.0 == "Main.try-res").unwrap();
+        let try_res_fn = prog.fns.iter().find(|f| f.id.symbol() == "Main.try-res").unwrap();
         assert_eq!(count_lams(&try_res_fn.body), 0, "flat `<-?` on Result must emit 0 closures");
-        let try_opt_fn = prog.fns.iter().find(|f| f.id.0 == "Main.try-opt").unwrap();
+        let try_opt_fn = prog.fns.iter().find(|f| f.id.symbol() == "Main.try-opt").unwrap();
         assert_eq!(count_lams(&try_opt_fn.body), 0, "flat `<-?` on Option must emit 0 closures");
     }
 
@@ -64848,8 +64895,8 @@ mod m1_3b_unit_tests {
         let (prog, report, _diags) = check_meta_on_base(&[("Main", hint_src)], StagingCx::default())
             .expect("OptHint must apply cleanly");
         assert!(report.opt_hints_applied.len() >= 2, "{:?}", report.opt_hints_applied);
-        let hot = prog.fns.iter().find(|f| f.id.0 == "Main.hot-fn").unwrap();
-        let cold = prog.fns.iter().find(|f| f.id.0 == "Main.cold-fn").unwrap();
+        let hot = prog.fns.iter().find(|f| f.id.symbol() == "Main.hot-fn").unwrap();
+        let cold = prog.fns.iter().find(|f| f.id.symbol() == "Main.cold-fn").unwrap();
         assert!(hot.hints.inline.is_some(), "expected Inline hint on Main.hot-fn");
         assert!(cold.hints.cold, "expected Cold hint on Main.cold-fn");
 

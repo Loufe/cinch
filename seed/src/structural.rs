@@ -180,7 +180,7 @@ fn derive<'a>(context: &'a CheckedCoreAssertionContext<'a>, identity: &GlobalId,
         dependencies.push(document); recursive_calls += calls;
     }
     visiting.pop();
-    Ok((json!(["structural-function-v1", identity.0,
+    Ok((json!(["structural-function-v1", identity.symbol(),
         (0..type_parameters.len()).collect::<Vec<_>>(),
         signature.parameters.iter().map(|ty| carrier(ty, type_parameters)).collect::<Result<Vec<_>>>()?,
         carrier(&signature.result, type_parameters)?, [[patterns, body.document]], dependencies]), recursive_calls))
@@ -269,7 +269,7 @@ impl<'a> Reader<'a, '_> {
         Ok(Reading { document, ty, origin })
     }
     fn tuple_abi(&self, arity: usize) -> Result<()> {
-        let identity = GlobalId(format!("Tuple.{arity}").into());
+        let identity = GlobalId::new(format!("Tuple.{arity}"));
         let mut definitions = self.context.program().fns.iter().filter(|definition| definition.id == identity);
         let definition = definitions.next().ok_or("structural tuple has no actual generated constructor")?;
         if definitions.next().is_some() || arity < 2 || definition.ctor != Some((0, arity))
@@ -288,7 +288,7 @@ impl<'a> Reader<'a, '_> {
         }
         let mut nil = None; let mut cons = None;
         for (name, tag) in datatype.constructors() {
-            let identity = GlobalId(format!("data/core.{name}").into());
+            let identity = GlobalId::new(format!("data/core.{name}"));
             let constructor = self.context.constructor(&identity)?;
             let definition = constructor.definition();
             let scheme = constructor.scheme();
@@ -440,14 +440,14 @@ impl<'a> Reader<'a, '_> {
             if !strict { return Err("recursive structural call has no strict inductive list-tail descent".into()); }
             self.recursive_calls += 1;
         } else if !self.dependencies.contains(identity) { self.dependencies.push(identity.clone()); }
-        self.finish(json!(["call", identity.0, actuals,
+        self.finish(json!(["call", identity.symbol(), actuals,
             values.into_iter().map(|value| value.document).collect::<Vec<_>>()]),
             substitute(&signature.result, &substitution), Origin::Unknown, expected)
     }
     #[crate::grows_stack]
     fn construct<'c>(&mut self, identity: &GlobalId, arguments: &'c [Core], expected: Option<&Ty>, locals: &mut Vec<Local>, joins: &mut Vec<Join<'c>>) -> Result<Reading> {
-        if identity.0.starts_with("Tuple.") {
-            let arity = identity.0.strip_prefix("Tuple.").and_then(|value| value.parse::<usize>().ok())
+        if identity.as_str().starts_with("Tuple.") {
+            let arity = identity.as_str().strip_prefix("Tuple.").and_then(|value| value.parse::<usize>().ok())
                 .ok_or("malformed actual tuple constructor identity")?;
             self.tuple_abi(arity)?;
             if arguments.len() != arity { return Err("structural tuple has the wrong full arity".into()); }

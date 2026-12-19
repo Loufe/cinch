@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEGiven, CEInstance, CENeeded, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CStructData, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEvidence, CorePattern, CoreTerm, DataLayout, UnboxedData, UnpackedRecord, ValueData, core-data-layout, core-data-name, core-effects, core-type)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/source-emission (SourceEmissionRequest, source-emission-transform, source-emission-specialize)
@@ -229,16 +230,16 @@ pe-is-bindable-shape tables term = case term of
   CLocal _ _ _ _ [] -> True
   CInt _ _ _ -> True
   CUnit _ _ -> True
-  CUse _ _ name role _ -> role == "constructor" || (role == "value" && (case hash-map-lookup name (tables.arities) of Some a -> a > 0; None -> False))
+  CUse _ _ (GlobalSymbol name) role _ -> role == "constructor" || (role == "value" && (case hash-map-lookup name (tables.arities) of Some a -> a > 0; None -> False))
   CTuple _ _ fields -> case pe-arg-list fields of
     Some fs -> pe-all-bindable tables fs
     None -> False
   CApply _ _ _ _ -> case pe-spine term [] of
-    (CUse _ _ cname "constructor" _, args) ->
+    (CUse _ _ (GlobalSymbol cname) "constructor" _, args) ->
       (case hash-map-lookup cname (tables.ctors) of
         Some arity -> list-length args == arity && pe-all-bindable tables args
         None -> False)
-    (CUse _ uty gname "value" gactuals, args) ->
+    (CUse _ uty (GlobalSymbol gname) "value" gactuals, args) ->
       pe-type-closed uty && pe-types-closed gactuals && list-length args > 0
         && (case hash-map-lookup gname (tables.arities) of
           Some arity -> list-length args < arity && pe-all-capture-vals args
@@ -284,7 +285,7 @@ pe-shape-go tables env base-id depth from-local free free-tys free-ids has-func 
     let resolved = pe-env-resolve 8 env term
         from-loc2 = from-local || is-local-ref
     in case resolved of
-      CUse sp ty name role actuals ->
+      CUse sp ty (GlobalSymbol name) role actuals ->
         if pe-named ty "Bool" && (name == "True" || name == "False") then
           Some (if name == "True" then "b:T" else "b:F", resolved, free, free-tys, free-ids, has-func, has-computed)
         else if role == "constructor" && pe-type-closed ty && pe-types-closed actuals then
@@ -309,22 +310,22 @@ pe-shape-go tables env base-id depth from-local free free-tys free-ids has-func 
           None -> None)
       CApply sp ty _ _ | depth < pe-max-shape-depth && pe-type-closed ty ->
         (case pe-spine resolved [] of
-          (CUse csp cty cname "constructor" cactuals, cargs) | pe-type-closed cty && pe-types-closed cactuals ->
+          (CUse csp cty (GlobalSymbol cname) "constructor" cactuals, cargs) | pe-type-closed cty && pe-types-closed cactuals ->
             (case hash-map-lookup cname (tables.ctors) of
               Some arity | list-length cargs == arity ->
                 (case pe-shape-fields tables env base-id (depth + 1) from-loc2 free free-tys free-ids has-func has-computed cargs of
                   Some (keys, built, f2, ft2, fi2, hf2, hc2) ->
-                    (case pe-rebuild-spine sp (CUse csp cty cname "constructor" cactuals) built of
+                    (case pe-rebuild-spine sp (CUse csp cty (GlobalSymbol cname) "constructor" cactuals) built of
                       Some tmpl -> Some ("c:" <> cname <> "(" <> keys <> ")", tmpl, f2, ft2, fi2, hf2, hc2)
                       None -> None)
                   None -> None)
               other -> None)
-          (CUse usp uty gname "value" gactuals, pargs) | pe-type-closed uty && pe-types-closed gactuals && list-length pargs > 0 ->
+          (CUse usp uty (GlobalSymbol gname) "value" gactuals, pargs) | pe-type-closed uty && pe-types-closed gactuals && list-length pargs > 0 ->
             (case hash-map-lookup gname (tables.arities) of
               Some arity | list-length pargs < arity ->
                 (case pe-bind-capture-args base-id pargs free free-tys free-ids of
                   Some (slots, f2, ft2, fi2) ->
-                    (case pe-rebuild-spine sp (CUse usp uty gname "value" gactuals) slots of
+                    (case pe-rebuild-spine sp (CUse usp uty (GlobalSymbol gname) "value" gactuals) slots of
                       Some tmpl -> Some ("p:" <> gname <> "/" <> nat-to-string (list-length pargs), tmpl, f2, ft2, fi2, True, has-computed)
                       None -> None)
                   None -> None)
@@ -420,12 +421,12 @@ pe-interesting-app term pid callee pos kind = case pe-spine term [] of
           if kind == 0 then
             pe-is-var pid head-term
               || (case head-term of
-                    CUse _ _ gname _ _ | gname == callee ->
+                    CUse _ _ (GlobalSymbol gname) _ _ | gname == callee ->
                       (case pe-arg-at pos args of Some a -> pe-is-var pid a; None -> False)
                     other -> False)
           else if kind == 3 then
             (case head-term of
-              CUse _ _ gname _ _ ->
+              CUse _ _ (GlobalSymbol gname) _ _ ->
                 (string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname)
                   && pe-list-mentions-var pid args
               CMethod _ _ mname _ _ _ _ -> pe-list-mentions-var pid args
@@ -555,15 +556,15 @@ pe-redirect-self callee arity pos pid clone-name clone-ty free-vars term = case 
 pe-redirect-self-app: String -> Nat -> Nat -> Nat -> String -> UType -> List CoreTerm -> CoreTerm -> CoreTerm
 pe-redirect-self-app callee arity pos pid clone-name clone-ty free-vars term =
   case pe-spine term [] of
-    (CUse usp uty gname urole [], args) | gname == callee && urole == "value" && list-length args == arity ->
+    (CUse usp uty (GlobalSymbol gname) urole [], args) | gname == callee && urole == "value" && list-length args == arity ->
       let args2 = pe-redirect-self-list callee arity pos pid clone-name clone-ty free-vars args in
       (case pe-arg-at pos args2 of
         Some a | pe-is-var pid a ->
           let new-args = pe-replace-arg-at pos (CUnit pe-span pe-unit-ty) args2 <> free-vars in
-          (case pe-rebuild-spine usp (CUse usp clone-ty clone-name "value" []) new-args of
+          (case pe-rebuild-spine usp (CUse usp clone-ty (GlobalSymbol clone-name) "value" []) new-args of
             Some redirected -> redirected
             None -> term)
-        other -> case pe-rebuild-spine usp (CUse usp uty gname urole []) args2 of Some r -> r; None -> term)
+        other -> case pe-rebuild-spine usp (CUse usp uty (GlobalSymbol gname) urole []) args2 of Some r -> r; None -> term)
     other -> case term of
       CApply sp ty f x ->
         CApply sp ty
@@ -805,7 +806,7 @@ pe-used-for-func-spec-app eligible target-id term = case pe-spine term [] of
   (head, args) ->
     let direct = pe-is-var target-id head
           || (case head of
-                CUse _ _ gname "value" [] ->
+                CUse _ _ (GlobalSymbol gname) "value" [] ->
                   (case hash-map-lookup gname eligible of
                     Some _ -> pe-list-mentions-var target-id args
                     None -> False)
@@ -962,7 +963,7 @@ pe-spec-term tables eligible caller env st term = case term of
 pe-spec-app: PeTables -> HashMap String CoreDefinition -> String -> HashMap Nat CoreTerm -> PeSpecState -> CoreTerm -> (PeSpecState, CoreTerm)
 pe-spec-app tables eligible caller env st term =
   case pe-spine term [] of
-    (CUse usp uty gname "value" [], args) ->
+    (CUse usp uty (GlobalSymbol gname) "value" [], args) ->
       case pe-spec-list tables eligible caller env st args of
         (st1, args1) ->
           (case hash-map-lookup gname eligible of
@@ -976,7 +977,7 @@ pe-spec-app tables eligible caller env st term =
                         (st2, Some (PeCloneInfo cname cty)) ->
                           let needs-hoist = not (pe-all-capture-vals (shape.free))
                                 && not (pe-all-capture-vals (pe-drop-terms (pos + 1) args1)) in
-                          let head-use = CUse usp cty cname "value" [] in
+                          let head-use = CUse usp cty (GlobalSymbol cname) "value" [] in
                           if needs-hoist then
                             (case pe-build-hoisted-call usp (st2.next-id) pos head-use args1 (shape.free) of
                               Some (rewritten, nid2) ->
@@ -989,7 +990,7 @@ pe-spec-app tables eligible caller env st term =
                               Some rewritten -> (st2, rewritten)
                               None -> (st2, term))
                         (st2, None) ->
-                          (case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st2, r); None -> (st2, term)))
+                          (case pe-rebuild-spine usp (CUse usp uty (GlobalSymbol gname) "value" []) args1 of Some r -> (st2, r); None -> (st2, term)))
                     None ->
                       -- Direct call-arg `CIf` with `Func`-shaped branches:
                       -- hoist preceding/following non-trivial args and split.
@@ -1000,7 +1001,7 @@ pe-spec-app tables eligible caller env st term =
                           in if pe-all-capture-vals suffix then
                             case pe-hoist-arg-list usp (st1.next-id) prefix of
                               (b1, p-vars, nid1) ->
-                                let head-use = CUse usp uty gname "value" [] in
+                                let head-use = CUse usp uty (GlobalSymbol gname) "value" [] in
                                 (case (pe-rebuild-spine usp head-use (p-vars <> [yes] <> suffix), pe-rebuild-spine usp head-use (p-vars <> [no] <> suffix)) of
                                   (Some call-y, Some call-n) ->
                                     let st2 = PeSpecState (st1.memo) (st1.per-callee) (st1.made) (st1.clones) nid1 (st1.source-request)
@@ -1008,11 +1009,11 @@ pe-spec-app tables eligible caller env st term =
                                     in pe-spec-term tables eligible caller env st2 split
                                   other2 -> case pe-rebuild-spine usp head-use args1 of Some r -> (st1, r); None -> (st1, term))
                           else
-                            (case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
+                            (case pe-rebuild-spine usp (CUse usp uty (GlobalSymbol gname) "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
                         other2 ->
-                          (case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))))
-                other -> case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
-            None -> case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
+                          (case pe-rebuild-spine usp (CUse usp uty (GlobalSymbol gname) "value" []) args1 of Some r -> (st1, r); None -> (st1, term))))
+                other -> case pe-rebuild-spine usp (CUse usp uty (GlobalSymbol gname) "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
+            None -> case pe-rebuild-spine usp (CUse usp uty (GlobalSymbol gname) "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
     other -> case term of
       CApply sp ty f x ->
         case pe-spec-term tables eligible caller env st f of

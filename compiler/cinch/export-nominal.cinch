@@ -14,7 +14,7 @@ import cinch/document
 import cinch/ast (Decl, DSource, DRefine, DSig, DMethod, DFun, DData, DOpaque, DTypeFamily, DClass, DInstance, DForeign, DPrim, decls-of, TypeExpr, TName, TIndex, TNegate, TInfix, TFun, TApp, TArg, TArgsEnd, TypeParam, decl-name, type-expr-span)
 import cinch/contracts (declaration-references)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (any, concat-map, elem, find, foldl, foldr, map)
+import data/list (any, concat-map, elem, foldl, foldr, map)
 
 export source-refinement, source-abstract-type, binding-refinements, merge-nominals, scheme-nominals, data-nominal, class-nominal, parameter-json, parameter-names, binding-source-type, core-effect-identity, qualify-effect-scheme
 export sorted, DeclarationReferences (..), declaration-reference-index, indexed-abstract-type, source-effect-contract
@@ -211,26 +211,32 @@ sorted names result = case names of [] -> result; name : rest -> sorted rest (in
 -- Imported carriers may be abstract in Core. Their complete defining
 -- constructor identity table comes from the already validated artifact,
 -- including the private nominal closure of its exported contracts.
-find-nominal-row: String -> List Json -> Option Json
-find-nominal-row name rows = find (\row -> name == text (field "identity" row)) rows
--- A transparent former can occur first in this export. Its defining header,
--- not an unrelated value's reference closure, owns the complete template.
-defining-imported-refinement: String -> Json -> Option Json
-defining-imported-refinement name rows = case rows of
-  JArr row rest -> if name /= text (field "identity" row) then defining-imported-refinement name rest
-    else if text (field "kind" row) /= "refinement" then None else
-      let definition = JObj "identity" (field "identity" row) (JObj "kind" (field "kind" row) (JObj "params" (field "params" row) (JObj "parameters" (field "parameters" row) (JObj "constructors" JNull (JObj "refinement" (field "refinement" row) JObjEnd))))) in
-      if nominal-entry-valid definition then Some definition else None
-  other -> None
-imported-nominal: String -> List LoadedInterface -> Option Json
-imported-nominal name interfaces = case interfaces of
-  [] -> None
-  first : rest -> case find-nominal-row name (contract-nominals (first.doc)) of
-    Some row -> Some row
-    None -> if first.name /= nominal-owner name then imported-nominal name rest else
-      (case defining-imported-refinement name (field "types" (field "exports" (first.doc))) of
-        Some row -> Some row
-        None -> imported-nominal name rest)
+-- Build the closure once per export pass. Keep the first contract for
+-- each qualified identity, in admission order. In each interface its
+-- resolved rows precede the defining header for a transparent refinement.
+index-nominal: HashMap String Json -> Json -> HashMap String Json
+index-nominal index row =
+  let identity = text (field "identity" row) in
+  case hash-map-lookup identity index of
+    Some _ -> index
+    None -> hash-map-insert identity row index
+
+index-refinement-headers: String -> Json -> HashMap String Json -> HashMap String Json
+index-refinement-headers home rows index = case rows of
+  JArr row rest ->
+    let next = if text (field "kind" row) /= "refinement" then index
+          else if nominal-owner (text (field "identity" row)) /= home then index
+          else
+            let definition = JObj "identity" (field "identity" row) (JObj "kind" (field "kind" row) (JObj "params" (field "params" row) (JObj "parameters" (field "parameters" row) (JObj "constructors" JNull (JObj "refinement" (field "refinement" row) JObjEnd))))) in
+            if nominal-entry-valid definition then index-nominal index definition else index
+    in index-refinement-headers home rest next
+  other -> index
+
+index-imported-nominals: HashMap String Json -> LoadedInterface -> HashMap String Json
+index-imported-nominals index iface =
+  let contracts = foldl index-nominal index (contract-nominals (iface.doc))
+  in index-refinement-headers (iface.name) (field "types" (field "exports" (iface.doc))) contracts
+
 source-effect-nominal: String -> List CoreEffect -> Result String Json
 source-effect-nominal name effects = case effects of
   [] -> Err (string-concat "missing defining nominal contract: " name)
@@ -268,14 +274,14 @@ source-nominal allow-nominals name declarations datas classes effects = case dat
     Ok identity -> if identity == name then data-nominal-with allow-nominals declarations declaration else source-nominal allow-nominals name declarations rest classes effects
     Err error -> Err error
 #[diverges]
-nominal-rows-closed: List String -> List String -> List Decl -> List CoreData -> List CoreClass -> List CoreEffect -> List LoadedInterface -> Json -> Result String Json
-nominal-rows-closed queue seen declarations datas classes effects interfaces acc = case queue of
+nominal-rows-closed: List String -> List String -> List Decl -> List CoreData -> List CoreClass -> List CoreEffect -> HashMap String Json -> Json -> Result String Json
+nominal-rows-closed queue seen declarations datas classes effects imported acc = case queue of
   [] -> Ok acc
-  name : rest -> if elem name seen then nominal-rows-closed rest seen declarations datas classes effects interfaces acc else
-    case imported-nominal name interfaces of
+  name : rest -> if elem name seen then nominal-rows-closed rest seen declarations datas classes effects imported acc else
+    case hash-map-lookup name imported of
       Some row -> case insert-nominal row acc of
         Err error -> Err error
-        Ok next -> nominal-rows-closed rest (name : seen) declarations datas classes effects interfaces next
+        Ok next -> nominal-rows-closed rest (name : seen) declarations datas classes effects imported next
       None ->
         let is-helper = is-unexported-local-type name declarations in
         case source-nominal is-helper name declarations datas classes effects of
@@ -284,15 +290,15 @@ nominal-rows-closed queue seen declarations datas classes effects interfaces acc
             Err error -> Err error
             Ok next ->
               let extra = if is-helper then usage-json-references (field "usage" row) else [] in
-              nominal-rows-closed (extra <> rest) (name : seen) declarations datas classes effects interfaces next
-nominal-rows: List String -> List Decl -> List CoreData -> List CoreClass -> List CoreEffect -> List LoadedInterface -> Result String Json
-nominal-rows names declarations datas classes effects interfaces =
-  nominal-rows-closed names [] declarations datas classes effects interfaces JArrEnd
-scheme-nominals: Scheme -> List Decl -> List CoreData -> List CoreClass -> List CoreEffect -> List LoadedInterface -> Result String Json
-scheme-nominals scheme declarations datas classes effects interfaces = case combine (quant-references (scheme-params scheme))
+              nominal-rows-closed (extra <> rest) (name : seen) declarations datas classes effects imported next
+nominal-rows: List String -> List Decl -> List CoreData -> List CoreClass -> List CoreEffect -> HashMap String Json -> Result String Json
+nominal-rows names declarations datas classes effects imported =
+  nominal-rows-closed names [] declarations datas classes effects imported JArrEnd
+scheme-nominals: Scheme -> List Decl -> List CoreData -> List CoreClass -> List CoreEffect -> HashMap String Json -> Result String Json
+scheme-nominals scheme declarations datas classes effects imported = case combine (quant-references (scheme-params scheme))
   (combine (requirement-references (scheme-requirements scheme)) (type-references (scheme-body scheme))) of
     Err error -> Err error
-    Ok names -> nominal-rows (sorted names []) declarations datas classes effects interfaces
+    Ok names -> nominal-rows (sorted names []) declarations datas classes effects imported
 
 defining-refinement: String -> List Decl -> Option Decl
 defining-refinement name declarations = case declarations of
@@ -514,19 +520,22 @@ data DeclarationReferences = {
   signatures: HashMap String (Nat, TypeExpr),
   opaques: HashMap String Decl,
   type-families: HashMap String Decl,
+  imported-nominals: HashMap String Json,
 
 }
-declaration-reference-index: List Decl -> DeclarationReferences
-declaration-reference-index declarations = reference-index-of declarations 0 (DeclarationReferences hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty)
+declaration-reference-index: List Decl -> List LoadedInterface -> DeclarationReferences
+declaration-reference-index declarations interfaces =
+  let imported = foldl index-imported-nominals hash-map-empty interfaces
+  in reference-index-of declarations 0 (DeclarationReferences hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty imported)
 reference-index-of: List Decl -> Nat -> DeclarationReferences -> DeclarationReferences
 reference-index-of declarations position index = case declarations of
   [] -> index
   declaration : rest -> case index of
-    DeclarationReferences references refinements signatures opaques type-families ->
+    DeclarationReferences references refinements signatures opaques type-families imported ->
       reference-index-of rest (position + 1)
         (DeclarationReferences (reference-index-insert (reference-entries declaration) references)
           (index-refinement declaration refinements) (index-signature declaration position signatures)
-          (index-opaque declaration opaques) (index-type-family declaration type-families))
+          (index-opaque declaration opaques) (index-type-family declaration type-families) imported)
 index-refinement: Decl -> HashMap String Decl -> HashMap String Decl
 index-refinement declaration refinements = case declaration of
   DRefine sp actual params binder predicate ->
@@ -566,7 +575,7 @@ index-signature declaration position signatures = case declaration of
   other -> signatures
 indexed-abstract-type: List Decl -> DeclarationReferences -> String -> Option (Result String Json)
 indexed-abstract-type declarations index name = case index of
-  DeclarationReferences references refinements signatures opaques type-families -> case hash-map-lookup name refinements of
+  DeclarationReferences references refinements signatures opaques type-families imported -> case hash-map-lookup name refinements of
     Some declaration -> Some (refinement-nominal declarations declaration)
     None -> case hash-map-lookup name opaques of
       Some declaration -> Some (opaque-nominal declarations declaration)
@@ -579,10 +588,10 @@ reference-names-of: String -> HashMap String (List String) -> List String
 reference-names-of name index = case hash-map-lookup name index of Some refs -> refs; None -> []
 binding-reference-names: String -> DeclarationReferences -> List String
 binding-reference-names name index = case index of
-  DeclarationReferences references refinements signatures opaques type-families -> reference-names-of name references
+  DeclarationReferences references refinements signatures opaques type-families imported -> reference-names-of name references
 binding-source-type: DeclarationReferences -> String -> Option TypeExpr
 binding-source-type index name = case index of
-  DeclarationReferences references refinements signatures opaques type-families ->
+  DeclarationReferences references refinements signatures opaques type-families imported ->
     case earliest-signature signatures (name : (string-concat "m." name) : (reference-names-of name references)) None of
       Some (position, ty) -> Some ty
       None -> None
@@ -594,4 +603,4 @@ earliest-signature signatures names best = foldl (\acc name -> case hash-map-loo
       None -> Some (position, ty)) best names
 binding-refinements: List Decl -> DeclarationReferences -> String -> Result String Json
 binding-refinements declarations index name = case index of
-  DeclarationReferences references refinements signatures opaques type-families -> referenced-refinements declarations refinements (binding-reference-names name index) []
+  DeclarationReferences references refinements signatures opaques type-families imported -> referenced-refinements declarations refinements (binding-reference-names name index) []

@@ -13,7 +13,7 @@ pub const TY_PRIM_BOOL: u8 = 3;
 pub const TY_PRIM_CHAR: u8 = 4;
 pub const TY_PRIM_STR: u8 = 5;
 pub const TY_PRIM_PTR: u8 = 6;
-pub const TY_CON: u8 = 7;      // data_a = def_id (or hash low), data_b = arity
+pub const TY_CON: u8 = 7;      // data_a = declaration index or NO_NODE, data_b = arity
 pub const TY_APP: u8 = 8;      // data_a = fn TypeId, data_b = arg TypeId
 pub const TY_ARROW: u8 = 9;    // data_a = param TypeId, data_b = ret TypeId, flags = mult|eff
 pub const TY_FORALL: u8 = 10;  // data_a = binder count, data_b = body TypeId
@@ -22,6 +22,7 @@ pub const TY_LIST: u8 = 12;    // data_a = elem TypeId
 pub const TY_RIGID: u8 = 13;   // data_a = hash low (quantified type var)
 pub const TY_META: u8 = 14;    // data_a = local cell id in `CellStore`
 pub const TY_ANY: u8 = 15;     // dynamic/error recovery hole
+pub const TY_PRIM_WIDE: u8 = 16; // low and high machine words
 
 // ── Multiplicity & effect bitflags stored in `TypeSlab.flags` ───────────────
 pub const MULT_MANY: u8 = 0;
@@ -35,7 +36,7 @@ pub const EFF_STATE: u8 = 1 << 3;
 pub const EFF_EXN: u8 = 1 << 4;
 pub const EFF_ALLOC: u8 = 1 << 5;
 
-// ── Pre-interned primitive TypeIds (indices 0..8 in every TypeSlab!) ────────
+// ── Pre-interned primitive TypeIds ────────
 pub const TID_UNIT: u32 = 0;
 pub const TID_INT: u32 = 1;
 pub const TID_FLOAT: u32 = 2;
@@ -44,6 +45,11 @@ pub const TID_CHAR: u32 = 4;
 pub const TID_STR: u32 = 5;
 pub const TID_PTR: u32 = 6;
 pub const TID_ANY: u32 = 7;
+pub const TID_WIDE: u32 = 8;
+// Integer literals can unify with either word type. Retain the
+// unsigned carrier on resolved words to select comparisons and division.
+pub const TID_UINT: u32 = 9;
+pub const PRIMITIVE_COUNT: u32 = TID_UINT + 1;
 
 /// Compact 1-byte machine representation tag lowered from `TypeId` for CoreSlab / IrSlab / AArch64.
 pub const CT_UNIT: u8 = 0;
@@ -62,6 +68,18 @@ pub struct TypeSlab {
 }
 
 impl TypeSlab {
+    /// Quantifiers introduce no runtime arguments. The slab stores a
+    /// scheme after its body, so each step follows an earlier node.
+    #[inline]
+    pub(crate) fn scheme_body(&self, mut ty: u32) -> u32 {
+        while self.tag.get(ty as usize) == Some(&TY_FORALL) {
+            let body = self.data_b[ty as usize];
+            debug_assert!(body < ty);
+            ty = body;
+        }
+        ty
+    }
+
     pub fn with_primitives(cap: usize) -> Self {
         let mut s = Self {
             tag: Vec::with_capacity(cap.max(16)),
@@ -79,6 +97,8 @@ impl TypeSlab {
             (TY_PRIM_STR, TID_STR),
             (TY_PRIM_PTR, TID_PTR),
             (TY_ANY, TID_ANY),
+            (TY_PRIM_WIDE, TID_WIDE),
+            (TY_PRIM_INT, TID_UINT),
         ] {
             let id = s.push(t, 0, 0, 0);
             debug_assert_eq!(id, id_expected);
@@ -107,7 +127,7 @@ impl TypeSlab {
             TY_PRIM_FLOAT => CT_F64,
             TY_PRIM_BOOL => CT_BOOL,
             TY_ARROW | TY_FORALL => CT_CLOSURE,
-            TY_PRIM_STR | TY_PRIM_PTR | TY_LIST | TY_TUPLE | TY_CON | TY_APP => CT_PTR,
+            TY_PRIM_STR | TY_PRIM_PTR | TY_PRIM_WIDE | TY_LIST | TY_TUPLE | TY_CON | TY_APP => CT_PTR,
             _ => CT_I64,
         }
     }
@@ -211,7 +231,7 @@ impl LocalCellStore {
             }
             let c = self.find_cell(self.local_a[idx]);
             let p = self.parent[c as usize];
-            if (p & LINK_RESOLVED_BIT) != 0 {
+            if p != u32::MAX && (p & LINK_RESOLVED_BIT) != 0 {
                 tid = p & !LINK_RESOLVED_BIT;
                 hops += 1;
             } else {
@@ -258,6 +278,7 @@ impl LocalCellStore {
                 self.unify(global, a1, b1, depth + 1) && self.unify(global, a2, b2, depth + 1)
             }
             TY_LIST => self.unify(global, a1, b1, depth + 1),
+            TY_CON => a1 == b1 || a1 == u32::MAX || b1 == u32::MAX,
             _ => true,
         }
     }
@@ -306,7 +327,7 @@ impl LocalCellStore {
                     TY_PRIM_FLOAT => CT_F64,
                     TY_PRIM_BOOL => CT_BOOL,
                     TY_ARROW | TY_FORALL => CT_CLOSURE,
-                    TY_LIST | TY_TUPLE | TY_CON | TY_APP | TY_PRIM_STR | TY_PRIM_PTR => CT_PTR,
+                    TY_LIST | TY_TUPLE | TY_CON | TY_APP | TY_PRIM_STR | TY_PRIM_PTR | TY_PRIM_WIDE => CT_PTR,
                     _ => CT_I64,
                 };
             }
@@ -314,4 +335,18 @@ impl LocalCellStore {
         }
         global.to_core_rep(r)
     }
+}
+
+#[test]
+fn fresh_cells_can_be_linked_then_resolved_to_a_function() {
+    let global = TypeSlab::with_primitives(16);
+    let mut cells = LocalCellStore::new();
+    let first = cells.fresh_var();
+    let second = cells.fresh_var();
+    assert_eq!(cells.resolve(first), first);
+    assert!(cells.unify(&global, first, second, 0));
+    let arrow = cells.mk_arrow(TID_BOOL, TID_INT);
+    assert!(cells.unify(&global, second, arrow, 0));
+    assert_eq!(cells.resolve(first), arrow);
+    assert_eq!(cells.core_rep(&global, first), CT_CLOSURE);
 }

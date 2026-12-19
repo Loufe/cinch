@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/index
 import cinch/type/syntax (KProp, KType, Quant, Store, TypeFamilyRuleSet, UApp, UBound, UCon, UEnd, UError, UFun, UFunEff, UIndex, UIndexCall, UPi, UProofFun, UPropNot, URefine, URequire, URigid, URow, UType, carrier-tree, core-list-type, integer-carrier, integer-literal-valid, structural-arithmetic-valid, value-kind)
 import cinch/type/pretty (empty-store)
@@ -163,9 +164,7 @@ scoped-core-equation-facts gamma earlier patterns = case earlier of
       None -> []) <> scoped-core-equation-facts gamma rest patterns
 scoped-prove-operation: ProofScope -> List Proposition -> String -> CoreTerm -> CoreTerm -> Option Proof
 scoped-prove-operation gamma facts op first second = case operation-obligation gamma facts op first second of
-  Some (goal, hypotheses) -> case prove hypotheses goal of
-    Some evidence -> if check-proof hypotheses goal evidence then Some evidence else None
-    None -> None
+  Some (goal, hypotheses) -> prove hypotheses goal
   None -> None
 scoped-prove-subtraction: ProofScope -> List Proposition -> CoreTerm -> CoreTerm -> Option Proof
 scoped-prove-subtraction gamma facts first second = scoped-prove-operation gamma facts "-" first second
@@ -232,9 +231,7 @@ byte-allocation-contract ty = valid-type ty && (case ty of
   other -> False)
 scoped-prove-refinement: ProofScope -> List Proposition -> UType -> CoreTerm -> Option Proof
 scoped-prove-refinement gamma facts ty body = case refinement-goal gamma facts ty body of
-  Some goal -> let hypotheses = goal-assumptions gamma facts [goal] in case prove hypotheses goal of
-    Some evidence -> if check-proof hypotheses goal evidence then Some evidence else None
-    None -> None
+  Some goal -> let hypotheses = goal-assumptions gamma facts [goal] in prove hypotheses goal
   None -> None
 -- Proof references carry their actual declared predicate. Opening the
 -- refinement at the checked payload supplies the expected proposition;
@@ -562,7 +559,7 @@ proof-term-refusal gamma facts term = case term of
       <> (if string-starts-with "plan:" rule then
         (if verify-tactic-plan [] [] gamma facts predicate (string-drop 5 rule) then " (retained replay passes)" else " (retained replay refuses)")
         else "")
-  CUse sp ty name role actuals -> "proof global " <> name <> " at type " <> show ty
+  CUse sp ty (GlobalSymbol name) role actuals -> "proof global " <> name <> " at type " <> show ty
   other -> "retained proof term at type " <> show (core-type term)
 #[diverges]
 proof-application-refusal: ProofScope -> List Proposition -> UType -> UType -> CoreTerm -> CoreTerm -> String
@@ -730,7 +727,7 @@ total-core-expressions bindings index scope terms = case terms of
 #[diverges]
 total-core-call: List BodyBinding -> TotalCoreIndex -> List (Option Nat, String) -> CoreTerm -> Option (Json, List String)
 total-core-call bindings index scope term = case total-core-head term of
-  CUse sp ty name role [] -> (case total-core-expressions bindings index scope (total-core-arguments term []) of
+  CUse sp ty (GlobalSymbol name) role [] -> (case total-core-expressions bindings index scope (total-core-arguments term []) of
     None -> None
     Some (arguments, references) -> if byte-length-function (core-type term) ty name role then
       (case arguments of [argument] -> Some (total-core-primitive "BytesLen" [argument], references); other -> None)
@@ -819,7 +816,7 @@ total-core-expression bindings index scope term = if not (contract-equal (core-e
       Some (values, references) -> (case total-core-operation operation terms values of Some value -> Some (value, references); None -> None)
       None -> None)
     None -> None)
-  CUse sp ty name role [] -> (case write-branch-literal term of
+  CUse sp ty (GlobalSymbol name) role [] -> (case write-branch-literal term of
     Some value -> Some (JObj "node" (JStr "bool") (JObj "value" (JBool value) JObjEnd), [])
     None -> total-core-call bindings index scope term)
   CApply sp ty f x -> total-core-call bindings index scope term
@@ -1130,7 +1127,7 @@ total-method-self given dictionary factory evidence = contract-equal factory (ev
   other -> False)
 total-method-term: String -> String -> String -> UType -> List (Nat, String, String, CoreDefinition) -> CoreTerm -> Option CoreTerm
 total-method-term given dictionary owner factory members term = case term of
-  CUse sp ty name role actuals -> Some term
+  CUse sp ty _ role actuals -> Some term
   CLocal sp ty id name actuals -> Some term
   CInt sp ty text -> Some term
   CString sp ty text -> Some term
@@ -1145,7 +1142,7 @@ total-method-term given dictionary owner factory members term = case term of
             Ok selected ->
               if owner == declaring && owner == subject && selected == selector
                 && total-method-types actuals arguments && contract-equal ty (scheme-body (definition.scheme)) then
-                  Some (CUse sp ty (interface-global native) "value" [])
+                  Some (CUse sp ty (GlobalSymbol (interface-global native)) "value" [])
               else None
             Err err -> None
           other -> None
@@ -1294,7 +1291,7 @@ structural-core-lower-term gamma term = if not (structural-core-equal-type (core
   CPrimitive sp ty operation (CArgument at left (CArgument source right (CArgumentsEnd end))) ->
     structural-core-lower-arithmetic gamma operation ty left right
   CTuple sp ty fields -> case total-core-term-list fields of Some values -> (case structural-core-lower-arguments gamma values of Some expressions -> Some (STuple ty expressions); None -> None); None -> None
-  CUse sp ty name role actuals -> if role == "constructor" && name == global-data-core-nil then (case core-list-element ty of Some element -> Some (SNil element); None -> None) else None
+  CUse sp ty (GlobalSymbol name) role actuals -> if role == "constructor" && name == global-data-core-nil then (case core-list-element ty of Some element -> Some (SNil element); None -> None) else None
   CLet sp ty id name sc rhs body -> case (scheme-params sc, scheme-requirements sc) of
     ([], []) -> case (structural-core-lower-term gamma rhs, structural-core-lower-term gamma body) of (Some value, Some rest) -> Some (SLet id value rest); other -> None
     other -> None
@@ -1308,7 +1305,7 @@ structural-core-lower-term gamma term = if not (structural-core-equal-type (core
 #[diverges]
 structural-core-lower-call: ProofScope -> CoreTerm -> Option (StructuralExpr UType)
 structural-core-lower-call gamma term = case structural-core-spine term [] of
-  (CUse sp ty name role actuals, arguments) ->
+  (CUse sp ty (GlobalSymbol name) role actuals, arguments) ->
     if role == "constructor" && name == global-data-core-cons then case (core-list-element (core-type term), arguments) of
       (Some element, [head, tail]) -> case (structural-core-lower-term gamma head, structural-core-lower-term gamma tail) of (Some first, Some rest) -> Some (SCons element first rest); other -> None
       other -> None

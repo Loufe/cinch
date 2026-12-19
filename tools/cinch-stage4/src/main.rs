@@ -1,7 +1,7 @@
 use cinch_stage4::aarch64::compile_aarch64_parallel;
 use cinch_stage4::ast_slab::*;
 use cinch_stage4::check::check_and_lower_all;
-use cinch_stage4::classes::{build_and_check_classes, check_for_codegen, elaborate_classes_parallel};
+use cinch_stage4::classes::{build_and_check_classes, check_for_codegen, elaborate_for_codegen};
 use cinch_stage4::cpu_lex::lex_and_split_cpu;
 use cinch_stage4::effects::check_and_lower_effects;
 use cinch_stage4::elf_link::{build_elf64_aarch64_image, build_elf64_x86_64_image, write_elf_executable};
@@ -24,49 +24,14 @@ use cinch_stage4::x86_64::compile_x86_64_parallel;
 use std::path::PathBuf;
 use std::time::Instant;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TargetKind {
-    MacosArm64,
-    LinuxX86_64,
-    LinuxArm64,
-}
+use cinch_stage4::target::TargetKind;
+use cinch_stage4::parser::parse_all_decls_for_target;
 
-impl TargetKind {
-    fn host_default() -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            TargetKind::MacosArm64
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            TargetKind::LinuxArm64
-        }
-        #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
-        {
-            TargetKind::LinuxX86_64
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            TargetKind::LinuxX86_64
-        }
-    }
-
-    fn parse(s: &str) -> Self {
-        match s {
-            "macos-arm64" | "aarch64-apple-darwin" => TargetKind::MacosArm64,
-            "linux-x86_64" | "x86_64-unknown-linux-gnu" => TargetKind::LinuxX86_64,
-            "linux-arm64" | "aarch64-unknown-linux-gnu" => TargetKind::LinuxArm64,
-            _ => Self::host_default(),
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            TargetKind::MacosArm64 => "aarch64-apple-darwin (Mach-O)",
-            TargetKind::LinuxX86_64 => "x86_64-unknown-linux-gnu (ELF64)",
-            TargetKind::LinuxArm64 => "aarch64-unknown-linux-gnu (ELF64)",
-        }
-    }
+fn requested_target(name: &str) -> TargetKind {
+    TargetKind::parse(name).unwrap_or_else(|| {
+        eprintln!("unsupported --target `{name}`");
+        std::process::exit(2)
+    })
 }
 
 /// Cache-wrap static C dependencies (`.a`, `.o`, `.c`) once per content hash into a
@@ -242,7 +207,12 @@ fn run_build_subcommand(args: &[String]) {
         std::process::exit(1);
     });
     let tok = lex_and_split_cpu(&slab);
-    let ast = parse_all_decls_parallel(&tok);
+    let target = target_opt.as_deref().map(requested_target).unwrap_or_else(TargetKind::host_default);
+    if target == TargetKind::LinuxArm64 && opt_level < 2 {
+        eprintln!("linux-arm64 is unavailable for native build");
+        std::process::exit(2);
+    }
+    let ast = parse_all_decls_for_target(&tok, target);
     if ast.error_count > 0 {
         eprintln!("parse failed with {} error(s)", ast.error_count);
         std::process::exit(1);
@@ -294,17 +264,7 @@ fn run_build_subcommand(args: &[String]) {
         return;
     }
 
-    let want_linux_x86_64 = match target_opt.as_deref() {
-        Some("linux-x86_64") | Some("x86_64-unknown-linux-gnu") | Some("x86_64-linux") => true,
-        Some("macos-arm64") | Some("aarch64-apple-darwin") => false,
-        Some(other) => {
-            eprintln!("unsupported --target `{other}` (expected `macos-arm64` or `linux-x86_64`)");
-            std::process::exit(2);
-        }
-        None => cfg!(all(target_os = "linux", target_arch = "x86_64")),
-    };
-
-    if want_linux_x86_64 {
+    if target == TargetKind::LinuxX86_64 {
         let code = cinch_stage4::x86_64::compile_x86_64_standalone(&ir, hdr.defs.len());
         let main_fn = code
             .fns
@@ -638,7 +598,7 @@ fn main() {
         .iter()
         .skip_while(|a| *a != "--target")
         .nth(1)
-        .map(|s| TargetKind::parse(s))
+        .map(|s| requested_target(s))
         .unwrap_or_else(TargetKind::host_default);
     let emit_macho = args
         .iter()
@@ -668,12 +628,12 @@ fn main() {
 
     // 2B. Parallel flat SoA AST parse
     let t_parse = Instant::now();
-    let ast = parse_all_decls_parallel(&cpu);
+    let ast = parse_all_decls_for_target(&cpu, target);
     let ast_total_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
     // 3. Header-first resolver, HM + ownership/effect checker & flat CoreSlab
     let t_check = Instant::now();
-    let (hdr, mut core) = check_and_lower_all(&slab, &cpu, &ast);
+    let (mut hdr, mut core) = check_and_lower_all(&slab, &cpu, &ast);
     let check_total_ms = t_check.elapsed().as_secs_f64() * 1000.0;
 
     // 3B/3C/3D. Typeclasses/coherence/fundeps/Represent, Effect rows/handlers, Maranget match/spec!
@@ -682,7 +642,7 @@ fn main() {
         || build_and_check_classes(&cpu, &ast, &hdr),
         || analyze_matches_and_specialize(&cpu, &ast, &hdr, &core),
     );
-    elaborate_classes_parallel(&mut cslab, &hdr, &mut core);
+    elaborate_for_codegen(&mut cslab, &mut hdr, &mut core);
     let eslab = check_and_lower_effects(&cpu, &ast, &hdr, &mut core);
     let rwslab = extract_and_apply_rewrites(&cpu, &ast, &hdr, &mut core);
     let sem_total_ms = t_sem.elapsed().as_secs_f64() * 1000.0;

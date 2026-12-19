@@ -517,11 +517,11 @@ fn flatten_core_into(
             out.push(DiscrKey::Lit(lid));
         }
         Core::Global(gid, _) => {
-            let sym = interner.intern_symbol(&gid.0);
+            let sym = interner.intern_symbol(&gid.symbol());
             out.push(DiscrKey::Const(sym, 0));
         }
         Core::Ctor(gid, _) => {
-            let sym = interner.intern_symbol(&format!("ctor:{}", gid.0));
+            let sym = interner.intern_symbol(&format!("ctor:{}", gid.symbol()));
             out.push(DiscrKey::Const(sym, 0));
         }
         Core::Prim(op) => {
@@ -536,11 +536,11 @@ fn flatten_core_into(
             let arity = args.len().min(u8::MAX as usize) as u8;
             match head.as_ref() {
                 Core::Global(gid, _) => {
-                    let sym = interner.intern_symbol(&gid.0);
+                    let sym = interner.intern_symbol(&gid.symbol());
                     out.push(DiscrKey::Const(sym, arity));
                 }
                 Core::Ctor(gid, _) => {
-                    let sym = interner.intern_symbol(&format!("ctor:{}", gid.0));
+                    let sym = interner.intern_symbol(&format!("ctor:{}", gid.symbol()));
                     out.push(DiscrKey::Const(sym, arity));
                 }
                 Core::Prim(op) => {

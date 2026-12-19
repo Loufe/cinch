@@ -1,6 +1,8 @@
 
 import cinch/ast (Program, Module, module-decls, module-name-index, Decl, DClass, strip-test-declarations)
-import cinch/check (CheckedProgram, check-and-retain-with-interfaces-tuned, check-and-retain-with-admitted-interfaces-tuned, prepare-admitted-check-dynamic, with-generated)
+import cinch/infer/body (ContractCache, empty-contract-cache)
+import cinch/check (check-and-retain, prepare-admitted-check-cached, check-and-retain-with-interfaces-tuned, prepare-admitted-check-dynamic)
+import cinch/elaboration (CheckedProgram, with-generated)
 import cinch/core-body (dense-claims-verified)
 import cinch/elaboration (elaboration-class-context, elaboration-core, elaboration-instances, elaboration-proof-todos, elaboration-redundant-diverges, elaboration-redundant-patterns, elaboration-repr-sites)
 import cinch/instance (CoreClass, CoreClassContext, CoreClassMethod, CoreDictionaryField, CoreInstance, class-method-name, class-method-slot)
@@ -20,13 +22,14 @@ import cinch/lowering-scope (LoweringScope, lowering-scope-name)
 import cinch/query/persist (query-cache-build-module, query-cache-build-module-for-epoch)
 import effect/concurrent/mvar (MVar, mvar-new, mvar-take, mvar-swap)
 import cinch/incremental (index-body-count, PlanReuseIr, PlanBodyOnly, PlanFullRebuild, IncrementalSession, empty-incremental-session, session-for-target, plan-incremental-build, record-incremental-success, invalidate-incremental-session, render-ready-event, render-plan-event, render-done-event, render-error-event, render-stats-event)
-import cinch/object (RuntimeObject, RuntimeObjectConfig, read-runtime-object-config, runtime-object-input-files, admit-runtime-object-client-mode, admit-runtime-object-package-client)
+import cinch/object (RuntimeObject)
+import cinch/object/admission (RuntimeObjectConfig, read-runtime-object-config, runtime-object-input-files, admit-runtime-object-client-mode, admit-runtime-object-package-client)
 import cinch/package-write (encode-interface-package)
 import cinch/parse (parse-program-with-index-tuned)
 import cinch/load (LoadedInterface, load-interface, validate-interface-set, ValidatedInterfaces, canonical-interface-validation)
-import cinch/inputs (InterfaceInputs, read-validated-interfaces, embedded-library-home, read-interface-inputs, interface-input-files, load-client-interface-inputs)
+import cinch/inputs (InterfaceInputs, read-client-interfaces, embedded-library-home, read-interface-inputs, interface-input-files, load-client-interface-inputs)
 import cinch/contracts (interface-headers, interface-fixity-headers)
-import cinch/resolve (resolve-program, resolve-program-with, resolve-admitted-signature-overlays, prepare-admitted-resolution, resolve-overlay-with, unshadowed-interfaces)
+import cinch/resolve (resolve-program, resolve-program-with, prepare-admitted-resolution, resolve-overlay-with, unshadowed-interfaces)
 import cinch/stage (expand-stages-with-report, explain-expansion-errors)
 import cinch/report (Diagnostic, render-diagnostics, render-source-diagnostics)
 import cinch/export (export-interfaces-aliased, export-interfaces-aliased-hashed, interface-hash, build-generated-manifest-hashed, attach-specialization-sites, checked-primitive-rows, checked-temporal-rows, checked-proof-cache-entries)
@@ -61,9 +64,9 @@ export ServeObject, ServeStream, StepFailure, StepSuccess, TypesOnly, admitted-b
 export after-check-artifacts-tuned, after-check-tuned, after-emit, after-object-client-hashed-tuned
 export after-object-client-tuned, after-parse-tuned, after-parse-with-tuned, after-resolve-tuned
 export arena-first-chunk, arena-leave, arena-new, build-manifest-path, capability-array, check-expanded-source
-export check-expanded-source-raw, check-object-client-tuned, check-object-client-using, check-object-source
+export prepare-object-client-cached, prepare-object-client, check-expanded-source-raw, check-object-client-tuned, check-object-client-using, check-object-source
 export check-source-phase, check-source-phase-tuned, check-source-using, checked-admitted-source-tuned
-export checked-admitted-source-using, checked-object-bytes, checked-overlay-source, checked-source
+export checked-object-bytes, checked-overlay-source, checked-source
 export checked-source-tuned, checks-only, compile-manifest-profile-mode, compile-manifest-profile-mode-tuned
 export compile-object-profile-mode, compile-object-profile-mode-tuned, compile-source
 export compile-source-interfaces-tuned, compile-source-mode, compile-source-mode-at, compile-source-object
@@ -253,7 +256,7 @@ compile-manifest-profile-mode inlining reclaim selection mode manifest source ir
 compile-manifest-profile-mode-tuned: forall r. CompileTuning -> Bool -> Bool -> Result String TargetProfile -> PipelineMode -> String -> String -> Path -> Path -> Path -> [IO r] Int
 compile-manifest-profile-mode-tuned tuning inlining reclaim selection mode manifest source ir exe report = case selection of
   Err message -> write-failure ir message pipeline-bad-args
-  Ok profile -> if interface-output-conflict mode ir manifest then pipeline-bad-args else case read-validated-interfaces manifest of
+  Ok profile -> if interface-output-conflict mode ir manifest then pipeline-bad-args else case read-client-interfaces (mode == IrOnly) manifest of
     Err message -> write-failure ir (string-concat "bootstrap.interfaces: " message) pipeline-interface-failed
     Ok admitted ->
       let interfaces = admitted.interfaces-members in
@@ -299,7 +302,7 @@ emit-admitted-object-client inlining debug reclaim profile mode manifest object-
 emit-admitted-object-client-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> String -> String -> String -> Path -> [IO r, MVar] Int
 emit-admitted-object-client-tuned tuning inlining debug reclaim profile mode manifest object-config source ir = do
   arena <- arena-new phase-arena-first-chunk
-  status <- case load-object-client reclaim (read-interface-inputs manifest) (read-runtime-object-config object-config) of
+  status <- case load-object-view (mode == IrOnly) reclaim (read-interface-inputs manifest) (read-runtime-object-config object-config) of
     Err message -> write-failure ir message pipeline-interface-failed
     Ok (checked, provider, metadata, object-path, code) ->
       if not (provider-matches-profile metadata profile) then
@@ -309,11 +312,14 @@ emit-admitted-object-client-tuned tuning inlining debug reclaim profile mode man
   status
 
 load-object-client: forall r. Bool -> Result String InterfaceInputs -> Result String RuntimeObjectConfig -> [IO r] Result String (ValidatedInterfaces, RuntimeObject, Json, String, Bytes)
-load-object-client reclaim references configuration = case references of
+load-object-client reclaim references configuration = load-object-view False reclaim references configuration
+
+load-object-view: forall r. Bool -> Bool -> Result String InterfaceInputs -> Result String RuntimeObjectConfig -> [IO r] Result String (ValidatedInterfaces, RuntimeObject, Json, String, Bytes)
+load-object-view ir-only reclaim references configuration = case references of
   Err message -> Err ("bootstrap.interfaces: " <> message)
   Ok inputs ->
     let metadata = (case configuration of Err message -> None; Ok config -> Some (config.object-metadata-file)) in
-    (case load-client-interface-inputs inputs metadata of
+    (case load-client-interface-inputs ir-only inputs metadata of
       Err message -> Err ("bootstrap.interfaces: " <> message)
       Ok (checked, package-snapshot) -> (case configuration of
         Err message -> Err ("bootstrap.object: " <> message)
@@ -380,7 +386,7 @@ run-incremental-request-env streaming tuning env src incoming-session = case env
                       other -> [])
                     Err message -> []) in
             let stage-resolve = \input -> case resolve input overlays of (resolved, errors, retained) -> (resolved, errors) in
-            case expand-stages-with-report stage-resolve (\unit -> interface-headers interfaces) view of
+            case expand-stages-with-report check-and-retain stage-resolve (\unit -> interface-headers interfaces) view of
               Err errors ->
                 let msg = render-source-diagnostics src errors in
                 StepFailure (failure-output msg pipeline-check-refused) (invalidate-incremental-session session) msg pipeline-check-refused
@@ -638,11 +644,11 @@ emit-object-client-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> Tar
 emit-object-client-tuned tuning inlining debug reclaim profile mode admitted provider source ir =
   let interfaces = admitted.interfaces-members
       headers = module-name-index (interface-fixity-headers interfaces)
-  in emit-object-client-using-tuned tuning inlining debug reclaim profile mode interfaces provider
-    (\name src -> parse-for-tuning tuning name src headers) (\bytes program -> check-object-client-tuned tuning profile bytes program admitted) source ir
+  in emit-object-client-using-tuned tuning inlining debug reclaim profile mode True interfaces provider
+    (\name src -> parse-for-tuning tuning name src headers) (prepare-object-client tuning profile admitted) source ir
 emit-object-client-using: forall r. Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> List LoadedInterface -> RuntimeObject -> (String -> Bytes -> ParseOutcome Program) -> (Bytes -> Program -> Result String CheckedProgram) -> String -> Path -> [IO r] Int
 emit-object-client-using inlining debug reclaim profile mode interfaces provider parse check source ir =
-  emit-object-client-using-tuned default-tuning inlining debug reclaim profile mode interfaces provider parse check source ir
+  emit-object-client-using-tuned default-tuning inlining debug reclaim profile mode True interfaces provider parse check source ir
 try-read-snapshot-dirs: forall r. List String -> String -> [IO r] Option Bytes
 try-read-snapshot-dirs dirs rel = case dirs of
   [] -> None
@@ -706,8 +712,8 @@ target-and-meta-view-io source profile src program = case target-view-program pr
     Err errors -> Err (render-source-diagnostics src errors)
     Ok view -> Ok view
 
-emit-object-client-using-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> List LoadedInterface -> RuntimeObject -> (String -> Bytes -> ParseOutcome Program) -> (Bytes -> Program -> Result String CheckedProgram) -> String -> Path -> [IO r] Int
-emit-object-client-using-tuned tuning inlining debug reclaim profile mode interfaces provider parse check source ir =
+emit-object-client-using-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> Bool -> List LoadedInterface -> RuntimeObject -> (String -> Bytes -> ParseOutcome Program) -> (Bytes -> Program -> Result String CheckedProgram) -> String -> Path -> [IO r] Int
+emit-object-client-using-tuned tuning inlining debug reclaim profile mode save-build interfaces provider parse check source ir =
   case fs-read (path-from-string source) of
     Err error -> write-failure ir "bootstrap.object: cannot read source" pipeline-read-failed
     Ok src -> case parse source src of
@@ -721,8 +727,8 @@ emit-object-client-using-tuned tuning inlining debug reclaim profile mode interf
             other -> let admitted = unshadowed-interfaces (view.modules) interfaces in
               let entry = path-stem (path-from-string source)
                   exported = export-interfaces-aliased-hashed checked admitted src
-              in case serialize-exported-hashed checked profile entry admitted [] exported of
-                done -> after-object-client-hashed-tuned-with-view tuning profile inlining debug reclaim (case mode of EmitWithInterfaces -> True; other -> False) admitted provider view (\next-view -> check src next-view) checked entry exported ir
+              in case emit-proof-todo-warnings (elaboration-proof-todos (checked.elaboration)) of
+                _ -> after-object-client-hashed-tuned-with-view tuning profile inlining debug reclaim (mode == EmitWithInterfaces) save-build admitted provider view (\next-view -> check src next-view) checked entry exported ir
       Parsed program errors -> write-failure ir (render-bundle (Bundle source src errors)) pipeline-parse-failed
 
 checked-object-bytes-with-snapshots: HashMap String Bytes -> TargetProfile -> (String -> Bytes -> ParseOutcome Program) -> (Bytes -> Program -> Result String CheckedProgram) -> String -> Bytes -> Result (String, Int) (Program, CheckedProgram)
@@ -749,26 +755,32 @@ after-object-client-tuned tuning profile inlining debug reclaim publish admitted
   after-object-client-hashed-tuned tuning profile inlining debug reclaim publish admitted provider checked entry hashed ir
 after-object-client-hashed-tuned: forall r. CompileTuning -> TargetProfile -> Bool -> Bool -> Bool -> Bool -> List LoadedInterface -> RuntimeObject -> CheckedProgram -> String -> Result String (List (String, String, Json)) -> Path -> [IO r] Int
 after-object-client-hashed-tuned tuning profile inlining debug reclaim publish admitted provider checked entry exported ir =
-  after-object-client-hashed-tuned-with-view tuning profile inlining debug reclaim publish admitted provider (checked.surface) (\_ -> Ok checked) checked entry exported ir
-after-object-client-hashed-tuned-with-view: forall r. CompileTuning -> TargetProfile -> Bool -> Bool -> Bool -> Bool -> List LoadedInterface -> RuntimeObject -> Program -> (Program -> Result String CheckedProgram) -> CheckedProgram -> String -> Result String (List (String, String, Json)) -> Path -> [IO r] Int
-after-object-client-hashed-tuned-with-view tuning profile inlining debug reclaim publish admitted provider view recheck checked entry exported ir =
+  after-object-client-hashed-tuned-with-view tuning profile inlining debug reclaim publish False admitted provider (checked.surface) (\_ -> Ok checked) checked entry exported ir
+after-object-client-hashed-tuned-with-view: forall r. CompileTuning -> TargetProfile -> Bool -> Bool -> Bool -> Bool -> Bool -> List LoadedInterface -> RuntimeObject -> Program -> (Program -> Result String CheckedProgram) -> CheckedProgram -> String -> Result String (List (String, String, Json)) -> Path -> [IO r] Int
+after-object-client-hashed-tuned-with-view tuning profile inlining debug reclaim publish save-build admitted provider view recheck checked entry exported ir =
   let emit-ir = \c -> emit-target-program-tuned tuning profile inlining debug reclaim c (Some provider) in
   case emit-redundant-diverges-warnings (elaboration-redundant-diverges (checked.elaboration)) of
     _ -> case emit-redundant-pattern-warnings (elaboration-redundant-patterns (checked.elaboration)) of
       _ ->
         (case write-proof-cache-entries profile (checked-proof-cache-entries checked) of
         _ ->
-          if not publish then write-runtime-module ir (emit-with-on-demand-instantiation view recheck emit-ir checked)
-          else case exported of
-            Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-emit-refused
-            Ok rows -> case write-interface-output-hashed ir (Ok rows) of
-              0 -> case write-runtime-module ir (emit-with-on-demand-instantiation view recheck emit-ir checked) of
-                0 -> (case fs-write (build-manifest-path ir)
-                    (canonical-bytes (attach-specialization-sites (elaboration-repr-sites (checked.elaboration)) (build-generated-manifest-hashed (checked.generated) (checked-primitive-rows checked) (checked-temporal-rows checked) entry (manifest-target profile) admitted rows))) of
-                  Ok written -> pipeline-ok
-                  Err error -> write-failure ir "bootstrap.export: cannot write build manifest" pipeline-write-failed)
-                code -> code
-              code -> code)
+          case exported of
+            Err message -> if publish then write-failure ir ("bootstrap.export: " <> message) pipeline-emit-refused
+              else write-runtime-module ir (emit-with-on-demand-instantiation view recheck emit-ir checked)
+            Ok rows ->
+              -- The build directory and client package carry the same manifest.
+              -- Render it once, outside the temporary package-writing arena.
+              let manifest = if save-build || publish then
+                    artifact-manifest (checked.generated) (checked-primitive-rows checked) (checked-temporal-rows checked) (elaboration-repr-sites (checked.elaboration)) profile entry admitted rows
+                    else string-to-bytes "" in
+              case (if save-build then save-build-artifacts entry admitted rows manifest else ()) of
+                _ -> case (if publish then write-interface-output-hashed ir (Ok rows) else pipeline-ok) of
+                  0 -> case write-runtime-module ir (emit-with-on-demand-instantiation view recheck emit-ir checked) of
+                    0 -> if not publish then pipeline-ok else (case fs-write (build-manifest-path ir) manifest of
+                      Ok written -> pipeline-ok
+                      Err error -> write-failure ir "bootstrap.export: cannot write build manifest" pipeline-write-failed)
+                    code -> code
+                  code -> code)
 
 profile-tuning: TargetProfile -> CompileTuning -> CompileTuning
 profile-tuning profile tuning =
@@ -778,19 +790,26 @@ checked-source: TargetProfile -> Program -> List LoadedInterface -> Result (List
 checked-source profile program interfaces = checked-source-tuned default-tuning profile program interfaces
 checked-source-tuned: CompileTuning -> TargetProfile -> Program -> List LoadedInterface -> Result (List Diagnostic) CheckedProgram
 checked-source-tuned tuning profile program interfaces = check-source-phase-tuned tuning profile interfaces (\input -> resolve-program-with input interfaces) program
-checked-admitted-source-tuned: CompileTuning -> TargetProfile -> ValidatedInterfaces -> List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram
-checked-admitted-source-tuned tuning profile checked overlays program =
+-- Prepare the immutable interface context once. Every expansion still
+-- resolves its own overlays and establishes its own retention evidence.
+checked-admitted-source-tuned: CompileTuning -> TargetProfile -> ValidatedInterfaces -> (List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram)
+checked-admitted-source-tuned tuning profile checked = checked-admitted-source-cached empty-contract-cache tuning profile checked
+checked-admitted-source-cached: ContractCache -> CompileTuning -> TargetProfile -> ValidatedInterfaces -> (List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram)
+checked-admitted-source-cached cache tuning profile checked =
   let ptuning = profile-tuning profile tuning in
   let interfaces = checked.interfaces-members in
   let admitted = canonical-interface-validation checked in
-  let check = (case admitted of
-    Ok canonical -> check-and-retain-with-admitted-interfaces-tuned ptuning canonical
-    Err message -> check-and-retain-with-interfaces-tuned ptuning interfaces) in
-  checked-admitted-source-using profile interfaces check
-    (\input replacements -> resolve-admitted-signature-overlays input admitted replacements) overlays program
-checked-admitted-source-using: TargetProfile -> List LoadedInterface -> (Program -> Result (List Diagnostic) CheckedProgram) -> (Program -> List LoadedInterface -> (Program, List Diagnostic)) -> List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram
-checked-admitted-source-using profile interfaces check resolve overlays program =
-  check-source-using profile interfaces check (\input -> resolve input overlays) program
+  let resolve = prepare-admitted-resolution admitted in
+  let check = case admitted of
+        Ok canonical -> prepare-admitted-check-cached cache canonical ptuning
+        Err message -> \retained -> check-and-retain-with-interfaces-tuned ptuning interfaces in
+  \overlays program ->
+    let stage-resolve = \input -> case resolve input overlays of
+          (resolved, errors, retained) -> (resolved, errors) in
+    check-expanded-source interfaces stage-resolve
+      (\expanded -> case resolve expanded overlays of
+        (resolved, errors, retained) -> retain-resolved-source profile (check retained) (resolved, errors)) program
+
 -- Both closures were prepared from the same admitted package. Only the
 -- final resolution can attest to the documents the checker receives.
 check-source-phase: TargetProfile -> List LoadedInterface -> (Program -> (Program, List Diagnostic)) -> Program -> Result (List Diagnostic) CheckedProgram
@@ -803,7 +822,7 @@ check-source-using: TargetProfile -> List LoadedInterface -> (Program -> Result 
 check-source-using profile interfaces check resolve program =
   check-expanded-source interfaces resolve (\expanded -> retain-resolved-source profile check (resolve expanded)) program
 check-expanded-source-raw: List LoadedInterface -> (Program -> (Program, List Diagnostic)) -> (Program -> Result (List Diagnostic) CheckedProgram) -> Program -> Result (List Diagnostic) CheckedProgram
-check-expanded-source-raw interfaces resolve finish program = case expand-stages-with-report resolve (\unit -> interface-headers interfaces) program of
+check-expanded-source-raw interfaces resolve finish program = case expand-stages-with-report check-and-retain resolve (\unit -> interface-headers interfaces) program of
   Err errors -> Err errors
   Ok (expanded, generated) -> case finish expanded of
     Err errors -> Err (explain-expansion-errors expanded errors)
@@ -961,7 +980,13 @@ check-object-source profile interfaces check source program =
 
 check-object-client-tuned: CompileTuning -> TargetProfile -> Bytes -> Program -> ValidatedInterfaces -> Result String CheckedProgram
 check-object-client-tuned tuning profile source program checked =
-  check-object-client-using profile (checked.interfaces-members) (checked-admitted-source-tuned tuning profile checked) source program
+  prepare-object-client tuning profile checked source program
+prepare-object-client: CompileTuning -> TargetProfile -> ValidatedInterfaces -> (Bytes -> Program -> Result String CheckedProgram)
+prepare-object-client tuning profile checked = prepare-object-client-cached empty-contract-cache tuning profile checked
+prepare-object-client-cached: ContractCache -> CompileTuning -> TargetProfile -> ValidatedInterfaces -> (Bytes -> Program -> Result String CheckedProgram)
+prepare-object-client-cached cache tuning profile checked =
+  let check = checked-admitted-source-cached cache tuning profile checked in
+  \source program -> check-object-client-using profile (checked.interfaces-members) check source program
 check-object-client-using: TargetProfile -> List LoadedInterface -> (List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram) -> Bytes -> Program -> Result String CheckedProgram
 check-object-client-using profile interfaces check source program = case object-source-conflict (program.modules) interfaces of
   Some name -> Err ("bootstrap.object: module " <> name <> " is already supplied by the library object; rebuild the library to change it")
@@ -1191,12 +1216,27 @@ ignore-artifact-outcome outcome = case outcome of
 
 write-build-artifacts-hashed: forall r. List (String, List String) -> Json -> Json -> List (String, String) -> TargetProfile -> String -> List LoadedInterface -> List (String, String, Json) -> [IO r] Result String Unit
 write-build-artifacts-hashed generated primitives temporal repr-sites profile entry interfaces rows =
+  write-build-manifest-and-package entry interfaces rows (artifact-manifest generated primitives temporal repr-sites profile entry interfaces rows)
+
+artifact-manifest: List (String, List String) -> Json -> Json -> List (String, String) -> TargetProfile -> String -> List LoadedInterface -> List (String, String, Json) -> Bytes
+artifact-manifest generated primitives temporal repr-sites profile entry interfaces rows =
+  canonical-bytes (attach-specialization-sites repr-sites (build-generated-manifest-hashed generated primitives temporal entry (manifest-target profile) interfaces rows))
+
+save-build-artifacts: forall r. String -> List LoadedInterface -> List (String, String, Json) -> Bytes -> [IO r] Unit
+save-build-artifacts entry interfaces rows manifest = do
+  arena <- arena-new arena-first-chunk
+  written <- ignore-artifact-outcome (write-build-manifest-and-package entry interfaces rows manifest)
+  _ <- arena-leave arena
+  written
+
+write-build-manifest-and-package: forall r. String -> List LoadedInterface -> List (String, String, Json) -> Bytes -> [IO r] Result String Unit
+write-build-manifest-and-package entry interfaces rows manifest =
   case process-run (command (path-from-string "mkdir") ["-p", "build"]) "" of
     Ok (0, output) -> (case write-interface-package (path-from-string ("build/" <> entry <> ".cpk"))
         (complete-build-interfaces-hashed interfaces rows) of
       Err message -> Err message
       Ok done -> case fs-write (path-from-string (string-concat "build/" (string-concat entry ".manifest.json")))
-          (canonical-bytes (attach-specialization-sites repr-sites (build-generated-manifest-hashed generated primitives temporal entry (manifest-target profile) interfaces rows))) of
+          manifest of
         Ok written -> Ok ()
         Err error -> Err "cannot write build manifest")
     other -> Err "cannot create the build directory"

@@ -1,8 +1,9 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/elaboration (CheckedBinding)
-import cinch/promote (PromotedFn, is-promoted-fn-name)
+import cinch/promote (is-promoted-fn-name)
 import cinch/total (TotalFunction)
 import cinch/object (RuntimeObject, encode-val-class, object-string-layout)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDischarge, CEGiven, CErasedApply, CForget, CGuard, CHandle, CHandler, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPDone, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEffect, CoreGiven, CorePattern, CoreTerm, NicheCtor, NicheData, PolyNicheData, UnboxedData, UniformData, UnpackedRecord, ValueData, ValueField, core-constructor-fields, core-data-constructors, core-data-layout, core-data-name, handler-is-evidence, handler-parts, recursive-functions, runtime-term-children, scope-kind, term-children)
@@ -13,14 +14,15 @@ import cinch/foreign
 import cinch/source-emission
 import cinch/layout (fixed-array-parts, pod-type-layout)
 import data/nat (nat-to-i64)
+import cinch/builtin/names (state-effect-name)
 import cinch/builtin (array-type-name, cell-type-name)
 import cinch/index
 import cinch/export-type (export-global)
 import cinch/instance
-import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KRow, KType, Kind, Quant, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexForget, UIndexMath, UIndexPromote, UPi, UProofFun, UPropAnd, UQual, URefine, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, former-kind, promoted-ctor-name, promoted-str-name, type-text, value-carrier)
+import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KRow, KType, Kind, Quant, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexForget, UIndexMath, UIndexPromote, UPi, UProofFun, UPropAnd, UQual, URefine, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, former-kind, promoted-ctor-name, promoted-str-name, type-text, value-carrier)
 import cinch/type/pretty (empty-store)
 import cinch/type/subst (borrow-type-parts, foreign-pointer, kind-equal, refinement-view, store-errors, type-kind, typed-index-admissible, unify, valid-app-arg-kind, valid-type)
-import cinch/type (Scheme, arrow-shape, deferral-parts, erased-value-arrow, lazy-parts, reduce-types, same-type-parts, scheme-body, scheme-params, scheme-requirements, shared-pattern-carrier, sing-type-parts)
+import cinch/type (Scheme, arrow-shape, deferral-parts, erased-value-arrow, lazy-parts, TypeReduction, has-type-family, reduce-prepared, same-type-parts, scheme-body, scheme-params, scheme-requirements, shared-pattern-carrier, sing-type-parts)
 import cinch/report
 import algebra/semigroup
 
@@ -119,8 +121,7 @@ data ProgramInfo = {
   tail-groups: HashMap String (Nat, Nat),
   reclaim: Bool,
   caps: TargetCaps,
-  type-families: List TypeFamilyRuleSet,
-  promoted-fns: List PromotedFn,
+  reduction: TypeReduction,
   source-emission: Option SourceEmissionRequest,
 }
 -- The units a sweep may copy at their call sites, whether copying is on
@@ -331,14 +332,12 @@ raw-integer: UType -> Bool
 raw-integer ty = named ty "I8" || named ty "I16" || named ty "I32" || named ty "I64" || named ty "Isize" || named ty "U8" || named ty "U16" || named ty "U32" || named ty "U64" || named ty "Usize"
 writer-program: Writer -> ProgramInfo
 writer-program w = case w.context of RuntimeContext info bounds rigids queue inlining -> info
-is-type-family-name: String -> List TypeFamilyRuleSet -> Bool
-is-type-family-name name families = any (\fs -> name == (fs: TypeFamilyRuleSet).identity) families
 foreign-pointer-types: ProgramInfo -> List UType
 foreign-pointer-types info = case info of
-  ProgramInfo datas descriptions instances (BindingIndex callable (ForeignBindings names symbols pointers isa-masks) hints definitions borrows) versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request -> pointers
+  ProgramInfo datas descriptions instances (BindingIndex callable (ForeignBindings names symbols pointers isa-masks) hints definitions borrows) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request -> pointers
 program-ownership: ProgramInfo -> OwnershipPlan
 program-ownership info = case info of
-  ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions plan) versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request -> plan
+  ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions plan) versions provider exposed effects tail-groups reclaim wasm32 reduction source-request -> plan
 program-borrow-modes: ProgramInfo -> HashMap String (List Bool)
 program-borrow-modes info = case program-ownership info of
   OwnershipPlan borrows frame-borrows consumed arenas concurrent ret-uniq -> borrows
@@ -353,7 +352,7 @@ exposed-worker: String -> List String -> Bool
 exposed-worker name names = elem name names
 worker-linkage: Writer -> String -> String
 worker-linkage w name = case writer-program w of
-  ProgramInfo datas descriptions instances bindings versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request -> case exposed of
+  ProgramInfo datas descriptions instances bindings versions provider exposed effects tail-groups reclaim wasm32 reduction source-request -> case exposed of
     None ->
       let is-materialized-import =
             (case provider of Some _ -> True; None -> False)
@@ -393,7 +392,7 @@ val-class-align: Nat -> Nat
 val-class-align code = if 4 <= code then (code - 4) % 65536 else 1
 type-value-size-align: RuntimeContext -> UType -> Option (Nat, Nat)
 type-value-size-align context raw-ty =
-  let ty = base (reduce-types (context.info.type-families) (context.info.promoted-fns) raw-ty) in
+  let ty = base (reduce-prepared context.info.reduction raw-ty) in
   case fixed-array-parts ty of
     Some pair -> pod-type-layout (program-word-bits (context.info)) (context.info.index-of.datas) ty
     None -> case ty of
@@ -532,7 +531,7 @@ refinement-fits-immediate wasm32 ty = case refinement-view ty of
 #[diverges]
 value-word-class: RuntimeContext -> UType -> Option Nat
 value-word-class context raw-ty =
-  let ty = reduce-types (context.info.type-families) (context.info.promoted-fns) raw-ty in
+  let ty = reduce-prepared context.info.reduction raw-ty in
   case sing-type-parts (base ty) of
     Some (carrier, val) -> value-word-class context carrier
     None -> case same-type-parts (base ty) of
@@ -567,7 +566,7 @@ value-word-class context raw-ty =
             other -> case type-head ty of
               UCon name kind -> if (name == "b.Io" && kind-equal kind (KFun KRegion KType)) || (name == "b.Scope" && kind-equal kind scope-kind) || (name == "b.Task" && kind-equal kind task-kind) then Some 0
                 else if promoted-ctor-name name || promoted-str-name name || is-promoted-fn-name name then Some 0
-                else if is-type-family-name name (datas.type-families) then Some 1
+                else if has-type-family datas.reduction name then Some 1
                 else if (array-type-name name || cell-type-name name) && kind-equal kind (KFun KType KType) then Some 1
                 else if (name == "Bytes" || name == "String" || name == "AtomicCell" || name == "SelectCell") && kind-equal kind KType then Some 1 else
                 (case data-declaration name datas of
@@ -604,7 +603,7 @@ arg-word-classes context args = case args of
 
 active-niche-layout: CoreData -> List Nat -> Option (Nat, List NicheCtor)
 active-niche-layout d classes = case core-data-layout d of
-  NicheData word ctors -> Some (word, ctors)
+  NicheData word ctors _ -> Some (word, ctors)
   PolyNicheData req ctors -> if all-obj-at req classes then Some (2, ctors) else None
   other -> None
 
@@ -613,7 +612,7 @@ data-applied-word-class: RuntimeContext -> CoreData -> UType -> Nat
 data-applied-word-class context d ty = case core-data-layout d of
   UnboxedData label word bytes align -> word
   ValueData repr sz al fs -> encode-val-class sz al
-  NicheData word ctors -> word
+  NicheData word ctors _ -> word
   PolyNicheData req ctors -> (case arg-word-classes context (type-arg-list (base ty) []) of
     Some classes | all-obj-at req classes -> 2
     other -> 1)
@@ -642,7 +641,7 @@ wide-type context ty = case word-class context ty of Some 3 -> True; other -> Fa
 -- The LLVM type a value of this type travels as.
 value-llvm: RuntimeContext -> UType -> String
 value-llvm context ty =
-  let b = base (reduce-types (context.info.type-families) (context.info.promoted-fns) ty) in
+  let b = base (reduce-prepared context.info.reduction ty) in
   if foreign-pointer b then "ptr"
   else case borrow-type-parts b of
     Some (is-mut, region, carrier) | is-value-type context carrier -> "ptr"
@@ -729,6 +728,7 @@ demand-key demand = case demand of
   LambdaDemand name bounds rigids saved parameter body -> name
   RecursiveDemand (RecursiveWorker id ty name parameters body) group bounds rigids saved -> name
   StubDemand name classes ret-class -> cat [name, ".app"]
+  ApplyShapeDemand key classes ret-class -> key
   DictionaryDemand name classes -> dictionary-name name classes
   ArrayDemand name classes -> array-symbol name classes
   MVarDemand name classes -> specialized-name name classes
@@ -736,7 +736,7 @@ demand-key demand = case demand of
   SymbolEquality -> "runtime:symEq"
   MemoWorker -> "runtime:memo"
   ExternalDemand unit -> cat ["external:", unit.symbol]
-  ExternalLentDemand unit -> cat ["external-lent:", unit.symbol]
+  ExternalWordDemand entry width -> cat ["external-word:", entry]
   ExternalDictDemand unit -> cat ["external:", unit.symbol]
   ForeignDemand plan -> cat ["foreign:", (plan.boundary).symbol]
   ForeignNullFault -> "foreign pointer fault"
@@ -813,7 +813,7 @@ constructor name info = case info.index-of of DataIndex datas types constructors
 -- dictionary fields. The index never determines emitted worker order.
 worker-definition: String -> Writer -> Option CoreDefinition
 worker-definition name w = case writer-program w of
-  ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions borrows) versions provider exposed effects groups reclaim wasm32 families promoted source-request -> hash-map-lookup name definitions
+  ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions borrows) versions provider exposed effects groups reclaim wasm32 reduction source-request -> hash-map-lookup name definitions
 join: List String -> String
 join words = string-join words ", "
 argument-words: List String -> List String
@@ -915,7 +915,7 @@ ev-specialized-name name classes actuals =
 
 ev-builtin-effect: String -> Bool
 ev-builtin-effect name =
-  name == "IO" || name == "Mut" || name == "Async" || name == "Cancel"
+  name == "IO" || name == "Mut" || name == state-effect-name || name == "Async" || name == "Cancel"
   || name == "Eval" || name == "Diverge" || name == "Blocking"
   || name == "STM" || name == "MVar" || name == "Channel" || name == "Foreign"
   || name == "Global" || name == "ThreadAffine" || name == "Fail" || name == "Reentrant"
@@ -955,7 +955,7 @@ term-uses-ev term = case term of
     row-can-yield row || term-uses-ev f || term-uses-ev x
   CErasedApply sp ty row f x ->
     row-can-yield row || term-uses-ev f
-  CUse sp ty name role actuals -> role == "operation"
+  CUse sp ty _ role actuals -> role == "operation"
   other -> terms-use-ev (term-children term)
 clauses-use-ev: List CoreClause -> Bool
 clauses-use-ev clauses = any (\clause -> case clause of
@@ -964,7 +964,7 @@ definition-uses-ev: CoreDefinition -> Bool
 definition-uses-ev d = clauses-use-ev (d.clauses)
 is-operation-head: CoreTerm -> Bool
 is-operation-head term = case term of
-  CUse sp ty name role actuals -> role == "operation"
+  CUse sp ty _ role actuals -> role == "operation"
   CApply sp ty f x -> is-operation-head f
   CApplyEff sp ty row f x -> is-operation-head f
   other -> False
@@ -974,7 +974,7 @@ term-can-yield term = case term of
   CHandler sp ty ret ops -> False
   CPolyIntro sp ty ids body -> False
   CQualIntro sp ty givens body -> False
-  CUse sp ty name role actuals -> False
+  CUse sp ty _ role actuals -> False
   CInt _ _ _ -> False
   CChar _ _ _ -> False
   CSymbol _ _ _ -> False
@@ -1540,7 +1540,7 @@ tail-move-call: List CoreDefinition -> List Local -> List Local -> Writer -> Cor
 tail-move-call definitions locals roots w term =
   if ev-in-ev-function locals || term-can-yield term then None
   else (case head term of
-    CUse sp ty name role actuals | role /= "foreign" && role /= "dictionary" && role /= "operation" ->
+    CUse sp ty (GlobalSymbol name) role actuals | role /= "foreign" && role /= "dictionary" && role /= "operation" ->
       let args = arguments term []
           arity = list-length args
       in if arity < 2 then None

@@ -15,11 +15,11 @@ import data/option (Option, None, Some)
 import data/string
 import text/show (nat-to-string, char-string)
 import algebra/semigroup
-import cinch/parse/type (PBad, POk, Ps, bytes-to-string, is-colon-t, is-punct-t, is-qual-slash-t, join-dots, op-name-of)
+import cinch/parse/type (token-budget, PBad, POk, Ps, bytes-to-string, is-colon-t, is-punct-t, is-qual-slash-t, join-dots, op-name-of)
 import cinch/parse/type (parse-type)
 import cinch/parse/type (sp-of)
-import cinch/parse/token (LocalFunction, LocalMemo, LocalSignature, LocalStrict, LocalSyntax, con-name-p, is-close-tok)
-import cinch/parse/token (is-eof-t, is-open-tok, is-word-t, list-end-span, parse-check-mutations-body, strip-attr-parens)
+import cinch/parse/token (LocalFunction, LocalMemo, LocalSignature, LocalStrict, LocalSyntax, con-name-p)
+import cinch/parse/token (is-word-t, list-end-span, parse-check-mutations-body, strip-attr-parens)
 import cinch/parse/token (strip-attr-quotes)
 
 export ByBuiltIn, ByMacro, ByTacticStep, ByTerm, ByTodo, after-have-assert-body, apply-by-args
@@ -29,7 +29,7 @@ export group-opens, handler-returns, infix-expression, inline-attribute, inline-
 export is-builtin-tactic-name, is-param-builtin-tactic-name, join-strings-with, let-patterns, local-spine
 export lower-by-steps, macro-argument-groups, mark-step-alt, mutate-attribute, name-atom, parse-macro-call
 export parse-pat, parse-pats, parse-tactic-arg-groups, parse-tactic-head-path, parse-tactic-lemma-list
-export parse-tick-symbol-tail, parse-token-tree, parse-value-name, prim-spec-tokens, record-expr-spine, record-field-label
+export parse-tick-symbol-tail, parse-token-tree, parse-value-name, record-expr-spine, record-field-label
 export simple-do-group, split-before-by, split-calc-rel, stage-word-t, starts-atom, starts-by-tactic
 export starts-layout-tactic-tok, strict-locals, tactic-groups-to-str
 
@@ -383,16 +383,6 @@ inline-subject d = case d of
   DProof sp inner -> inline-subject inner
   other -> None
 
-prim-spec-tokens: List LToken -> Nat -> List LToken -> (List LToken, List LToken)
-prim-spec-tokens toks depth backwards = case toks of
-  [] -> (reverse backwards, [])
-  first : rest -> let token = lt-token first in
-    if depth == 0 && (is-word-t token "where" || is-punct-t token "{" || is-close-tok token || is-punct-t token ";" || is-eof-t token) then
-      (reverse backwards, toks)
-    else if is-open-tok token then prim-spec-tokens rest (depth + 1) (first : backwards)
-    else if is-close-tok token && 1 <= depth then prim-spec-tokens rest (depth - 1) (first : backwards)
-    else prim-spec-tokens rest depth (first : backwards)
-
 stage-word-t: Token -> String -> Bool
 stage-word-t token wanted = case token of
   TWord name -> name == wanted
@@ -438,11 +428,11 @@ starts-pattern k = case k of
     if p == "(" then True else if p == "[" then True else False
   _ -> False
 
-pat-fuel: List LToken -> Nat
-pat-fuel toks = (list-length toks) * 16 + 64
+pat-fuel: List LToken -> Bytes -> Nat
+pat-fuel toks src = token-budget toks src * 16 + 64
 
 parse-pats: List LToken -> Bytes -> Ps (List Pat)
-parse-pats toks src = pats-loop-f (pat-fuel toks) toks src []
+parse-pats toks src = pats-loop-f (pat-fuel toks src) toks src []
 
 #[decreases(fuel)]
 pats-loop-f: Nat -> List LToken -> Bytes -> List Pat -> Ps (List Pat)
@@ -468,7 +458,7 @@ parse-parameter-pat-f fuel toks src =
     PBad -> PBad
 
 parse-pat: List LToken -> Bytes -> Ps Pat
-parse-pat toks src = parse-pat-f (pat-fuel toks) toks src
+parse-pat toks src = parse-pat-f (pat-fuel toks src) toks src
 
 #[decreases(fuel)]
 parse-pat-f: Nat -> List LToken -> Bytes -> Ps Pat
@@ -927,19 +917,14 @@ parse-tactic-arg-group toks = case toks of
     other -> POk [t] rest
   [] -> PBad
 
-#[decreases(fuel)]
-parse-tactic-arg-groups-f: Nat -> Nat -> List LToken -> List (List LToken) -> Ps (List (List LToken))
-parse-tactic-arg-groups-f fuel step-line toks acc =
-  if fuel == 0 then PBad
-  else case toks of
-    t : rest | parse-pat-u64-to-nat (span-line (sp-of t)) == step-line && starts-tactic-arg-tok t -> case parse-tactic-arg-group toks of
-      POk group after -> parse-tactic-arg-groups-f (fuel - 1) step-line after (group : acc)
-      PBad -> POk (reverse acc) toks
-    other -> POk (reverse acc) toks
-
+#[diverges]
 parse-tactic-arg-groups: Nat -> List LToken -> List (List LToken) -> Ps (List (List LToken))
 parse-tactic-arg-groups step-line toks acc =
-  parse-tactic-arg-groups-f (list-length toks + 1) step-line toks acc
+  case toks of
+    t : rest | parse-pat-u64-to-nat (span-line (sp-of t)) == step-line && starts-tactic-arg-tok t -> case parse-tactic-arg-group toks of
+      POk group after -> parse-tactic-arg-groups step-line after (group : acc)
+      PBad -> POk (reverse acc) toks
+    other -> POk (reverse acc) toks
 
 parse-tactic-head-path: List String -> List LToken -> Ps String
 parse-tactic-head-path quals toks = case toks of

@@ -5020,7 +5020,7 @@ pub fn admit_artifact(
 ) -> Result<()> {
     for a in adapters {
         for b in &a.bindings {
-            if b.export && !program.fns.iter().any(|f| f.id.0 == b.impl_unit) {
+            if b.export && !program.fns.iter().any(|f| f.id.symbol() == b.impl_unit) {
                 return Err(Error::plain(format!(
                     "the world exports {} but the program defines no implementation `{}` (WebAssembly and WASI specification section 9)",
                     b.symbol, b.impl_unit
@@ -8143,7 +8143,7 @@ impl<'a> CountedProgramView<'a> {
             return Err("checked call does not borrow its actual counted caller".into());
         }
         let result = crate::codegen::emitted_application_result(caller, site)?
-            .ok_or_else(|| format!("checked call has no retained result identity: caller={} site={site:?}", caller.id.0))?;
+            .ok_or_else(|| format!("checked call has no retained result identity: caller={} site={site:?}", caller.id.symbol()))?;
         Ok((self.checked_call_result(&caller.id, result)?, result))
     }
     pub(crate) fn checked_call_result(&self, caller: &crate::core::GlobalId, result: crate::core::LocalId)
@@ -8186,7 +8186,7 @@ impl<'a> CountedProgramView<'a> {
                 let original = self.source_header.checked_closure_value_origin(original_worker)?;
                 let expected_origin = checked.canonical_argument_origin(slot)?;
                 if original != expected_origin {
-                    return Err(format!("actual lambda creator differs from its ordered Source argument: worker={} actual={original:?} expected={expected_origin:?}", worker.0));
+                    return Err(format!("actual lambda creator differs from its ordered Source argument: worker={} actual={original:?} expected={expected_origin:?}", worker.symbol()));
                 }
                 let actual = self.source_header.checked_closure_type(original_worker)?;
                 if !self.source_header.unifier().conv_eq(actual, checked.parameter_type(slot)?) {
@@ -8194,13 +8194,13 @@ impl<'a> CountedProgramView<'a> {
                 }
                 return Ok(());
             }
-            return Err(format!("call argument has no retained actual source-local identity: caller={} slot={slot} argument={argument:?}", caller.id.0));
+            return Err(format!("call argument has no retained actual source-local identity: caller={} slot={slot} argument={argument:?}", caller.id.symbol()));
         };
         let (input, lowered) = self.origins.projection().source_local(&caller.id, *local)?;
         let original = self.source_header.checked_local_value_origin(input, lowered)?;
         let expected_origin = checked.canonical_argument_origin(slot)?;
         if expected_origin != original {
-            return Err(format!("actual ordered argument origin differs: caller={} runtime-slot={slot} actual={original:?} expected={expected_origin:?}", caller.id.0));
+            return Err(format!("actual ordered argument origin differs: caller={} runtime-slot={slot} actual={original:?} expected={expected_origin:?}", caller.id.symbol()));
         }
         let actual = self.source_header.checked_local_type(input, lowered)?;
         let expected = checked.parameter_type(slot)?;
@@ -8227,7 +8227,7 @@ impl<'a> CountedProgramView<'a> {
         if arguments.len() != callee.arity() && arguments.len() != checked.runtime_arity()
             && arguments.len().checked_add(checked.implicit_prefix()) != Some(checked.runtime_arity()) {
             return Err(format!("ordinary emitted argument telescope differs from its actual checked call: caller={} callee={} result={:?} emitted={} callee-arity={} checked-runtime={} implicit-prefix={} original-callee={:?} selected={:?}",
-                caller.id.0, callee.id.0, checked.original_result(), arguments.len(), callee.arity(),
+                caller.id.symbol(), callee.id.symbol(), checked.original_result(), arguments.len(), callee.arity(),
                 checked.runtime_arity(), checked.implicit_prefix(), checked.original_callee(),
                 checked.selected_method()));
         }
@@ -8285,10 +8285,10 @@ impl<'a> CountedProgramView<'a> {
     /// `None` is the actual closed-executable branch of `count_program`.
     pub fn boundary(&self) -> Option<&'a crate::rc::Boundary<'a>> { self.boundary }
     pub fn borrowed_parameters(&self, unit: &crate::core::GlobalId) -> Option<&'a [bool]> {
-        self.program.borrowed.get(unit.0.as_str()).map(Vec::as_slice)
+        self.program.borrowed.get(unit.as_str()).map(Vec::as_slice)
     }
     pub fn lent_entry(&self, unit: &crate::core::GlobalId) -> Option<&'a crate::core::LentEntry> {
-        self.program.lent_entries.get(unit.0.as_str())
+        self.program.lent_entries.get(unit.as_str())
     }
 }
 
@@ -8359,13 +8359,13 @@ fn linked_private_units(program: &crate::core::Program, foreign: impl Fn(&str) -
     let owned = |symbol: &str| foreign(symbol) && !provided(symbol);
     let mut private = vec!["Tuple".to_string(), "<builtin>".to_string()];
     for f in &program.fns {
-        if owned(&f.id.0) {
-            private.push(f.id.0.to_string());
+        if owned(&f.id.symbol()) {
+            private.push(f.id.to_string());
         }
     }
     for instance in &program.instances {
-        if foreign(&instance.id.0) && !provided(&format!("{}.mk", instance.id.0)) {
-            private.push(instance.id.0.to_string());
+        if foreign(&instance.id.symbol()) && !provided(&format!("{}.mk", instance.id.symbol())) {
+            private.push(instance.id.to_string());
         }
     }
     for plan in &program.prims {
@@ -8396,7 +8396,7 @@ fn statically_named_units(
     foreign: &impl Fn(&str) -> bool,
     private: &[String],
 ) -> Vec<String> {
-    let defined: HashSet<&str> = program.fns.iter().map(|f| f.id.0.as_str()).collect();
+    let defined: HashSet<&str> = program.fns.iter().map(|f| f.id.as_str()).collect();
     let mut quoted = Vec::new();
     for f in &program.fns {
         crate::simplify::units_quoted(&f.body, &mut quoted);
@@ -8408,19 +8408,19 @@ fn statically_named_units(
     let copied: HashSet<&str> = private.iter().chain(out.iter()).map(String::as_str).collect();
     let mut methods = Vec::new();
     for instance in &program.instances {
-        let local_copy = !foreign(&instance.id.0) || crate::core::symbol_in_modules(&instance.id.0, &copied);
+        let local_copy = !foreign(&instance.id.symbol()) || crate::core::symbol_in_modules(&instance.id.symbol(), &copied);
         if local_copy
             && instance
                 .methods
                 .iter()
-                .all(|m| !foreign(&m.0) || defined.contains(m.0.as_str()))
+                .all(|m| !foreign(&m.symbol()) || defined.contains(m.as_str()))
         {
             methods.extend(
                 instance
                     .methods
                     .iter()
-                    .filter(|m| foreign(&m.0))
-                    .map(|m| m.0.to_string()),
+                    .filter(|m| foreign(&m.symbol()))
+                    .map(|m| m.to_string()),
             );
         }
     }
@@ -8545,7 +8545,19 @@ fn package_lss_and_units(
                         Error::plain(format!("{}: malformed result class for {symbol}", object.display()))
                     })?),
                 };
-                unit_out.insert(symbol.to_string(), crate::core::ImportedUnitAbi { params, result });
+                let result_niche = unit.get("result_niche").and_then(|row| {
+                    let [empty, payload, tag, negative, magnitude] = row.as_array()?.as_slice() else { return None };
+                    let tag = tag.as_u64()?;
+                    if tag > 1 || result != Some(crate::repr::Class::Obj)
+                        || !params.iter().all(|c| matches!(c, crate::repr::Class::Raw | crate::repr::Class::Obj | crate::repr::Class::TObj))
+                    {
+                        return None;
+                    }
+                    let n = i128::from(magnitude.as_u64()?);
+                    let word = i64::try_from(if negative.as_bool()? { -n } else { n }).ok()?;
+                    Some((empty.as_str()?.to_owned(), payload.as_str()?.to_owned(), tag as usize, word))
+                });
+                unit_out.insert(symbol.to_string(), crate::core::ImportedUnitAbi { params, result, result_niche });
             }
             let Some(lss) = unit.get("lss").and_then(serde_json::Value::as_object) else {
                 continue;
@@ -9734,7 +9746,7 @@ fn driver_with_profile_opts_impl(
         }
         for f in &program.fns {
             qstate.core_analysis_facts.insert(
-                (f.id.0.to_string(), query::CoreFactKind::Usage),
+                (f.id.to_string(), query::CoreFactKind::Usage),
                 format!("params={}", f.params.len()),
             );
         }
@@ -9794,9 +9806,11 @@ fn driver_with_profile_opts_impl(
             (iface.module.clone(), hash.clone(), body)
         })
         .collect();
-    let (ifaces, hashes, early_iface_assumptions) = {
-        let contract_hashes: std::collections::BTreeMap<&str, String> =
-            ifaces.iter().map(|iface| iface.module.as_str()).zip(hashes.iter().cloned()).collect();
+    // Key by the module names retained for lowering. Executable builds
+    // release their interfaces before the manifest is written.
+    let contract_hashes: std::collections::BTreeMap<&str, String> =
+        lowered_against.iter().map(|(name, _, _)| name.as_str()).zip(hashes).collect();
+    let (ifaces, early_iface_assumptions) = {
         crate::interface::verify_chain_with(&ifaces, &contract_hashes)
             .map_err(|e| Error::plain(e.to_string()))?;
         crate::interface::check_coherence(&ifaces)
@@ -9823,17 +9837,13 @@ fn driver_with_profile_opts_impl(
                 foreign.extend(i.assumptions.foreign.iter().cloned());
                 declared.extend(i.assumptions.declared.iter().cloned());
             }
-            drop(contract_hashes);
             drop(ifaces);
             trim_allocator();
-            (Vec::new(), Vec::new(), Some((prims, foreign, declared)))
+            (Vec::new(), Some((prims, foreign, declared)))
         } else {
-            drop(contract_hashes);
-            (ifaces, hashes, None)
+            (ifaces, None)
         }
     };
-    let contract_hashes: std::collections::BTreeMap<&str, String> =
-        ifaces.iter().map(|iface| iface.module.as_str()).zip(hashes).collect();
     trace_driver_phase(phase_trace, "contracts.end");
     trace_driver_phase(phase_trace, "interface_bodies.begin");
     // Interface optimisations (design/inline-unfolding-policy.md section
@@ -9867,7 +9877,7 @@ fn driver_with_profile_opts_impl(
                 None => crate::ifaceopt::load_package(&path)?.templates,
             };
             templates.extend(units.into_iter().filter(|t| {
-                crate::core::symbol_has_module_prefix(&t.id.0, &packages) && seen.insert(t.id.0.to_string())
+                crate::core::symbol_has_module_prefix(&t.id.symbol(), &packages) && seen.insert(t.id.to_string())
             }));
         }
         templates
@@ -9894,7 +9904,7 @@ fn driver_with_profile_opts_impl(
             // Constructor rows describe layout even when the linked
             // object owns the callable entry. A string literal, for
             // example, needs its descriptor without calling the unit.
-            let unit = f.id.0.as_ref();
+            let unit = f.id.as_str();
             f.ctor.is_some() || !crate::core::symbol_in_modules(unit, &packages)
                 || !crate::core::symbol_in_modules(unit.strip_suffix("#tail").unwrap_or(unit), &own)
         });
@@ -9902,9 +9912,9 @@ fn driver_with_profile_opts_impl(
     let (mut program, foreign) = if let Some(package) = &opts.interface_optimisations {
         let table = crate::ifaceopt::load_package(package)?;
         if !table.templates.is_empty() {
-            let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.0.to_string()).collect();
+            let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
             for tpl in table.templates {
-                if present.insert(tpl.id.0.to_string()) {
+                if present.insert(tpl.id.to_string()) {
                     program.fns.push(tpl);
                 }
             }
@@ -9935,11 +9945,11 @@ fn driver_with_profile_opts_impl(
                 }
                 best.map(str::to_string)
             };
-            program.fns.retain(|f| match module_of(&f.id.0) {
-                Some(m) => local.contains(m.as_str()) || crate::repr::is_val_specialization(&f.id.0),
+            program.fns.retain(|f| match module_of(&f.id.symbol()) {
+                Some(m) => local.contains(m.as_str()) || crate::repr::is_val_specialization(&f.id.symbol()),
                 None => true,
             });
-            program.instances.retain(|i| match module_of(&i.id.0) {
+            program.instances.retain(|i| match module_of(&i.id.symbol()) {
                 Some(m) => local.contains(m.as_str()),
                 None => true,
             });
@@ -10001,8 +10011,8 @@ fn driver_with_profile_opts_impl(
     .then(|| -> Result<crate::instantiate::Instantiator> {
         let own: HashSet<&str> = emit_modules.iter().map(String::as_str).collect();
         let mut source = program.clone();
-        source.fns.retain(|f| !crate::core::symbol_in_modules(&f.id.0, &own));
-        source.instances.retain(|i| !crate::core::symbol_in_modules(&i.id.0, &own));
+        source.fns.retain(|f| !crate::core::symbol_in_modules(&f.id.symbol(), &own));
+        source.instances.retain(|i| !crate::core::symbol_in_modules(&i.id.symbol(), &own));
         source.main = None;
         let mut contracts = Vec::new();
         for object in &opts.package_objects {
@@ -10322,7 +10332,7 @@ fn driver_with_profile_opts_impl(
         // These are the array producer's actual fusion records, not a body
         // diff or a name-based inference that an unchanged ID preserved locals.
         for fusion in &array_report.fusions {
-            let identity = crate::core::GlobalId(fusion.unit.clone().into());
+            let identity = crate::core::GlobalId::from_interned(fusion.unit.clone().into());
             let definition = program.fns.iter().find(|definition| definition.id == identity)
                 .ok_or_else(|| Error::plain("array fusion report lost its actual rewritten unit"))?;
             origins.projection_mut().invalidate_body_locals(&identity, definition.arity());
@@ -10476,14 +10486,14 @@ fn driver_with_profile_opts_impl(
         if !unselected.is_empty() {
             let owned_by_unselected = |unit: &str| crate::core::symbol_has_module_prefix(unit, &unselected);
             program.foreigns.retain(|unit, _| !owned_by_unselected(unit));
-            program.fns.retain(|f| !owned_by_unselected(&f.id.0));
+            program.fns.retain(|f| !owned_by_unselected(&f.id.symbol()));
         }
     }
     // The base object's ABI rows the pruned program still names. The rest
     // would only become declarations of units nothing here calls.
     if base_artifact.is_some() {
-        let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.0.to_string()).collect();
-        present.extend(program.instances.iter().map(|i| format!("{}.mk", i.id.0)));
+        let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
+        present.extend(program.instances.iter().map(|i| format!("{}.mk", i.id.symbol())));
         present.extend(program.prims.iter().map(|p| p.unit.clone()));
         // A package or instantiation can be referenced without a local
         // definition. Only prune base declarations by local reachability.
@@ -10902,9 +10912,9 @@ pub(crate) fn build_instantiation(
     let (unit, classes) = demand;
     let name = crate::repr::spec_name(unit, classes);
     let mut program = inst.source.clone();
-    let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.0.to_string()).collect();
+    let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
     for template in &inst.templates {
-        if present.insert(template.id.0.to_string()) {
+        if present.insert(template.id.to_string()) {
             program.fns.push(template.clone());
         }
     }
@@ -10916,15 +10926,15 @@ pub(crate) fn build_instantiation(
             modules.insert(module.to_string());
         }
     };
-    program.fns.iter().for_each(|f| owner_of(&f.id.0));
-    program.instances.iter().for_each(|i| owner_of(&i.id.0));
+    program.fns.iter().for_each(|f| owner_of(&f.id.symbol()));
+    program.instances.iter().for_each(|i| owner_of(&i.id.symbol()));
     program.prims.iter().for_each(|p| owner_of(&p.unit));
     program.foreigns.values().for_each(|p| owner_of(&p.unit));
     crate::simplify::prune_excluding(&mut program, &[unit.clone()], &modules);
     let roots = [crate::specialize::ObjectRoot::Unit { symbol: unit.clone(), classes: classes.clone() }];
     let (mut program, _, families) =
         crate::specialize::optimize_object_with_foreign(&program, profile, &roots, &[], &opts.simplifier())?;
-    let mut emit: Vec<String> = program.fns.iter().filter(|f| inst.defines(&f.id.0)).map(|f| f.id.0.to_string()).collect();
+    let mut emit: Vec<String> = program.fns.iter().filter(|f| inst.defines(&f.id.symbol())).map(|f| f.id.to_string()).collect();
     emit.sort();
     if !emit.contains(&name) {
         return Err(Error::plain(format!("instantiating {name} from its template made no copy of it")));
@@ -11163,13 +11173,13 @@ fn write_object(
         .flat_map(|iface| iface.units.iter().filter(|u| u.meta_reachable).map(|u| u.target.as_str()))
         .collect();
     for f in &program.fns {
-        if meta_unit_targets.contains(f.id.0.as_str()) {
+        if meta_unit_targets.contains(f.id.as_str()) {
             let mut unit_fields: std::collections::BTreeMap<String, J> =
                 std::collections::BTreeMap::new();
-            unit_fields.insert("unit".into(), f.id.0.as_str().into());
-            unit_fields.insert("symbol".into(), f.id.0.as_str().into());
+            unit_fields.insert("unit".into(), f.id.as_str().into());
+            unit_fields.insert("symbol".into(), f.id.as_str().into());
             unit_fields.insert("params".into(), J::arr(&f.params, |p| p.as_str().into()));
-            if let Ok(graph) = program.total_bodies.closure([f.id.0.as_str()]) {
+            if let Ok(graph) = program.total_bodies.closure([f.id.as_str()]) {
                 unit_fields.insert("total_body".into(), J::PackedGraph(graph));
             }
             if let Some(core_body) = crate::ifaceopt::encode_core_with(&f.body, true) {
@@ -12641,8 +12651,8 @@ int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
         let pre_rc_dump = program
             .fns
             .iter()
-            .filter(|f| f.id.0.contains("optic") || f.id.0.starts_with("Main."))
-            .map(|f| format!("fn {} ({:?}) = {:?}", f.id.0, f.params, f.body))
+            .filter(|f| f.id.as_str().contains("optic") || f.id.as_str().starts_with("Main."))
+            .map(|f| format!("fn {} ({:?}) = {:?}", f.id.symbol(), f.params, f.body))
             .collect::<Vec<_>>()
             .join("\n");
         let program = crate::rc::insert_closed(program, &profile)
@@ -12885,8 +12895,8 @@ int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
         let pre_rc_dump = program
             .fns
             .iter()
-            .filter(|f| f.id.0.contains("optic") || f.id.0.starts_with("Main."))
-            .map(|f| format!("fn {} ({:?}) = {:?}", f.id.0, f.params, f.body))
+            .filter(|f| f.id.as_str().contains("optic") || f.id.as_str().starts_with("Main."))
+            .map(|f| format!("fn {} ({:?}) = {:?}", f.id.symbol(), f.params, f.body))
             .collect::<Vec<_>>()
             .join("\n");
         let program = crate::rc::insert_closed(program, &profile)
@@ -12894,8 +12904,8 @@ int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
         let core_dump = program
             .fns
             .iter()
-            .filter(|f| f.id.0.starts_with("Main."))
-            .map(|f| format!("fn {} = {:?}", f.id.0, f.body))
+            .filter(|f| f.id.as_str().starts_with("Main."))
+            .map(|f| format!("fn {} = {:?}", f.id.symbol(), f.body))
             .collect::<Vec<_>>()
             .join("\n");
         let program = stack_alloc(program, &profile, &DriverOptions::default());

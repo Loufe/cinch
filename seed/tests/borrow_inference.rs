@@ -6,7 +6,7 @@ use cinch::repr::Class;
 
 fn unit(name: &str, params: Vec<Class>, body: Core) -> FnDef {
     FnDef {
-        id: GlobalId(name.into()), params: (0..params.len()).map(|i| format!("p{i}")).collect(),
+        id: GlobalId::from_interned(name.into()), params: (0..params.len()).map(|i| format!("p{i}")).collect(),
         body, prim: None, ctor: None, hints: FnHints::default(), meta: FnMeta::default(),
         repr: UnitRepr { params, ..UnitRepr::default() },
     }
@@ -19,7 +19,7 @@ fn program(fns: Vec<FnDef>) -> Program {
 
 fn var(i: usize) -> Core { Core::Var(LocalId(i)) }
 fn call(name: &str, arg: Core) -> Core {
-    Core::App(Box::new(Core::Global(GlobalId(name.into()), vec![])), vec![arg])
+    Core::App(Box::new(Core::Global(GlobalId::from_interned(name.into()), vec![])), vec![arg])
 }
 fn alias_case(body: Core) -> Core {
     Core::Case { scrut: Box::new(var(0)), alts: vec![CAlt {
@@ -47,7 +47,7 @@ fn operations(body: &Core) -> usize {
 
 fn imported_reader_program(arg: Core, computed_head: bool) -> Program {
     let mut inspect = unit("Dep.inspect", vec![Class::Obj],
-        Core::Global(GlobalId("Dep.function".into()), vec![]));
+        Core::Global(GlobalId::new("Dep.function"), vec![]));
     inspect.repr.result = Some(Class::Obj);
     let read = call("Dep.inspect", arg);
     let body = if computed_head { Core::App(Box::new(read), vec![Core::Unit]) } else { read };
@@ -73,13 +73,13 @@ fn an_imported_borrow_in_a_computed_call_head_releases_its_temporary() {
 
 #[test]
 fn an_imported_borrow_of_a_global_thunk_releases_its_result() {
-    let p = imported_reader(Core::Global(GlobalId("Main.thunk".into()), vec![]), false);
+    let p = imported_reader(Core::Global(GlobalId::new("Main.thunk"), vec![]), false);
     assert_eq!(operations(&p.fns[1].body), 1, "a thunk result is an owned temporary: {:?}", p.fns[1].body);
 }
 
 #[test]
 fn an_imported_borrow_of_a_static_function_needs_no_cleanup() {
-    let p = imported_reader(Core::Global(GlobalId("Dep.function".into()), vec![]), false);
+    let p = imported_reader(Core::Global(GlobalId::new("Dep.function"), vec![]), false);
     assert_eq!(operations(&p.fns[1].body), 0, "a static closure owns no temporary reference");
 }
 
@@ -87,8 +87,8 @@ fn an_imported_borrow_of_a_static_function_needs_no_cleanup() {
 fn the_verifier_rejects_anonymous_owned_arguments_to_borrowers() {
     for computed_head in [false, true] {
         for arg in [Core::ConstBytes(vec![1, 2, 3]),
-            Core::Global(GlobalId("Main.thunk".into()), vec![]),
-            Core::Lam { fn_id: GlobalId("Dep.function".into()), env: vec![].into(), classes: vec![].into() }] {
+            Core::Global(GlobalId::new("Main.thunk"), vec![]),
+            Core::Lam { fn_id: GlobalId::new("Dep.function"), env: vec![].into(), classes: vec![].into() }] {
             // Recreate the pre-fix Core directly, bypassing argument naming.
             let mut p = imported_reader_program(arg, computed_head);
             p.borrowed.insert("Dep.inspect".into(), vec![true]);
@@ -100,7 +100,7 @@ fn the_verifier_rejects_anonymous_owned_arguments_to_borrowers() {
 
 #[test]
 fn the_verifier_accepts_static_and_immediate_borrow_arguments() {
-    for arg in [Core::Global(GlobalId("Dep.function".into()), vec![]), Core::Int(7), Core::Unit] {
+    for arg in [Core::Global(GlobalId::new("Dep.function"), vec![]), Core::Int(7), Core::Unit] {
         let mut p = imported_reader_program(arg, false);
         p.borrowed.insert("Dep.inspect".into(), vec![true]);
         cinch::rc::verify_program(&p).expect("a static or immediate word needs no cleanup");
@@ -118,14 +118,14 @@ fn imported_borrowed_temporaries_run_across_objects_without_leaks() {
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
     let profile = TargetProfile::native();
     for (name, arg) in [("buffer", Core::ConstBytes(vec![1, 2, 3])),
-        ("thunk", Core::Global(GlobalId("Main.thunk".into()), vec![])),
-        ("closure", Core::Global(GlobalId("Dep.function".into()), vec![]))] {
+        ("thunk", Core::Global(GlobalId::new("Main.thunk"), vec![])),
+        ("closure", Core::Global(GlobalId::new("Dep.function"), vec![]))] {
         let mut source = imported_reader_program(arg, true);
         let provider = cinch::rc::insert_open(source.clone(), &profile, &cinch::rc::Boundary {
             modules: &["Dep".into()], imported: &Default::default(), closed: false,
         }).expect("count provider");
         assert_eq!(provider.borrowed.get("Dep.inspect"), Some(&vec![true]));
-        source.main = Some(GlobalId("Main.caller".into()));
+        source.main = Some(GlobalId::new("Main.caller"));
         let imported = [("Dep.inspect".into(), (vec![true], 1))].into_iter().collect();
         let consumer = cinch::rc::insert_open(source, &profile, &cinch::rc::Boundary {
             modules: &["Main".into()], imported: &imported, closed: false,
@@ -183,7 +183,7 @@ fn nested_variable_patterns_keep_a_recursive_borrow_in_tail_position() {
 
 #[test]
 fn mutual_recursion_propagates_owned_and_borrowed_modes_independently() {
-    let relay = |name: &str| Core::App(Box::new(Core::Global(GlobalId(name.into()), vec![])), vec![var(0), var(1)]);
+    let relay = |name: &str| Core::App(Box::new(Core::Global(GlobalId::from_interned(name.into()), vec![])), vec![var(0), var(1)]);
     let right = Core::If(Box::new(Core::Bool(true)),
         CBranch::new(relay("Main.left")),
         CBranch::new(Core::Let(LocalId(2), Class::Raw,
@@ -207,7 +207,7 @@ fn reuse_facts_survive_revisits_but_do_not_escape_the_inference_pass() {
         ctor.repr.fields = vec![Class::Raw];
         ctor.repr.data = Some("Main.Box".into());
         let result = if reuses {
-            Core::App(Box::new(Core::Ctor(GlobalId("Main.Box".into()), vec![])), vec![var(2)])
+            Core::App(Box::new(Core::Ctor(GlobalId::new("Main.Box"), vec![])), vec![var(2)])
         } else { Core::Int(0) };
         let body = Core::Case { scrut: Box::new(var(0)), alts: vec![CAlt {
             pat: CPat::Con { tag: 0, fields: vec![LocalId(2)].into(), classes: vec![Class::Raw].into() },
@@ -226,9 +226,9 @@ fn reuse_facts_survive_revisits_but_do_not_escape_the_inference_pass() {
 fn computed_heads_record_writes_before_alias_elimination() {
     for write in [Core::RefSet(LocalId(1), Box::new(Core::Int(0)), Class::Raw),
         Core::BoxInit(LocalId(1), Box::new(Core::Int(0)), Class::Raw),
-        Core::LazyInit(LocalId(1), Box::new(Core::Global(GlobalId("Main.worker".into()), vec![])))] {
+        Core::LazyInit(LocalId(1), Box::new(Core::Global(GlobalId::new("Main.worker"), vec![])))] {
         let head = Core::Let(LocalId(2), Class::Raw, Box::new(write),
-            Box::new(Core::Global(GlobalId("Main.worker".into()), vec![])));
+            Box::new(Core::Global(GlobalId::new("Main.worker"), vec![])));
         let body = Core::Let(LocalId(1), Class::Obj, Box::new(var(0)),
             Box::new(Core::App(Box::new(head), vec![var(0)])));
         let p = counted(vec![unit("Main.worker", vec![Class::Obj], var(0)),
@@ -252,9 +252,9 @@ fn computed_heads_reuse_cells_inside_and_outside_the_match() {
         ctor.repr.fields = vec![Class::Raw];
         ctor.repr.data = Some("Main.Box".into());
         let head = Core::Let(LocalId(2), Class::Obj,
-            Box::new(Core::App(Box::new(Core::Ctor(GlobalId("Main.Box".into()), vec![])), vec![var(1)])),
+            Box::new(Core::App(Box::new(Core::Ctor(GlobalId::new("Main.Box"), vec![])), vec![var(1)])),
             Box::new(Core::Let(LocalId(3), Class::Raw, Box::new(call("Main.read", var(2))),
-                Box::new(Core::Global(GlobalId("Main.worker".into()), vec![])))));
+                Box::new(Core::Global(GlobalId::new("Main.worker"), vec![])))));
         let apply = |h| Core::App(Box::new(h), vec![Core::Unit]);
         let matched = Core::Case { scrut: Box::new(var(0)), alts: vec![CAlt {
             pat: CPat::Con { tag: 0, fields: vec![LocalId(1)].into(), classes: vec![Class::Raw].into() },
@@ -262,12 +262,12 @@ fn computed_heads_reuse_cells_inside_and_outside_the_match() {
         }] };
         let body = if match_in_head { apply(matched) } else { matched };
         let entry = call("Main.rebuild", Core::App(
-            Box::new(Core::Ctor(GlobalId("Main.Box".into()), vec![])), vec![Core::Int(5)]));
+            Box::new(Core::Ctor(GlobalId::new("Main.Box"), vec![])), vec![Core::Int(5)]));
         let mut p = counted(vec![ctor, reader(), unit("Main.worker", vec![Class::Raw], Core::Unit),
             unit("Main.rebuild", vec![Class::Obj], body), unit("Main.main", vec![], entry)]);
         assert!(!p.borrowed.contains_key("Main.rebuild"), "a reused parameter must be owned");
         assert!(format!("{:?}", p.fns[3].body).contains("Reuse {"), "{:?}", p.fns[3].body);
-        p.main = Some(GlobalId("Main.main".into()));
+        p.main = Some(GlobalId::new("Main.main"));
         let dir = common::project("borrow_computed_head", &[]);
         let ll = dir.join("program.ll");
         let exe = dir.join("program");
@@ -354,7 +354,7 @@ fn returning_an_alias_does_not_let_the_caller_return_a_dead_frame_block() {
     ctor.repr.fields = vec![Class::Raw];
     ctor.repr.data = Some("Main.Box".into());
     let make = unit("Main.make", vec![], Core::Let(LocalId(0), Class::Obj,
-        Box::new(Core::App(Box::new(Core::Ctor(GlobalId("Main.Box".into()), vec![])), vec![Core::Int(1)])),
+        Box::new(Core::App(Box::new(Core::Ctor(GlobalId::new("Main.Box"), vec![])), vec![Core::Int(1)])),
         Box::new(Core::Let(LocalId(1), Class::Obj,
             Box::new(call("Main.escape", var(0))), Box::new(var(1))))));
     let mut p = counted(vec![ctor, unit("Main.escape", vec![Class::Obj], alias_case(var(1))), make]);
@@ -365,8 +365,8 @@ fn returning_an_alias_does_not_let_the_caller_return_a_dead_frame_block() {
 
 #[test]
 fn nested_aliases_that_are_stored_or_captured_keep_the_parameter_owned() {
-    let store = Core::App(Box::new(Core::Ctor(GlobalId("Main.Hold".into()), vec![])), vec![var(2)]);
-    let capture = Core::Lam { fn_id: GlobalId("Main.worker".into()), env: vec![var(2)].into(), classes: vec![].into() };
+    let store = Core::App(Box::new(Core::Ctor(GlobalId::new("Main.Hold"), vec![])), vec![var(2)]);
+    let capture = Core::Lam { fn_id: GlobalId::new("Main.worker"), env: vec![var(2)].into(), classes: vec![].into() };
     for body in [store, capture] {
         let body = alias_case(Core::Let(LocalId(2), Class::Obj, Box::new(var(1)), Box::new(body)));
         let p = counted(vec![unit("Main.retain", vec![Class::Obj], body)]);

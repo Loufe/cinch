@@ -19,6 +19,7 @@ import prim/sys (SysError, SysNotFound, SysPermissionDenied, SysAlreadyExists,
 import text/fnv (fnv64a-update)
 
 export PackageContract (..), package-contract, read-package-documents, packaged-abi
+export read-ir-snapshot
 export PackageSnapshot (..), read-package-source, decode-package-snapshot, read-package-snapshot, authenticated-snapshot-abi
 export PackedBodyTable (..), packed-definition-for
 
@@ -353,19 +354,37 @@ digest-value: Option StringTable -> U64 -> Json -> U64
 digest-value table hash value = case table of None -> hash; Some strings -> fnv-json-value hash value
 
 read-document: forall r. I64 -> Array String -> Definitions -> Region -> [IO r] Result String Json
-read-document address strings definitions region = case read-hashed-document address strings definitions region None of
+read-document address strings definitions region = case read-hashed-document False address strings definitions region None of
   Err message -> Err message
   Ok (document, hash, decoded) -> Ok document
 
-read-hashed-document: forall r. I64 -> Array String -> Definitions -> Region -> Option StringTable -> [IO r] Result String (Json, U64, Definitions)
-read-hashed-document address strings definitions (Region start size) table =
+read-hashed-document: forall r. Bool -> I64 -> Array String -> Definitions -> Region -> Option StringTable -> [IO r] Result String (Json, U64, Definitions)
+read-hashed-document ir-only address strings definitions (Region start size) table =
   let limit = start + size in
-  case read-value address strings definitions start limit 256 table 0xCBF29CE484222325 of
+  case read-value (if ir-only then IrContract else Complete) address strings definitions start limit 256 table 0xCBF29CE484222325 of
     Err message -> Err message
     Ok (value, end, hash, decoded) -> if end == limit then Ok (value, hash, decoded) else Err "trailing bytes in structured contract"
 
-read-value: forall r. I64 -> Array String -> Definitions -> Nat -> Nat -> Nat -> Option StringTable -> U64 -> [IO r] Result String (Json, Nat, U64, Definitions)
-read-value address strings definitions at limit depth table hash =
+-- Publication needs complete documents. An IR-only client consumes the
+-- checked contract and never republishes its provenance or call graph.
+-- Visit those fields in wire order for validation and digesting, without
+-- constructing their array/object spines. Keep the schema-12 summary digest.
+data ReadView
+  | Complete: ReadView
+  | IrContract: ReadView
+  | Summary: ReadView
+  | VerifyOnly: ReadView
+
+field-view: ReadView -> String -> ReadView
+field-view view key = case view of
+  IrContract ->
+    if key == "provenance" then VerifyOnly
+    else if key == "call_summary" then Summary else Complete
+  Summary -> if key == "summary_digest" then Complete else VerifyOnly
+  other -> view
+
+read-value: forall r. ReadView -> I64 -> Array String -> Definitions -> Nat -> Nat -> Nat -> Option StringTable -> U64 -> [IO r] Result String (Json, Nat, U64, Definitions)
+read-value view address strings definitions at limit depth table hash =
   if depth == 0 || at + 4 > limit then Err "truncated or over-nested structured contract" else
     let cursor = at + 4 in
     case word address at of
@@ -377,11 +396,11 @@ read-value address strings definitions at limit depth table hash =
         (let id = word address cursor in
           case array-get strings id of
             None -> Err "text outside package string table"
-            Some value -> Ok (JStr value, cursor + 4, digest-string address table hash id value, definitions))
+            Some value -> Ok ((case view of VerifyOnly -> JNull; _ -> JStr value), cursor + 4, digest-string address table hash id value, definitions))
       5 -> if cursor + 4 > limit then Err "truncated array header" else
-        read-array address strings definitions (word address cursor) (cursor + 4) limit (depth - 1) [] table (digest-token table hash 91)
+        read-array view address strings definitions (word address cursor) (cursor + 4) limit (depth - 1) [] table (digest-token table hash 91)
       6 -> if cursor + 4 > limit then Err "truncated object header" else
-        read-object address strings definitions (word address cursor) (cursor + 4) limit (depth - 1) None JObjEnd table (digest-token table hash 123)
+        read-object view address strings definitions (word address cursor) (cursor + 4) limit (depth - 1) None JObjEnd table (digest-token table hash 123)
       8 -> read-number address definitions cursor limit True table hash
       9 -> (case definitions of
         IndexedDefinitions packed checked syntax rows cache hashes | cursor + 4 <= limit -> (case read-body-closure syntax packed checked rows cache hashes (word address cursor) table hash of
@@ -429,12 +448,12 @@ object-from-reverse items out = case items of
   JObj name item rest -> object-from-reverse rest (JObj name item out)
   other -> out
 
-read-array: forall r. I64 -> Array String -> Definitions -> Nat -> Nat -> Nat -> Nat -> List Json -> Option StringTable -> U64 -> [IO r] Result String (Json, Nat, U64, Definitions)
-read-array address strings definitions left at limit depth items table hash =
+read-array: forall r. ReadView -> I64 -> Array String -> Definitions -> Nat -> Nat -> Nat -> Nat -> List Json -> Option StringTable -> U64 -> [IO r] Result String (Json, Nat, U64, Definitions)
+read-array view address strings definitions left at limit depth items table hash =
   if left == 0 then Ok (array-from-reverse items JArrEnd, at, digest-token table hash 93, definitions) else
-    (case read-value address strings definitions at limit depth table hash of
+    (case read-value view address strings definitions at limit depth table hash of
       Err message -> Err message
-      Ok (item, end, digest, decoded) -> read-array address strings decoded (left - 1) end limit depth (item : items)
+      Ok (item, end, digest, decoded) -> read-array view address strings decoded (left - 1) end limit depth (case view of VerifyOnly -> items; _ -> item : items)
         table (if left == 1 then digest else digest-token table digest 44))
 
 out-of-order: Option String -> String -> Bool
@@ -448,8 +467,8 @@ contract-field-projection name =
   else if name == "units" then Some JArrEnd
   else None
 
-read-object: forall r. I64 -> Array String -> Definitions -> Nat -> Nat -> Nat -> Nat -> Option String -> Json -> Option StringTable -> U64 -> [IO r] Result String (Json, Nat, U64, Definitions)
-read-object address strings definitions left at limit depth previous items table hash =
+read-object: forall r. ReadView -> I64 -> Array String -> Definitions -> Nat -> Nat -> Nat -> Nat -> Option String -> Json -> Option StringTable -> U64 -> [IO r] Result String (Json, Nat, U64, Definitions)
+read-object view address strings definitions left at limit depth previous items table hash =
   if left == 0 then Ok (object-from-reverse items JObjEnd, at, digest-token table hash 125, definitions)
   else if at + 4 > limit then Err "truncated field key" else
     (let id = word address at in
@@ -459,11 +478,12 @@ read-object address strings definitions left at limit depth previous items table
           (let prefix = digest-token table (digest-string address table hash id name) 58 in
             let projected = case table of Some spans | depth == 255 -> contract-field-projection name; other -> None in
             let field-table = case projected of None -> table; Some placeholder -> None in
-            case read-value address strings definitions (at + 4) limit depth field-table prefix of
+            let child = field-view view name in
+            case read-value child address strings definitions (at + 4) limit depth field-table prefix of
               Err message -> Err message
               Ok (item, end, digest, decoded) ->
                 let next = case projected of None -> digest; Some placeholder -> digest-value table prefix placeholder in
-                read-object address strings decoded (left - 1) end limit depth (Some name) (JObj name item items)
+                read-object view address strings decoded (left - 1) end limit depth (Some name) (case child of VerifyOnly -> items; _ -> JObj name item items)
                   table (if left == 1 then next else digest-token table next 44)))
 
 operand-region: Region -> Nat -> Nat -> Result String Region
@@ -1019,8 +1039,8 @@ document-is-schema-twelve doc = case doc of
   _ -> False
 
 #[decreases(count - index)]
-read-rows: forall r. Bytes -> I64 -> Region -> StringTable -> Array String -> Region -> Definitions -> Nat -> Nat -> Nat -> List PackageContract -> [IO r] Result String (List PackageContract, Definitions)
-read-rows source address raw table strings documents definitions base count index items =
+read-rows: forall r. Bool -> Bytes -> I64 -> Region -> StringTable -> Array String -> Region -> Definitions -> Nat -> Nat -> Nat -> List PackageContract -> [IO r] Result String (List PackageContract, Definitions)
+read-rows ir-only source address raw table strings documents definitions base count index items =
   if index >= count then Ok (reverse items, definitions) else
     let id = word address (base + index * 36 + 32) in
     if id >= count then Err "invalid package manifest index" else
@@ -1031,15 +1051,15 @@ read-rows source address raw table strings documents definitions base count inde
           Err message -> Err message
           Ok digest -> case row-span address documents (row + 24) of
             Err message -> Err message
-            Ok region -> case read-hashed-document address strings definitions region (Some table) of
+            Ok region -> case read-hashed-document ir-only address strings definitions region (Some table) of
               Err message -> Err message
               Ok (document, computed, decoded) ->
                 let resolved-hash = if document-is-schema-twelve document then iface-hash-document document else u64-decimal computed in
-                read-rows source address raw table strings documents decoded base count (index + 1)
+                read-rows ir-only source address raw table strings documents decoded base count (index + 1)
                   ((PackageContract name digest document resolved-hash None) : items))
 
-decode-package: forall r. Bytes -> [IO r] Result String (List PackageContract, StringTable, Array String, Region, Definitions)
-decode-package source =
+decode-package: forall r. Bool -> Bytes -> [IO r] Result String (List PackageContract, StringTable, Array String, Region, Definitions)
+decode-package ir-only source =
   let address = bytes-data source in
   case package-header address (bytes-len source) of
     Err message -> Err message
@@ -1052,7 +1072,7 @@ decode-package source =
             Err message -> Err message
             Ok texts -> case read-package-definitions source texts format of
               Err message -> Err message
-              Ok definitions -> case read-rows source address raw table texts documents definitions modules (module-size / 36) 0 [] of
+              Ok definitions -> case read-rows ir-only source address raw table texts documents definitions modules (module-size / 36) 0 [] of
                 Err message -> Err message
                 Ok (rows, decoded) ->
                   let bodies = retain-body-table decoded in
@@ -1071,7 +1091,15 @@ read-package-snapshot path = case read-package-source path of
   Ok source -> decode-package-snapshot source
 
 decode-package-snapshot: forall r. Bytes -> [IO r] Result String (List PackageContract, PackageSnapshot)
-decode-package-snapshot source = case hold-package-source source (decode-package source) of
+decode-package-snapshot source = decode-snapshot False source
+
+read-ir-snapshot: forall r. String -> [IO r] Result String (List PackageContract, PackageSnapshot)
+read-ir-snapshot path = case read-package-source path of
+  Err message -> Err message
+  Ok source -> decode-snapshot True source
+
+decode-snapshot: forall r. Bool -> Bytes -> [IO r] Result String (List PackageContract, PackageSnapshot)
+decode-snapshot ir-only source = case hold-package-source source (decode-package ir-only source) of
   Err message -> Err message
   Ok (rows, table, texts, abi, definitions) -> Ok (rows, PackageSnapshot source table texts abi definitions)
 

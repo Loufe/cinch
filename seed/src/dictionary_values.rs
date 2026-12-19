@@ -46,7 +46,7 @@ struct Factory {
 fn self_projection(e: &Core) -> Option<(&str, usize, &[Core], &[Class])> {
     match e {
         Core::DictProj(d, slot, ..) => match &**d {
-            Core::InstDict(g, args, classes) => g.0.strip_suffix("#self").map(|name| (name, *slot, args.as_slice(), classes.as_slice())),
+            Core::InstDict(g, args, classes) => g.as_str().strip_suffix("#self").map(|name| (name, *slot, args.as_slice(), classes.as_slice())),
             _ => None,
         },
         _ => None,
@@ -72,35 +72,35 @@ fn rewrite(e: &mut Core, owner: Option<usize>, factories: &[Factory], owners: &H
             prefix.extend_from_slice(args);
             let mut method_classes = classes.to_vec();
             if let Core::DictProj(_, _, Some(site), _) = e { method_classes.extend_from_slice(&site.own); }
-            let head = Core::Global(GlobalId(method.clone().into()), method_classes);
+            let head = Core::Global(GlobalId::from_interned(method.clone().into()), method_classes);
             *e = if prefix.is_empty() { head } else { Core::App(Box::new(head), prefix) };
         }
         return Ok(());
     }
     match e {
-        Core::InstDict(g, _, _) if g.0.ends_with("#self") => {
-            let name = g.0.strip_suffix("#self").unwrap();
+        Core::InstDict(g, _, _) if g.as_str().ends_with("#self") => {
+            let name = g.as_str().strip_suffix("#self").unwrap();
             let factory = owner.and_then(|i| factories.get(i)).filter(|f| f.name == name)
                 .ok_or_else(|| Error::plain("dictionary self evidence has no declaring instance"))?;
             if factory.strict.iter().any(|v| *v) {
                 return Err(Error::plain("materializing self evidence with strict value fields needs a shared dictionary environment"));
             }
-            g.0 = name.to_string().into();
+            *g = crate::core::GlobalId::from_interned(name.to_string().into());
         },
         Core::Lam { fn_id, env, .. } => {
-            if owners.get(fn_id.0.as_str()).copied() == owner && owner.is_some() {
-                let mut prefix = hidden_args(&dependencies[fn_id.0.as_str()], environment)?;
+            if owners.get(fn_id.as_str()).copied() == owner && owner.is_some() {
+                let mut prefix = hidden_args(&dependencies[fn_id.as_str()], environment)?;
                 for value in env.iter_mut() { rewrite(value, owner, factories, owners, dependencies, environment)?; }
                 prefix.extend(std::mem::take(env));
                 *env = prefix.into();
                 return Ok(());
             }
         },
-        Core::Global(g, classes) if dependencies.get(g.0.as_str()).is_some_and(|d| !d.is_empty()) => {
-            if owner.is_none() || owners.get(g.0.as_str()).copied() != owner {
+        Core::Global(g, classes) if dependencies.get(g.as_str()).is_some_and(|d| !d.is_empty()) => {
+            if owner.is_none() || owners.get(g.as_str()).copied() != owner {
                 return Err(Error::plain("a private instance method needs its initialized value environment"));
             }
-            let prefix = hidden_args(&dependencies[g.0.as_str()], environment)?;
+            let prefix = hidden_args(&dependencies[g.as_str()], environment)?;
             *e = Core::App(Box::new(Core::Global(g.clone(), classes.clone())), prefix);
             return Ok(());
         },
@@ -111,12 +111,12 @@ fn rewrite(e: &mut Core, owner: Option<usize>, factories: &[Factory], owners: &H
 
 pub(crate) fn lower(program: &mut Program,
     source: Option<&HashMap<GlobalId, crate::source_carriers::SourceCapture>>) -> Result<()> {
-    let original: HashMap<String, &FnDef> = program.fns.iter().map(|f| (f.id.0.to_string(), f)).collect();
+    let original: HashMap<String, &FnDef> = program.fns.iter().map(|f| (f.id.to_string(), f)).collect();
     let factories: Vec<Factory> = program.instances.iter().map(|instance| Factory {
-        name: instance.id.0.to_string(),
-        methods: instance.methods.iter().map(|m| m.0.to_string()).collect(),
-        strict: instance.methods.iter().map(|m| original.get(m.0.as_str()).is_some_and(|f| f.arity() == instance.subdict_count)).collect(),
-        classes: instance.methods.iter().map(|m| original.get(m.0.as_str()).and_then(|f| f.repr.result).unwrap_or(Class::Raw)).collect(),
+        name: instance.id.to_string(),
+        methods: instance.methods.iter().map(|m| m.to_string()).collect(),
+        strict: instance.methods.iter().map(|m| original.get(m.as_str()).is_some_and(|f| f.arity() == instance.subdict_count)).collect(),
+        classes: instance.methods.iter().map(|m| original.get(m.as_str()).and_then(|f| f.repr.result).unwrap_or(Class::Raw)).collect(),
     }).collect();
     let mut owners: HashMap<String, usize> = HashMap::new();
     for f in &program.fns {
@@ -125,23 +125,23 @@ pub(crate) fn lower(program: &mut Program,
             for method in &factory.methods {
                 // The owner test is a prefix plus separator, not a qualified prefix built
                 // per candidate: this walk is units times methods.
-                let under = f.id.0.len() > method.len()
-                    && f.id.0.starts_with(method.as_str())
-                    && f.id.0.as_bytes()[method.len()] == b'.';
-                if (f.id.0 == *method || under) && best.is_none_or(|(_, len)| method.len() > len) {
+                let under = f.id.as_str().len() > method.len()
+                    && f.id.as_str().starts_with(method.as_str())
+                    && f.id.symbol().as_bytes()[method.len()] == b'.';
+                if (f.id.symbol() == *method || under) && best.is_none_or(|(_, len)| method.len() > len) {
                     best = Some((index, method.len()));
                 }
             }
         }
-        if let Some((index, _)) = best { owners.insert(f.id.0.to_string(), index); }
+        if let Some((index, _)) = best { owners.insert(f.id.to_string(), index); }
     }
-    let mut sets: HashMap<String, BTreeSet<usize>> = program.fns.iter().map(|f| (f.id.0.to_string(), BTreeSet::new())).collect();
+    let mut sets: HashMap<String, BTreeSet<usize>> = program.fns.iter().map(|f| (f.id.to_string(), BTreeSet::new())).collect();
     loop {
         let mut changed = false;
         for f in &program.fns {
-            let Some(&owner) = owners.get(f.id.0.as_str()) else { continue; };
+            let Some(&owner) = owners.get(f.id.as_str()) else { continue; };
             let factory = &factories[owner];
-            let mut found = sets[f.id.0.as_str()].clone();
+            let mut found = sets[f.id.as_str()].clone();
             visit(&f.body, &mut |e| {
                 if let Some((name, slot, _, _)) = self_projection(e) {
                     if name == factory.name {
@@ -151,12 +151,12 @@ pub(crate) fn lower(program: &mut Program,
                         }
                     }
                 }
-                let callee = match e { Core::Lam { fn_id, .. } | Core::Global(fn_id, _) => Some(fn_id.0.as_str()), _ => None };
+                let callee = match e { Core::Lam { fn_id, .. } | Core::Global(fn_id, _) => Some(fn_id.as_str()), _ => None };
                 if let Some(callee) = callee.filter(|c| owners.get(*c) == Some(&owner)) {
                     found.extend(sets[callee].iter().copied());
                 }
             });
-            if found != sets[f.id.0.as_str()] { sets.insert(f.id.0.to_string(), found); changed = true; }
+            if found != sets[f.id.as_str()] { sets.insert(f.id.to_string(), found); changed = true; }
         }
         if !changed { break; }
     }
@@ -171,8 +171,8 @@ pub(crate) fn lower(program: &mut Program,
     }
     let dependencies: HashMap<String, Vec<usize>> = sets.into_iter().map(|(name, values)| (name, values.into_iter().collect())).collect();
     for f in &mut program.fns {
-        let owner = owners.get(f.id.0.as_str()).copied();
-        let slots = &dependencies[f.id.0.as_str()];
+        let owner = owners.get(f.id.as_str()).copied();
+        let slots = &dependencies[f.id.as_str()];
         let count = slots.len();
         let environment: BTreeMap<usize, LocalId> = slots.iter().enumerate().map(|(i, slot)| (*slot, LocalId(i))).collect();
         if count > 0 {
@@ -192,7 +192,7 @@ pub(crate) fn lower(program: &mut Program,
             let mut params = vec![Default::default(); count]; params.append(&mut f.meta.contract.params); f.meta.contract.params = params;
             if let Some(capture) = source.and_then(|captures| captures.get(&f.id)) {
                 capture.prepend_dictionary_values(f, count, &map)
-                    .map_err(|error| Error::plain(format!("{}: {error}", f.id.0)))?;
+                    .map_err(|error| Error::plain(format!("{}: {error}", f.id.symbol())))?;
             }
         }
         f.repr.dictionary_values = slots.clone();

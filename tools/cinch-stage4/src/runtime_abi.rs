@@ -213,7 +213,167 @@ pub const RT_PAR_FOR: u16 = 38;        // (n_threads, fn_ptr, ctx_ptr) -> i64
 pub const RT_SYS_EXIT: u16 = 39;       // (code) -> noreturn
 pub const RT_BUF_SET_LEN: u16 = 40;    // (buf, new_len) -> buf
 pub const RT_BUF_RESIZE_ZERO: u16 = 41;// (buf, new_len) -> buf
-pub const RT_COUNT: usize = 42;
+pub const RT_TRAP: u16 = 42; // emitted inline on both targets
+pub const RT_MEMMOVE: u16 = 43; // (dst_ptr, src_ptr, len) -> dst_ptr
+pub const RT_BUF_COMPARE: u16 = 44; // lexicographic unsigned bytes -> -1, 0, 1
+pub const RT_BUF_LITERAL_EQ: u16 = 45;
+pub const RT_LITERAL_EQ: u16 = 46;
+pub const RT_ARRAY_FROM_LIST: u16 = 47;
+
+// Darwin's stdlib binds these libc entry points as machine words. The
+// native return convention is part of the ABI: int errors must widen
+// from w0 with their sign, while ssize_t, off_t and pointers use x0.
+pub(crate) struct SystemCall {
+    pub name: &'static str,
+    pub arity: usize,
+    pub int_result: bool,
+}
+
+pub(crate) const SYSTEM_BASE: usize = 48;
+pub(crate) const SYSTEM_CALLS: &[SystemCall] = &[
+    SystemCall { name: "open", arity: 2, int_result: true },
+    SystemCall { name: "creat", arity: 2, int_result: true },
+    SystemCall { name: "close", arity: 1, int_result: true },
+    SystemCall { name: "read", arity: 3, int_result: false },
+    SystemCall { name: "write", arity: 3, int_result: false },
+    SystemCall { name: "lseek", arity: 3, int_result: false },
+    SystemCall { name: "rename", arity: 2, int_result: true },
+    SystemCall { name: "mkdir", arity: 2, int_result: true },
+    SystemCall { name: "unlink", arity: 1, int_result: true },
+    SystemCall { name: "fsync", arity: 1, int_result: true },
+    SystemCall { name: "fstat", arity: 2, int_result: true },
+    SystemCall { name: "getpid", arity: 0, int_result: true },
+    SystemCall { name: "__error", arity: 0, int_result: false },
+];
+pub const RT_IO_WRITE: u16 = (SYSTEM_BASE + SYSTEM_CALLS.len()) as u16;
+pub const RT_MAP_PACKAGE: u16 = RT_IO_WRITE + 1;
+pub const RT_IO_READ: u16 = RT_MAP_PACKAGE + 1;
+pub const RT_ARENA_NEW: u16 = RT_IO_READ + 1;
+pub const RT_ARENA_PHASE: u16 = RT_ARENA_NEW + 1;
+pub const RT_ARENA_LEAVE: u16 = RT_ARENA_PHASE + 1;
+pub const RT_RANDOM_BYTES: u16 = RT_ARENA_LEAVE + 1;
+pub const RT_FS_MKDIR: u16 = RT_RANDOM_BYTES + 1;
+pub const RT_FS_REMOVE: u16 = RT_FS_MKDIR + 1;
+pub const RT_COUNT: usize = RT_FS_REMOVE as usize + 1;
+
+pub(crate) fn system_call(id: usize) -> Option<&'static SystemCall> {
+    SYSTEM_CALLS.get(id.checked_sub(SYSTEM_BASE)?)
+}
+
+pub(crate) fn system_import(name: &[u8], arity: usize) -> Option<RuntimeImport> {
+    use crate::type_slab::CT_I64;
+    let index = SYSTEM_CALLS.iter().position(|c| c.name.as_bytes() == name && c.arity == arity)?;
+    const WORDS: &[u8] = &[CT_I64; 3];
+    Some(RuntimeImport {
+        body: ImportBody::Runtime((SYSTEM_BASE + index) as u16),
+        params: &WORDS[..arity],
+        result: CT_I64,
+    })
+}
+
+/// The source ABI and the fast runtime ABI need not have identical
+/// arguments. For instance processArgCount takes Unit, not an empty tuple
+/// of machine arguments.
+#[derive(Clone, Copy)]
+pub(crate) enum ImportBody {
+    Runtime(u16),
+    SlotsNew,
+    SlotsEnsureUnique,
+    SlotsRead,
+    SlotsTake,
+    SlotsWrite,
+    ArrayLen,
+    ArrayGet { none: u32, some: u32 },
+    MapPackage { ok: u32, err: u32 },
+    PackageText { ok: u32, err: u32, string: u32, validate: u32 },
+    IdentityWord,
+    NonnegativeWord,
+    Compare { signed: bool },
+    WordCount { signed: bool },
+    WordAt { signed: bool },
+    IntArithmetic(u16),
+    Division { signed: bool, remainder: bool },
+    Sha256,
+    CopyRange,
+    Load { op: u16, width: u32 },
+    Store { op: u16, width: u32 },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RuntimeImport {
+    pub body: ImportBody,
+    pub params: &'static [u8],
+    pub result: u8,
+}
+
+pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
+    use crate::type_slab::{CT_BOOL, CT_I64, CT_PTR, CT_UNIT};
+    use ImportBody::*;
+    use crate::core_slab::{PRIM_ADD, PRIM_SUB, PRIM_MUL};
+    let name = symbol.strip_prefix(b"cinch.runtime.")?;
+    let (body, params, result): (_, &[_], _) = match name {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        b"randomBytes" => (Runtime(RT_RANDOM_BYTES), &[CT_I64], CT_PTR),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        b"fsMkdir" => (Runtime(RT_FS_MKDIR), &[CT_PTR, CT_BOOL], CT_I64),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        b"fsRemove" => (Runtime(RT_FS_REMOVE), &[CT_PTR, CT_BOOL], CT_I64),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        b"arenaNew" => (Runtime(RT_ARENA_NEW), &[CT_I64], CT_I64),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        b"arenaEnterPhase" => (Runtime(RT_ARENA_PHASE), &[CT_I64], CT_I64),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        b"arenaLeave" | b"arenaExitPhase" => (Runtime(RT_ARENA_LEAVE), &[CT_I64], CT_I64),
+        b"processArgCount" => (Runtime(RT_CLI_ARGC), &[CT_UNIT], CT_I64),
+        b"processArg" => (Runtime(RT_CLI_ARGV), &[CT_I64], CT_PTR),
+        b"arrayFromList" => (Runtime(RT_ARRAY_FROM_LIST), &[CT_PTR], CT_PTR),
+        b"slotsEnsureUnique" => (SlotsEnsureUnique, &[CT_PTR, CT_I64, CT_I64, CT_I64], CT_PTR),
+        b"slotsNew" => (SlotsNew, &[CT_I64], CT_PTR),
+        b"slotsTake" => (SlotsTake, &[CT_PTR, CT_I64], CT_I64),
+        b"slotsRead" => (SlotsRead, &[CT_PTR, CT_I64], CT_I64),
+        b"slotsWrite" => (SlotsWrite, &[CT_PTR, CT_I64, CT_I64], CT_UNIT),
+        b"arrayLen" | b"slotsLen" => (ArrayLen, &[CT_PTR], CT_I64),
+        b"textSha256" => (Sha256, &[CT_PTR], CT_PTR),
+        b"bytesCopy" => (CopyRange, &[CT_PTR, CT_PTR, CT_I64, CT_I64, CT_I64], CT_UNIT),
+        b"bytesNew" => (Runtime(RT_BUF_NEW), &[CT_I64], CT_PTR),
+        b"bytesLen" | b"bytesLenI64" => (Runtime(RT_BUF_LEN), &[CT_PTR], CT_I64),
+        b"bytesData" => (Runtime(RT_BUF_DATA), &[CT_PTR], CT_I64),
+        b"bytesCompare" => (Runtime(RT_BUF_COMPARE), &[CT_PTR, CT_PTR], CT_I64),
+        b"bytesEq" => (Runtime(RT_BUF_EQ), &[CT_PTR, CT_PTR], CT_BOOL),
+        b"intFromI64" | b"intToI64" => (IdentityWord, &[CT_I64], CT_I64),
+        b"natWordCount" | b"intWordCount" =>
+            (WordCount { signed: name == b"intWordCount" }, &[CT_I64], CT_I64),
+        b"natWordAt" | b"intWordAt" =>
+            (WordAt { signed: name == b"intWordAt" }, &[CT_I64, CT_I64], CT_I64),
+        b"natCmp" | b"intCmp" =>
+            (Compare { signed: name == b"intCmp" }, &[CT_I64, CT_I64], CT_I64),
+        b"intNeg" => (IntArithmetic(PRIM_SUB), &[CT_I64], CT_I64),
+        b"intAdd" => (IntArithmetic(PRIM_ADD), &[CT_I64, CT_I64], CT_I64),
+        b"intSub" => (IntArithmetic(PRIM_SUB), &[CT_I64, CT_I64], CT_I64),
+        b"intMul" => (IntArithmetic(PRIM_MUL), &[CT_I64, CT_I64], CT_I64),
+        b"natDiv" | b"natRem" | b"intDiv" | b"intRem" =>
+            (Division { signed: name.starts_with(b"int"), remainder: name.ends_with(b"Rem") },
+             &[CT_I64, CT_I64], CT_I64),
+        b"packageOffset" | b"natFromI64" | b"natToI64" | b"intFromNat" | b"intToNat" =>
+            (NonnegativeWord, &[CT_I64], CT_I64),
+        b"bytesGet" | b"bytesGetU8" | b"bytesGetU8At" =>
+            (Load { op: RT_BUF_GET_U8, width: 1 }, &[CT_PTR, CT_I64], CT_I64),
+        b"bytesLoadLe32" | b"bytesLoadLe32At" =>
+            (Load { op: RT_BUF_GET_U32, width: 4 }, &[CT_PTR, CT_I64], CT_I64),
+        b"bytesLoadU128" | b"bytesLoadU128At" =>
+            (Load { op: RT_BUF_GET_U64, width: 16 }, &[CT_PTR, CT_I64], CT_PTR),
+        b"bytesLoadLe64" | b"bytesLoadLe64At" =>
+            (Load { op: RT_BUF_GET_U64, width: 8 }, &[CT_PTR, CT_I64], CT_I64),
+        b"bytesSet" | b"bytesSetU8" | b"bytesSetU8At" =>
+            (Store { op: RT_BUF_SET_U8, width: 1 }, &[CT_PTR, CT_I64, CT_I64], CT_UNIT),
+        b"bytesStoreLe32" | b"bytesStoreLe32At" =>
+            (Store { op: RT_BUF_SET_U32, width: 4 }, &[CT_PTR, CT_I64, CT_I64], CT_UNIT),
+        b"bytesStoreLe64" | b"bytesStoreLe64At" =>
+            (Store { op: RT_BUF_SET_U64, width: 8 }, &[CT_PTR, CT_I64, CT_I64], CT_UNIT),
+        _ => return None,
+    };
+    Some(RuntimeImport { body, params, result })
+}
 
 /// Look up a built-in low-level Stage 4 runtime intrinsic by its FNV-1a name hash.
 /// Returns `(rt_id, arity)`.
@@ -248,6 +408,7 @@ pub fn lookup_rt_intrinsic(h: u64) -> Option<(u16, u8)> {
     const H_FS_READ_FILE: u64 = fnv1a(b"fs-read-file");
     const H_FS_WRITE_FILE: u64 = fnv1a(b"fs-write-file");
     const H_FS_WRITE_EXEC: u64 = fnv1a(b"fs-write-exec");
+    const H_IO_WRITE: u64 = fnv1a(b"ioWrite");
     const H_IO_PRINT_BUF: u64 = fnv1a(b"io-print-buf");
     const H_IO_EPRINT_BUF: u64 = fnv1a(b"io-eprint-buf");
     const H_IO_PRINT_INT: u64 = fnv1a(b"io-print-int");
@@ -288,6 +449,7 @@ pub fn lookup_rt_intrinsic(h: u64) -> Option<(u16, u8)> {
         H_FS_READ_FILE => Some((RT_FS_READ_FILE, 1)),
         H_FS_WRITE_FILE => Some((RT_FS_WRITE_FILE, 2)),
         H_FS_WRITE_EXEC => Some((RT_FS_WRITE_EXEC, 2)),
+        H_IO_WRITE => Some((RT_IO_WRITE, 1)),
         H_IO_PRINT_BUF => Some((RT_IO_PRINT_BUF, 1)),
         H_IO_EPRINT_BUF => Some((RT_IO_EPRINT_BUF, 1)),
         H_IO_PRINT_INT => Some((RT_IO_PRINT_INT, 1)),
@@ -407,6 +569,50 @@ unsafe fn buf_ensure(b: *mut Stage4ByteBuf, extra: u64) {
     (*b).cap = new_cap;
 }
 
+unsafe extern "C" fn jit_buf_eq(a: *const Stage4ByteBuf, b: *const Stage4ByteBuf) -> u64 {
+    ((*a).len == (*b).len && jit_buf_compare(a, b) == 0) as u64
+}
+
+unsafe extern "C" fn jit_buf_compare(a: *const Stage4ByteBuf, b: *const Stage4ByteBuf) -> i64 {
+    let len = (*a).len.min((*b).len);
+    if len != 0 {
+        let cmp = libc::memcmp((*a).data.cast(), (*b).data.cast(), len as usize);
+        if cmp != 0 { return cmp.signum().into(); }
+    }
+    (*a).len.cmp(&(*b).len) as i64
+}
+
+unsafe fn literal_bytes<'a>(s: *const u8) -> &'a [u8] {
+    std::slice::from_raw_parts(s.add(8), s.cast::<u64>().read_unaligned() as usize)
+}
+
+unsafe extern "C" fn jit_literal_eq(a: *const u8, b: *const u8) -> u64 {
+    (literal_bytes(a) == literal_bytes(b)) as u64
+}
+
+unsafe extern "C" fn jit_buf_literal_eq(a: *const Stage4ByteBuf, b: *const u8) -> u64 {
+    let literal = literal_bytes(b);
+    ((*a).len == literal.len() as u64 && (literal.is_empty() ||
+        libc::memcmp((*a).data.cast(), literal.as_ptr().cast(), literal.len()) == 0)) as u64
+}
+
+unsafe extern "C" fn jit_str_to_buf(s: *const u8) -> *mut Stage4ByteBuf {
+    let b = libc::malloc(std::mem::size_of::<Stage4ByteBuf>()) as *mut Stage4ByteBuf;
+    (*b).data = s.add(8).cast_mut();
+    (*b).len = s.cast::<u64>().read_unaligned();
+    (*b).cap = 0;
+    b
+}
+
+unsafe extern "C" fn jit_array_from_list(mut list: *const u64) -> *mut Stage4ByteBuf {
+    let buf = jit_buf_new(0);
+    while !list.is_null() {
+        jit_buf_push_u64(buf, *list);
+        list = *list.add(1) as *const u64;
+    }
+    buf
+}
+
 pub unsafe extern "C" fn jit_buf_new(cap: u64) -> *mut Stage4ByteBuf {
     let c = cap.max(64);
     let b = libc::malloc(std::mem::size_of::<Stage4ByteBuf>()) as *mut Stage4ByteBuf;
@@ -474,13 +680,68 @@ pub unsafe extern "C" fn jit_buf_fnv1a(b: *const Stage4ByteBuf, off: u64, len: u
     fnv1a(s)
 }
 
+#[cfg(unix)]
+unsafe extern "C" fn jit_map_package(fd: i64, len: u64) -> i64 {
+    // The import checks the descriptor and size before entering the runtime.
+    let data = libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ,
+                           libc::MAP_PRIVATE, fd as i32, 0);
+    if data == libc::MAP_FAILED {
+        return -i64::from(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+    }
+    let buf = libc::malloc(std::mem::size_of::<Stage4ByteBuf>()).cast::<Stage4ByteBuf>();
+    if buf.is_null() {
+        libc::munmap(data, len as usize);
+        return -i64::from(libc::ENOMEM);
+    }
+    buf.write(Stage4ByteBuf { data: data.cast(), len, cap: 0 });
+    buf as i64
+}
+
+unsafe extern "C" fn jit_io_read(len: u64) -> *mut Stage4ByteBuf {
+    let buf = jit_buf_new(len);
+    while (*buf).len < len {
+        let n = libc::read(0, (*buf).data.add((*buf).len as usize).cast(), (len - (*buf).len) as usize);
+        if n <= 0 { break; }
+        (*buf).len += n as u64;
+    }
+    buf
+}
+
+unsafe extern "C" fn jit_io_write(buf: *const Stage4ByteBuf) -> u64 {
+    use std::io::Write;
+    if (*buf).len > 0 {
+        let bytes = std::slice::from_raw_parts((*buf).data, (*buf).len as usize);
+        let mut out = std::io::stdout().lock();
+        if out.write_all(bytes).and_then(|_| out.flush()).is_err() {
+            std::process::abort();
+        }
+    }
+    0
+}
+
 /// Resolve a built-in `RT_*` helper ID to an in-process function pointer (for `MAP_JIT` mode).
 pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
+    #[cfg(target_os = "macos")]
+    if let Some(call) = system_call(rt_id as usize) {
+        let name = std::ffi::CString::new(call.name).unwrap();
+        return unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) as u64 };
+    }
     match rt_id {
         RT_ALLOC_CTOR => stage4_alloc_ctor as *const () as u64,
         RT_ALLOC_CLOSURE => stage4_alloc_closure as *const () as u64,
         RT_RC_DUP => stage4_rc_dup as *const () as u64,
         RT_RC_DROP => stage4_rc_drop as *const () as u64,
+        RT_BUF_LITERAL_EQ => jit_buf_literal_eq as *const () as u64,
+        RT_LITERAL_EQ => jit_literal_eq as *const () as u64,
+        RT_BUF_EQ => jit_buf_eq as *const () as u64,
+        RT_BUF_COMPARE => jit_buf_compare as *const () as u64,
+        RT_STR_TO_BUF => jit_str_to_buf as *const () as u64,
+        #[cfg(unix)]
+        RT_MAP_PACKAGE => jit_map_package as *const () as u64,
+        RT_IO_READ => jit_io_read as *const () as u64,
+        RT_IO_WRITE => jit_io_write as *const () as u64,
+        RT_MEMMOVE => libc::memmove as *const () as u64,
+        RT_ARRAY_FROM_LIST => jit_array_from_list as *const () as u64,
         RT_BUF_NEW => jit_buf_new as *const () as u64,
         RT_BUF_LEN => jit_buf_len as *const () as u64,
         RT_BUF_DATA => jit_buf_data as *const () as u64,

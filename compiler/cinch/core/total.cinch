@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/index
 import cinch/type/syntax (KFun, KProp, KRow, KType, KValue, Kind, Quant, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, UsageZero, carrier-tree, float-literal-bits, index-measure-name, index-of-type, integer-bounds, integer-carrier, integer-literal-valid, number-literal-valid, value-carrier, value-kind)
 import cinch/type/pretty (empty-store, unwrap-app-spine)
@@ -112,13 +113,13 @@ valid-proof-reference term = case term of
   CProofComb s predicate rule args -> closed-type predicate && valid-type predicate && kind-equal (type-kind predicate) KProp
     && (if rule == "bv_decide" then valid-bv-certificate-spine args else valid-proof-spine args)
   CProofTodo s predicate reason -> closed-type predicate && valid-type predicate && kind-equal (type-kind predicate) KProp
-  CUse s predicate name role actuals -> role == "value" && closed-type predicate && valid-type predicate && kind-equal (type-kind predicate) KProp && closed-types actuals
+  CUse s predicate _ role actuals -> role == "value" && closed-type predicate && valid-type predicate && kind-equal (type-kind predicate) KProp && closed-types actuals
   CApply s predicate function argument -> closed-type predicate && valid-type predicate && kind-equal (type-kind predicate) KProp && valid-term function && valid-term argument
   CErasedApply s predicate row function argument -> closed-type predicate && valid-type predicate && kind-equal (type-kind predicate) KProp && closed-type row && valid-term function && valid-proof-reference argument
   other -> False
 valid-term: CoreTerm -> Bool
 valid-term term = case term of
-  CUse s ty name role actuals -> closed-declaration-type ty && closed-types actuals
+  CUse s ty _ role actuals -> closed-declaration-type ty && closed-types actuals
   CLocal s ty id name actuals -> closed-declaration-type ty && closed-types actuals
   CProofRef s ty id name -> valid-proof-reference term
   -- Reflexive evidence is a checked proof term, and a definition whose body
@@ -131,7 +132,7 @@ valid-term term = case term of
   CProofComb s predicate rule args -> valid-proof-reference term
   CProofTodo s predicate reason -> closed-type predicate && valid-type predicate && kind-equal (type-kind predicate) KProp
   CDecision s ty predicate condition -> closed-declaration-type ty && closed-type predicate && valid-type predicate && kind-equal (type-kind predicate) KProp && valid-term condition
-  CQualifiedUse s ty name role actuals evidence -> closed-declaration-type ty && closed-types actuals && evidences-closed evidence
+  CQualifiedUse s ty _ role actuals evidence -> closed-declaration-type ty && closed-types actuals && evidences-closed evidence
   CMethod s ty name owner slot actuals evidence -> closed-declaration-type ty && closed-types actuals && evidences-closed evidence && (case evidence of first : rest -> True; [] -> False)
   CInt s ty text -> closed-declaration-type ty && valid-number-literal ty text
   CString s ty text -> closed-runtime-type ty
@@ -267,8 +268,8 @@ scoped-term-with universals values scope term =
         && (case bind-local-id id scope of Some bound -> scoped-term-with universals values bound closing; None -> False)
       other -> False) else scoped-term-with universals values scope args
     CDecision s ty predicate condition -> type-index-scope universals rigid predicate && scoped-term-with universals values scope condition
-    CUse s ty name role actuals -> role /= "local" && types-index-scope universals rigid actuals
-    CQualifiedUse s ty name role actuals evidence -> role /= "local" && types-index-scope universals rigid actuals && evidences-index-scope-with universals rigid evidence
+    CUse s ty _ role actuals -> role /= "local" && types-index-scope universals rigid actuals
+    CQualifiedUse s ty _ role actuals evidence -> role /= "local" && types-index-scope universals rigid actuals && evidences-index-scope-with universals rigid evidence
     CMethod s ty name owner slot actuals evidence -> types-index-scope universals rigid actuals && evidences-index-scope-with universals rigid evidence
     CLambda s ty pattern body -> (case pattern-scope-with universals values pattern scope of Some bound -> scoped-term-with universals values bound body; None -> False)
     CLet s ty id name scheme rhs body -> scheme-index-scope-with universals rigid scheme && scoped-term-with (quant-index-bounds (scheme-params scheme) universals) values scope rhs && (case bind-local-id id scope of Some bound -> scoped-term-with universals values bound body; None -> False)
@@ -438,19 +439,8 @@ erased-after-writes proofs writes = case proofs of
     (case mutable-predicate-write writes predicate of None -> (id, predicate) : live; Some sp -> live)
 proof-local: Nat -> ProofScope -> Option UType
 proof-local id gamma = scope-entry id (gamma.types)
-decimal-bytes: Bytes -> Nat -> Int -> Bool -> Option Int
-decimal-bytes bs idx n seen =
-  if idx < bytes-len bs then
-    let code = bytes-get bs idx in
-    if code >= 48 && code <= 57 then decimal-bytes bs (idx + 1) (n * 10 + nat-to-int (code - 48)) True else None
-  else if seen then Some n else None
 decimal-value: String -> Option Int
-decimal-value text =
-  let bs = string-to-bytes text in
-  if 0 < bytes-len bs then
-    if bytes-get bs 0 == 45 then (case decimal-bytes bs 1 0 False of Some n -> Some (0 - n); None -> None)
-    else decimal-bytes bs 0 0 False
-  else None
+decimal-value text = parse-decimal-value text
 valid-integer-literal: UType -> String -> Bool
 valid-integer-literal carrier text = case decimal-value text of Some value -> integer-literal-valid carrier value; None -> False
 valid-number-literal: UType -> String -> Bool
@@ -683,8 +673,8 @@ contains-required: UType -> Bool
 contains-required ty = case refinement-view ty of URefine id name carrier predicate -> True; URequire predicates body -> True; UPi id name domain row result -> contains-required result; UFun domain result -> contains-required result; UFunEff domain row result -> contains-required result; UUsageArrow usage arrow -> contains-required arrow; UProofFun predicate row result -> contains-required result; other -> False
 valid-required-call: CoreTerm -> Bool
 valid-required-call term = closed-type (core-type term) && (case term of
-  CUse s ty name role actuals -> closed-types actuals
-  CQualifiedUse s ty name role actuals evidence -> closed-types actuals && evidences-closed evidence
+  CUse s ty _ role actuals -> closed-types actuals
+  CQualifiedUse s ty _ role actuals evidence -> closed-types actuals && evidences-closed evidence
   CMethod s ty name owner slot actuals evidence -> closed-types actuals && evidences-closed evidence && (case evidence of first : rest -> True; [] -> False)
   CApply s ty f x -> valid-term f && valid-term x
   CApplyEff s ty row f x -> closed-type row && valid-term f && valid-term x
@@ -737,7 +727,7 @@ core-definition-result-types-with fams proms definition = let sc = definition.sc
 total-call-spine: ProofScope -> CoreTerm -> List CoreTerm -> Option (BodyBinding, List CoreTerm)
 total-call-spine gamma term arguments = case term of
   CApply sp ty function input -> total-call-spine gamma function (input : arguments)
-  CUse sp ty name role [] -> (case body-binding name (scope-bodies gamma) of
+  CUse sp ty (GlobalSymbol name) role [] -> (case body-binding name (scope-bodies gamma) of
     Some binding -> if binding-matches name role (mono ty) binding then Some (binding, arguments) else None
     None -> None)
   other -> None

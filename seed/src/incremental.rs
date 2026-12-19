@@ -372,10 +372,10 @@ fn surface_rows(iface: &Iface, id: &str) -> String {
 /// the units it owns (elaborated core plus hints; no source positions).
 fn body_rows(fns: &[&FnDef]) -> String {
     let mut owned: Vec<&FnDef> = fns.to_vec();
-    owned.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+    owned.sort_by(|a, b| a.id.symbol().cmp(&b.id.symbol()));
     let mut out = String::new();
     for f in owned {
-        out.push_str(&format!("{}={:?}\n", f.id.0, f));
+        out.push_str(&format!("{}={:?}\n", f.id.symbol(), f));
     }
     out
 }
@@ -401,7 +401,7 @@ pub fn body_text(module: &str, id: &str, fns: &[FnDef]) -> String {
     let prefix = format!("{name}.");
     let owned: Vec<&FnDef> = fns
         .iter()
-        .filter(|f| f.id.0 == name || f.id.0.starts_with(&prefix))
+        .filter(|f| f.id.symbol() == name || f.id.as_str().starts_with(&prefix))
         .collect();
     body_rows(&owned)
 }
@@ -1604,7 +1604,7 @@ impl Session {
             }
             for f in &st.fns {
                 state.core_analysis_facts.insert(
-                    (f.id.0.to_string(), crate::driver::query::CoreFactKind::Usage),
+                    (f.id.to_string(), crate::driver::query::CoreFactKind::Usage),
                     format!("params={}", f.params.len()),
                 );
             }
@@ -1885,7 +1885,7 @@ impl Session {
         let mut fns_by: HashMap<String, Vec<FnDef>> = HashMap::new();
         let mut loose: Vec<FnDef> = Vec::new();
         for f in &program.fns {
-            match owner_module(&f.id.0, all) {
+            match owner_module(&f.id.symbol(), all) {
                 Some(m) => fns_by.entry(m).or_default().push(f.clone()),
                 None => loose.push(f.clone()),
             }
@@ -1898,7 +1898,7 @@ impl Session {
         }
         let mut inst_by: HashMap<String, Vec<InstanceDef>> = HashMap::new();
         for i in &program.instances {
-            if let Some(m) = owner_module(&i.id.0, all) {
+            if let Some(m) = owner_module(&i.id.symbol(), all) {
                 inst_by.entry(m).or_default().push(i.clone());
             }
         }
@@ -2012,7 +2012,7 @@ impl Session {
             .iter()
             .any(|m| self.entry_modules.contains(m))
         {
-            self.main_exit = program.main.as_ref().map(|g| g.0.to_string());
+            self.main_exit = program.main.as_ref().map(|g| g.to_string());
         }
 
         // The run's raw lists: a full run is its own canonical order.
@@ -2030,14 +2030,14 @@ impl Session {
         });
         if full {
             self.layouts.fns = segment_ids(
-                &program.fns.iter().map(|f| f.id.0.to_string()).collect::<Vec<_>>(),
+                &program.fns.iter().map(|f| f.id.to_string()).collect::<Vec<_>>(),
                 &self.all_modules,
             );
             self.layouts.instances = segment_ids(
                 &program
                     .instances
                     .iter()
-                    .map(|i| i.id.0.to_string())
+                    .map(|i| i.id.to_string())
                     .collect::<Vec<_>>(),
                 &self.all_modules,
             );
@@ -2069,7 +2069,7 @@ impl Session {
         // A loose (owner-less) unit the layout has never seen cannot be
         // placed by the merge: report drift so the caller falls back.
         for f in &loose {
-            if !self.layouts.fns.iter().any(|s| s.ids.iter().any(|x| x == f.id.0.as_str())) {
+            if !self.layouts.fns.iter().any(|s| s.ids.iter().any(|x| x == f.id.as_str())) {
                 drift = true;
             }
         }
@@ -2183,7 +2183,7 @@ impl Session {
         let prefix = format!("{name}.");
         let owned: Vec<&FnDef> = fns
             .iter()
-            .filter(|f| f.id.0 == name || f.id.0.starts_with(&prefix))
+            .filter(|f| f.id.symbol() == name || f.id.as_str().starts_with(&prefix))
             .collect();
         body_rows(&owned)
     }
@@ -2227,9 +2227,9 @@ impl Session {
         let main_exit = self.main_exit.clone().map(crate::core::GlobalId::from);
         // Refresh the layout from the merged order so the next merge
         // tracks the current structure.
-        let fns_ids: Vec<String> = fns.iter().map(|f| f.id.0.to_string()).collect();
+        let fns_ids: Vec<String> = fns.iter().map(|f| f.id.to_string()).collect();
         self.layouts.fns = segment_ids(&fns_ids, &self.all_modules);
-        let inst_ids: Vec<String> = instances.iter().map(|i| i.id.0.to_string()).collect();
+        let inst_ids: Vec<String> = instances.iter().map(|i| i.id.to_string()).collect();
         self.layouts.instances = segment_ids(&inst_ids, &self.all_modules);
         let law_ids: Vec<String> = laws
             .iter()
@@ -2524,7 +2524,7 @@ impl Session {
                 out.insert(format!("{}.mk", i.id), item_id(ItemKind::Instance, m, &i.id));
             }
             for f in &state.fns {
-                let sym = f.id.0.to_string();
+                let sym = f.id.to_string();
                 if out.contains_key(sym.as_str()) {
                     continue;
                 }
@@ -3042,13 +3042,13 @@ trait Identifiable {
 
 impl Identifiable for FnDef {
     fn ident(&self) -> String {
-        self.id.0.to_string()
+        self.id.to_string()
     }
 }
 
 impl Identifiable for InstanceDef {
     fn ident(&self) -> String {
-        self.id.0.to_string()
+        self.id.to_string()
     }
 }
 

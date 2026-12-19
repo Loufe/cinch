@@ -1,11 +1,12 @@
 -- Lee-Jones-Ben-Amram (POPL 2001) & Abel-Altenkirch foetus (JFP 2002)
 -- Size-Change Termination (SCT) engine and Core proof subcomponent-graph helpers.
 
+import cinch/nominal (GlobalSymbol)
 import algebra/semigroup
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/nat (nat-from-int, nat-to-int)
 import text/show (nat-to-string)
-import cinch/index (graph-neighbors, reverse-graph-edges, graph-finish-order)
+import cinch/index (graph-neighbors, reverse-graph-edges, fold-graph-components)
 import cinch/nominal (interface-global, global-data-core-cons)
 import cinch/core/syntax (CApply, CCast, CForget, CLocal, CPAs, CPConstructor, CPDone, CPField, CPProof, CPTuple, CPVar, CUse, CorePattern, CoreTerm, term-children)
 import cinch/core/ops (CoreClause, CoreDefinition, core-proof-runtime-arity, scheme-concludes-prop, total-core-has)
@@ -297,7 +298,7 @@ core-proof-term-origins origins ctors term = case term of
   CForget _ _ inner -> core-proof-term-origins origins ctors inner
   CCast _ _ inner -> core-proof-term-origins origins ctors inner
   CApply _ _ _ _ -> case structural-core-spine term [] of
-    (CUse _ _ symbol role _, args) ->
+    (CUse _ _ (GlobalSymbol symbol) role _, args) ->
       if role == "constructor" then core-proof-ctor-match symbol args origins ctors
       else if symbol == "data/list.:" || symbol == interface-global "data/list.:" then core-proof-ctor-match global-data-core-cons args origins ctors
       else []
@@ -328,7 +329,7 @@ core-proof-def-arity-rest arity clauses = case clauses of
 #[diverges]
 core-proof-references: HashMap String CoreDefinition -> CoreTerm -> List String
 core-proof-references definitions term = case term of
-  CUse sp ty name role actuals -> case hash-map-lookup name definitions of
+  CUse sp ty (GlobalSymbol name) role actuals -> case hash-map-lookup name definitions of
     Some definition -> if scheme-concludes-prop (definition.scheme) then [name] else []
     None -> []
   other -> core-proof-references-in definitions (term-children term)
@@ -409,21 +410,11 @@ core-proof-verify-scc collect-def definitions forward members = case members of
         None -> False
         Some graphs -> sct-verify arities graphs
 
-core-proof-verify-sccs: (CoreDefinition -> (String -> Option (Nat, Nat)) -> Nat -> Option (List SizeGraph)) -> HashMap String CoreDefinition -> HashMap String (List String) -> HashMap String (List String) -> List String -> HashMap String (List String) -> Bool
-core-proof-verify-sccs collect-def definitions forward backward order seen = case order of
-  [] -> True
-  name : rest -> case hash-map-lookup name seen of
-    Some _ -> core-proof-verify-sccs collect-def definitions forward backward rest seen
-    None -> case graph-finish-order backward [name] seen [] of
-      (visited, members) ->
-        core-proof-verify-scc collect-def definitions forward members
-          && core-proof-verify-sccs collect-def definitions forward backward rest visited
-
 core-proof-verify-from-root: (CoreDefinition -> (String -> Option (Nat, Nat)) -> Nat -> Option (List SizeGraph)) -> HashMap String CoreDefinition -> String -> Bool
 core-proof-verify-from-root collect-def definitions root =
   case core-proof-gather-closure definitions [root] [] of
     None -> False
     Some names ->
       let (forward, backward) = core-proof-build-dep-graphs definitions names hash-map-empty hash-map-empty in
-      let (_, order) = graph-finish-order forward names hash-map-empty [] in
-      core-proof-verify-sccs collect-def definitions forward backward order hash-map-empty
+      fold-graph-components forward backward names
+        (\_ _ members valid -> valid && core-proof-verify-scc collect-def definitions forward members) True

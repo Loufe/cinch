@@ -806,7 +806,7 @@ fn m1_3c_rewrite_scheme_lowering_effects_and_cross_module_simp() {
             .expect("core::optimize with rewrites must succeed");
 
     let fn_str = |name: &str| -> String {
-        let f = opt_prog.fns.iter().find(|f| f.id.0.as_ref() == name).expect(name);
+        let f = opt_prog.fns.iter().find(|f| f.id.symbol().as_ref() == name).expect(name);
         format!("{:?}", f.body)
     };
     let s_uncond = fn_str("Main.use-uncond");
