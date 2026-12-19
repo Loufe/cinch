@@ -19,7 +19,7 @@ import cinch/type/syntax (lookup-family, index-families, Cell, ErrorLog, Intrins
 import cinch/type/pretty (apply-app-spine, empty-store, fresh-id, lookup-type-family, patterns-apart, reserve-type-ids, split-args-at, thunk-kind, unwrap-app-spine)
 import cinch/type/subst (store-errors, borrow-type-parts, carrier-equal, free-metas, instantiate-params, kind-equal, kind-metas, make-index-math, normalize, normalize-kind, normalized-free-metas, quant-metas, read-carrier-tree, refinement-view, same-shape, structural-actuals, structural-call-valid, structural-function-valid, structural-specialize, substitute, substitute-rigid-types, transform-kind, transform-type, transform-type-nonempty, try-family-rules, type-kind, typed-index-admissible, typed-index-carrier, unify, unify-kind, valid-type, validate-type-indices)
 
-export unify-without-index-levels, TypeReduction, prepare-reduction, reduce-prepared, has-type-family
+export plain-core-normal-form, unify-without-index-levels, TypeReduction, prepare-reduction, reduce-prepared, has-type-family
 export Eq_Kind, MkQualifiedScheme, MkScheme, Monoid_ErrorLog, Requirement (..), Scheme, Semigroup_ErrorLog, Show_Kind, Show_UType, abstract-metas, add-diagnostics, add-promoted-fn, append-intrinsic-origins, append-proof-goals, arrow-shape, borrow-region-conflict, borrow-regions, boxed-marker-carrier, checked-structural-function, clocked-later-kind, clocked-later-parts, clocked-later-type, copy-marker-carrier, default-numbers-for, deferral-parts, erased-value-arrow, finish-numbers, float-string-bits, float-string-error, float-string-valid, fresh-for-types, generalize, generalize-application-with, generalize-with, index-value-bounds, instantiate, kernel-marker-carrier, kind-text, later-parts, later-type, lazy-kind, lazy-parts, lazy-type, make-same-type, make-sing-type, map-kind-types, map-quant-kinds, map-requirements, map-scheme-types, map-type-immediate, mono, nonempty-marker-carrier, normalize-structural-call, number-literal-carrier, number-literal-error, open-pi, open-qualified, open-refinement, open-scheme, open-sigma, pattern-constructor-type, pending-comparison, pending-float, pending-number, pi-dependent, qualified, record-closed-quote-origin, record-intrinsic-origin, record-pattern-warning, record-proof-goal, reduce-structural-type, reduce-type-families, reduce-types, refinement-formals, same-type-parts, scheme-arity, scheme-body, scheme-metas, scheme-params, scheme-requirements, scheme-runtime-arity, share-marker-carrier, shared-pattern-carrier, sing-type-parts, skolemize, store-clear-errors, store-collect-goals, store-current-decl, store-intrinsic-origins, store-pattern-warnings, store-proof-goals, store-raw-goals, store-with-goals, store-with-pattern-warnings, strip-via, structural-arithmetic-result, structural-scheme-matches, substitute-bound, thunk-parts, thunk-type, type-family-patterns-overlap, types-apart, uquals-list, uquals-of, via-inst, with-active-reprs, with-current-decl, with-families-and-promoted, with-goal-collection, with-law-scope, with-let-depth, with-promoted, with-type-families, without-index-levels, append-pattern-warnings
 
 instance Eq_Kind: Eq Kind
@@ -879,24 +879,30 @@ without-index-levels-kind kind = case kind of
 -- These nodes have no index levels to erase and their index validation
 -- is a no-op. Check both sides, since same-shape can ignore kind details
 -- on promoted constructors. All other cases still go through unification.
-plain-contract: UType -> Bool
-plain-contract ty = case ty of
-  UCon _ k -> kind-is-ground k
+plain-contract: Bool -> UType -> Bool
+plain-contract allow-promoted ty = case ty of
+  UCon name k -> kind-is-ground k && (allow-promoted || not (is-promoted-fn-name name))
   UBound _ _ k -> kind-is-ground k
   URigid _ _ _ k -> kind-is-ground k
   UMeta _ k -> kind-is-ground k
-  UApp f x -> plain-contract f && plain-contract x
-  UFun a b -> plain-contract a && plain-contract b
-  UFunEff a row b -> plain-contract a && plain-contract row && plain-contract b
-  URow labels -> plain-contract labels
-  UTuple fields -> plain-contract fields
-  UArg field rest -> plain-contract field && plain-contract rest
+  UApp f x -> plain-contract allow-promoted f && plain-contract allow-promoted x
+  UFun a b -> plain-contract allow-promoted a && plain-contract allow-promoted b
+  UFunEff a row b -> plain-contract allow-promoted a && plain-contract allow-promoted row && plain-contract allow-promoted b
+  URow labels -> plain-contract allow-promoted labels
+  UTuple fields -> plain-contract allow-promoted fields
+  UArg field rest -> plain-contract allow-promoted field && plain-contract allow-promoted rest
   UEnd -> True
   other -> False
 
+-- Core reduction can evaluate a promoted application even when neither
+-- its arguments nor its kind contain an explicit index. Leave those spines
+-- to the normalizer along with all index-bearing and unrecognized forms.
+plain-core-normal-form: UType -> Bool
+plain-core-normal-form ty = plain-contract False ty
+
 unify-without-index-levels: UType -> UType -> Bool
 unify-without-index-levels a b =
-  if plain-contract a && plain-contract b && same-shape a b then True
+  if plain-contract True a && plain-contract True b && same-shape a b then True
   else case store-errors (unify (Span 0 0 1 1) (without-index-levels a) (without-index-levels b) (empty-store "type comparison")) of
     [] -> True
     other -> False

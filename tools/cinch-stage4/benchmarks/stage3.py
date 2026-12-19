@@ -222,15 +222,16 @@ def main():
               flush=True)
         proof_smoke(work, args.builder.resolve(), corpus)
         # Reuse the compiler modules with a test entry, outside the timed builds.
-        shutil.copyfile(ROOT / "seed/tests/cinch/cinch_stage4/external_selection.cinch",
-                        corpus / "Main.cinch")
-        selection = work / "check-selection"
-        subprocess.run([args.builder.resolve(), "build", ROOT / "packages/stdlib", corpus,
-                        "-o", selection], cwd=work, check=True, timeout=30)
-        status = subprocess.run([selection], cwd=work, timeout=10).returncode
-        if status != 42:
-            raise RuntimeError(f"external declaration selection failed (exit {status})")
-        print("fast external declaration selection passed")
+        for case in ("external_selection", "core_normal_form"):
+            shutil.copyfile(ROOT / f"seed/tests/cinch/cinch_stage4/{case}.cinch",
+                            corpus / "Main.cinch")
+            runner = work / f"check-{case}"
+            subprocess.run([args.builder.resolve(), "build", ROOT / "packages/stdlib", corpus,
+                            "-o", runner], cwd=work, check=True, timeout=30)
+            status = subprocess.run([runner], cwd=work, timeout=10).returncode
+            if status != 42:
+                raise RuntimeError(f"{case} failed (exit {status})")
+            print(f"fast {case} passed")
         for compiler in (stage / "cinch", image):
             smoke(work, compiler, archive)
             print(f"{compiler.name} passed {len(PROBES)} executable probes")
