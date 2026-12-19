@@ -27,7 +27,7 @@ import algebra/semigroup
 import cinch/structural hiding (SAtom)
 import cinch/bytes-content
 import cinch/bit-vector-proof (find-falsifying-assignment)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgumentsEnd, CEGiven, CEInstance, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPConstructor, CPDone, CPField, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofSearch, CProved, CQualElim, CQualIntro, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEffect, CoreEvidence, CoreGiven, CorePattern, CoreTerm, contract-equal, core-effects, core-type, evidence-type, map-givens, map-recursive-functions, scheme-closed, scheme-index-scope)
+import cinch/core/syntax (any-term-child, CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgumentsEnd, CEGiven, CEInstance, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPConstructor, CPDone, CPField, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofSearch, CProved, CQualElim, CQualIntro, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEffect, CoreEvidence, CoreGiven, CorePattern, CoreTerm, contract-equal, core-effects, core-type, evidence-type, map-givens, map-recursive-functions, scheme-closed, scheme-index-scope)
 import cinch/core/ops (CBFrame, CoreClause, CoreDefinition, CoreObservationFrame, ProofScope, TotalCoreIndex, TotalCoreSources, bool-type, byte-length-function, clauses-metas, core-definition-has-proof-todo, core-mutable-writes, freeze-type, given-metas, guard-fallthrough-writes, map-scheme, map-term-types, nat-type, normalize-pattern-types, numeric-carrier-view, opening-value-types, scheme-concludes-prop, scoped-branch-writes, seal-patterns, total-core-has, unique, with-proof-effects, write-branch-literal)
 import cinch/core/total (GBitSet)
 import cinch/core/obligations (byte-length-variable, contract-equal-in, core-bv-width, core-definition-result-types, core-definition-result-types-with, decimal-value, declaration-scheme-closed, definition-clause-types-in, definition-given-types-in, empty-core-observations, evidence-index-scope-with, evidences-index-scope-with, givens-closed, givens-index-scope, make-proof-scope, pattern-scope-with, patterns-result-in, proof-lemma-actuals, proof-lemma-match, proof-lemma-subterms, proof-local, proof-spine-list, proof-variable, same-number-sort, scoped-clauses, simp-type-key, structural-core-opening, valid-clauses, with-checked-body-bindings)
@@ -39,6 +39,21 @@ import cinch/core/reduce (actual-index, arrow-result, case-branch-facts, case-re
 
 export bv-goal-refusal, bv-goal-refusal-with-params, byte-allocation-contract, byte-read-contract, constructor-index-parts, core-condition, core-definition-refusal, core-definition-refusal-in-scope, core-definition-refusal-with, core-definition-refusal-with-effects, core-definition-refusal-with-families, core-definition-result-types-with-families, core-definition-result-types-with-sources, core-index-primitives, core-let-fact, core-method-total-function, core-predicates, core-proof-schemes-backed, core-source-body, core-source-function, core-sources-data, core-sources-definitions, core-sources-index, core-total-function, core-total-function-names, core-total-function-uses-native, decision-constructor-scheme, extend-core-source-primitives, extend-equation-prefix, extend-structural-core-registry, extend-total-core-sources, indexed-source-body, indexed-source-function, inherit-proof-core-sources, let-type-may-prove, normalize-case-guards, normalize-prior-clauses, normalized-case-rest-facts, numeric-method-operation, opening-value-patterns, proof-lemma-find, proof-lemma-telescope, proof-term-refusal, prove-grind-check, prove-predicates, prove-refinement, prove-subtraction, refresh-certificates, replace-source-definition, scope-without-proofs, scoped-borrow-read-index, scoped-core-equation-facts, scoped-erased-witness-with, scoped-proof-reference, scoped-prove-division, scoped-prove-refinement, scoped-prove-subtraction, scoped-refinement-predicate, scoped-total-call-index, seal-definition, seal-definition-with-bodies, seal-definition-with-checked-contracts, seal-definition-with-contracts, seal-definition-with-effects, simp-erased-goal, structural-core-context-valid, structural-core-function, structural-core-registry, total-core-index, total-core-sources, with-body-bindings, with-core-source-declarations
 
+-- Only these forms can change during certificate refresh. Inspect the
+-- frozen term, since solving a literal's type can expose a refinement.
+-- Include erased arguments and witnesses as well as runtime children.
+#[diverges]
+needs-certificate-refresh: CoreTerm -> Bool
+needs-certificate-refresh term = case term of
+  CInt _ (URefine _ _ _ _) _ -> True
+  CRefine _ _ _ _ -> True
+  CRequire _ _ _ -> True
+  CDischarge _ _ _ _ _ -> True
+  CProved _ _ _ _ -> True
+  CProofSearch _ _ _ _ -> True
+  CProofComb _ _ _ _ -> True
+  other -> any-term-child needs-certificate-refresh term
+
 seal-clauses: BodyBindings -> List GuardedBinding -> List CoreEffect -> Option TotalCoreSources -> List (Nat, UType) -> Store -> List PriorClause -> List CoreClause -> List CoreClause
 seal-clauses bodies guards effs sources values st earlier clauses = case clauses of
   [] -> []
@@ -48,8 +63,11 @@ seal-clauses bodies guards effs sources values st earlier clauses = case clauses
     let scope = case sources of Some actual -> with-proof-core-sources actual prior; None -> prior in
     let gamma = proof-patterns patterns scope
         eq-facts = scoped-prior-equation-facts gamma earlier patterns
-        checked = refresh-certificates gamma eq-facts frozen
-    in (CoreClause s patterns checked) : (seal-clauses bodies guards effs sources values st (extend-equation-prefix-with gamma eq-facts patterns checked earlier) rest)
+        checked = if needs-certificate-refresh frozen then refresh-certificates gamma eq-facts frozen else frozen
+        more = case rest of
+          [] -> []
+          first : remaining -> seal-clauses bodies guards effs sources values st (extend-equation-prefix-with gamma eq-facts patterns checked earlier) rest
+    in CoreClause s patterns checked : more
 normalize-valid-type: Store -> UType -> UType
 normalize-valid-type st ty = if valid-type ty then normalize st ty else UError
 seal-definition: Store -> CoreDefinition -> CoreDefinition
