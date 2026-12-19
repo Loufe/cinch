@@ -556,61 +556,76 @@ push-raw-range src cur end-i rev-bs =
   if cur >= end-i then rev-bs
   else push-raw-range src (cur + 1) end-i (b-at src cur : rev-bs)
 
-#[diverges]
-push-masked-interior: Bytes -> Nat -> Nat -> List U8 -> List U8
-push-masked-interior src cur end-i rev-bs =
-  if cur >= end-i then rev-bs
-  else
-    let b = b-at src cur
-        out-b = (if b == 10 || b == 13 then b else 32: U8)
-    in push-masked-interior src (cur + 1) end-i (out-b : rev-bs)
-
-emit-masked-island: Bytes -> Nat -> Nat -> List U8 -> List U8
-emit-masked-island src bang-idx end-i rev-bs =
-  let acc1 = 123 : 33 : rev-bs
-      acc2 = push-masked-interior src (bang-idx + 2) (saturating-sub end-i 1) acc1
-  in 125 : acc2
+-- Only allocate a private copy once a real island has been found.
+-- Keep reading the original for raw text and hole spans. Even backtick
+-- and fenced forms must occupy exactly the same bytes after masking.
+copy-source-range: Bytes -> Nat -> Nat -> Bytes
+copy-source-range src start size =
+  let dst = bytes-new size in
+  if start + size <= bytes-len src && size <= bytes-len dst then
+    let copied = bytes-copy-range dst src 0 start size in dst
+  else dst
 
 #[diverges]
-mask-walk: Bytes -> Nat -> U64 -> U64 -> Bool -> List U8 -> List U8
-mask-walk src idx line col prev-ident rev-bs =
-  if idx >= bytes-len src then rev-bs
+mask-interior: Bytes -> Nat -> Nat -> Unit
+mask-interior dst pos end-i =
+  if pos < end-i && pos < bytes-len dst then
+    let b = bytes-get-u8 dst pos in
+    let written = if b == 10 || b == 13 then () else bytes-set-u8 dst pos 32 in
+    mask-interior dst (pos + 1) end-i
+  else ()
+
+mask-island: Bytes -> Nat -> Nat -> Unit
+mask-island dst start last =
+  if start + 1 < last && last < bytes-len dst then
+    let bang = bytes-set-u8 dst start 33 in
+    let brace = bytes-set-u8 dst (start + 1) 123 in
+    let interior = mask-interior dst (start + 2) last in
+    bytes-set-u8 dst last 125
+  else ()
+
+#[diverges]
+mask-walk: Bytes -> Nat -> U64 -> U64 -> Bool -> Option Bytes -> Bytes
+mask-walk src idx line col prev-ident output =
+  if idx >= bytes-len src then (case output of None -> src; Some dst -> dst)
   else if is-cinch-line-comment-at src idx then
     let (i1, l1, c1) = skip-to-eol src idx line col in
-    mask-walk src i1 l1 c1 False (push-raw-range src idx i1 rev-bs)
+    mask-walk src i1 l1 c1 False output
   else if b-at src idx == 123 && b-at src (idx + 1) == 45 then
     let (i2, l2, c2) = step-n-bytes src idx line col 2 in
     case skip-cinch-block-comment src i2 l2 c2 1 of
-      None -> push-raw-range src idx (bytes-len src) rev-bs
-      Some (i3, l3, c3) -> mask-walk src i3 l3 c3 False (push-raw-range src idx i3 rev-bs)
+      None -> (case output of None -> src; Some dst -> dst)
+      Some (i3, l3, c3) -> mask-walk src i3 l3 c3 False output
   else if b-at src idx == 34 then
     let (i1, l1, c1) = step-byte src idx line col in
     case skip-cinch-string src i1 l1 c1 of
-      None -> push-raw-range src idx (bytes-len src) rev-bs
-      Some (i2, l2, c2) -> mask-walk src i2 l2 c2 False (push-raw-range src idx i2 rev-bs)
+      None -> (case output of None -> src; Some dst -> dst)
+      Some (i2, l2, c2) -> mask-walk src i2 l2 c2 False output
   else if is-cinch-char-lit-at src idx then
     let (i1, l1, c1) = step-byte src idx line col in
     case skip-cinch-char src i1 l1 c1 of
-      None -> push-raw-range src idx (bytes-len src) rev-bs
-      Some (i2, l2, c2) -> mask-walk src i2 l2 c2 False (push-raw-range src idx i2 rev-bs)
+      None -> (case output of None -> src; Some dst -> dst)
+      Some (i2, l2, c2) -> mask-walk src i2 l2 c2 False output
   else if prev-ident && (is-bang-island-at src idx || b-at src idx == 96) then
     case scan-raw-island-at src idx line col of
       Some scan | scan.end-byte >= idx + 3 ->
         let (_, l2, c2) = step-n-bytes src idx line col (saturating-sub scan.end-byte idx) in
-        mask-walk src scan.end-byte l2 c2 False (emit-masked-island src idx scan.end-byte rev-bs)
+        let dst = case output of None -> copy-source-range src 0 (bytes-len src); Some previous -> previous in
+        let masked = mask-island dst idx (saturating-sub scan.end-byte 1) in
+        mask-walk src scan.end-byte l2 c2 False (Some dst)
       _ ->
         let b = b-at src idx in
         let (i1, l1, c1) = step-byte src idx line col in
-        mask-walk src i1 l1 c1 (is-ident-byte b) (b : rev-bs)
+        mask-walk src i1 l1 c1 (is-ident-byte b) output
   else
     let b = b-at src idx in
     let (i1, l1, c1) = step-byte src idx line col in
-    mask-walk src i1 l1 c1 (is-ident-byte b) (b : rev-bs)
+    mask-walk src i1 l1 c1 (is-ident-byte b) output
 
 mask-island-source: Bytes -> Bytes
 mask-island-source src =
   if not (bytes-may-have-island src 0) then src
-  else bytes-from-u8s (reverse (mask-walk src 0 1 1 False []))
+  else mask-walk src 0 1 1 False None
 
 -- ------------------------------------------------------------------
 -- Deterministic 128-bit FNV-1a / `meta-hash64` site hash & hex formatting
@@ -710,11 +725,13 @@ hole-tail-clean toks = case toks of
 
 mask-hole-subslice: Bytes -> Bytes -> Nat -> Nat -> Bytes
 mask-hole-subslice src outer-masked h-start h-end =
-  let sub-bytes = bytes-from-u8s (reverse (push-raw-range src h-start h-end []))
+  let sub-bytes = copy-source-range src h-start (saturating-sub h-end h-start)
       masked-sub = mask-island-source sub-bytes
-      prefix-rev = push-raw-range outer-masked 0 h-start []
-      full-rev = push-raw-range masked-sub 0 (bytes-len masked-sub) prefix-rev
-  in bytes-from-u8s (reverse full-rev)
+      combined = copy-source-range outer-masked 0 h-end
+      size = bytes-len masked-sub
+  in if h-start + size <= bytes-len combined then
+    let copied = bytes-copy-range combined masked-sub h-start 0 size in combined
+  else combined
 
 #[diverges]
 parse-one-hole:
