@@ -133,6 +133,95 @@ fn worker(suite: &Suite) -> std::process::Child {
         .unwrap()
 }
 
+fn compile_layer(
+    child: &mut std::process::Child,
+    replies: &mut std::io::Lines<BufReader<std::process::ChildStdout>>,
+    name: &str,
+    file: &str,
+    layers: Vec<Json>,
+) -> i64 {
+    let request = json::obj([
+        ("name", Json::Str(name.into())),
+        ("source", Json::Str(format!("{name}.cinch"))),
+        ("ir", Json::Str(format!("{file}.ll"))),
+        ("abi", Json::Str(format!("{file}.cpk"))),
+        ("layers", Json::Array(layers)),
+    ]);
+    writeln!(child.stdin.as_mut().unwrap(), "{}", request.to_canonical()).unwrap();
+    let reply = json::parse_unique(&replies.next().unwrap().unwrap()).unwrap();
+    reply.get_i64("status").unwrap()
+}
+
+#[test]
+fn export_summaries_follow_late_local_and_imported_callees() {
+    use cinch_bootstrap::{module_build::delta_of, pack_interfaces::PackedInterfaces, sha256};
+    let suite = Suite::new();
+    let base = fs::read(suite.path("provider.cpk")).unwrap();
+    let manifest = PackedInterfaces::parse(&base)
+        .unwrap()
+        .full_metadata()
+        .unwrap();
+    let delta = |name: &str, bytes: &[u8]| {
+        let mut package = PackedInterfaces::parse(bytes).unwrap();
+        let identity = &package.documents().unwrap()[0].1;
+        delta_of(name, identity, &package.metadata().unwrap(), &manifest).unwrap()
+    };
+    let mut child = worker(&suite);
+    let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(replies.next().unwrap().unwrap(), "ready");
+    suite.source(
+        "base.cinch",
+        &suite.fixture("src_pkg", "lss_summaries_base_source"),
+    );
+    assert_eq!(
+        compile_layer(&mut child, &mut replies, "base", "provider-fns", vec![]),
+        0
+    );
+    let bytes = fs::read(suite.path("provider-fns.cpk")).unwrap();
+    suite.source("provider-fns.json", &delta("base", &bytes).to_canonical());
+    let layer = json::obj([
+        ("key", Json::Str(sha256::digest(&bytes))),
+        ("cpk", Json::Str("provider-fns.cpk".into())),
+        ("delta", Json::Str("provider-fns.json".into())),
+    ]);
+    suite.source(
+        "chain.cinch",
+        &suite.fixture("serve_object_tests", "summary_chain"),
+    );
+    assert_eq!(
+        compile_layer(&mut child, &mut replies, "chain", "chain", vec![layer]),
+        0
+    );
+    child.stdin.take();
+    assert!(child.wait().unwrap().success());
+    let client = delta("chain", &fs::read(suite.path("chain.cpk")).unwrap());
+    for name in [
+        "chain.forward",
+        "chain.relay",
+        "chain.local-forward",
+        "chain.local-id",
+    ] {
+        let unit = client
+            .get("units")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row.get_str("symbol") == Some(name))
+            .unwrap_or_else(|| panic!("{client:?}"));
+        let summary = unit.get("lss").unwrap_or_else(|| panic!("{unit:?}"));
+        assert_eq!(summary.get_bool("ret_closed"), Some(true));
+        assert_eq!(
+            summary.get("ret_params"),
+            Some(&Json::Array(vec![Json::Int(0)]))
+        );
+        assert_eq!(
+            summary.get("called_params"),
+            Some(&Json::Array(vec![Json::Bool(false)]))
+        );
+    }
+}
+
 #[test]
 fn same_symbol_in_replaced_layer_uses_current_constructor_contract() {
     use cinch_bootstrap::{module_build::delta_of, pack_interfaces::PackedInterfaces, sha256};
@@ -147,16 +236,7 @@ fn same_symbol_in_replaced_layer_uses_current_constructor_contract() {
     let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
     assert_eq!(replies.next().unwrap().unwrap(), "ready");
     let mut compile = |name: &str, file: &str, layers: Vec<Json>| {
-        let request = json::obj([
-            ("name", Json::Str(name.into())),
-            ("source", Json::Str(format!("{name}.cinch"))),
-            ("ir", Json::Str(format!("{file}.ll"))),
-            ("abi", Json::Str(format!("{file}.cpk"))),
-            ("layers", Json::Array(layers)),
-        ]);
-        writeln!(child.stdin.as_mut().unwrap(), "{}", request.to_canonical()).unwrap();
-        let reply = json::parse_unique(&replies.next().unwrap().unwrap()).unwrap();
-        reply.get_i64("status").unwrap()
+        compile_layer(&mut child, &mut replies, name, file, layers)
     };
     suite.source("branch.cinch", &fixture("runtime_branch"));
     let mut make_layer = |name: &str, id: &str, variant: &str| {
