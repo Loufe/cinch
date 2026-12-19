@@ -2271,7 +2271,7 @@ impl Builder {
         let mut library_requests = String::new();
         let mut partial_modules = Vec::new();
         let mut handoff = None;
-        let mut waiting = BTreeMap::new();
+        let mut waiting = overlap::Subscribers::new();
         // Warm lookups depend on completed ABI hashes and must still run first.
         let overlap = config.shared_module_cache.is_none() && config.prebuilt.is_none()
             && self.pool.threads.len() > 1 && std::env::var("CINCH_MODULE_OVERLAP").as_deref() != Ok("0");
@@ -2340,67 +2340,56 @@ impl Builder {
             if running == 0 && !starting {
                 break;
             }
-            match self.rx.recv().map_err(|e| e.to_string())? {
+            let changed = match self.rx.recv().map_err(|e| e.to_string())? {
                 Event::Object(unit, r) => {
                     if let Err(e) = self.object_done(unit, r) {
                         errors.push(e);
                     }
+                    None
                 }
                 Event::Preview(name) => {
                     previews.push(config.out.join("modules").join(module_dir_name(&name)).join(PREVIEW));
-                    // A preview never publishes the graph vertex. Offer a
-                    // single critical successor a head start with the other
-                    // dependencies already committed.
-                    if errors.is_empty() && requested.is_empty() {
-                        if let Some(i) = schedule.preview_client(&name, &config.out, &compiling) {
-                            let client = schedule.modules[i].0;
-                            let (tx, rx) = mpsc::channel();
-                            let dependencies = config.graph.closure[client].iter()
-                                .filter(|dep| **dep != name)
-                                .map(|dep| (dep.clone(), self.built[dep].clone()))
-                                .collect();
-                            misses[i] = Some(PendingModule {
-                                key: PendingKey::Await(PendingLayer::new(&config, &name, rx)),
-                                roots: self.roots.get(client).cloned().unwrap_or_default(),
-                                dependencies,
-                            });
-                            waiting.insert(name, (i, tx));
-                            schedule.ready.insert(i);
-                        }
-                    }
+                    waiting.entry(name.clone()).or_default();
+                    Some(name)
                 }
                 Event::WorkerReady(result) => {
                     starting = false;
                     if let Err(e) = result {
                         errors.push(e);
                     }
+                    None
                 }
                 Event::Front(name, result, release) => {
                     handoff = Some(release);
                     running -= 1;
                     compiling.remove(&name);
-                    let mut resume = None;
-                    if let Some((i, tx)) = waiting.remove(&name) {
+                    let mut resume = Vec::new();
+                    for (i, tx) in waiting.remove(&name).unwrap_or_default() {
                         schedule.ready.remove(&i);
                         if misses[i].take().is_none() {
                             // Drop the sender on every producer failure, including
                             // root retries, so a waiting compiler cannot hang.
-                            resume = Some((i, tx));
+                            resume.push((i, tx));
                         }
                     }
-                    match result {
+                    let built = match result {
                         Ok(Front::Deferred) => {
                             let i = schedule.index[name.as_str()];
                             if schedule.remaining[i] == 0 {
                                 schedule.ready.insert(i);
                             }
+                            continue;
                         }
                         Ok(Front::Miss(job)) => {
                             let i = schedule.index[name.as_str()];
                             misses[i] = Some(job);
                             schedule.ready.insert(i);
+                            continue;
                         }
-                        Err(e) => errors.push(e),
+                        Err(e) => {
+                            errors.push(e);
+                            continue;
+                        }
                         Ok(Front::Partial(b, text)) if self.roots_from(&text).is_empty() => {
                             // Only the library lacks what this module calls:
                             // its dependents compile against its package, so
@@ -2409,12 +2398,7 @@ impl Builder {
                             library_requests.push('\n');
                             partial_modules.push(name.clone());
                             self.compiled += 1;
-                            self.built.insert(name.clone(), Arc::new(b));
-                            schedule.published(&name);
-                            if let Some((i, tx)) = resume {
-                                schedule.ready.remove(&i);
-                                let _ = tx.send(self.built[&name].clone());
-                            }
+                            Arc::new(b)
                         }
                         Ok(Front::Partial(_, text)) | Ok(Front::Refused(text)) => {
                             let wanted = self.roots_from(&text);
@@ -2444,6 +2428,7 @@ impl Builder {
                                     text.chars().take(3000).collect::<String>()
                                 ));
                             }
+                            continue;
                         }
                         Ok(Front::Ready(mut b)) => {
                             // A contract change can force rechecking dependents
@@ -2483,14 +2468,35 @@ impl Builder {
                             if !(self.config.skip_link && self.config.compare_modules.is_some()) {
                                 self.schedule_objects(&name, &b);
                             }
-                            self.built.insert(name.clone(), Arc::new(b));
-                            schedule.published(&name);
-                            if let Some((i, tx)) = resume {
-                                schedule.ready.remove(&i);
-                                let _ = tx.send(self.built[&name].clone());
-                            }
+                            Arc::new(b)
                         }
+                    };
+                    self.built.insert(name.clone(), built.clone());
+                    schedule.published(&name);
+                    for (i, tx) in resume {
+                        schedule.ready.remove(&i);
+                        let _ = tx.send(built.clone());
                     }
+                    Some(name)
+                }
+            };
+            // Both a preview and the publication of a sibling import can
+            // make a client eligible. Queue in the ordinary priority order.
+            if let Some(dep) = changed.filter(|_| !waiting.is_empty() && errors.is_empty() && requested.is_empty()) {
+                for (i, producer) in schedule.preview_clients(&dep, &config.graph, &config.out, &waiting) {
+                    let client = schedule.modules[i].0;
+                    let (tx, rx) = mpsc::channel();
+                    let dependencies = config.graph.closure[client].iter()
+                        .filter(|other| **other != producer)
+                        .map(|other| (other.clone(), self.built[other].clone()))
+                        .collect();
+                    misses[i] = Some(PendingModule {
+                        key: PendingKey::Await(PendingLayer::new(&config, &producer, rx)),
+                        roots: self.roots.get(client).cloned().unwrap_or_default(),
+                        dependencies,
+                    });
+                    waiting.get_mut(&producer).unwrap().push((i, tx));
+                    schedule.ready.insert(i);
                 }
             }
         }

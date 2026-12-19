@@ -56,27 +56,33 @@ impl PendingLayer {
     }
 }
 
+pub(super) type Subscribers = BTreeMap<String, Vec<(usize, mpsc::Sender<Arc<Built>>)>>;
+
 impl ModuleSchedule<'_> {
-    pub(super) fn preview_client(
+    pub(super) fn preview_clients(
         &self,
-        producer: &str,
+        changed: &str,
+        graph: &Graph,
         out: &Path,
-        compiling: &BTreeSet<String>,
-    ) -> Option<usize> {
-        // The indices already sort by descending critical-path weight.
-        self.dependents[self.index[producer]]
+        available: &Subscribers,
+    ) -> Vec<(usize, String)> {
+        self.dependents[self.index[changed]]
             .iter()
             .copied()
-            .find(|&i| {
+            .filter(|&i| self.remaining[i] == 1)
+            .filter_map(|i| {
                 let name = self.modules[i].0;
-                self.remaining[i] == 1
-                    && !compiling.contains(name)
-                    && !out
-                        .join("modules")
-                        .join(module_dir_name(name))
-                        .join("key")
-                        .is_file()
+                let producer = graph.imports[name]
+                    .iter()
+                    .find(|p| available.contains_key(*p))?;
+                (!out
+                    .join("modules")
+                    .join(module_dir_name(name))
+                    .join("key")
+                    .is_file())
+                .then(|| (i, producer.clone()))
             })
+            .collect()
     }
 }
 
@@ -99,16 +105,22 @@ mod tests {
             closure: BTreeMap::new(),
         };
         let mut schedule = ModuleSchedule::new(&graph);
-        let pick = |s: &ModuleSchedule<'_>| s.preview_client("a", tmp.path(), &BTreeSet::new());
-        assert_eq!(pick(&schedule), Some(schedule.index["small"]));
+        let available = Subscribers::from([("a".into(), vec![])]);
+        let pick = |s: &ModuleSchedule<'_>, changed| {
+            s.preview_clients(changed, &graph, tmp.path(), &available)
+        };
+        let small = (schedule.index["small"], "a".into());
+        let large = (schedule.index["large"], "a".into());
+        assert_eq!(pick(&schedule, "a"), vec![small.clone()]);
         schedule.published("b");
-        assert_eq!(pick(&schedule), Some(schedule.index["large"]));
+        assert_eq!(pick(&schedule, "b"), vec![large.clone()]);
+        assert_eq!(pick(&schedule, "a"), vec![large, small]);
         for name in ["large", "small"] {
             let path = tmp.path().join("modules").join(module_dir_name(name));
             fs::create_dir_all(&path).unwrap();
             fs::write(path.join("key"), "cached").unwrap();
         }
-        assert_eq!(pick(&schedule), None);
+        assert!(pick(&schedule, "a").is_empty());
     }
 
     #[test]
