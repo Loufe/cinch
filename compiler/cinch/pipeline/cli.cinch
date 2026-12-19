@@ -1,6 +1,7 @@
 
 import cinch/ast (Program, Module, module-decls, module-name-index, Decl, DClass, strip-test-declarations)
-import cinch/check (CheckedProgram, check-and-retain-with-interfaces-tuned, prepare-admitted-check-dynamic, with-generated)
+import cinch/usage (UsageCache, empty-usage-cache)
+import cinch/check (prepare-admitted-check-cached, CheckedProgram, check-and-retain-with-interfaces-tuned, prepare-admitted-check-dynamic, with-generated)
 import cinch/core-body (dense-claims-verified)
 import cinch/elaboration (elaboration-class-context, elaboration-core, elaboration-instances, elaboration-proof-todos, elaboration-redundant-diverges, elaboration-redundant-patterns, elaboration-repr-sites)
 import cinch/instance (CoreClass, CoreClassContext, CoreClassMethod, CoreDictionaryField, CoreInstance, class-method-name, class-method-slot)
@@ -62,7 +63,7 @@ export ServeObject, ServeStream, StepFailure, StepSuccess, TypesOnly, admitted-b
 export after-check-artifacts-tuned, after-check-tuned, after-emit, after-object-client-hashed-tuned
 export after-object-client-tuned, after-parse-tuned, after-parse-with-tuned, after-resolve-tuned
 export arena-first-chunk, arena-leave, arena-new, build-manifest-path, capability-array, check-expanded-source
-export prepare-object-client, check-expanded-source-raw, check-object-client-tuned, check-object-client-using, check-object-source
+export prepare-object-client-cached, prepare-object-client, check-expanded-source-raw, check-object-client-tuned, check-object-client-using, check-object-source
 export check-source-phase, check-source-phase-tuned, check-source-using, checked-admitted-source-tuned
 export checked-object-bytes, checked-overlay-source, checked-source
 export checked-source-tuned, checks-only, compile-manifest-profile-mode, compile-manifest-profile-mode-tuned
@@ -791,13 +792,15 @@ checked-source-tuned tuning profile program interfaces = check-source-phase-tune
 -- Prepare the immutable interface context once. Every expansion still
 -- resolves its own overlays and establishes its own retention evidence.
 checked-admitted-source-tuned: CompileTuning -> TargetProfile -> ValidatedInterfaces -> (List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram)
-checked-admitted-source-tuned tuning profile checked =
+checked-admitted-source-tuned tuning profile checked = checked-admitted-source-cached empty-usage-cache tuning profile checked
+checked-admitted-source-cached: UsageCache -> CompileTuning -> TargetProfile -> ValidatedInterfaces -> (List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram)
+checked-admitted-source-cached cache tuning profile checked =
   let ptuning = profile-tuning profile tuning in
   let interfaces = checked.interfaces-members in
   let admitted = canonical-interface-validation checked in
   let resolve = prepare-admitted-resolution admitted in
   let check = case admitted of
-        Ok canonical -> prepare-admitted-check-dynamic canonical ptuning
+        Ok canonical -> prepare-admitted-check-cached cache canonical ptuning
         Err message -> \retained -> check-and-retain-with-interfaces-tuned ptuning interfaces in
   \overlays program ->
     let stage-resolve = \input -> case resolve input overlays of
@@ -978,8 +981,10 @@ check-object-client-tuned: CompileTuning -> TargetProfile -> Bytes -> Program ->
 check-object-client-tuned tuning profile source program checked =
   prepare-object-client tuning profile checked source program
 prepare-object-client: CompileTuning -> TargetProfile -> ValidatedInterfaces -> (Bytes -> Program -> Result String CheckedProgram)
-prepare-object-client tuning profile checked =
-  let check = checked-admitted-source-tuned tuning profile checked in
+prepare-object-client tuning profile checked = prepare-object-client-cached empty-usage-cache tuning profile checked
+prepare-object-client-cached: UsageCache -> CompileTuning -> TargetProfile -> ValidatedInterfaces -> (Bytes -> Program -> Result String CheckedProgram)
+prepare-object-client-cached cache tuning profile checked =
+  let check = checked-admitted-source-cached cache tuning profile checked in
   \source program -> check-object-client-using profile (checked.interfaces-members) check source program
 check-object-client-using: TargetProfile -> List LoadedInterface -> (List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram) -> Bytes -> Program -> Result String CheckedProgram
 check-object-client-using profile interfaces check source program = case object-source-conflict (program.modules) interfaces of
