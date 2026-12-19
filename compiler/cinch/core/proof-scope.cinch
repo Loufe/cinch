@@ -2,7 +2,7 @@
 import cinch/index
 import cinch/type/syntax (UEnd, UFun, UFunEff, UIndex, UPi, URow, UType, integer-literal-valid)
 import cinch/type (arrow-shape, mono, substitute-bound)
-import cinch/promote (PromotedFn, PVal, PVNat, PVBool, PVSymAdd, PVSymSub, PVSymMul, PVOpaque, PValList, PVArg, PVEnd, eval-promoted-call, pval-list-from-list)
+import cinch/promote (PromotedFn, PVal, PVNat, PVBool, PVSymAdd, PVSymSub, PVSymMul, PVOpaque, PValList, PVArg, PVEnd, eval-promoted-call)
 import cinch/proof
 import cinch/math-tactics
 import cinch/simp
@@ -19,9 +19,8 @@ import algebra/semigroup
 import cinch/structural hiding (SAtom)
 import cinch/bytes-content
 import cinch/bit-vector-proof
-import data/list (all, any, elem, filter-map, fold-m, foldl, lookup, map, zip)
+import data/list (all, any, elem, fold-m, foldl, lookup, map, zip)
 import category/traversable (traverse)
-import function/combinators (fst, snd)
 import data/option (is-some)
 import cinch/core/ops (ProofScope)
 import cinch/core/total (GBitSet, GJAxiom, GJCongr, GJEval, GJHyp, GJInj, GJLinear, GMap, GNApp, GNAtom, GNBin, GNConst, GNCtor, GrindFact, GrindGraph, GrindJust, GrindNode, gbs-empty, gm-empty, gm-lookup, gm-lookup-u64, gm-set, gm-set-u64, gm-u64-of-int, grind-find, grind-find-node-id, grind-int-list-eq, grind-is-ctor-name, grind-merge, grind-node-of, grind-rank-of, grind-rfind-byte)
@@ -604,28 +603,31 @@ grind-pval-to-arith v = case v of
   PVOpaque t -> Some t
   other -> None
 
-grind-const-arg: GrindGraph -> Int -> Option (PVal UType, (Int, Int))
-grind-const-arg gg a = case grind-class-const gg (grind-find gg a) of
-  Some (c, nc) -> Some (PVNat c, (a, nc))
-  None -> None
+-- Construct the evaluator spine and the ordered equality evidence in
+-- one walk. Concrete reduction fails on the first nonconstant argument.
+grind-args: forall a. GrindGraph -> (Int -> Option (PVal a)) -> List Int -> Option (PValList a, List (Int, Int))
+grind-args gg symbolic args = case args of
+  [] -> Some (PVEnd, [])
+  arg : rest ->
+    let rep = grind-find gg arg in
+    case grind-class-const gg rep of
+      Some (value, node) -> (case grind-args gg symbolic rest of
+        None -> None
+        Some (values, evidence) -> Some (PVArg (PVNat value) values, (arg, node) : evidence))
+      None -> (case symbolic rep of
+        None -> None
+        Some value -> case grind-args gg symbolic rest of
+          None -> None
+          Some (values, evidence) ->
+            Some (PVArg value values, if arg == rep then evidence else (arg, rep) : evidence))
+
 grind-const-args: GrindGraph -> List Int -> Option (PValList UType, List (Int, Int))
-grind-const-args gg args = case traverse (grind-const-arg gg) args of
-  Some entries -> Some (pval-list-from-list (map fst entries), map snd entries)
-  None -> None
+grind-const-args gg args = grind-args gg (\_ -> None) args
 
-grind-sym-arg: GrindGraph -> Int -> Option (PVal Arithmetic, Option (Int, Int))
-grind-sym-arg gg a =
-  let rep = grind-find gg a in
-  case grind-class-const gg rep of
-    Some (c, nc) -> Some (PVNat c, Some (a, nc))
-    None -> case grind-term-of gg rep of
-      Some t -> Some (grind-arith-to-pval t, if a == rep then None else Some (a, rep))
-      None -> None
 grind-sym-args: GrindGraph -> List Int -> Option (PValList Arithmetic, List (Int, Int))
-grind-sym-args gg args = case traverse (grind-sym-arg gg) args of
-  Some entries -> Some (pval-list-from-list (map fst entries), filter-map snd entries)
-  None -> None
-
+grind-sym-args gg args = grind-args gg (\rep -> case grind-term-of gg rep of
+  Some term -> Some (grind-arith-to-pval term)
+  None -> None) args
 
 grind-core-reduction-args: UType -> PValList UType -> Option (List UType)
 grind-core-reduction-args ty pvals = case pvals of
