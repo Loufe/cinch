@@ -19,7 +19,7 @@ import cinch/type/syntax (lookup-family, index-families, Cell, ErrorLog, Intrins
 import cinch/type/pretty (apply-app-spine, empty-store, fresh-id, lookup-type-family, patterns-apart, reserve-type-ids, split-args-at, thunk-kind, unwrap-app-spine)
 import cinch/type/subst (store-errors, borrow-type-parts, carrier-equal, free-metas, instantiate-params, kind-equal, kind-metas, make-index-math, normalize, normalize-kind, normalized-free-metas, quant-metas, read-carrier-tree, refinement-view, same-shape, structural-actuals, structural-call-valid, structural-function-valid, structural-specialize, substitute, substitute-rigid-types, transform-kind, transform-type, transform-type-nonempty, try-family-rules, type-kind, typed-index-admissible, typed-index-carrier, unify, unify-kind, valid-type, validate-type-indices)
 
-export plain-core-normal-form, unify-without-index-levels, TypeReduction, prepare-reduction, reduce-prepared, has-type-family
+export plain-core-normal-form, unify-without-index-levels, unify-without-index-levels-in, TypeReduction, prepare-reduction, reduce-prepared, has-type-family
 export Eq_Kind, MkQualifiedScheme, MkScheme, Monoid_ErrorLog, Requirement (..), Scheme, Semigroup_ErrorLog, Show_Kind, Show_UType, abstract-metas, add-diagnostics, add-promoted-fn, append-intrinsic-origins, append-proof-goals, arrow-shape, borrow-region-conflict, borrow-regions, boxed-marker-carrier, checked-structural-function, clocked-later-kind, clocked-later-parts, clocked-later-type, copy-marker-carrier, default-numbers-for, deferral-parts, erased-value-arrow, finish-numbers, float-string-bits, float-string-error, float-string-valid, fresh-for-types, generalize, generalize-application-with, generalize-with, index-value-bounds, instantiate, kernel-marker-carrier, kind-text, later-parts, later-type, lazy-kind, lazy-parts, lazy-type, make-same-type, make-sing-type, map-kind-types, map-quant-kinds, map-requirements, map-scheme-types, map-type-immediate, mono, nonempty-marker-carrier, normalize-structural-call, number-literal-carrier, number-literal-error, open-pi, open-qualified, open-refinement, open-scheme, open-sigma, pattern-constructor-type, pending-comparison, pending-float, pending-number, pi-dependent, qualified, record-closed-quote-origin, record-intrinsic-origin, record-pattern-warning, record-proof-goal, reduce-structural-type, reduce-type-families, reduce-types, refinement-formals, same-type-parts, scheme-arity, scheme-body, scheme-metas, scheme-params, scheme-requirements, scheme-runtime-arity, share-marker-carrier, shared-pattern-carrier, sing-type-parts, skolemize, store-clear-errors, store-collect-goals, store-current-decl, store-intrinsic-origins, store-pattern-warnings, store-proof-goals, store-raw-goals, store-with-goals, store-with-pattern-warnings, strip-via, structural-arithmetic-result, structural-scheme-matches, substitute-bound, thunk-parts, thunk-type, type-family-patterns-overlap, types-apart, uquals-list, uquals-of, via-inst, with-active-reprs, with-current-decl, with-families-and-promoted, with-goal-collection, with-law-scope, with-let-depth, with-promoted, with-type-families, without-index-levels, append-pattern-warnings
 
 instance Eq_Kind: Eq Kind
@@ -901,13 +901,22 @@ plain-core-normal-form: UType -> Bool
 plain-core-normal-form ty = plain-contract False ty
 
 unify-without-index-levels: UType -> UType -> Bool
-unify-without-index-levels a b =
+unify-without-index-levels a b = unify-without-index-levels-in [] [] a b
+
+-- Unification validates indices, then accepts identical shapes before
+-- unfolding families. Plain shapes need neither validation nor a rule index.
+unify-without-index-levels-in: List TypeFamilyRuleSet -> List PromotedFn -> UType -> UType -> Bool
+unify-without-index-levels-in fams proms a b =
   let plain-a = plain-contract True a
       plain-b = plain-contract True b
   in if plain-a && plain-b && same-shape a b then True
-     else case store-errors (unify (Span 0 0 1 1) (if plain-a then a else erase-index-levels a) (if plain-b then b else erase-index-levels b) (empty-store "type comparison")) of
-       [] -> True
-       other -> False
+     else
+       let st = case prepare-reduction fams proms of
+             NoReduction -> empty-store "type comparison"
+             ReduceWith rules -> rules
+       in case store-errors (unify (Span 0 0 1 1) (if plain-a then a else erase-index-levels a) (if plain-b then b else erase-index-levels b) st) of
+         [] -> True
+         other -> False
 
 -- Check once at the root. Rechecking each suffix of a dependent arrow
 -- during erasure would make a long spine quadratic.
