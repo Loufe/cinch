@@ -2,6 +2,7 @@
 -- Keep capability contexts, region kinds, effect rows, fresh identity
 -- creation and decision evidence here, before checker elaboration.
 
+import cinch/soa/index (nat-to-u64-clamped)
 import cinch/ast (Decl, TypeExpr, Program, Module, DExternal, DData, DClass, DMethod, DSig, DFun, PCon, PVar, PArg, PArgsEnd, EVar, TypeParam, forall-param-spine, type-arg-spine, TForall, TIndex, TName, TInfix, TApp, TArg, TArgsEnd, TFun, TBound, TBoundsEnd, TUnmodeled, decl-spine, decls-of)
 import algebra/semigroup
 import cinch/builtin/names (portable-builtin-bindings, primitive-type-names, ScalarShape, mvar-type-name, cell-type-name, cell-effect-name, array-type-name)
@@ -10,8 +11,6 @@ import cinch/runtime-artifact (runtime-builtin-operation, runtime-builtin-operat
 import cinch/parse (parse-program)
 import cinch/parse/type (parse-scheme)
 import cinch/document
-import data/machine (max-bound-u64, wrapping-i64-to-u64)
-import data/nat (checked-nat-to-i64)
 import text/lex/token (Span)
 import text/parse (ParseOutcome, Parsed, Failed)
 import text/scan (string-starts-with, string-drop)
@@ -69,17 +68,12 @@ scalar-prefixes = [("wrappingAdd", "add"), ("wrappingSub", "sub"), ("wrappingMul
   ("div", "udiv"), ("rem", "urem"),
   ("eq", "eq"), ("ne", "ne"), ("lt", "lt"), ("le", "le"), ("gt", "gt"), ("ge", "ge")]
 -- | Match a canonical family and require an exact supported nominal suffix.
-builtin-nat-to-u64: Nat -> U64
-builtin-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
-
 scalar-family: String -> List (String, String) -> Option ScalarOperation
 scalar-family body families = case families of
   [] -> if string-starts-with "wrapping" body then scalar-wrapping-conversion body ["I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64"]
     else scalar-widening-conversion body [("i8To", "I8"), ("i16To", "I16"), ("i32To", "I32"), ("i64To", "I64"), ("u8To", "U8"), ("u16To", "U16"), ("u32To", "U32"), ("u64To", "U64")]
   (prefix, code) : rest -> if string-starts-with prefix body then
-    (case scalar-shape (string-drop (builtin-nat-to-u64 (string-length prefix)) body) of
+    (case scalar-shape (string-drop (nat-to-u64-clamped (string-length prefix)) body) of
       Some shape -> if (code == "udiv" || code == "urem") && shape.shape-signed
         then scalar-family body rest
         else Some (scalar-family-operation code shape)
@@ -107,7 +101,7 @@ scalar-wrapping-conversion body names = case names of
   [] -> None
   name : rest -> let prefix = string-concat-all ["wrapping", name, "To"] in
     if string-starts-with prefix body then
-      (case (scalar-shape name, scalar-shape (string-drop (builtin-nat-to-u64 (string-length prefix)) body)) of
+      (case (scalar-shape name, scalar-shape (string-drop (nat-to-u64-clamped (string-length prefix)) body)) of
         (Some source, Some destination) -> Some (ScalarOperation [source] destination "convert")
         other -> None)
     else scalar-wrapping-conversion body rest
@@ -118,7 +112,7 @@ scalar-widening-conversion: String -> List (String, String) -> Option ScalarOper
 scalar-widening-conversion body names = case names of
   [] -> None
   (prefix, name) : rest -> if string-starts-with prefix body then
-    (case (scalar-shape name, scalar-shape (string-drop (builtin-nat-to-u64 (string-length prefix)) body)) of
+    (case (scalar-shape name, scalar-shape (string-drop (nat-to-u64-clamped (string-length prefix)) body)) of
       (Some source, Some destination) -> if
         (source.shape-signed == destination.shape-signed && source.shape-width <= destination.shape-width)
         || (not (source.shape-signed) && destination.shape-signed && source.shape-width < destination.shape-width)

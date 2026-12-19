@@ -16,6 +16,7 @@
 --   - textDocument/completion
 --   - textDocument/semanticTokens/full
 
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import algebra/semigroup
 import cinch/ast (Program, Module, Decl, TypeExpr, TypeParam, module-decls, module-name-index, decls-of, type-args-of, type-bounds-of,
                   DSig, DFun, DData, DRecord, DCodata, DEffect, DClass, DInstance, DForeign, DPrim, DOpaque, DRefine, DProp, DTypeFamily, DDataFamily, DDataInstance, DProof, DSpec, DCorec, DMachine, DContract, DMethod, DLaw,
@@ -48,8 +49,8 @@ import data/bytes (bytes-compare, bytes-copy-range, bytes-get, bytes-len, bytes-
 import data/char (char-code, char-from-code, is-ascii-alpha, is-ascii-digit)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-delete)
 import data/list (foldl, map, reverse, sort-by, any, filter, lookup, nth)
-import data/machine (max-bound-u64, checked-u64-to-i64, wrapping-i64-to-u64, eq-u64)
-import data/nat (nat-from-int, nat-to-int, saturating-sub, checked-nat-to-i64)
+import data/machine (eq-u64)
+import data/nat (nat-from-int, nat-to-int, saturating-sub)
 import data/option (Option, Some, None)
 import data/ordering (Ordering, LT, EQ, GT)
 import data/path (path-from-string)
@@ -207,21 +208,11 @@ trim-leading-slash: String -> String
 trim-leading-slash s =
   if string-starts-with "/" s then trim-leading-slash (string-drop 1 s) else s
 
-lsp-u64-to-nat: U64 -> Nat
-lsp-u64-to-nat u = case checked-u64-to-i64 u of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
-  None -> 0
-
-lsp-nat-to-u64: Nat -> U64
-lsp-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
-
 #[diverges]
 trim-trailing-slash: String -> String
 trim-trailing-slash s =
   if string-ends-with "/" s && string-length s > 0 then
-    trim-trailing-slash (string-take (lsp-nat-to-u64 (saturating-sub (string-length s) 1)) s)
+    trim-trailing-slash (string-take (nat-to-u64-clamped (saturating-sub (string-length s) 1)) s)
   else s
 
 last-path-segment: String -> String
@@ -239,7 +230,7 @@ key-of-uri st uri =
   let path = uri-to-path uri
       root = trim-trailing-slash (st.lsp-root-path)
   in if string-length root > 0 && string-starts-with root path then
-    let rest = string-drop (lsp-nat-to-u64 (string-length root)) path in
+    let rest = string-drop (nat-to-u64-clamped (string-length root)) path in
     if string-length rest == 0 then last-path-segment path
     else if string-starts-with "/" rest then trim-leading-slash rest
     else last-path-segment path
@@ -415,9 +406,9 @@ byte-offset-to-line-col bs limit idx line col =
 
 unband-span-start: Span -> List FileBand -> Option (String, Nat, Nat)
 unband-span-start sp bands =
-  let raw-line = lsp-u64-to-nat (span-line sp)
-      raw-col = lsp-u64-to-nat (span-col sp)
-      start-off = lsp-u64-to-nat (span-start sp)
+  let raw-line = u64-to-nat-clamped (span-line sp)
+      raw-col = u64-to-nat-clamped (span-col sp)
+      start-off = u64-to-nat-clamped (span-start sp)
   in case find-band-for-line raw-line bands of
     Some b -> Some (b.band-file, saturating-sub raw-line (b.band-start-line) + 1, if raw-col == 0 then 1 else raw-col)
     None -> case find-band-for-byte start-off bands of
@@ -429,11 +420,11 @@ unband-span-start sp bands =
 
 unband-span-range: Span -> List FileBand -> Option (FileBand, Nat, Nat, Nat, Nat)
 unband-span-range sp bands =
-  let raw-line = lsp-u64-to-nat (span-line sp)
-      col0 = lsp-u64-to-nat (span-col sp)
+  let raw-line = u64-to-nat-clamped (span-line sp)
+      col0 = u64-to-nat-clamped (span-col sp)
       raw-col = if col0 == 0 then 1 else col0
-      start-off = lsp-u64-to-nat (span-start sp)
-      end-off = lsp-u64-to-nat (span-end sp)
+      start-off = u64-to-nat-clamped (span-start sp)
+      end-off = u64-to-nat-clamped (span-end sp)
   in case find-band-for-line raw-line bands of
     Some b ->
       let sl = saturating-sub raw-line (b.band-start-line) + 1
@@ -490,11 +481,11 @@ token-char-len tok = case tok of
 tok-end-pos: Bytes -> LToken -> (Nat, Nat)
 tok-end-pos bs tok =
   let sp = lt-span tok
-      start-off = lsp-u64-to-nat (span-start sp)
-      end-off = lsp-u64-to-nat (span-end sp)
+      start-off = u64-to-nat-clamped (span-start sp)
+      end-off = u64-to-nat-clamped (span-end sp)
   in if end-off > start-off && end-off <= bytes-len bs then
     byte-offset-to-line-col bs end-off 0 1 1
-  else (lsp-u64-to-nat (span-line sp), lsp-u64-to-nat (span-col sp) + token-char-len (lt-token tok))
+  else (u64-to-nat-clamped (span-line sp), u64-to-nat-clamped (span-col sp) + token-char-len (lt-token tok))
 
 is-tok-var: String -> LToken -> Bool
 is-tok-var wanted t = case lt-token t of TVar s -> s == wanted; other -> False
@@ -567,8 +558,8 @@ scan-by-alt-chain toks last-tok = case toks of
 
 scan-by-from: LToken -> List LToken -> Bytes -> (Nat, Nat, Nat, Nat)
 scan-by-from by-tok after-by bs =
-  let sl = lsp-u64-to-nat (span-line (lt-span by-tok))
-      sc = lsp-u64-to-nat (span-col (lt-span by-tok))
+  let sl = u64-to-nat-clamped (span-line (lt-span by-tok))
+      sc = u64-to-nat-clamped (span-col (lt-span by-tok))
   in case after-by of
     brace : rest | is-tok-punct "{" brace ->
       let (close-tok, _) = skip-balanced-delim "{" "}" 1 rest brace in
@@ -584,7 +575,7 @@ find-token-at-pos prev toks line col = case toks of
   [] -> None
   t : rest ->
     let sp = lt-span t in
-    if lsp-u64-to-nat (span-line sp) == line && lsp-u64-to-nat (span-col sp) == col then Some (prev, t, rest)
+    if u64-to-nat-clamped (span-line sp) == line && u64-to-nat-clamped (span-col sp) == col then Some (prev, t, rest)
     else find-token-at-pos (t : prev) rest line col
 
 expand-goal-range: GoalSiteKind -> String -> Nat -> Nat -> Nat -> Nat -> (Nat, Nat, Nat, Nat)
@@ -886,8 +877,8 @@ data SurfaceIndex = {
 
 add-source-item: String -> SurfaceIndex -> Surface -> SurfaceIndex
 add-source-item file acc item =
-  let line = lsp-u64-to-nat (span-line item.site)
-      col = lsp-u64-to-nat (span-col item.site)
+  let line = u64-to-nat-clamped (span-line item.site)
+      col = u64-to-nat-clamped (span-col item.site)
       key = site-key file line col
   in if item.kind == "value" then
     SurfaceIndex { ..acc, signatures = hash-map-insert key (item.name, item.spelling) acc.signatures }
@@ -1007,7 +998,7 @@ ident-at-pos text line col =
           else
             let start = scan-ident-left line-str c0
                 end = scan-ident-right line-str c0 len
-            in if end > start then Some (string-take (lsp-nat-to-u64 (saturating-sub end start)) (string-drop (lsp-nat-to-u64 start) line-str)) else None
+            in if end > start then Some (string-take (nat-to-u64-clamped (saturating-sub end start)) (string-drop (nat-to-u64-clamped start) line-str)) else None
 
 #[diverges]
 scan-ident-left: String -> Nat -> Nat
@@ -1034,7 +1025,7 @@ prefix-before-pos text line col =
       let end = saturating-sub col 1
           clamped = if end > string-length line-str then string-length line-str else end
           start = scan-prefix-left line-str clamped
-      in if clamped > start then string-take (lsp-nat-to-u64 (saturating-sub clamped start)) (string-drop (lsp-nat-to-u64 start) line-str) else ""
+      in if clamped > start then string-take (nat-to-u64-clamped (saturating-sub clamped start)) (string-drop (nat-to-u64-clamped start) line-str) else ""
 
 #[diverges]
 scan-prefix-left: String -> Nat -> Nat
@@ -1206,8 +1197,8 @@ classify-sem-tokens toks defs acc = case toks of
     if lt-virtual t then classify-sem-tokens rest defs acc
     else
       let sp = lt-span t
-          l = lsp-u64-to-nat (span-line sp)
-          c = lsp-u64-to-nat (span-col sp)
+          l = u64-to-nat-clamped (span-line sp)
+          c = u64-to-nat-clamped (span-col sp)
       in case lt-token t of
         TWord w -> classify-sem-tokens rest defs ((SemTok l c (string-length w) 0) : acc)
         TVar v ->

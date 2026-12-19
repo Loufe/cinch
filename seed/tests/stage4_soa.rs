@@ -143,3 +143,12 @@ fn self_hosted_stage4_full_pipeline_all_6_pillars_zero_leaks() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(out.status.code(), Some(0), "stage4_all6_app must exit 0");
 }
+
+#[test]
+fn shared_index_conversions_preserve_signed_range_and_overflow_results() {
+    let source = common::cinch_corpus::source("stage4_soa", "index_range");
+    let dir = common::project("soa_index_range", &[("Main.cinch", source)]);
+    copy_compiler_module(&repo_root(), &dir, "cinch/soa/index.cinch");
+    assert_eq!(common::run(&dir, "Main.cinch"), 42);
+    common::cleanup(&dir);
+}

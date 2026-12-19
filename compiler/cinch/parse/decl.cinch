@@ -1,4 +1,5 @@
 
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import cinch/ast
 import cinch/report
 import text/lex (span-start, span-line, span-col, Token, TVar, TCon, TColon, TInt, TWord, TPunct, TAttr, TEOF, LToken, lt-virtual, lt-token)
@@ -9,7 +10,6 @@ import data/bool
 import data/bytes
 import data/char
 import data/list
-import data/machine (max-bound-u64, checked-u64-to-i64, wrapping-i64-to-u64)
 import data/nat
 import data/option (Option, None, Some)
 import data/string
@@ -142,26 +142,16 @@ hotpatch-decl fuel site hp toks src fix acc =
           PBad -> PBad
     [] -> PBad
 
-parse-decl-nat-to-u64: Nat -> U64
-parse-decl-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
-
-parse-decl-u64-to-nat: U64 -> Nat
-parse-decl-u64-to-nat u = case checked-u64-to-i64 u of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
-  None -> 0
-
 repr-arguments: String -> Option String
 repr-arguments = attribute-argument "repr"
 
 attribute-argument: String -> String -> Option String
 attribute-argument family text = let trimmed = string-strip text in
   case string-index-of "(" trimmed of
-    Some open-u -> let open = parse-decl-u64-to-nat open-u in let end = string-length trimmed in
+    Some open-u -> let open = u64-to-nat-clamped open-u in let end = string-length trimmed in
       if string-strip (string-take open-u trimmed) == family && open + 2 <= end
-        && string-drop (parse-decl-nat-to-u64 (end - 1)) trimmed == ")"
-      then Some (string-strip (string-take (parse-decl-nat-to-u64 (end - open - 2)) (string-drop (parse-decl-nat-to-u64 (open + 1)) trimmed))) else None
+        && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")"
+      then Some (string-strip (string-take (nat-to-u64-clamped (end - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) trimmed))) else None
     None -> None
 has-repr-item: String -> List String -> Bool
 has-repr-item item args = any (\arg -> string-strip arg == item) args
@@ -210,7 +200,7 @@ recurrence-hint: List (String, Fix) -> Span -> String -> String -> List Decl -> 
 recurrence-hint fix site name value declarations =
   let written = string-drop 11 value
       (target, argument) = case string-index-of "\n" written of
-        Some cut -> (string-take cut written, string-drop (parse-decl-nat-to-u64 (parse-decl-u64-to-nat cut + 1)) written)
+        Some cut -> (string-take cut written, string-drop (nat-to-u64-clamped (u64-to-nat-clamped cut + 1)) written)
         None -> (written, written)
       names-machine = any (\item -> case item of DMachine _ declared _ -> declared == target; _ -> False) declarations
       leads = any (\clause -> case clause of ContractLeadsTo _ _ _ _ -> True; _ -> False)
@@ -411,14 +401,14 @@ static-attribute: String -> Option (Result String (Option Bool, Option Nat))
 static-attribute text =
   let trimmed = string-strip text in
   let end = string-length trimmed in
-  let open = (case string-index-of "(" trimmed of Some pos -> parse-decl-u64-to-nat pos; None -> end) in
-  let family = string-strip (string-take (parse-decl-nat-to-u64 open) trimmed)
-      arg = (if open + 2 <= end && string-drop (parse-decl-nat-to-u64 (end - 1)) trimmed == ")" then string-strip (string-take (parse-decl-nat-to-u64 (end - (open + 2))) (string-drop (parse-decl-nat-to-u64 (open + 1)) trimmed)) else "")
+  let open = (case string-index-of "(" trimmed of Some pos -> u64-to-nat-clamped pos; None -> end) in
+  let family = string-strip (string-take (nat-to-u64-clamped open) trimmed)
+      arg = (if open + 2 <= end && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")" then string-strip (string-take (nat-to-u64-clamped (end - (open + 2))) (string-drop (nat-to-u64-clamped (open + 1)) trimmed)) else "")
   in if family == "static_mut" || family == "static-mut" || family == "thread_local" || family == "thread-local" then
     let is-tls = family == "thread_local" || family == "thread-local" in
     if open == end then Some (Ok (Some is-tls, None))
     else if string-starts-with "align(" arg && string-ends-with ")" arg && 7 <= string-length arg then
-      let inner = string-take (parse-decl-nat-to-u64 (string-length arg - 7)) (string-drop 6 arg) in
+      let inner = string-take (nat-to-u64-clamped (string-length arg - 7)) (string-drop 6 arg) in
       Some (case parse-static-align inner of Ok al -> Ok (Some is-tls, Some al); Err msg -> Err msg)
     else Some (Err (string-concat-all ["`#[", family, "]` takes no arguments or `align(N)`"]))
   else if family == "align" then
@@ -949,7 +939,7 @@ parse-compile-time-declaration fuel staged toks src fix =
         POk patterns (equals : quote : tail) | is-punct-t (lt-token equals) "=" && stage-word-t (lt-token quote) "quoteDecls" ->
           let (site, block) = case expect-word-t tail "where" of POk wsp after -> (wsp, after); PBad -> (sp-of quote, tail) in
           (case parse-block-f (fuel - 1) block src fix of
-            POk declarations rest -> let end = case rest of next : more -> span-start (sp-of next); [] -> parse-decl-nat-to-u64 (bytes-len src) in
+            POk declarations rest -> let end = case rest of next : more -> span-start (sp-of next); [] -> nat-to-u64-clamped (bytes-len src) in
               let range = Span (span-start site) end (span-line site) (span-col site)
                   body = DDeclarationMacro (sp-of keyword) name patterns (decl-spine range declarations)
               in POk (if staged then DStage (sp-of keyword) body else body) rest
@@ -1610,10 +1600,10 @@ derive-attribute text =
     Some (Err "`#[derive(...)]` expects a parenthesized list of class names")
   else case string-index-of "(" trimmed of
     Some open-u ->
-      let open = parse-decl-u64-to-nat open-u
+      let open = u64-to-nat-clamped open-u
           end = string-length trimmed
-      in if string-strip (string-take open-u trimmed) == "derive" && open + 2 <= end && string-drop (parse-decl-nat-to-u64 (end - 1)) trimmed == ")" then
-        let inner = string-strip (string-take (parse-decl-nat-to-u64 (end - open - 2)) (string-drop (parse-decl-nat-to-u64 (open + 1)) trimmed))
+      in if string-strip (string-take open-u trimmed) == "derive" && open + 2 <= end && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")" then
+        let inner = string-strip (string-take (nat-to-u64-clamped (end - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) trimmed))
             items = parse-csv-nonempty inner
         in case items of
           [] -> Some (Err "`#[derive(...)]` requires at least one class name")
@@ -1628,10 +1618,10 @@ json-attribute text =
     Some (Err "`#[json(...)]` expects a parenthesized list of options")
   else case string-index-of "(" trimmed of
     Some open-u ->
-      let open = parse-decl-u64-to-nat open-u
+      let open = u64-to-nat-clamped open-u
           end = string-length trimmed
-      in if string-strip (string-take open-u trimmed) == "json" && open + 2 <= end && string-drop (parse-decl-nat-to-u64 (end - 1)) trimmed == ")" then
-        let inner = string-strip (string-take (parse-decl-nat-to-u64 (end - open - 2)) (string-drop (parse-decl-nat-to-u64 (open + 1)) trimmed)) in
+      in if string-strip (string-take open-u trimmed) == "json" && open + 2 <= end && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")" then
+        let inner = string-strip (string-take (nat-to-u64-clamped (end - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) trimmed)) in
         if inner == "" then Some (Err "`#[json(...)]` requires at least one option")
         else Some (Ok inner)
       else None
@@ -1752,10 +1742,10 @@ unquote-json-attr-str: String -> String -> Result String String
 unquote-json-attr-str raw key =
   let s = string-strip raw
       n = string-length s
-  in if n < 2 || string-take 1 s /= "\"" || string-drop (parse-decl-nat-to-u64 (n - 1)) s /= "\"" then
+  in if n < 2 || string-take 1 s /= "\"" || string-drop (nat-to-u64-clamped (n - 1)) s /= "\"" then
     Err ("`#[json(" <> key <> " = ...)]` expects a quoted string literal")
   else
-    let inner = string-take (parse-decl-nat-to-u64 (n - 2)) (string-drop 1 s) in
+    let inner = string-take (nat-to-u64-clamped (n - 2)) (string-drop 1 s) in
     case unescape-json-attr-chars (unpack inner) of
       Err e -> Err e
       Ok cs -> Ok (pack cs)

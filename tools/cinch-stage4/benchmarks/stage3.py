@@ -229,8 +229,12 @@ def main():
               flush=True)
         proof_smoke(work, args.builder.resolve(), corpus)
         # Reuse the compiler modules with a test entry, outside the timed builds.
-        for case in ("external_selection", "core_normal_form"):
-            shutil.copyfile(ROOT / f"seed/tests/cinch/cinch_stage4/{case}.cinch",
+        for suite, case in (
+            ("cinch_stage4", "external_selection"),
+            ("cinch_stage4", "core_normal_form"),
+            ("stage4_soa", "index_range"),
+        ):
+            shutil.copyfile(ROOT / f"seed/tests/cinch/{suite}/{case}.cinch",
                             corpus / "Main.cinch")
             runner = work / f"check-{case}"
             subprocess.run([args.builder.resolve(), "build", ROOT / "packages/stdlib", corpus,

@@ -1,4 +1,5 @@
 
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import cinch/ast
 import cinch/document (JStr)
 import cinch/report
@@ -11,7 +12,7 @@ import data/bool
 import data/bytes
 import data/char
 import data/list hiding (foldr)
-import data/machine (checked-u64-to-i64, max-bound-u64, wrapping-i64-to-u64, wrapping-add-u64)
+import data/machine (checked-u64-to-i64, wrapping-add-u64)
 import data/nat
 import data/option (Option, None, Some)
 import data/string
@@ -23,7 +24,7 @@ import cinch/parse/type (PBad, POk, Ps, is-punct-t)
 import cinch/parse/type (parse-path)
 import cinch/parse/type (sp-of)
 import category/foldable (foldr)
-import cinch/parse/token-soa (TokenSlice, tslice-all, token-at, tokens-before, declaration-end, u64-to-nat-safe)
+import cinch/parse/token-soa (TokenSlice, tslice-all, token-at, tokens-before, declaration-end)
 import cinch/parse/boundary (skip-line-comment, skip-block-comment, scan-quoted)
 import cinch/parse/token-soa (TokenTable, token-table-from-list, module-eof, module-tokens, split-top-level-module-ranges-soa)
 import cinch/parse/token (Fix, attach-module-hotpatch-name, recover-decl)
@@ -54,11 +55,6 @@ parse-program-with name src interfaces = parse-program-with-index name src (modu
 
 parse-program-with-index: String -> Bytes -> HashMap String Module -> ParseOutcome Program
 parse-program-with-index name src interfaces = parse-program-with-index-tuned default-tuning name src interfaces
-
-parse-nat-to-u64: Nat -> U64
-parse-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
 
 parse-range-chunk: Bytes -> HashMap String Module -> List (String, Fix) -> List (List LToken) -> List Module -> Option (List Module)
 parse-range-chunk src headers fix ranges acc = case ranges of
@@ -126,7 +122,7 @@ unicode-math-alias code = case code of
 -- Keep the input slab intact unless an operator actually changes.
 -- Only materialize the runs between replacements, never individual chars.
 source-run: Bytes -> Nat -> Nat -> String
-source-run src start end = slice-src src (Span (parse-nat-to-u64 start) (parse-nat-to-u64 end) 1 1)
+source-run src start end = slice-src src (Span (nat-to-u64-clamped start) (nat-to-u64-clamped end) 1 1)
 
 #[diverges]
 normalize-runs: Bytes -> Nat -> Nat -> List String -> Bytes
@@ -157,8 +153,8 @@ default-module-name name =
   if name == "" || string-starts-with "<" name || string-starts-with "/" name then "Main"
   else
     let n = string-length name in
-    if n > 6 && string-drop (parse-nat-to-u64 (n - 6)) name == ".cinch" then
-      string-take (parse-nat-to-u64 (n - 6)) name
+    if n > 6 && string-drop (nat-to-u64-clamped (n - 6)) name == ".cinch" then
+      string-take (nat-to-u64-clamped (n - 6)) name
     else name
 
 -- Most files have no nested modules. Walk the declaration spine directly
@@ -205,7 +201,7 @@ flatten-modules-submodules = foldr (\m acc -> flatten-module-submodules True m <
 strip-prefix-if: String -> String -> String
 strip-prefix-if pref s =
   if string-starts-with pref s then
-    string-drop (parse-nat-to-u64 (string-length pref)) s
+    string-drop (nat-to-u64-clamped (string-length pref)) s
   else s
 
 strip-suffix-if: String -> String -> String
@@ -213,7 +209,7 @@ strip-suffix-if suf s =
   let sn = string-length s
       tn = string-length suf
   in if sn >= tn && string-ends-with suf s then
-    string-take (parse-nat-to-u64 (sn - tn)) s
+    string-take (nat-to-u64-clamped (sn - tn)) s
   else s
 
 last-path-segment: List String -> String -> String
@@ -300,7 +296,7 @@ scan-source-sections entry-base bs pos line cur acc =
         let acc1 = case cur of
               None -> acc
               Some (mname, start-b, start-l) -> (mname, start-b, pos, start-l) : acc in
-        let raw = slice-src bs (Span (parse-nat-to-u64 (pos + 11)) (parse-nat-to-u64 eol) 1 1)
+        let raw = slice-src bs (Span (nat-to-u64-clamped (pos + 11)) (nat-to-u64-clamped eol) 1 1)
             mname = source-section-module-name entry-base raw
         in scan-source-sections entry-base bs next-pos next-line (Some (mname, next-pos, next-line)) acc1
       else
@@ -320,7 +316,7 @@ lex-and-header-sections:
 lex-and-header-sections prog-name src lex-src sections tok-acc hdr-acc = case sections of
   [] -> Ok (reverse tok-acc, flatten-modules-submodules (reverse hdr-acc))
   (mname, start-b, end-b, start-l) : rest ->
-    case lex-source-slice lex-src (parse-nat-to-u64 start-b) (parse-nat-to-u64 end-b) (parse-nat-to-u64 start-l) of
+    case lex-source-slice lex-src (nat-to-u64-clamped start-b) (nat-to-u64-clamped end-b) (nat-to-u64-clamped start-l) of
       LexedFail s k -> Err (Bundle prog-name src ([EFail s (lex-error-message k)]))
       LexedTokens toks ->
         let table = token-table-from-list toks
@@ -437,7 +433,7 @@ parse-module-attrs default-name toks src headers fix profiles =
       TPunct "{" ->
         let start = sp-of t in
         case parse-module-block default-name toks src headers fix of
-          POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> parse-nat-to-u64 (bytes-len src) in
+          POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> nat-to-u64-clamped (bytes-len src) in
             let sp = Span (span-start start) finish (span-line start) (span-col start) in
             POk (Module sp default-name (decl-spine sp ((attach-module-hotpatch-name default-name (reverse profiles)) <> ds))) rest4
           PBad -> PBad
@@ -456,7 +452,7 @@ parse-module-rest start profiles toks src headers fix =
       w : rest3 ->
         let body-toks = if is-word-t (lt-token w) "where" then rest3 else rest1 in
         case parse-module-block name body-toks src headers fix of
-          POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> parse-nat-to-u64 (bytes-len src) in
+          POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> nat-to-u64-clamped (bytes-len src) in
             let sp = Span (span-start start) finish (span-line start) (span-col start) in
             POk (Module sp name (decl-spine sp ((attach-module-hotpatch-name name profiles) <> ds))) rest4
           PBad -> PBad
@@ -489,8 +485,8 @@ is-meta-head name = name == "open" || name == "extend" || name == "use"
 -- next declaration even across layout separators.
 header-tokens: TokenSlice -> List LToken -> List LToken
 header-tokens slice tail =
-  let lo = u64-to-nat-safe slice.pos
-      hi = u64-to-nat-safe slice.end
+  let lo = u64-to-nat-clamped slice.pos
+      hi = u64-to-nat-clamped slice.end
   in copy-header-runs slice.table (header-runs slice.table lo hi lo False False []) tail
 
 copy-header-runs: TokenTable -> List (Nat, Nat) -> List LToken -> List LToken
@@ -717,7 +713,7 @@ derive-apply-casing casing s =
 derive-transform-field: JsonDeriveOptions -> String -> String
 derive-transform-field opts raw =
   let p = opts.jd-drop-prefix
-      stripped = if p /= "" && string-starts-with p raw then string-drop (parse-nat-to-u64 (string-length p)) raw else raw
+      stripped = if p /= "" && string-starts-with p raw then string-drop (nat-to-u64-clamped (string-length p)) raw else raw
   in derive-apply-casing (opts.jd-field-label) stripped
 
 derive-transform-ctor: JsonDeriveOptions -> String -> String
