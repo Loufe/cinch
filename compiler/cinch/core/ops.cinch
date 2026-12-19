@@ -32,7 +32,7 @@ export core-def-index, CBBoolean, CBBuffer, CBCallable, CBClosure, CBComparison,
 export CBEquality, CBFrame, CBLAllocation, CBLEvent, CBLInput, CBLNumber, CBLRead, CBLWord
 export CBNumber, CBPromotedWord, CBWord, CBWorld, CoreByteEquality, CoreBytesLeaf, CoreBytesValue, CoreBytesWorld
 export CoreClause (..), CoreDefinition (..), CoreObservationFrame, CoreTypeMapPath, ProofScope (..), TotalCoreIndex (..), TotalCoreSources (..), abstract-term
-export alternative-covers-using, body-call-key, body-key-binding, bool-type, borrowed-carrier, byte-length-function, call-operand-writes, child-writes
+export alternative-covers-using, body-call-key, body-key-binding, bool-type, borrowed-carrier, byte-length-function, call-operand-writes, pair-writes
 export clauses-metas, copy-out-type, core-builtin-constructor-value, core-byte-zero-index, core-bytes-remove-local, core-definition-has-proof-todo, core-mutable-writes, core-observations-without
 export core-proof-acyclic, core-proof-definition-scope, core-proof-runtime-arity, core-term-has-proof-todo, core-type-map-id, core-type-map-parent, core-type-map-reversed-path, core-type-map-slot
 export core-type-spine-values, decision-constant, float-bin-prop, float-expand-all, float-finite-from-bounds, float-flatten-conj, float-goal-derived, float-pred-prop
@@ -354,8 +354,8 @@ recursive-value-writes members = child-writes (recursive-functions members)
 core-mutable-writes: CoreTerm -> List (Span, Option UType)
 core-mutable-writes term = case term of
   CLambda sp ty pattern body -> []
-  CApply sp ty f x -> child-writes [f, x] <> argument-writes sp x <> opaque-call-writes sp f
-  CApplyEff sp ty row f x -> child-writes [f, x] <> argument-writes sp x <> row-writes sp row <> opaque-call-writes sp f
+  CApply sp ty f x -> pair-writes f x <> argument-writes sp x <> opaque-call-writes sp f
+  CApplyEff sp ty row f x -> pair-writes f x <> argument-writes sp x <> row-writes sp row <> opaque-call-writes sp f
   CErasedApply sp ty row f witness -> core-mutable-writes f <> row-writes sp row <> opaque-call-writes sp f
   CPrimitive sp ty operation (CArgument at place rest) ->
     if operation == "val-local-scope" then
@@ -365,20 +365,20 @@ core-mutable-writes term = case term of
           core-mutable-writes rhs <> (case mutable-borrow (scheme-body lsc) of
             Some (local-region, _) -> filter (\w -> case w of (_, Some r) -> not (same-shape r local-region); _ -> True) inner-writes
             None -> inner-writes)
-        other -> child-writes [place, rest])
-    else child-writes [place, rest] <> (if operation == "ref-set" || operation == "val-place-store" || operation == "val-fixed-set" then argument-writes sp place
+        other -> pair-writes place rest)
+    else pair-writes place rest <> (if operation == "ref-set" || operation == "val-place-store" || operation == "val-fixed-set" then argument-writes sp place
       else if operation == "thunk-force" then forced-thunk-writes sp place
       else if operation == "memo-demand" then [(sp, None)] else [])
   CIf sp ty condition yes no -> core-mutable-writes condition <> (case write-branch-literal condition of
     Some True -> core-mutable-writes yes
     Some False -> core-mutable-writes no
-    None -> child-writes [yes, no])
+    None -> pair-writes yes no)
   CScope sp ty region evidence callback ->
     core-mutable-writes callback <> (case scope-callback-parts (core-type callback) of
       Some (owner, inner, row, result) -> row-writes sp row
       None -> [(sp, None)])
-  CSpawn sp ty token body -> child-writes [token, body] <> row-writes sp (core-effects term)
-  CHandle sp ty label residual body handled-by -> child-writes [handled-by, body] <> row-writes sp (core-effects term)
+  CSpawn sp ty token body -> pair-writes token body <> row-writes sp (core-effects term)
+  CHandle sp ty label residual body handled-by -> pair-writes handled-by body <> row-writes sp (core-effects term)
   other -> child-writes (term-children term)
 -- A locally constructed thunk exposes the closure's writes. An opaque
 -- thunk can capture an exclusive borrow even when its row is empty.
@@ -425,13 +425,17 @@ fallthrough-writes-using normalize ready can-fall-through body = case body of
   CRecursiveValues sp ty region members inner -> recursive-value-writes (ready members) <> fallthrough-writes-using normalize ready can-fall-through inner
   CRequire sp ty inner -> fallthrough-writes-using normalize ready can-fall-through inner
   other -> []
+-- Fixed-arity operands have a known evaluation order. Walk them directly
+-- without building a child list or appending the second result to [].
+pair-writes: CoreTerm -> CoreTerm -> List (Span, Option UType)
+pair-writes first second = core-mutable-writes first <> core-mutable-writes second
 #[diverges]
 child-writes: List CoreTerm -> List (Span, Option UType)
 child-writes children = case children of [] -> []; first : rest -> core-mutable-writes first <> child-writes rest
 call-operand-writes: CoreTerm -> List (Span, Option UType)
 call-operand-writes term = case term of
-  CApply sp ty f x -> child-writes [f, x]
-  CApplyEff sp ty row f x -> child-writes [f, x]
+  CApply sp ty f x -> pair-writes f x
+  CApplyEff sp ty row f x -> pair-writes f x
   CErasedApply sp ty row f witness -> core-mutable-writes f
   other -> []
 argument-writes: Span -> CoreTerm -> List (Span, Option UType)
