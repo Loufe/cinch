@@ -45,15 +45,7 @@ pub fn publish_interfaces(manifest: &Path, source: &Path, prefix: &Path) -> Resu
     fs::create_dir_all(&build).map_err(|e| format!("create {}: {e}", build.display()))?;
     let data = fs::read(manifest).map_err(|e| format!("read {}: {e}", manifest.display()))?;
     if pack_interfaces::is_packed_magic(&data) {
-        let mut packed = PackedInterfaces::parse(&data)?;
-        for (name, _, doc) in packed.documents()? {
-            let dest = build.join(format!("{name}.cinchif"));
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-            }
-            fs::write(&dest, pack_interfaces::canonical(&doc))
-                .map_err(|e| format!("write {name}.cinchif: {e}"))?;
-        }
+        PackedInterfaces::parse(&data)?.write_documents(&build)?;
     } else {
         let text = String::from_utf8_lossy(&data);
         let parsed = json::parse(&text).map_err(|e| format!("parse manifest: {e}"))?;
@@ -62,11 +54,7 @@ pub fn publish_interfaces(manifest: &Path, source: &Path, prefix: &Path) -> Resu
                 if let Some(items) = row.as_array() {
                     if items.len() == 3 {
                         if let (Some(name), Some(path)) = (items[0].as_str(), items[2].as_str()) {
-                            let dest = build.join(format!("{name}.cinchif"));
-                            if let Some(parent) = dest.parent() {
-                                fs::create_dir_all(parent)
-                                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-                            }
+                            let dest = pack_interfaces::contract_path(&build, name)?;
                             fs::copy(path, &dest)
                                 .map_err(|e| format!("copy {path}: {e}"))?;
                         }
@@ -80,16 +68,7 @@ pub fn publish_interfaces(manifest: &Path, source: &Path, prefix: &Path) -> Resu
         prefix.file_name().unwrap().to_string_lossy()
     ));
     let pkg_data = fs::read(&package).map_err(|e| format!("read {}: {e}", package.display()))?;
-    let mut packed = PackedInterfaces::parse(&pkg_data)?;
-    for (name, _, doc) in packed.documents()? {
-        let dest = build.join(format!("{name}.cinchif"));
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-        }
-        fs::write(&dest, pack_interfaces::canonical(&doc))
-            .map_err(|e| format!("write {name}.cinchif: {e}"))?;
-    }
-    Ok(())
+    PackedInterfaces::parse(&pkg_data)?.write_documents(&build)
 }
 
 /// Adapt the shared Rust test harness to the staged frontend and linker.
@@ -248,14 +227,7 @@ where
                 let package = build.join(format!("{stem}.cpk"));
                 let pkg_bytes =
                     fs::read(&package).map_err(|e| format!("read {}: {e}", package.display()))?;
-                let mut packed = PackedInterfaces::parse(&pkg_bytes)?;
-                for (name, _, doc) in packed.documents()? {
-                    fs::write(
-                        build.join(format!("{name}.cinchif")),
-                        pack_interfaces::canonical(&doc),
-                    )
-                    .map_err(|e| format!("write {name}.cinchif: {e}"))?;
-                }
+                PackedInterfaces::parse(&pkg_bytes)?.write_documents(&build)?;
             }
             return Ok(code);
         }
