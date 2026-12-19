@@ -12,7 +12,7 @@ import cinch/core/ops (CoreClause, CoreDefinition, unique)
 import cinch/core/grind/simplex (erased-pattern)
 import cinch/foreign
 import cinch/source-emission
-import cinch/runtime-abi (runtime-header-format, runtime-header-fresh-rc)
+import cinch/runtime-abi (runtime-header-format)
 import cinch/builtin (mvar-arity, fast-bytes-intrinsic, platform-intrinsic)
 import cinch/index
 import cinch/nominal (global-data-core-none, global-data-core-some)
@@ -1592,9 +1592,9 @@ reset-partition-fields body fields = case fields of
 free-reuse-token: String -> Writer -> Writer
 free-reuse-token tok w = insn3 w "  call void @cinch_free(i64 " tok ")"
 
-matching-reuse-ctor: Writer -> Nat -> Option BlockShape -> CoreTerm -> Option (Writer, BlockShape, List CoreTerm)
-matching-reuse-ctor w arity old-desc-opt term =
-  let old-escaped = case old-desc-opt of Some od -> description-escaped od; None -> False in
+matching-reuse-ctor: Writer -> Nat -> BlockShape -> CoreTerm -> Option (Writer, BlockShape, List CoreTerm)
+matching-reuse-ctor w arity old-desc term =
+  let old-escaped = description-escaped old-desc in
   case term of
     CTuple sp ty fields ->
       case term-fields fields of
@@ -1629,15 +1629,25 @@ matching-reuse-ctor w arity old-desc-opt term =
 
 -- Elide `-8` header (and `-16` escaped descriptor) stores when reusing a
 -- uniquely-held cell whose constructor descriptor is identical (`old == new`).
-stamp-reuse-header: Writer -> String -> Option BlockShape -> BlockShape -> Writer
-stamp-reuse-header w rptr old-desc-opt new-desc =
-  let same-hdr = case old-desc-opt of Some od -> same-block-shape od new-desc; None -> False in
-  if same-hdr then w
+stamp-reuse-header: Writer -> String -> BlockShape -> BlockShape -> Writer
+stamp-reuse-header w rptr old-desc new-desc =
+  if same-block-shape old-desc new-desc then w
   else
-    let new-hdr = runtime-header-format runtime-header-fresh-rc 1 (description-field new-desc) in
-    let (w1, rhdr) = fresh w "%rhdr" in
-    let w2 = insn5 (insn5 w1 "  " rhdr " = getelementptr inbounds i8, ptr " rptr ", i64 -8") "  store i64 " (nat-to-string new-hdr) ", ptr " rhdr ", align 8" in
-    if description-escaped new-desc then
+    -- Static uniqueness permits overwriting the fields, but does not imply
+    -- heap ownership. Change only the layout bits and keep the original RC.
+    -- LLVM folds the difference of the two constant shapes.
+    let before = runtime-header-format 0 0 (description-field old-desc)
+        after = runtime-header-format 0 0 (description-field new-desc)
+        (w1, rhdr) = fresh w "%rhdr"
+        (w-load, previous) = fresh w1 "%previous"
+        (w-clear, bare) = fresh w-load "%bare"
+        (w-xor, updated) = fresh w-clear "%updated"
+        header = insn5 w-xor "  " rhdr " = getelementptr inbounds i8, ptr " rptr ", i64 -8"
+        loaded = insn5 header "  " previous " = load i64, ptr " rhdr ", align 8"
+        cleared = insn-parts loaded ["  ", bare, " = xor i64 ", previous, ", ", nat-to-string before]
+        merged = insn-parts cleared ["  ", updated, " = xor i64 ", bare, ", ", nat-to-string after]
+        w2 = insn5 merged "  store i64 " updated ", ptr " rhdr ", align 8"
+    in if description-escaped new-desc then
       let w3 = with-descriptor w2 new-desc in
       let (w4, rep) = fresh w3 "%rep" in
       insn5 (insn5 w4 "  " rep " = getelementptr inbounds i8, ptr " rptr ", i64 -16") "  store ptr " (descriptor-symbol new-desc) ", ptr " rep ", align 8"

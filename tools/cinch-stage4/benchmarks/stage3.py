@@ -50,6 +50,8 @@ LIBRARY_PROBES = [
     ("cinch_stage4/wide_words", 42),
     ("cinch_stage4/wide_divisor", 42),
     ("cinch_stage4/descriptor_mask", 42),
+    ("cinch_stage4/arena_reuse", 42),
+    ("string_fast/boundaries", 0),
     ("csr/specialized_niche", 42),
     ("opt_elision_and_niche/niche_disjoint_multi_payload_and_gap_nullary", 42),
     ("opt_elision_and_niche/niche_obj_single_and_multi_nullary_leak_free", 42),
