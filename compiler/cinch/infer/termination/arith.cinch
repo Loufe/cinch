@@ -7,6 +7,7 @@ import data/bool
 import data/char (char-code, is-ascii-digit, is-ascii-alpha)
 import data/list (concat-map, filter-map, map, reverse)
 import data/nat (nat-from-int, nat-to-int)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/option (Option, Some, None)
 import data/result (Result, Ok, Err)
 import data/string (pack, string-length, string-slice, string-concat-all, unpack)
@@ -148,9 +149,75 @@ quotients-in-prop p = case p of
   PNegate x -> quotients-in-prop x
   other -> []
 
+-- | The names a term mentions: variables and the heads of calls.
+arith-names: Arithmetic -> List String -> List String
+arith-names a acc = case a of
+  AVariable name -> name : acc
+  APlus x y -> arith-names y (arith-names x acc)
+  AMinus x y -> arith-names y (arith-names x acc)
+  ATimes x y -> arith-names y (arith-names x acc)
+  ACall name args -> arith-names args (name : acc)
+  AArgument x rest -> arith-names rest (arith-names x acc)
+  other -> acc
+
+prop-names: Proposition -> List String -> List String
+prop-names p acc = case p of
+  PCompare _ a b -> arith-names b (arith-names a acc)
+  PBoth a b -> prop-names b (prop-names a acc)
+  PEither a b -> prop-names b (prop-names a acc)
+  PNegate a -> prop-names a acc
+  other -> acc
+
+names-into: List String -> HashMap String Unit -> HashMap String Unit
+names-into names seen = case names of
+  [] -> seen
+  name : rest -> names-into rest (hash-map-insert name () seen)
+
+names-meet: List String -> HashMap String Unit -> Bool
+names-meet names seen = case names of
+  [] -> False
+  name : rest -> (case hash-map-lookup name seen of Some _ -> True; None -> names-meet rest seen)
+
+-- | One sweep: every pending hypothesis that shares a name with `seen`
+-- joins the component and adds its names. Returns whether any joined.
+sweep-component: List (Proposition, List String) -> HashMap String Unit -> List Proposition -> List (Proposition, List String) -> Bool -> (HashMap String Unit, List Proposition, List (Proposition, List String), Bool)
+sweep-component pending seen taken left grew = case pending of
+  [] -> (seen, taken, left, grew)
+  (p, names) : rest ->
+    if names-meet names seen then sweep-component rest (names-into names seen) (p : taken) left True
+    else sweep-component rest seen taken ((p, names) : left) grew
+
+-- | The hypotheses joined to `seen` through shared names, and the rest.
+#[diverges]
+close-component: List (Proposition, List String) -> HashMap String Unit -> List Proposition -> (List Proposition, List (Proposition, List String))
+close-component pending seen taken = case sweep-component pending seen taken [] False of
+  (next, grown, left, True) -> close-component left next grown
+  (next, grown, left, False) -> (grown, left)
+
+-- | Whether some group of hypotheses that share no name with the rest is
+-- contradictory on its own.
+#[diverges]
+some-component-unsat: List (Proposition, List String) -> Bool
+some-component-unsat pending = case pending of
+  [] -> False
+  (p, names) : rest -> (case close-component rest (names-into names hash-map-empty) [p] of
+    (joined, left) -> prove-omega-f 3 joined PFalsehood || some-component-unsat left)
+
+-- | Hypotheses that share no name with the goal, directly or through other
+-- hypotheses, constrain disjoint unknowns: they bear on the goal only by
+-- being contradictory among themselves. So the goal is proved from the
+-- hypotheses joined to it, and each remaining group is asked once whether it
+-- is contradictory. Elimination then runs over a few related rows where it
+-- ran over every fact in scope. A hypothesis that names nothing stays with
+-- the goal.
 prove-omega: List Proposition -> Proposition -> Bool
 prove-omega hyps goal =
-  prove-omega-f 3 (concat-map quotient-facts (concat-map quotients-in-prop (goal : hyps)) <> hyps) goal
+  let facts = concat-map quotient-facts (concat-map quotients-in-prop (goal : hyps)) <> hyps
+      named = map (\p -> (p, prop-names p [])) facts
+      closed = filter-map (\(p, names) -> case names of [] -> Some p; other -> None) named
+      open-facts = filter-map (\(p, names) -> case names of [] -> None; other -> Some (p, names)) named
+  in case close-component open-facts (names-into (prop-names goal []) hash-map-empty) closed of
+    (related, left) -> prove-omega-f 3 related goal || some-component-unsat left
 
 prove-unsat: List Proposition -> Bool
 prove-unsat hyps = prove-omega hyps PFalsehood
