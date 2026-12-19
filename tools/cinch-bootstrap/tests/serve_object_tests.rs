@@ -20,6 +20,15 @@ fn resident_clients_match_standalone_emission_across_requests() {
             "interfaces",
             0,
         ),
+        // Both clients define Main.Leaf. Reusing the first client's family
+        // index would give Leaf Int the wrong type in the next request.
+        ("identity", Some(("tabled_dict", "family_diamond")), "ir", 0),
+        (
+            "boolean",
+            Some(("serve_object_tests", "family_boolean")),
+            "ir",
+            0,
+        ),
         // A failed read must leave the worker usable for the next client.
         ("missing", None, "ir", 2),
         (

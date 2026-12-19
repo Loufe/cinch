@@ -3,7 +3,7 @@ import cinch/nominal (GlobalSymbol)
 import cinch/type/syntax (ArrowUsage, KEffect, KFun, KProp, KRegion, KType, KValue, Kind, Quant, TypeFamilyRuleSet, UApp, UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexMath, UIndexStructural, UPi, UProofFun, UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, UsageAffine, UsageMany, UsageOne, UsageZero, arrow-usage-text, cell, has-forall, integer-carrier, quants-of, value-kind, wide-carrier)
 import cinch/type/pretty (empty-store, unwrap-app-spine)
 import cinch/type/subst (ascii-carrier, borrow-type-parts, float-carrier, include-effects, kind-equal, length-carrier, ordered-carrier, refinement-view, same-shape, store-errors, type-kind, union-effects, valid-type)
-import cinch/type (Requirement, Scheme, arrow-shape, borrow-regions, boxed-marker-carrier, copy-marker-carrier, deferral-parts, erased-value-arrow, kernel-marker-carrier, later-parts, lazy-parts, map-kind-types, mono, nonempty-marker-carrier, pattern-constructor-type, reduce-types, scheme-body, scheme-params, scheme-requirements, share-marker-carrier, strip-via, substitute-bound, thunk-type)
+import cinch/type (Requirement, Scheme, arrow-shape, borrow-regions, boxed-marker-carrier, copy-marker-carrier, deferral-parts, erased-value-arrow, kernel-marker-carrier, later-parts, lazy-parts, map-kind-types, mono, nonempty-marker-carrier, pattern-constructor-type, TypeReduction, prepare-reduction, reduce-prepared, scheme-body, scheme-params, scheme-requirements, share-marker-carrier, strip-via, substitute-bound, thunk-type)
 import cinch/promote (PromotedFn)
 import cinch/target (TargetProfile)
 import cinch/usage (UsageShape, usage-fields-for, usage-shape-closed, UsageConstructor, usage-constructor-claims, usage-constructor-key, usage-constructor-agrees)
@@ -47,7 +47,7 @@ export task-id-present, task-pattern-ids, task-region-free-walk, task-seen-type,
 export task-source-forwarder, task-transfer-safe, task-type-spine, task-types-property, tuple-fields
 export type-is, typing-definition-contracts-closed, typing-fixed-array-elem, typing-ptr-decays
 export typing-ptr-pointee, usage-detail, use-count, use-count-after, wf, with-copy-givens, with-share-givens, scoped-share
-export with-typing-core-sources, with-typing-promoted, with-typing-proof-lemmas, with-typing-type-families
+export with-typing-core-sources, with-typing-rules
 export data-is-structurally-share, append-typing-forwarders
 export alias-usage-error, context-has-type-mults, context-type-is-restricted, context-type-is-unique, context-type-mult, local-use-count, record-linear-fields-error, use-count-fits
 
@@ -64,6 +64,8 @@ data TypingContext = {
   proof-lemmas: List (String, Bool, Scheme),
   data-map: HashMap String CoreData,
   signature-owners: HashMap String Nat,
+  base-proof-scope: ProofScope,
+  type-reduction: TypeReduction,
 }
 build-data-map: List CoreData -> HashMap String CoreData
 build-data-map datas = case datas of
@@ -79,41 +81,38 @@ build-signature-owners: List CoreGlobal -> HashMap String Nat -> HashMap String 
 build-signature-owners decls acc = case decls of
   [] -> acc
   first : rest -> build-signature-owners rest (collect-signature-owner first acc)
-with-typing-type-families: List TypeFamilyRuleSet -> TypingContext -> TypingContext
-with-typing-type-families families context = case context of
-  TypingContext kinds globals effects datas forwarders usage copies old promoted lemmas dmap smap ->
-    TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap
-with-typing-promoted: List PromotedFn -> TypingContext -> TypingContext
-with-typing-promoted promoted context = case context of
-  TypingContext kinds globals effects datas forwarders usage copies families old lemmas dmap smap ->
-    TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap
-with-typing-proof-lemmas: List (String, Bool, Scheme) -> TypingContext -> TypingContext
-with-typing-proof-lemmas lemmas context = case context of
-  TypingContext kinds globals effects datas forwarders usage copies families promoted old dmap smap ->
-    TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap
+-- Install the rules together so every comparison sees the index for this
+-- exact set of families and promoted functions.
+with-typing-rules: List TypeFamilyRuleSet -> List PromotedFn -> List (String, Bool, Scheme) -> TypingContext -> TypingContext
+with-typing-rules families promoted lemmas context =
+  TypingContext { ..context, type-families = families, promoted = promoted,
+    proof-lemmas = lemmas, type-reduction = prepare-reduction families promoted }
 append-typing-forwarders: List String -> TypingContext -> TypingContext
-append-typing-forwarders extra context = case context of
-  TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap ->
-    TypingContext kinds globals effects datas (extra <> forwarders) usage copies families promoted lemmas dmap smap
+append-typing-forwarders extra context =
+  TypingContext { ..context, forwarders = extra <> context.forwarders }
 context-declarations: TypingContext -> List CoreGlobal
-context-declarations context = case context of TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap -> globals.declarations
+context-declarations context = (context.globals).declarations
 context-bodies: TypingContext -> List BodyBinding
-context-bodies context = case context of TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap -> globals-bodies globals
+context-bodies context = globals-bodies (context.globals)
 context-body-context: TypingContext -> BodyBindings
-context-body-context context = case context of TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap -> globals.body-context
+context-body-context context = (context.globals).body-context
 context-guarded-bodies: TypingContext -> List GuardedBinding
-context-guarded-bodies context = case context of TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap -> globals.guarded-bodies
+context-guarded-bodies context = (context.globals).guarded-bodies
 with-typing-core-sources: TypingContext -> ProofScope -> ProofScope
-with-typing-core-sources context gamma = case context of
-  TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap ->
-    case globals.definitions of Some sources -> with-proof-core-sources sources gamma; None -> gamma
+with-typing-core-sources context gamma = with-global-sources (context.globals) gamma
+with-global-sources: CoreGlobals -> ProofScope -> ProofScope
+with-global-sources globals gamma = case globals.definitions of Some sources -> with-proof-core-sources sources gamma; None -> gamma
+-- Unscoped reductions share the closed globals. Local bindings, effects
+-- and proof observations still come from the caller of reduce-in-scope.
+global-proof-scope: CoreGlobals -> ProofScope
+global-proof-scope globals = with-global-sources globals (with-guarded-bindings (globals.guarded-bodies)
+  (with-checked-body-bindings (globals.body-context) (make-proof-scope [] [])))
 typing-definition-contracts-closed: TypingContext -> CoreDefinition -> Bool
-typing-definition-contracts-closed context definition = case context of
-  TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap ->
-    core-definition-typed-contracts-closed families promoted
-      (context-body-context context) (context-guarded-bodies context) effects (globals.definitions) definition
+typing-definition-contracts-closed context definition =
+  core-definition-typed-contracts-closed (context.type-families) (context.promoted)
+    (context-body-context context) (context-guarded-bodies context) (context.effects) ((context.globals).definitions) definition
 context-task-forwarder: TypingContext -> String -> Bool
-context-task-forwarder context name = case context of TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap -> has name forwarders
+context-task-forwarder context name = has name (context.forwarders)
 context-has-type-mults: TypingContext -> Bool
 context-has-type-mults context = usage-has-type-mults (context.usage)
 context-type-mult: TypingContext -> UType -> ArrowUsage
@@ -129,25 +128,21 @@ with-copy-givens context givens = case givens of
   [] -> context
   given : rest -> case given.ty of
     UApp (UCon name (KFun KType KType)) carrier | (name == "Copy") || name == "Kernel" ->
-      (case context of
-        TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap -> with-copy-givens (TypingContext kinds globals effects datas forwarders usage (carrier : copies) families promoted lemmas dmap smap) rest)
+      with-copy-givens (TypingContext { ..context, copies = carrier : context.copies }) rest
     other -> with-copy-givens context rest
 scoped-copy: TypingContext -> UType -> Bool
-scoped-copy context carrier = case context of
-  TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap -> task-seen-type carrier copies
+scoped-copy context carrier = task-seen-type carrier (context.copies)
 with-share-givens: TypingContext -> List CoreGiven -> TypingContext
 with-share-givens context givens = case givens of
   [] -> context
   given : rest -> case given.ty of
     UApp (UCon "Share" (KFun KType KType)) carrier ->
-      (case context of
-        TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap ->
-          with-share-givens (TypingContext kinds globals effects datas forwarders usage ((UApp (UCon "#share-given" (KFun KType KType)) carrier) : copies) families promoted lemmas dmap smap) rest)
+      let shared = UApp (UCon "#share-given" (KFun KType KType)) carrier in
+      with-share-givens (TypingContext { ..context, copies = shared : context.copies }) rest
     other -> with-share-givens context rest
 scoped-share: TypingContext -> UType -> Bool
-scoped-share context carrier = case context of
-  TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap ->
-    task-seen-type (UApp (UCon "#share-given" (KFun KType KType)) carrier) copies
+scoped-share context carrier =
+  task-seen-type (UApp (UCon "#share-given" (KFun KType KType)) carrier) (context.copies)
 poly-rigid-pairs: List Quant -> List Nat -> List (Nat, UType)
 poly-rigid-pairs qs ids = case (qs, ids) of
   (q : rest, id : more) -> (q.id, URigid id (q.name) 0 (q.kind)) : (poly-rigid-pairs rest more)
@@ -171,15 +166,10 @@ equal-type-in context a b = checked-body-type-authorized (context-body-context c
   && checked-body-type-authorized (context-body-context context) b
   && valid-type a && valid-type b && body-types-equal (reduce-in context (strip-via a)) (reduce-in context (strip-via b))
 reduce-in: TypingContext -> UType -> UType
-reduce-in context ty = if checked-body-type-authorized (context-body-context context) ty then
-  normalize-core-type
-    (with-typing-core-sources context (with-guarded-bindings (context-guarded-bodies context)
-      (with-checked-body-bindings (context-body-context context) (make-proof-scope [] []))))
-    (reduce-types (context.type-families) (context.promoted) ty)
-  else UError
+reduce-in context ty = reduce-in-scope context (context.base-proof-scope) ty
 reduce-in-scope: TypingContext -> ProofScope -> UType -> UType
 reduce-in-scope context gamma ty = if checked-body-type-authorized (context-body-context context) ty then
-  normalize-core-type gamma (reduce-types (context.type-families) (context.promoted) ty)
+  normalize-core-type gamma (reduce-prepared (context.type-reduction) ty)
   else UError
 equal-type-scoped: TypingContext -> ProofScope -> UType -> UType -> Bool
 equal-type-scoped context gamma first second =
@@ -355,7 +345,8 @@ close-typing-context-using kinds declarations effects datas definitions usage re
       Some owners | usage-schemes-closed usage declarations datas -> (case close () of
         Some globals ->
           let certified-owners = annotate-usage-restriction-certificate datas usage owners in
-          Some (TypingContext all globals effects datas (task-forwarder-names definitions) certified-owners [] [] [] [] (build-data-map datas) (build-signature-owners (globals.declarations) hash-map-empty))
+          Some (TypingContext all globals effects datas (task-forwarder-names definitions) certified-owners [] [] [] [] (build-data-map datas) (build-signature-owners (globals.declarations) hash-map-empty)
+            (global-proof-scope globals) (prepare-reduction [] []))
         None -> None)
       other -> None)
   else None
