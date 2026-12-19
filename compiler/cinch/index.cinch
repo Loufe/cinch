@@ -4,7 +4,7 @@
 -- an index can enter a proof context or be reified for runtime execution.
 
 import cinch/document
-import data/hash-map (HashMap, hash-map-lookup, hash-map-insert, hash-map-values)
+import data/hash-map (HashMap, hash-map-empty, hash-map-lookup, hash-map-insert, hash-map-values)
 import data/list (any, elem, filter, foldl, foldr, list-length, lookup)
 import data/nat (nat-from-int, nat-to-int)
 import relation/eq (Eq)
@@ -15,7 +15,7 @@ export IAdd, ISubtract, IMultiply, IProj, IForce, IDelay, ICodata, ICodataField,
 export index-tree, index-from-tree
 export index-equal, index-free-bound, index-free-metas, index-occurs
 export index-scoped, index-escapes, substitute-index, substitute-index-metas
-export graph-neighbors, reverse-graph-edges, graph-finish-order
+export graph-neighbors, reverse-graph-edges, fold-graph-components, graph-walk
 
 data IndexTerm
   | IInteger: Int -> IndexTerm
@@ -303,8 +303,9 @@ reverse-graph-edges name edges reversed = case edges of
 edges-budget: List (List String) -> Nat
 edges-budget ess = foldr (\es acc -> 1 + list-length es + acc) 0 ess
 
--- Visit the transpose in decreasing forward finish order. Each walk
--- then reaches exactly the members of one strongly connected component.
+-- Each descent consumes a vertex from the initial work list or an
+-- outgoing edge of a newly visited vertex. Count those edges once per
+-- direction, even when every vertex forms a singleton component.
 #[decreases(fuel)]
 graph-finish-order-f: Nat -> HashMap String (List String) -> List String -> HashMap String (List String) -> List String -> (HashMap String (List String), List String)
 graph-finish-order-f fuel graph vertices seen order =
@@ -316,6 +317,22 @@ graph-finish-order-f fuel graph vertices seen order =
       None -> case graph-finish-order-f (fuel - 1) graph (graph-neighbors graph name) (hash-map-insert name [] seen) order of
         (visited, children) -> graph-finish-order-f (fuel - 1) graph rest visited (name : children)
 
-graph-finish-order: HashMap String (List String) -> List String -> HashMap String (List String) -> List String -> (HashMap String (List String), List String)
-graph-finish-order graph vertices seen order =
-  graph-finish-order-f (edges-budget (hash-map-values graph) + list-length vertices + 1) graph vertices seen order
+graph-walk: HashMap String (List String) -> List String -> (HashMap String (List String), List String)
+graph-walk graph vertices =
+  let limit = edges-budget (hash-map-values graph) + list-length vertices + 1 in
+  graph-finish-order-f limit graph vertices hash-map-empty []
+
+-- Kosaraju's second pass visits components in decreasing finish order.
+-- The callback receives the component number, root and DFS member order.
+fold-graph-components: forall a. HashMap String (List String) -> HashMap String (List String) -> List String -> (Nat -> String -> List String -> a -> a) -> a -> a
+fold-graph-components forward backward vertices step initial =
+  case graph-walk forward vertices of
+    (_, order) -> visit-components backward (edges-budget (hash-map-values backward) + 2) order hash-map-empty 0 step initial
+
+visit-components: forall a. HashMap String (List String) -> Nat -> List String -> HashMap String (List String) -> Nat -> (Nat -> String -> List String -> a -> a) -> a -> a
+visit-components backward limit order seen index step acc = case order of
+  [] -> acc
+  name : rest -> case hash-map-lookup name seen of
+    Some _ -> visit-components backward limit rest seen index step acc
+    None -> case graph-finish-order-f limit backward [name] seen [] of
+      (visited, members) -> visit-components backward limit rest visited (index + 1) step (step index name members acc)

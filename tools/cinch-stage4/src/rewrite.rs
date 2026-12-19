@@ -435,9 +435,7 @@ pub fn extract_and_apply_rewrites(
                 }
 
                 let resolve_def = |h: u64| -> Option<u32> {
-                    hdr.mod_tables[m_idx]
-                        .get(h)
-                        .or_else(|| hdr.global_syms.get(h))
+                    hdr.resolve_global(m_idx, h)
                 };
 
                 if let Some(ep) = eq_pos {

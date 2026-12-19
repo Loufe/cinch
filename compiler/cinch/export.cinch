@@ -1,13 +1,15 @@
 
+import cinch/core/scheme (scheme-equivalent)
+import cinch/soa/index (nat-to-u64-clamped)
 import cinch/builtin (array-plan, mvar-plan, scalar-intrinsic)
 import algebra/semigroup
-import cinch/check (CheckedProgram)
-import cinch/ast (Module, Decl, TypeExpr, TypeParam, Expr, EVar, module-decls, DFun, DClass, DInstance, DForeign, DRecord, DTypeFamily, DInlineHint, DUpgrade, DHotpatch, MkUpgradeSyntax, MkHotpatchSpec, DMutateAttr, MkMutateAttrSpec, MutatePluginKind, TName)
+import cinch/elaboration (CheckedProgram)
+import cinch/ast (is-safety-fact-hint, Module, Decl, TypeExpr, TypeParam, Expr, EVar, module-decls, DFun, DClass, DInstance, DForeign, DRecord, DTypeFamily, DInlineHint, DUpgrade, DHotpatch, MkUpgradeSyntax, MkHotpatchSpec, DMutateAttr, MkMutateAttrSpec, MutatePluginKind, TName)
 import cinch/elaboration (Elaboration, elaboration-bindings, elaboration-core, elaboration-data, elaboration-effects, elaboration-classes, elaboration-instances, elaboration-declarations, elaboration-law-observations, elaboration-rewrite-assumptions, elaboration-proof-todos, elaboration-repr-assumptions, TemporalRow, elaboration-type-families, elaboration-data-families, elaboration-promoted-ctors, elaboration-data-param-kinds, elaboration-promoted-fns, PromotedDataKind, PDKType, PDKNat, PDKString, PDKList, PDKTuple, PDKData, PDKArg, PDKEnd, PromotedCtorInfo, DataFamilyInfo, CheckedBinding, checked-name, checked-scheme, checked-role, checked-foreign-plan, checked-c-export, checked-intrinsic-symbol, scalar-promise-matches, portable-default-export-table, portable-default-export-lookup)
-import cinch/elaboration (elaboration-typed-contracts-representable)
+import cinch/elaboration (elaboration-divergence, elaboration-unrepresented-contract)
 import cinch/logical (specification-names)
-import cinch/core/syntax (CoreEffect, CoreOperation, CoreData, DataLayout, core-data-name, core-data-constructors, core-constructor-fields)
-import cinch/core/ops (CoreDefinition)
+import cinch/core/syntax (CoreEffect, CoreData, DataLayout, core-data-name, core-data-constructors, core-constructor-fields, CoreOperation)
+import cinch/core/ops (CoreDefinition, core-def-index)
 import cinch/typing/context (task-source-forwarder, task-forwarder-type)
 import cinch/instance
 import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, TypeFamilyRule, TypeFamilyRuleSet, UApp, UCon, UType, carrier-tree, kind-tree, type-text)
@@ -24,20 +26,18 @@ import cinch/interface (fnv-source-hash, iface-schema-version, iface-hash-docume
 import cinch/runtime-abi (runtime-abi-int)
 import cinch/document
 import cinch/mutation-wire (native-declaration-document, native-sort-declarations, native-group-declarations)
-import data/machine (max-bound-u64, wrapping-i64-to-u64)
-import data/nat (nat-from-int, nat-to-int, checked-nat-to-i64)
+import data/nat (nat-from-int, nat-to-int)
 import text/lex (bytes-slice)
 import text/lex/token (Span)
+import text/scan (string-starts-with)
 import data/array
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-is-empty)
 import data/list (sort-by, any, all, foldr, foldl, filter-map, find, find-map, elem, concat-map, reverse, lookup, zip, partition, fold-m, map)
 import data/ordering (Ordering, LT, EQ, GT)
 import cinch/usage (UsageShape)
-import cinch/export/index (ExportIndex, abstract-type-row, append, binding-index, constructor-present, core-def-index)
+import cinch/export/index (ExportIndex, abstract-type-row, append, binding-index, constructor-present)
 import cinch/export/index (data-index, declared-type-mult-opt, equation-method-present, field, find-binding, foreign-drop-prefix, guarded-instances)
-import cinch/export/index (has-symbol, imported-refinement-type, indexed-binding, insert-row, insert-string, instance-rows)
-import cinch/export/index (is-safety-fact-hint, layouts, loaded-share-usage, mutator-symbol-index, native-declaration-name, native-decls-by-home)
-import cinch/export/index (resolved-value-scheme, row-kind, safety-hint-index, set-field, signature-rows, sort-list, sort-rows)
+import cinch/export/index (identity-safety-hint-index, has-symbol, imported-refinement-type, indexed-binding, insert-row, insert-string, instance-rows, layouts, loaded-share-usage, mutator-symbol-index, native-declaration-name, native-decls-by-home, resolved-value-scheme, row-kind, set-field, signature-rows, sort-list, sort-rows, imported-value-row)
 import cinch/export/index (source-mult-usage, strings, text, type-row, unboxed-layouts, value-row, with-type-mult)
 
 export attach-specialization-sites, build-generated-manifest, build-generated-manifest-hashed
@@ -45,19 +45,25 @@ export build-manifest, build-profile-manifest, checked-primitive-rows, checked-p
 export checked-temporal-rows, export-interfaces, export-interfaces-aliased, export-interfaces-aliased-hashed
 export export-object-interfaces, interface-hash
 
-export-index: Bool -> Bool -> Elaboration -> ExportIndex
-export-index require-worker alias-display typed =
+export-index: Bool -> Bool -> Elaboration -> List LoadedInterface -> ExportIndex
+export-index require-worker alias-display typed interfaces =
   ExportIndex require-worker alias-display
     (binding-index (elaboration-bindings typed))
     (data-index (elaboration-data typed))
-    (declaration-reference-index (elaboration-declarations typed))
+    (declaration-reference-index (elaboration-declarations typed) interfaces)
     (unboxed-layouts (elaboration-data typed))
     (guarded-instances (elaboration-declarations typed))
     (core-def-index (elaboration-core typed))
     (native-decls-by-home (elaboration-declarations typed))
     (mutator-symbol-index (elaboration-declarations typed))
     (portable-default-export-table (elaboration-bindings typed) (elaboration-classes typed))
-    (safety-hint-index (elaboration-declarations typed) hash-map-empty)
+    (identity-safety-hint-index (elaboration-declarations typed) (divergence-hints typed))
+
+-- | Whether a definition may diverge is a fact of the checked bodies: the
+-- marker on it, or a call that reaches a marked one. It joins the safety
+-- facts of the interface so an importer sees it without the bodies.
+divergence-hints: Elaboration -> HashMap String (List String)
+divergence-hints typed = foldl (\acc (name, stated) -> hash-map-insert name [stated] acc) hash-map-empty (elaboration-divergence typed)
 guarded-instance-name: String -> List Decl -> Bool
 guarded-instance-name name ds = any (\d -> case d of DInstance sp flag symbol params head members -> symbol == name; other -> False) ds
 indexed-data: String -> ExportIndex -> Option CoreData
@@ -106,6 +112,10 @@ exports-with-share typed index interfaces share-usage surface rows = let referen
                       Ok actual -> Ok (values, insert-row "name" actual types)
                       Err error -> Err error
                     None -> if equation-method-present symbol (elaboration-classes typed) || guarded-instance-name symbol (index.guarded) || promoted-ctor-present symbol (elaboration-promoted-ctors typed) then Ok (values, types)
+                      -- A name re-exported from an imported module keeps its defining row.
+                      else if is-imported-symbol symbol then (case imported-value-row interfaces name symbol of
+                        Ok actual -> Ok (insert-row "name" actual values, types)
+                        Err error -> Err error)
                       else Err (string-concat "export has no retained checked declaration: " name)
                   -- Methods and instance factories have their own contract tables.
                   Some binding -> let role = checked-role binding in
@@ -480,7 +490,7 @@ module-assertion-rows-indexed mod-name values hints =
     other -> JArrEnd
 module-assertion-rows: String -> Json -> List Decl -> Json
 module-assertion-rows mod-name values decls =
-  module-assertion-rows-indexed mod-name values (safety-hint-index decls hash-map-empty)
+  module-assertion-rows-indexed mod-name values (identity-safety-hint-index decls hash-map-empty)
 temporal-display-identity: String -> String
 temporal-display-identity raw = case export-global raw of
   Ok identity -> identity
@@ -509,16 +519,11 @@ temporal-manifest-rows rows = foldr (\row more ->
           (JObj "formula" (JStr row.row-formula)
             (JObj "kind" (JStr row.row-kind)
               (JObj "result" (JStr row.row-result) JObjEnd)))))) more) JArrEnd rows
-export-nat-to-u64: Nat -> U64
-export-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
-
 source-hash: Bytes -> Json -> Result String String
 source-hash source context = case (field "source_start" context, field "source_end" context) of
   (JNum begin, JNum end) -> if begin >= 0 && end >= begin then
     (let lo = nat-from-int begin in let hi = nat-from-int end in
-      if hi <= bytes-len source then Ok (fnv-source-hash (bytes-slice source (export-nat-to-u64 lo) (export-nat-to-u64 hi))) else Err "module source span leaves input bytes")
+      if hi <= bytes-len source then Ok (fnv-source-hash (bytes-slice source (nat-to-u64-clamped lo) (nat-to-u64-clamped hi))) else Err "module source span leaves input bytes")
     else Err "invalid module source span"
   other -> Err "module source span is missing"
 -- The contract identity of a document this producer wrote. The rule lives
@@ -572,6 +577,9 @@ build-prim-proof-rows: List (String, String, Json) -> Json
 build-prim-proof-rows contracts = foldr (\(name, hash, doc) more -> append (qualify-prim-proof-rows name (field "prim_proofs" doc)) more) JArrEnd contracts
 expand-safety-fact-list: String -> Json -> Json
 expand-safety-fact-list def-name facts = case facts of
+  -- Divergence is a standing an importer answers to, not a verified safety
+  -- attribute, so it stays out of the manifest's assertion list.
+  JArr (JStr f) rest | string-starts-with "diverges" f -> expand-safety-fact-list def-name rest
   JArr f rest ->
     JArr (JObj "attribute" f (JObj "definition" (JStr def-name) (JObj "result" (JStr "verified") JObjEnd)))
       (expand-safety-fact-list def-name rest)
@@ -842,10 +850,11 @@ export-interfaces-for-hashed: Bool -> Bool -> CheckedProgram -> List LoadedInter
 export-interfaces-for-hashed require-worker alias-display checked interfaces source = let typed = checked.elaboration in
   -- Definitions are selected from this same retained elaboration below. Replay
   -- its complete checked context once, not an empty world for each module.
-  if not (elaboration-typed-contracts-representable typed) then Err "portable native bodies lack their retained typed defining context" else
-  case unsupported-modules (checked.surface.modules) (typed.contexts) (elaboration-bindings typed) of
+  case elaboration-unrepresented-contract typed of
+   Some name -> Err (string-concat "portable native bodies lack their retained typed defining context: " name)
+   None -> case unsupported-modules (checked.surface.modules) (typed.contexts) (elaboration-bindings typed) of
     Some message -> Err message
-    None -> export-loop-hashed typed (export-index require-worker alias-display typed) interfaces source [] (interface-contexts (source-only-task-forwarders (elaboration-core typed) <> erased-spec-symbols (checked.surface.modules)) (typed.contexts))
+    None -> export-loop-hashed typed (export-index require-worker alias-display typed interfaces) interfaces source [] (interface-contexts (source-only-task-forwarders (elaboration-core typed) <> erased-spec-symbols (checked.surface.modules)) (typed.contexts))
 export-interfaces-for: Bool -> Bool -> CheckedProgram -> List LoadedInterface -> Bytes -> Result String (List (String, Json))
 export-interfaces-for require-worker alias-display checked interfaces source =
   case export-interfaces-for-hashed require-worker alias-display checked interfaces source of

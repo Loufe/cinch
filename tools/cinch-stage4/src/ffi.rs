@@ -4,7 +4,7 @@
 
 use crate::aarch64::compile_aarch64_parallel;
 use crate::check::check_and_lower_all;
-use crate::classes::{build_and_check_classes, check_for_codegen, elaborate_classes_parallel};
+use crate::classes::{build_and_check_classes, check_for_codegen, elaborate_for_codegen};
 use crate::cpu_lex::lex_and_split_cpu;
 use crate::effects::check_and_lower_effects;
 use crate::elf_link::{build_elf64_aarch64_image, build_elf64_x86_64_image, write_elf_executable};
@@ -69,12 +69,12 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
     };
     let tok = lex_and_split_cpu(&slab);
     let ast = parse_all_decls_parallel(&tok);
-    let (hdr, mut core) = check_and_lower_all(&slab, &tok, &ast);
+    let (mut hdr, mut core) = check_and_lower_all(&slab, &tok, &ast);
     let (mut cslab, _mslab) = rayon::join(
         || build_and_check_classes(&tok, &ast, &hdr),
         || analyze_matches_and_specialize(&tok, &ast, &hdr, &core),
     );
-    elaborate_classes_parallel(&mut cslab, &hdr, &mut core);
+    elaborate_for_codegen(&mut cslab, &mut hdr, &mut core);
     let _eslab = check_and_lower_effects(&tok, &ast, &hdr, &mut core);
     let _rwslab = extract_and_apply_rewrites(&tok, &ast, &hdr, &mut core);
     let out_bin: Option<std::path::PathBuf> = if !out_bin_path.is_null() {

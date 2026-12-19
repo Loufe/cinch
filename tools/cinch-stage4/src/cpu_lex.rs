@@ -55,55 +55,7 @@ const CHAR_CLASS: [u8; 256] = {
     t
 };
 
-#[inline(always)]
-fn is_keyword(s: &[u8]) -> bool {
-    match s.len() {
-        2 => matches!(s, b"if" | b"in" | b"of" | b"do" | b"as"),
-        3 => matches!(s, b"let" | b"law" | b"via"),
-        4 => matches!(
-            s,
-            b"data"
-                | b"case"
-                | b"then"
-                | b"else"
-                | b"with"
-                | b"type"
-                | b"spec"
-                | b"prim"
-                | b"prop"
-                | b"meta"
-                | b"rule"
-                | b"emit"
-        ),
-        5 => matches!(
-            s,
-            b"where" | b"proof" | b"corec" | b"stage" | b"macro" | b"infix" | b"using"
-        ),
-        6 => matches!(
-            s,
-            b"import"
-                | b"export"
-                | b"forall"
-                | b"exists"
-                | b"effect"
-                | b"handle"
-                | b"record"
-                | b"codata"
-                | b"family"
-                | b"refine"
-                | b"opaque"
-                | b"static"
-                | b"module"
-                | b"hiding"
-                | b"infixl"
-                | b"infixr"
-        ),
-        7 => matches!(s, b"foreign" | b"rewrite" | b"machine" | b"refines"),
-        8 => matches!(s, b"instance" | b"contract" | b"generate"),
-        9 => s == b"signature",
-        _ => false,
-    }
-}
+include!(concat!(env!("OUT_DIR"), "/keywords.rs"));
 
 pub struct CpuTokenSlab {
     pub kind: Vec<u8>,
@@ -199,39 +151,28 @@ pub fn scan_slice_cpu(
         let mut kind;
         let mut h = FNV_OFFSET;
 
-        if (cc & CC_LOWER) != 0 {
-            kind = TOK_VAR;
+        if (cc & (CC_LOWER | CC_UPPER)) != 0 {
+            kind = if cc & CC_LOWER != 0 { TOK_VAR } else { TOK_CON };
+            // text/lex.scan-ident: a sigil continues a word, except for
+            // a macro bang. A dash glues to a non-digit continuation.
             while pos < end {
-                let ch = unsafe { *src.get_unchecked(pos) };
-                if (CHAR_CLASS[ch as usize] & CC_IDENT_CONT) != 0 {
-                    h = (h ^ (ch as u64)).wrapping_mul(FNV_PRIME);
-                    pos += 1;
-                } else if ch == b'-'
-                    && pos + 1 < end
-                    && (CHAR_CLASS[unsafe { *src.get_unchecked(pos + 1) } as usize]
-                        & (CC_LOWER | CC_DIGIT))
-                        != 0
-                {
-                    h = (h ^ (ch as u64)).wrapping_mul(FNV_PRIME);
-                    pos += 1;
-                } else {
-                    break;
+                let ch = src[pos];
+                if CHAR_CLASS[ch as usize] & CC_IDENT_CONT == 0 {
+                    match ch {
+                        b'?' => {}
+                        b'!' if pos + 1 == end || !matches!(src[pos + 1], b'(' | b'[' | b'{') => {}
+                        b'-' if pos + 1 < end => {
+                            let next = src[pos + 1];
+                            if !matches!(next, b'?' | b'!') &&
+                                CHAR_CLASS[next as usize] & (CC_IDENT_CONT | CC_DIGIT) != CC_IDENT_CONT { break; }
+                        }
+                        _ => break,
+                    }
                 }
+                h = (h ^ (ch as u64)).wrapping_mul(FNV_PRIME);
+                pos += 1;
             }
-            if is_keyword(&src[tok_start..pos]) {
-                kind = TOK_WORD;
-            }
-        } else if (cc & CC_UPPER) != 0 {
-            kind = TOK_CON;
-            while pos < end {
-                let ch = unsafe { *src.get_unchecked(pos) };
-                if (CHAR_CLASS[ch as usize] & CC_IDENT_CONT) != 0 {
-                    h = (h ^ (ch as u64)).wrapping_mul(FNV_PRIME);
-                    pos += 1;
-                } else {
-                    break;
-                }
-            }
+            if is_keyword(&src[tok_start..pos]) { kind = TOK_WORD; }
         } else if (cc & CC_DIGIT) != 0 {
             kind = TOK_INT;
             if c == b'0'
@@ -316,24 +257,21 @@ pub fn scan_slice_cpu(
                 }
             }
         } else if c == b'\'' {
-            if pos + 2 < end && unsafe { *src.get_unchecked(pos + 1) } == b'\\' {
+            // Skip one scalar or escape before testing for the closing
+            // quote. An escaped apostrophe is part of the payload.
+            let mut close = pos + 2;
+            if close < end && src[pos + 1] == b'\\' {
+                close += 1;
+                while close < end && !matches!(src[close], b'\'' | b'\n') { close += 1; }
+            } else {
+                while close < end && close < pos + 5 && src[close] & 0xc0 == 0x80 { close += 1; }
+            }
+            if close < end && src[close] == b'\'' {
                 kind = TOK_CHAR;
-                pos += 2;
-                while pos < end {
-                    let ch = unsafe { *src.get_unchecked(pos) };
-                    if ch == b'\'' || ch == b'\n' {
-                        break;
-                    }
-                    h = (h ^ (ch as u64)).wrapping_mul(FNV_PRIME);
-                    pos += 1;
+                for &byte in &src[pos + 1..close] {
+                    h = (h ^ byte as u64).wrapping_mul(FNV_PRIME);
                 }
-                if pos < end && unsafe { *src.get_unchecked(pos) } == b'\'' {
-                    pos += 1;
-                }
-            } else if pos + 2 < end && unsafe { *src.get_unchecked(pos + 2) } == b'\'' {
-                kind = TOK_CHAR;
-                h = (h ^ (unsafe { *src.get_unchecked(pos + 1) } as u64)).wrapping_mul(FNV_PRIME);
-                pos += 3;
+                pos = close + 1;
             } else {
                 kind = TOK_TICK_NAME;
                 pos += 1;
@@ -624,10 +562,11 @@ pub fn lex_and_split_cpu(slab: &SourceSlab) -> CpuTokenSlab {
                 let base = slice_offsets[s_idx] as usize;
                 let n = slice_counts[s_idx] as usize;
                 let mid = slab.slices[s_idx].mod_id;
+                let layout = col.get(mod_tok_ranges[mid as usize].0 as usize).copied().unwrap_or(0);
                 let mut depth = slice_init_depth[s_idx];
                 for i in 0..n {
                     let fl = unsafe { *flags.get_unchecked(base + i) };
-                    if (fl & FLAG_COL0) != 0 && depth == 0 {
+                    if (fl & FLAG_LINE_START) != 0 && depth == 0 && col[base + i] == layout {
                         out.push((mid, (base + i) as u32));
                     }
                     if (fl & FLAG_OPEN_DELIM) != 0 {

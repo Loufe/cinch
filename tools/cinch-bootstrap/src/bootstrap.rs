@@ -94,6 +94,14 @@ pub struct LinkShardCache {
     pub files: Vec<(PathBuf, String)>,
 }
 
+/// A preceding build of the same sources can supply specialization requests
+/// even when a different seed means its generated IR may legitimately differ.
+#[derive(Clone, Copy)]
+pub enum PreviousStage<'a> {
+    RootsOnly(&'a Path),
+    Compare(&'a Path),
+}
+
 impl BootstrapContext {
     pub fn from_env() -> Self {
         let root = sys::find_repo_root();
@@ -853,21 +861,16 @@ impl BootstrapContext {
             let data = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
             files.insert(rel, data);
         }
-        let mut abi_source = runtime_abi_source_for_root(&self.root, abi)?;
+        // Keep the logical version independent of the target and artifact
+        // readers. Name resolution and type syntax need only this leaf.
+        files.insert("cinch/runtime-abi.cinch".into(), runtime_abi_source(abi)?);
         // A genuine origin is not permission to bind a different root's native
         // inputs. Compare the one captured snapshot through the producer's
         // canonical framing; unavailable inputs leave logical collection intact.
         let selected = selected.filter(|artifact| self.seed_sources(&self.root).is_ok_and(
             |sources| artifact.matches_compiler_inputs(&sources, abi as u32, &self.host)));
-        let runtime_identity = selected.map(|artifact| {
-            let receipt = artifact.receipt();
-            (receipt.runtime_abi(), receipt.archive_sha256(), receipt.source_sha256(), receipt.target())
-        });
-        let runtime_record = selected.map(|artifact| artifact.receipt().to_json().to_canonical());
-        abi_source.extend_from_slice(runtime_abi_manifest::cinch_selected_runtime_declarations(
-            runtime_identity, runtime_record.as_deref(),
-        ).as_bytes());
-        files.insert("cinch/runtime-abi.cinch".into(), abi_source);
+        files.insert("cinch/runtime-artifact.cinch".into(),
+            selected_runtime_artifact_source(&self.root, abi, selected)?);
         let host_cinch = match target_triple {
             Some(triple) => host_source_for_triple(triple)?,
             None => host_source(&self.host)?,
@@ -1540,10 +1543,11 @@ impl BootstrapContext {
             } else {
                 None
             };
-            let compare_ir_with = if stage == 3 && !n_minus_1 {
-                Some(self.build.join("stage2"))
-            } else {
-                None
+            let previous_dir = self.build.join(format!("stage{}", stage - 1));
+            let previous = match (stage, n_minus_1) {
+                (3, true) => Some(PreviousStage::RootsOnly(&previous_dir)),
+                (3, false) => Some(PreviousStage::Compare(&previous_dir)),
+                _ => None,
             };
             return self.build_self_checked(
                 builder,
@@ -1556,7 +1560,7 @@ impl BootstrapContext {
                 true,
                 Some(&selected),
                 seed_kind,
-                compare_ir_with.as_deref(),
+                previous,
             );
         }
         let stage_started = Instant::now();
@@ -1819,7 +1823,7 @@ impl BootstrapContext {
         publish_interfaces: bool,
         selected: Option<&crate::base_artifact::AdmittedSelectedProvider>,
         seed_kind: Option<&str>,
-        compare_ir_with: Option<&Path>,
+        previous: Option<PreviousStage<'_>>,
     ) -> Result<PathBuf, String> {
         let fallback;
         let provider = match selected {
@@ -1876,6 +1880,20 @@ impl BootstrapContext {
             "frontend_mode".into(),
             Json::Str("per-module-objects".into()),
         );
+        // A whole-stage hit bypasses the per-module root keys. Include
+        // the pinned requests here too, invalidating receipts produced
+        // before fresh and resumed passes used the same unit order.
+        let root_pin = self.root.join("compiler/pins/module-object-roots.json");
+        let roots_hash = if root_pin.is_file() {
+            Json::Str(sha256::file_hash(&root_pin).map_err(|e| format!("hash module roots: {e}"))?)
+        } else {
+            Json::Null
+        };
+        input_map.insert("module_object_roots_sha256".into(), roots_hash);
+        let import_scalars = opt_level > 0 && env::var("CINCH_SCALAR_IMPORTS").as_deref() == Ok("1");
+        if import_scalars {
+            input_map.insert("scalar_imports".into(), Json::Int(1));
+        }
         input_map.insert(
             "interface_package_sha256".into(),
             Json::Str(package_hash.clone()),
@@ -1950,7 +1968,11 @@ impl BootstrapContext {
                 );
             }
         }
-        let base = crate::module_build::Base::from_provider(provider, directory, &clang)?;
+        let base = if import_scalars {
+            crate::module_build::Base::with_scalar_imports(provider, directory, &clang)?
+        } else {
+            crate::module_build::Base::from_provider(provider, directory, &clang)?
+        };
         let filtered_files: BTreeMap<String, Vec<u8>> = files
             .iter()
             .filter(|(rel, _)| {
@@ -1968,6 +1990,11 @@ impl BootstrapContext {
             .unwrap_or_else(|| self.build.join("shard-cache"));
         let cache = std::sync::Arc::new(shard_ir::ObjectCache::new(obj_cache_dir, &clang)?);
 
+        let (roots_from, compare_ir_with) = match previous {
+            Some(PreviousStage::Compare(dir)) => (Some(dir), Some(dir)),
+            Some(PreviousStage::RootsOnly(dir)) => (Some(dir), None),
+            None => (None, None),
+        };
         let (compare_modules, compare_main_ir) = if let Some(prev_dir) = compare_ir_with {
             let prev_manifest = prev_dir.join("modules.json");
             if prev_manifest.is_file() {
@@ -1999,7 +2026,7 @@ impl BootstrapContext {
         }
 
         let mut extra_roots = Vec::new();
-        if let Some(prev_dir) = compare_ir_with {
+        if let Some(prev_dir) = roots_from {
             let prev_roots = prev_dir.join("discovered-roots.json");
             if prev_roots.is_file() {
                 extra_roots.push(prev_roots);
@@ -2616,7 +2643,7 @@ impl BootstrapContext {
                     true,
                     Some(&selected),
                     None,
-                    Some(&second),
+                    Some(PreviousStage::Compare(&second)),
                 )?;
                 converged = self.stages_match(&second, &third)?;
             }
@@ -3528,9 +3555,19 @@ pub fn runtime_abi_source(abi: i64) -> Result<Vec<u8>, String> {
 
 /// Retain the actual runtime implementation identity in generated compiler inputs.
 /// Missing source inputs disable physical observations without changing logical ABI checks.
-pub fn runtime_abi_source_for_root(root: &Path, abi: i64) -> Result<Vec<u8>, String> {
-    let mut source = runtime_abi_source(abi)?;
-    source.extend_from_slice(runtime_abi_manifest::cinch_runtime_binding_code().as_bytes());
+pub fn runtime_artifact_source(root: &Path, abi: i64) -> Result<Vec<u8>, String> {
+    selected_runtime_artifact_source(root, abi, None)
+}
+
+fn selected_runtime_artifact_source(
+    root: &Path,
+    abi: i64,
+    selected: Option<&crate::runtime_build::RuntimeArtifactAuthority>,
+) -> Result<Vec<u8>, String> {
+    if !RUNTIME_ABIS.contains(&abi) {
+        return Err(format!("unsupported compiler runtime ABI: {abi}"));
+    }
+    let mut source = runtime_abi_manifest::cinch_runtime_binding_code().as_bytes().to_vec();
     source.extend_from_slice(runtime_abi_manifest::cinch_foreign_operation_declarations().as_bytes());
     source.extend_from_slice(runtime_abi_manifest::cinch_builtin_operation_declarations().as_bytes());
     source.extend_from_slice(runtime_abi_manifest::cinch_builtin_cabi_declarations().as_bytes());
@@ -3551,6 +3588,14 @@ pub fn runtime_abi_source_for_root(root: &Path, abi: i64) -> Result<Vec<u8>, Str
     source.extend_from_slice(
         runtime_abi_manifest::cinch_identity_declarations(implementation.as_deref()).as_bytes()
     );
+    let runtime_identity = selected.map(|artifact| {
+        let receipt = artifact.receipt();
+        (receipt.runtime_abi(), receipt.archive_sha256(), receipt.source_sha256(), receipt.target())
+    });
+    let runtime_record = selected.map(|artifact| artifact.receipt().to_json().to_canonical());
+    source.extend_from_slice(runtime_abi_manifest::cinch_selected_runtime_declarations(
+        runtime_identity, runtime_record.as_deref(),
+    ).as_bytes());
     Ok(source)
 }
 

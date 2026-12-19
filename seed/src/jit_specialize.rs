@@ -60,7 +60,7 @@ pub fn specialize_program_for_host_mask(
     // cross-feature barriers.
     if host_mask != 0 {
         for f in &mut program.fns {
-            if let Some((_, pmask)) = promoted_units.iter().find(|(u, _)| u == &f.id.0) {
+            if let Some((_, pmask)) = promoted_units.iter().find(|(u, _)| u == &f.id.symbol()) {
                 f.hints.required_isa |= *pmask;
             } else if f.prim.is_none() && f.ctor.is_none() {
                 f.hints.required_isa |= host_mask;

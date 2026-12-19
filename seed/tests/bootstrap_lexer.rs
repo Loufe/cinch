@@ -18,19 +18,10 @@
 //! `CINCH_HEAP_LIMIT`, or the stack overflowing) name the source that was
 //! too big instead of failing the sweep.
 //!
-//! The default corpus is BOUNDED: the `prim` acceptance fixtures (which
-//! carry the attribute, `prim` body and tick lexemes this rung adds), the
-//! smallest prelude modules that exercise layout, and the synthetic
-//! sources. The whole-prelude sweep the ladder's contract asks for is
-//! `the_whole_prelude_lexes_and_agrees_with_the_compiler` below, marked
-//! `#[ignore]` because it is not green yet: it runs the same assertions
-//! over every prelude module, both example trees and the
-//! synthetics, one bounded run per source, and the sweep stops at
-//! `prelude/data/big-decimal.cinch`, where the compiled program dies on
-//! SIGSEGV with no diagnostic (a runtime crash, not a `LexedFail`). Run it
-//! with:
-//!
-//!   cargo test --test bootstrap_lexer -- --ignored --nocapture
+//! The bounded corpus covers primitive declarations, layout, attributes,
+//! tick names and multibyte lookahead under each supported line ending.
+//! The full sweep also checks the standard library and both example trees.
+//! Run both with `cargo test --test bootstrap_lexer`.
 //!
 //! The program is a real artifact, built through `cinch::driver` and run
 //! with its project directory as the working directory (it reads and writes
@@ -130,6 +121,8 @@ fn canon(tok: &cinch::lexer::Token) -> String {
         Tok::Else => ("kw", "else".into()),
         Tok::Case => ("kw", "case".into()),
         Tok::Of => ("kw", "of".into()),
+        Tok::Try => ("kw", "try".into()),
+        Tok::Catch => ("kw", "catch".into()),
         Tok::Do => ("kw", "do".into()),
         Tok::Handle => ("kw", "handle".into()),
         Tok::With => ("kw", "with".into()),
@@ -151,13 +144,13 @@ fn canon(tok: &cinch::lexer::Token) -> String {
         Tok::Resume => ("kw", "resume".into()),
         Tok::Meta => ("kw", "meta".into()),
         Tok::Fact => ("kw", "fact".into()),
-        Tok::Colon => ("punct", ":".into()),
-        Tok::QualSlash => ("punct", "/".into()),
-        Tok::ProjDot => ("punct", ".".into()),
-        Tok::OpticDot => ("punct", ".".into()),
+        Tok::Colon => ("colon", ":".into()),
+        Tok::QualSlash => ("qualslash", "/".into()),
+        Tok::ProjDot => ("projdot", ".".into()),
+        Tok::OpticDot => ("opticdot", ".".into()),
         Tok::Arrow => ("punct", "->".into()),
         Tok::LArrow => ("punct", "<-".into()),
-        Tok::LArrowOpt => ("punct", "<-?".into()),
+        Tok::LArrowOpt => ("larrowopt", "<-?".into()),
         Tok::Darrow => ("punct", "=>".into()),
         Tok::LQuote => ("punct", "[|".into()),
         Tok::RQuote => ("punct", "|]".into()),
@@ -233,15 +226,19 @@ fn bounded_corpus(root: &Path) -> Vec<(String, String)> {
     for rel in [
         "tests/fixtures/prim/bodies.cinch",
         "tests/fixtures/prim/laws.cinch",
-        "prelude/relation/eq.cinch",
-        "prelude/data/compose.cinch",
-        "prelude/data/ordering.cinch",
+        "../packages/stdlib/relation/eq.cinch",
+        "../packages/stdlib/data/compose.cinch",
+        "../packages/stdlib/data/ordering.cinch",
     ] {
         corpus.push(real(root, rel));
     }
     corpus.push(("synthetic-attrs.cinch".into(), attrs_src().to_string()));
     corpus.push(("synthetic-ticks.cinch".into(), ticks_src().to_string()));
     corpus.push(("synthetic-sigils.cinch".into(), sigils_src().to_string()));
+    let scalars = common::cinch_corpus::source("bootstrap_lexer", "scalar_lookahead");
+    for (name, ending) in [("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")] {
+        corpus.push((format!("scalars-{name}.cinch"), scalars.replace('\n', ending)));
+    }
     corpus
 }
 

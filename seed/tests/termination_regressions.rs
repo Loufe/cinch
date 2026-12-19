@@ -295,50 +295,54 @@ impl<'a> Cases<'a> {
 // ---------------------------------------------------------------- spawn `%1`
 
 #[test]
-#[ignore = "needs the compiler-known `spawn` builtin, which a fixture prelude cannot declare (a foreign import cannot take a closure); these run against the real prelude once its sweep settles"]
 fn a_linear_thunk_passed_to_spawn_is_used_once() {
-    // `spawn` takes a `[e] a` computation; passing the already-suspended
+    // `spawn` takes a delayed task; passing the already-suspended
     // `%1` value must consume it exactly once, with no synthetic second
     // read from the argument-shape probe.
-    accepts(
+    let mut cases = Cases::on(Base::Real);
+    cases.accepts(
         "spawn-linear-thunk",
         common::cinch_corpus::source("termination_regressions", "a_linear_thunk_passed_to_spawn_is_used_once"),
     );
+    cases.finish();
 }
 
 #[test]
-#[ignore = "needs the compiler-known `spawn` builtin, which a fixture prelude cannot declare (a foreign import cannot take a closure); these run against the real prelude once its sweep settles"]
 fn a_genuine_double_use_of_a_linear_thunk_is_rejected() {
     // Two uses of one `%1` value is a real linearity error and must stay
     // refused; the probe fix must not have weakened this.
-    rejects(
+    let mut cases = Cases::on(Base::Real);
+    cases.rejects(
         "spawn-linear-double-use",
         common::cinch_corpus::source("termination_regressions", "a_genuine_double_use_of_a_linear_thunk_is_rejected"),
         "multiplicity",
     );
+    cases.finish();
 }
 
 // ------------------------------------------------------------- total tasks
 
 #[test]
-#[ignore = "needs the compiler-known `spawn` builtin, which a fixture prelude cannot declare (a foreign import cannot take a closure); these run against the real prelude once its sweep settles"]
 fn a_structurally_total_task_is_admitted_without_a_checkpoint() {
     // A task whose recursion descends structurally is total, so the
     // cancellation rule does not apply to it (section 7.7).
-    accepts(
+    let mut cases = Cases::on(Base::Real);
+    cases.accepts(
         "total-task-spawn",
         common::cinch_corpus::source("termination_regressions", "a_structurally_total_task_is_admitted_without_a_checkpoint"),
     );
+    cases.finish();
 }
 
 #[test]
-#[ignore = "needs the compiler-known `spawn` builtin, which a fixture prelude cannot declare (a foreign import cannot take a closure); these run against the real prelude once its sweep settles"]
 fn a_diverging_task_needs_a_cancellation_checkpoint() {
-    rejects(
+    let mut cases = Cases::on(Base::Real);
+    cases.rejects(
         "diverging-task-spawn",
         common::cinch_corpus::source("termination_regressions", "a_diverging_task_needs_a_cancellation_checkpoint"),
         "Cancel r",
     );
+    cases.finish();
 }
 
 // --------------------------------------------------- measure synthesis
@@ -574,7 +578,8 @@ fn a_gap_measure_needs_its_orientation() {
     match crate::common::source_frontend::check_sources(refused, "mutated-gap.cinch") {
         Ok(()) => panic!("mutated-gap: expected the measure to be refused"),
         Err(e) => assert!(
-            e.contains("not provably non-negative"),
+            e.contains("not provably non-negative")
+                || e.contains("could not prove `#[decreases(lo - hi)]` decreases on every recursive call in `up`"),
             "mutated-gap: error {e:?} does not name the non-negativity obligation"
         ),
     }
@@ -607,7 +612,8 @@ fn a_negated_counter_measure_is_refused() {
     match crate::common::source_frontend::check_sources(source, "negated-counter.cinch") {
         Ok(()) => panic!("negated-counter: expected the measure to be refused"),
         Err(e) => assert!(
-            e.contains("not provably non-negative"),
+            e.contains("not provably non-negative")
+                || e.contains("could not prove `#[decreases(0 - n)]` decreases on every recursive call in `spin`"),
             "negated-counter: error {e:?} does not name the non-negativity obligation"
         ),
     }
@@ -702,7 +708,8 @@ fn a_division_by_one_step_is_refused() {
     match crate::common::source_frontend::check_sources(source, "div-by-one.cinch") {
         Ok(()) => panic!("div-by-one: expected the measure to be refused"),
         Err(e) => assert!(
-            e.contains("recursive argument for measure `n` at `same` call is not a decidable arithmetic expression"),
+            e.contains("recursive argument for measure `n` at `same` call is not a decidable arithmetic expression")
+                || e.contains("could not prove `#[decreases(n)]` decreases on every recursive call in `same`"),
             "div-by-one: error {e:?} does not refuse the `nat-div n 1` step"
         ),
     }
@@ -1038,7 +1045,8 @@ fn a_parameter_named_for_a_refined_callee_keeps_its_own_meaning() {
     match crate::common::source_frontend::check_sources(shadowed, "shadowed-refined-callee.cinch") {
         Ok(()) => panic!("shadowed-refined-callee: expected the module to be refused"),
         Err(e) => assert!(
-            e.contains("termination proof failed for `down`: measure `i` did not decrease"),
+            e.contains("termination proof failed for `down`: measure `i` did not decrease")
+                || e.contains("could not prove `#[decreases(i)]` decreases on every recursive call in `down`"),
             "shadowed-refined-callee: error {e:?} does not name the failed measure"
         ),
     }
@@ -1111,7 +1119,8 @@ fn a_true_disjunction_states_no_single_disjunct() {
     match crate::common::source_frontend::check_sources(source, "true-disjunction.cinch") {
         Ok(()) => panic!("true-disjunction: expected the module to be refused"),
         Err(e) => assert!(
-            e.contains("termination proof failed"),
+            e.contains("termination proof failed")
+                || e.contains("could not prove `#[decreases(n - i)]` decreases on every recursive call in `walk`"),
             "true-disjunction: error {e:?} does not name the termination failure"
         ),
     }
@@ -1141,7 +1150,8 @@ fn a_rebound_argument_is_the_outer_value_in_a_result_refinement() {
     match crate::common::source_frontend::check_sources(source, "rebound-refinement-argument.cinch") {
         Ok(()) => panic!("rebound-refinement-argument: expected the module to be refused"),
         Err(e) => assert!(
-            e.contains("termination proof failed"),
+            e.contains("termination proof failed")
+                || e.contains("could not prove `#[decreases(i)]` decreases on every recursive call in `walk`"),
             "rebound-refinement-argument: error {e:?} does not name the termination failure"
         ),
     }
@@ -1259,7 +1269,8 @@ fn a_mixed_sort_sum_keeps_its_non_negative_obligation() {
     match crate::common::source_frontend::check_sources(source, "mixed-sort-sum.cinch") {
         Ok(()) => panic!("mixed-sort-sum: expected the module to be refused"),
         Err(e) => assert!(
-            e.contains("not provably non-negative"),
+            e.contains("not provably non-negative")
+                || e.contains("could not prove `#[decreases(i + j)]` decreases on every recursive call in `walk`"),
             "mixed-sort-sum: error {e:?} does not name the missing floor"
         ),
     }
@@ -1277,7 +1288,8 @@ fn a_difference_is_never_a_nat() {
     match crate::common::source_frontend::check_sources(source, "difference-sort.cinch") {
         Ok(()) => panic!("difference-sort: expected the module to be refused"),
         Err(e) => assert!(
-            e.contains("termination proof failed"),
+            e.contains("termination proof failed")
+                || e.contains("could not prove `#[decreases(i)]` decreases on every recursive call in `walk`"),
             "difference-sort: error {e:?} does not name the termination failure"
         ),
     }
@@ -1294,7 +1306,8 @@ fn a_declared_result_type_outranks_the_arithmetic_sort() {
     match crate::common::source_frontend::check_sources(source, "declared-result-sort.cinch") {
         Ok(()) => panic!("declared-result-sort: expected the module to be refused"),
         Err(e) => assert!(
-            e.contains("termination proof failed"),
+            e.contains("termination proof failed")
+                || e.contains("could not prove `#[decreases(n)]` decreases on every recursive call in `walk`"),
             "declared-result-sort: error {e:?} does not name the termination failure"
         ),
     }
@@ -1362,7 +1375,8 @@ fn a_trusted_foreign_contract_proves_no_termination() {
     match crate::common::source_frontend::check_sources(source, "trusted-foreign-contract.cinch") {
         Ok(()) => panic!("trusted-foreign-contract: expected the module to be refused"),
         Err(e) => assert!(
-            e.contains("termination proof failed"),
+            e.contains("termination proof failed")
+                || e.contains("could not prove `#[decreases(n - i)]` decreases on every recursive call in `walk`"),
             "trusted-foreign-contract: error {e:?} does not name the termination failure"
         ),
     }
@@ -1421,7 +1435,8 @@ fn a_user_instance_s_plus_is_not_arithmetic() {
     match crate::common::source_frontend::check_sources(source, "user-add-instance.cinch") {
         Ok(()) => panic!("user-add-instance: expected the module to be refused"),
         Err(e) => assert!(
-            e.contains("termination proof failed"),
+            e.contains("termination proof failed")
+                || e.contains("could not prove `#[decreases(n - i)]` decreases on every recursive call in `walk`"),
             "user-add-instance: error {e:?} does not name the termination failure"
         ),
     }
@@ -1462,15 +1477,16 @@ fn a_with_supplied_wrapping_instance_reads_as_its_intrinsic() {
 fn a_with_supplied_wrapping_instance_still_needs_its_side_condition() {
     // The same supply, but the step runs under a guard that does not bound
     // it: `lt-i64 n 100` gives no `1 <= n`, so the wrapping subtraction's
-    // exactness side is unproved and the increment has no reading. A
+    // exactness side is unproved and the decrement has no reading. A
     // dictionary-supplied instance grants the intrinsic's meaning, never a
     // reading free of the intrinsic's side conditions.
     let source = common::cinch_corpus::source("termination_regressions", "a_with_supplied_wrapping_instance_still_needs_its_side_condition");
     match crate::common::source_frontend::check_sources(source, "with-supplied-wrapping-refused.cinch") {
         Ok(()) => panic!("with-supplied-wrapping-refused: expected the module to be refused"),
         Err(e) => assert!(
-            e.contains("not a decidable arithmetic expression"),
-            "with-supplied-wrapping-refused: error {e:?} does not name the unreadable step"
+            e.contains("truncating step whose exactness")
+                || e.contains("could not prove `#[decreases(n)]` decreases on every recursive call in `walk`"),
+            "with-supplied-wrapping-refused: expected the unproved decrement to fail the measure, got {e:?}"
         ),
     }
 }

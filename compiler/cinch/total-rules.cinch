@@ -1,25 +1,36 @@
 -- Shared static semantics for textual and packed checked bodies.
 
-import data/char (is-ascii-digit)
-import data/list (elem, all)
+import data/bytes (bytes-get, bytes-len)
+import data/list (elem)
+import data/string (string-to-bytes)
 
 export valid-sort, decimal-number, operation-type
 
 valid-sort: String -> Bool
 valid-sort name = elem name ["Nat", "Int", "Bool", "Bytes", "I64"]
-decimal-digits: List Char -> Bool
-decimal-digits chars = all is-ascii-digit chars
-trim-zeros: List Char -> List Char
-trim-zeros chars = case chars of char : next : rest -> if char-code char == 48 then trim-zeros (next : rest) else chars; other -> chars
-i64-digits: Bool -> List Char -> Bool
-i64-digits negative digits = let value = pack (trim-zeros digits) in
-  string-length value < 19 || (string-length value == 19 && string-compare value (if negative then "9223372036854775808" else "9223372036854775807") <= 0)
+-- Admission validates the spelling without materializing an arbitrary
+-- precision integer. For I64, stop before a multiply could overflow and
+-- compare the last digit against the signed limit. Leading zeros are free.
+decimal-digits: Bytes -> Nat -> Bool -> Nat -> Nat -> Bool
+decimal-digits bs i bounded last-digit magnitude =
+  if i >= bytes-len bs then True else
+    let code = bytes-get bs i in
+    if code < 48 || code > 57 then False
+    else if not bounded then decimal-digits bs (i + 1) False last-digit 0
+    else if magnitude < 922337203685477580 then
+      decimal-digits bs (i + 1) True last-digit (magnitude * 10 + (code - 48))
+    else magnitude == 922337203685477580 && code - 48 <= last-digit && i + 1 == bytes-len bs
+
 decimal-number: String -> String -> Bool
-decimal-number sort value = case unpack value of
-  [] -> False
-  char : rest -> if char-code char == 45 then
-    not (sort == "Nat") && (sort == "Int" || sort == "I64") && (case rest of [] -> False; other -> decimal-digits rest && (not (sort == "I64") || i64-digits True rest))
-    else (sort == "Nat" || sort == "Int" || sort == "I64") && decimal-digits (char : rest) && (not (sort == "I64") || i64-digits False (char : rest))
+decimal-number sort value =
+  let bs = string-to-bytes value in
+  if bytes-len bs == 0 then False else
+    let negative = bytes-get bs 0 == 45
+        start = if negative then 1 else 0
+        bounded = sort == "I64"
+    in (bounded || sort == "Int" || (sort == "Nat" && not negative))
+      && start < bytes-len bs
+      && decimal-digits bs start bounded (if negative then 8 else 7) 0
 
 operation-type: String -> Option (List String, String)
 operation-type name =

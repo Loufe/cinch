@@ -1,0 +1,76 @@
+
+export closure-extension-check
+
+-- Distinct digests make stale edges distinguishable.
+closure-member: String -> List (String, String) -> LoadedInterface
+closure-member name refs =
+  let doc = JObj "instances" JArrEnd (JObj "signatures" JArrEnd JObjEnd) in
+  LoadedInterface True name name (JObj "exports" doc JObjEnd) "" [] [] refs (export-entries name [] doc) [] [] None
+
+closure-padding: Nat -> String -> List LoadedInterface
+closure-padding remaining name =
+  if remaining == 0 then []
+  else closure-member name [] : closure-padding (remaining - 1) (string-concat name "x")
+
+-- Use the same decoded references with two different re-export graphs.
+-- The second lookup must not inherit the first graph's successful check.
+native-graph-check: ClosureIndex -> Bool
+native-graph-check closures =
+  let external = interface-global "root.value"
+      local = interface-global "leaf.private"
+      ref = JArr (JStr "EVar") (JArr (JStr external) JArrEnd)
+      local-ref = JArr (JStr "EVar") (JArr (JStr local) JArrEnd)
+      declarations = JArr local-ref (JArr ref (JArr ref JArrEnd))
+      native = JObj "declarations" declarations JObjEnd
+      doc = JObj "native_module" native JObjEnd
+      entry = export-entries "leaf" [] doc
+      client = LoadedInterface True "leaf" "leaf" (JObj "exports" doc JObjEnd) "" [] [] [] entry [] [] None
+      admitted = hash-map-insert "root.value" ["left"] hash-map-empty
+      unrelated = hash-map-insert "root.value" ["side"] hash-map-empty
+  in case verify-native-set-with admitted [client] closures of
+    Err _ -> False
+    Ok _ -> case verify-native-set-with unrelated [client] closures of
+      Err _ -> True
+      Ok _ -> False
+
+closure-graph-status: BaseInterfaceContext -> List LoadedInterface -> Int
+closure-graph-status base batch = case extend-validated-interfaces base batch of
+  Err _ -> 1
+  Ok checked ->
+    let leaf = closure-of "leaf" (checked.closures)
+        side = closure-of "side" (checked.closures)
+    in if not (name-in "root" leaf) then 2
+       else if not (name-in "left" leaf) then 3
+       else if not (name-in "right" leaf) then 4
+       else if not (name-in "leaf" leaf) then 5
+       else if name-in "side" leaf then 6
+       else if name-in "x" leaf then 7
+       else if name-in "missing" leaf then 8
+       else if name-in "leaf" side then 9
+       else if not (name-in "side" side) then 10
+       else if native-graph-check (checked.closures) then 0 else 11
+
+closure-extension-check: Int
+closure-extension-check =
+  let root = closure-member "root" []
+      left = closure-member "left" [("root", "root")]
+      right = closure-member "right" [("root", "root")]
+      side = closure-member "side" []
+      leaf = closure-member "leaf" [("left", "left"), ("right", "right"), ("root", "root")]
+      cycle = closure-member "loop" [("loop", "loop")]
+      stale = closure-member "stale" [("root", "wrong")]
+  in case validate-interfaces (root : (closure-padding 127 "x" <> [left])) of
+    Err _ -> 30
+    Ok checked -> case prepare-base-interface-context checked of
+      Err _ -> 31
+      Ok base ->
+        let ordered = closure-graph-status base [right, side, leaf]
+            shuffled = closure-graph-status base [leaf, side, right]
+        in if ordered /= 0 then ordered
+           else if shuffled /= 0 then 12 + shuffled
+           else if name-in "right" (closure-of "left" (checked.closures)) then 32
+           else case extend-validated-interfaces base [cycle] of
+             Ok _ -> 33
+             Err _ -> case extend-validated-interfaces base [stale] of
+               Ok _ -> 34
+               Err _ -> 0

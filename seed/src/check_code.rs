@@ -87,9 +87,9 @@ impl Checker {
     ) -> Result<ECore> {
         let core = self.fn_ref(value, types, span)?;
         let mut calls = self.stage_calls.borrow_mut();
-        let id = GlobalId(format!("<checked-stage-call:{}>", calls.len()).into());
+        let id = GlobalId::from_interned(format!("<checked-stage-call:{}>", calls.len()).into());
         calls.insert(
-            id.0.to_string(),
+            id.to_string(),
             StageCall {
                 target: fn_id(&value.module, &value.name),
                 arguments,
@@ -115,8 +115,8 @@ impl Checker {
         types: StageTypeBindings,
     ) -> GlobalId {
         cx.fresh += 1;
-        let id = GlobalId(format!("<stage-invocation:{}>", cx.fresh).into());
-        cx.invocations.insert(id.0.to_string(), (target, types));
+        let id = GlobalId::from_interned(format!("<stage-invocation:{}>", cx.fresh).into());
+        cx.invocations.insert(id.to_string(), (target, types));
         id
     }
 
@@ -150,7 +150,7 @@ impl Checker {
         cx: &mut StageCx,
         call: &StageCall,
     ) -> Result<StageTypeBindings> {
-        let Some((source, native)) = self.stage_definition_scopes.get(call.target.0.as_str()).cloned()
+        let Some((source, native)) = self.stage_definition_scopes.get(call.target.as_str()).cloned()
         else {
             return Ok(StageTypeBindings::default());
         };

@@ -10,7 +10,9 @@ use crate::json::{self, Json};
 use crate::sha256;
 use crate::sys;
 
-pub const SCHEMA: i64 = 2;
+// Private LLVM function names now use the logical source_filename.
+// A path-qualified profile would silently miss them on a new build.
+pub const SCHEMA: i64 = 3;
 pub const TOOLKIT: &[&str] = &[
     "text/lex",
     "text/scan",

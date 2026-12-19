@@ -1,5 +1,6 @@
 -- | Checked defining field facts for task properties, separate from runtime constructor authority.
 import cinch/ast
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import cinch/type/syntax (KFun, KRegion, KType, Kind, Quant, UApp, UArg, UBound, UCon, UEnd, UFun, UPi, URow, UTuple, UType, borrow-constructor-kind)
 import cinch/type/pretty (empty-store)
 import cinch/type/subst (free-metas, kind-equal, store-errors, type-kind, unify, valid-type)
@@ -22,6 +23,7 @@ import relation/eq (Eq)
 export UsageShape (..), Eq_UsageShape, usage-single-field, usage-fields-for, read-usage-shape, usage-fields-json, usage-fields-json-with-nominals
 export export-share-usage-shape, read-share-usage-shape
 export mult-usage-key, export-mult-usage-shape, read-mult-usage-shape, source-mult-usage-shape
+export UsageCache, empty-usage-cache, cache-usage-row, usage-decoder
 export usage-equal, usage-shape-closed, prepare-usage-shape, usage-json-references
 export UsageConstructor (..), usage-constructor-claims, usage-constructor-key, usage-constructor-agrees
 
@@ -243,6 +245,29 @@ read-usage-shape: (seq: ResultSequencing String) => (String -> Option Kind) -> J
 read-usage-shape kinds row = do
   header <- read-usage-header row
   admit-usage-header header (\unit -> decode-usage-fields header) kinds
+
+-- Worker-local syntax cache. The identity narrows the lookup, but only
+-- an exact defining contract can supply the decoder. Never cache the
+-- verdict from a particular client's kind context.
+data UsageCache
+  | UsageCache: (HashMap String (Json, (String -> Option Kind) -> Result String UsageShape)) -> UsageCache
+empty-usage-cache: UsageCache
+empty-usage-cache = UsageCache hash-map-empty
+cached-usage: UsageCache -> String -> Json -> Option ((String -> Option Kind) -> Result String UsageShape)
+cached-usage (UsageCache entries) name row = case hash-map-lookup name entries of
+  Some (old, decode) | json-eq old row -> Some decode
+  other -> None
+cache-usage-row: UsageCache -> Json -> UsageCache
+cache-usage-row cache row = case field "identity" row of
+  JStr name -> (case cached-usage cache name row of
+    Some known -> cache
+    None -> (case cache of
+      UsageCache entries -> UsageCache (hash-map-insert name (row, prepare-usage-shape row) entries)))
+  other -> cache
+usage-decoder: UsageCache -> String -> Json -> ((String -> Option Kind) -> Result String UsageShape)
+usage-decoder cache name row = case cached-usage cache name row of
+  Some decode -> decode
+  None -> prepare-usage-shape row
 
 -- The decoded fields only depend on the immutable contract. The owner
 -- kind still has to agree with each compilation's live kind context.

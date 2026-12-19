@@ -1979,10 +1979,10 @@ impl ObjectCache {
         })
     }
 
-    pub fn key(&self, shard: &Path, flags: &[String]) -> Result<PathBuf, String> {
-        let mut parts = Vec::with_capacity(2 + flags.len());
-        parts.push(self.toolchain.clone());
-        parts.push(sha256::file_hash(shard).map_err(|e| format!("hash {}: {e}", shard.display()))?);
+    // Snapshot the profile identity once per compilation batch. Clang still
+    // receives the original path. Never retain this across build passes.
+    pub(crate) fn normalized_flags(flags: &[String]) -> Result<Vec<String>, String> {
+        let mut parts = Vec::with_capacity(flags.len());
         for flag in flags {
             if let Some(path) = Self::profile_use_path(flag) {
                 let digest = sha256::file_hash(path)
@@ -1992,10 +1992,25 @@ impl ObjectCache {
                 parts.push(flag.clone());
             }
         }
-        let identity = parts.join("\0");
-        Ok(self
-            .directory
-            .join(format!("{}.o", sha256::digest(identity.as_bytes()))))
+        Ok(parts)
+    }
+
+    pub fn key(&self, shard: &Path, flags: &[String]) -> Result<PathBuf, String> {
+        self.shard_key(shard, &Self::normalized_flags(flags)?)
+    }
+
+    pub(crate) fn shard_key(&self, shard: &Path, normalized: &[String]) -> Result<PathBuf, String> {
+        let hash = sha256::file_hash(shard).map_err(|e| format!("hash {}: {e}", shard.display()))?;
+        Ok(self.key_for_digest(&hash, normalized))
+    }
+
+    pub(crate) fn key_for_digest(&self, hash: &str, normalized: &[String]) -> PathBuf {
+        let mut identity = format!("{}\0{hash}", self.toolchain);
+        for flag in normalized {
+            identity.push('\0');
+            identity.push_str(flag);
+        }
+        self.directory.join(format!("{}.o", sha256::digest(identity.as_bytes())))
     }
 
     pub fn fetch(&mut self, entry: &Path, obj: &Path) -> bool {
@@ -2059,6 +2074,59 @@ pub fn compile_shards(
     Ok((code, log))
 }
 
+/// Resolve Apple's system launcher once for a batch of IR files. The launcher
+/// selects both the toolchain and the SDK. Bypassing it without the latter
+/// changes the target SDK recorded by Clang. Leave custom drivers alone.
+pub fn ir_driver(
+    clang: &str,
+    environment: Option<&BTreeMap<String, String>>,
+    extra: &[String],
+) -> (String, Vec<String>) {
+    let fallback = || (clang.to_owned(), extra.to_vec());
+    if !cfg!(target_os = "macos") || clang != "/usr/bin/clang" {
+        return fallback();
+    }
+    let override_set = match environment {
+        Some(vars) => vars.get("CINCH_CLANG").is_some_and(|s| !s.is_empty()),
+        None => env::var_os("CINCH_CLANG").is_some_and(|s| !s.is_empty()),
+    };
+    if override_set || extra.iter().any(|f| f.starts_with("-isysroot") || f.starts_with("--sysroot")) {
+        return fallback();
+    }
+    let lookup = |args: &[&str]| {
+        let mut cmd = Command::new("/usr/bin/xcrun");
+        if let Some(vars) = environment {
+            cmd.env_clear().envs(vars);
+        }
+        let out = cmd.args(args).output().ok()?;
+        let path = String::from_utf8(out.stdout).ok()?.trim_end().to_owned();
+        (out.status.success() && Path::new(&path).is_absolute()).then_some(path)
+    };
+    let Some(driver) = lookup(&["--find", "clang"]) else {
+        return fallback();
+    };
+    let Some(sdk) = lookup(&["--show-sdk-path"]) else {
+        return fallback();
+    };
+    if !sys::is_executable(Path::new(&driver)) || !Path::new(&sdk).is_dir() {
+        return fallback();
+    }
+    let mut flags = vec!["-isysroot".to_owned(), sdk];
+    flags.extend_from_slice(extra);
+    (driver, flags)
+}
+
+/// Shared defaults for compiling LLVM IR to an object. Apple Clang otherwise
+/// launches a separate cc1 process for each module or shard. Keep extra flags
+/// last so explicit driver options still take precedence.
+pub fn ir_compile_flags(opt: impl std::fmt::Display) -> Vec<String> {
+    let mut flags = vec![format!("-O{opt}"), "-Wno-override-module".to_string()];
+    if cfg!(target_os = "macos") {
+        flags.push("-fintegrated-cc1".into());
+    }
+    flags
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compile_shards_measured(
     shards: &[PathBuf],
@@ -2072,16 +2140,18 @@ pub fn compile_shards_measured(
     mut cache: Option<&mut ObjectCache>,
 ) -> Result<(i32, String, sys::ProcUsage), String> {
     let batch_started = std::time::Instant::now();
-    let mut flags = vec![format!("-O{opt_level}"), "-Wno-override-module".to_string()];
-    flags.extend(extra.iter().cloned());
+    let (driver, extra) = ir_driver(clang, env, extra);
+    let mut flags = ir_compile_flags(opt_level);
+    flags.extend(extra);
 
     let mut entries: Vec<Option<PathBuf>> = Vec::with_capacity(shards.len());
-    for shard in shards {
-        if let Some(ref c) = cache {
-            entries.push(Some(c.key(shard, &flags)?));
-        } else {
-            entries.push(None);
+    if let Some(ref c) = cache {
+        let normalized = ObjectCache::normalized_flags(&flags)?;
+        for shard in shards {
+            entries.push(Some(c.shard_key(shard, &normalized)?));
         }
+    } else {
+        entries.resize(shards.len(), None);
     }
 
     let mut pending = Vec::new();
@@ -2097,7 +2167,7 @@ pub fn compile_shards_measured(
 
     let mut commands = Vec::with_capacity(pending.len());
     for &k in &pending {
-        let mut cmd = vec![clang.to_string()];
+        let mut cmd = vec![driver.clone()];
         cmd.extend(flags.iter().cloned());
         cmd.push("-c".into());
         cmd.push(shards[k].to_string_lossy().into_owned());
@@ -2386,6 +2456,43 @@ pub fn clang_main(argv: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ir_driver_preserves_overrides_and_explicit_sdk_flags() {
+        let custom = BTreeMap::from([("CINCH_CLANG".to_string(), "/usr/bin/clang".to_string())]);
+        for (driver, vars, flags) in [
+            ("/tools/clang", None, vec!["-g".to_owned()]),
+            ("/usr/bin/clang", Some(&custom), Vec::new()),
+            ("/usr/bin/clang", None, vec!["-isysroot".into(), "/sdk".into()]),
+            ("/usr/bin/clang", None, vec!["--sysroot=/sdk".into()]),
+        ] {
+            assert_eq!(ir_driver(driver, vars, &flags), (driver.to_owned(), flags));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolved_apple_driver_keeps_the_launchers_cc1_arguments() {
+        let mut vars: BTreeMap<_, _> = env::vars().collect();
+        vars.remove("CINCH_CLANG");
+        let launcher = "/usr/bin/clang";
+        let flags = ir_compile_flags(2);
+        let (driver, args) = ir_driver(launcher, Some(&vars), &flags);
+        assert_ne!(driver, launcher);
+        let trace = |exe: &str, options: &[String]| {
+            let out = Command::new(exe)
+                .env_clear()
+                .envs(&vars)
+                .args(options)
+                .args(["-###", "-c", "-x", "ir", "-", "-o", "/dev/null"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{stderr}");
+            stderr.lines().find(|line| line.contains("\"-cc1\"")).unwrap().to_owned()
+        };
+        assert_eq!(trace(&driver, &args), trace(launcher, &flags));
+    }
 
     #[test]
     fn promote_locals_promotes_private_functions_and_globals_and_skips_llvm() {

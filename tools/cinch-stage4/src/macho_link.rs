@@ -8,7 +8,7 @@
 #[cfg(target_os = "macos")]
 use crate::aarch64::{emit_imm64, enc_mov_reg};
 use crate::aarch64::{
-    enc_add_imm, enc_adrp, enc_bl, enc_br, enc_ldr_uoff, enc_movz, enc_nop, enc_ret,
+    enc_add_imm, enc_adrp, enc_bl, enc_br, enc_cbz, enc_ldr_uoff, enc_movz, enc_nop, enc_ret,
     enc_str_uoff, enc_svc, CodeReloc, CodeSlab, RELOC_BL26_EXTERN, RELOC_BL26_RT,
     RELOC_DATA_ADRP_ADD, RELOC_FN_ADRP_ADD, RELOC_RODATA_ADRP_ADD,
 };
@@ -71,21 +71,16 @@ const CS_EXECSEG_MAIN_BINARY: u64 = 0x1;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
-    fn CC_SHA256(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
     fn pthread_jit_write_protect_np(enabled: libc::c_int);
     fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
     fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
 }
 
 #[cfg(target_os = "macos")]
-#[inline]
-fn sha256_hardware(data: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    unsafe {
-        CC_SHA256(data.as_ptr(), data.len() as u32, out.as_mut_ptr());
-    }
-    out
-}
+#[path = "../../cinch-bootstrap/src/sha256/apple.rs"]
+mod apple;
+#[cfg(target_os = "macos")]
+pub(crate) use apple::digest_bytes as sha256_hardware;
 
 #[cfg(not(target_os = "macos"))]
 fn sha256_hardware(_data: &[u8]) -> [u8; 32] {
@@ -1032,7 +1027,22 @@ pub fn build_standalone_macho_arm64_with_dylibs(
     }
     imports.rodata = rodata.to_vec();
     let exit_sym = imports.add_import("exit", 1);
-    let rt = crate::rt_emit::emit_aarch64_runtime(&mut imports);
+    let arenas = code.relocs.iter().any(|r| r.kind == RELOC_BL26_RT &&
+        (crate::runtime_abi::RT_ARENA_NEW as u32..=crate::runtime_abi::RT_ARENA_LEAVE as u32).contains(&r.target_id));
+    let rt = crate::rt_emit::emit_aarch64_runtime(&mut imports, arenas);
+    // Word-ABI imports can branch straight to the same dylib stubs used
+    // by the runtime. No extra copy of the I/O implementation is needed.
+    let mut system_stubs = [u32::MAX; RT_COUNT];
+    for r in &code.relocs {
+        if r.kind == RELOC_BL26_RT {
+            let id = r.target_id as usize;
+            if let Some(call) = crate::runtime_abi::system_call(id) {
+                if system_stubs[id] == u32::MAX {
+                    system_stubs[id] = imports.add_import(call.name, 1);
+                }
+            }
+        }
+    }
 
     // ── Assemble combined `__text`: [_start (16 words)] + [user code] + [runtime] ──
     const START_WORDS: usize = 16;
@@ -1056,6 +1066,28 @@ pub fn build_standalone_macho_arm64_with_dylibs(
     });
     text_words.push(enc_str_uoff(0, 9, 0));
     text_words.push(enc_str_uoff(1, 9, 8));
+    if arenas {
+        // Initialize TLS once before the program can create workers.
+        text_words.push(enc_add_imm(0, 9, crate::rt_emit::DATA_OFF_ARENA_KEY));
+        text_words.push(enc_movz(1, 0, 0));
+        extra_relocs.push(CodeReloc {
+            word_idx: text_words.len() as u32,
+            target_id: imports.add_import("pthread_key_create", 1),
+            kind: RELOC_BL26_EXTERN,
+        });
+        text_words.push(enc_bl(0));
+        text_words.push(enc_cbz(0, 2));
+        text_words.push(0xd420_0000); // brk
+        extra_relocs.push(CodeReloc {
+            word_idx: text_words.len() as u32,
+            target_id: crate::rt_emit::DATA_OFF_ARGC,
+            kind: RELOC_DATA_ADRP_ADD,
+        });
+        text_words.push(enc_adrp(9, 0));
+        text_words.push(enc_add_imm(9, 9, 0));
+        text_words.push(enc_ldr_uoff(0, 9, 0));
+        text_words.push(enc_ldr_uoff(1, 9, 8));
+    }
     let call_main_w = text_words.len();
     let main_delta = ((user_base as i64 + entry_fn_word_offset as i64) - call_main_w as i64) as i32;
     text_words.push(enc_bl(main_delta));
@@ -1067,6 +1099,7 @@ pub fn build_standalone_macho_arm64_with_dylibs(
         kind: RELOC_BL26_EXTERN,
     });
     text_words.push(enc_ret());
+    assert!(text_words.len() <= START_WORDS);
     while text_words.len() < START_WORDS {
         text_words.push(enc_nop());
     }
@@ -1155,7 +1188,11 @@ pub fn build_standalone_macho_arm64_with_dylibs(
             RELOC_BL26_RT => {
                 if (r.target_id as usize) < RT_COUNT {
                     let roff = rt.rt_offsets[r.target_id as usize];
-                    if roff != u32::MAX {
+                    let stub = system_stubs[r.target_id as usize];
+                    if stub != u32::MAX {
+                        let tgt = stubs_word_from_text + stub as usize * 3;
+                        text_words[w] = enc_bl((tgt as i64 - w as i64) as i32);
+                    } else if roff != u32::MAX {
                         let tgt = (rt_base + roff as usize) as i64;
                         let delta = (tgt - w as i64) as i32;
                         text_words[w] = enc_bl(delta);

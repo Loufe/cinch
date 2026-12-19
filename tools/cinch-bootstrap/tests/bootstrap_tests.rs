@@ -724,13 +724,18 @@ fn test_runtime_abi_preparation_and_source_identity() {
         lock_m.insert("runtime_abi".into(), Json::Int(abi as i128));
         custom.override_library_lock = Some(Json::Object(lock_m));
         let prep = custom.collect_compiler_sources(None).unwrap();
-        let expected_prefix = bootstrap::runtime_abi_source_for_root(&ctx.root, abi).unwrap();
-        assert!(
-            prep["cinch/runtime-abi.cinch"].starts_with(&expected_prefix),
-            "cinch/runtime-abi.cinch missing runtime_abi_source_for_root prefix for ABI {abi}"
-        );
-        assert!(prep["cinch/runtime-abi.cinch"].starts_with(&runtime_abi_source(abi).unwrap()));
+        assert_eq!(prep["cinch/runtime-abi.cinch"], runtime_abi_source(abi).unwrap());
+        let artifact = &prep["cinch/runtime-artifact.cinch"];
+        assert_eq!(artifact, &bootstrap::runtime_artifact_source(&ctx.root, abi).unwrap());
         hashes.insert(source_hash(&prep));
+        let graph = cinch_bootstrap::module_build::module_graph(prep).unwrap();
+        assert!(graph.imports["cinch/runtime-abi"].is_empty());
+        assert!(graph.imports["cinch/runtime-artifact"].iter().any(|m| m == "cinch/runtime-abi"));
+        for module in ["cinch/builtin/names", "cinch/nominal", "cinch/type/syntax"] {
+            let imports = &graph.closure[module];
+            assert!(imports.iter().any(|m| m == "cinch/runtime-abi"), "{module}");
+            assert!(!imports.iter().any(|m| m == "cinch/runtime-artifact"), "{module}");
+        }
     }
     assert_eq!(hashes.len(), RUNTIME_ABIS.len());
     for invalid in [0, 4, 99] {
@@ -1518,7 +1523,7 @@ fn ladder_snapshot_contains_generated_modules_and_no_neighboring_programs() {
         .unwrap();
     let result = collect();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    for name in ["cinch/epoch.cinch", "cinch/host.cinch", "cinch/runtime-abi.cinch", "cinch/parse.cinch"] {
+    for name in ["cinch/epoch.cinch", "cinch/host.cinch", "cinch/runtime-abi.cinch", "cinch/runtime-artifact.cinch", "cinch/parse.cinch"] {
         assert!(dir.join(name).is_file(), "{name}");
     }
     assert_eq!(

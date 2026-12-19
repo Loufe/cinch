@@ -31,11 +31,43 @@ cases input =
   let bounds = [le zero x, le zero k, le (APlus x k) n] in
   let disjunction = PEither (lt x zero) (lt zero x) in
   let neq = PCompare Unequal x zero in
-  let left = Farkas [(1, Alternative 0 0), (1, NegatedGoal 1)] in
-  let right = Farkas [(1, Alternative 0 0), (1, NegatedGoal 0)] in
+  let left = Farkas [(1, Alternative 0 0), (1, NegatedGoal 0)] in
+  let right = Farkas [(1, Alternative 0 0), (1, NegatedGoal 1)] in
   let split = Refutation (Split (Hypothesis 0 0) left right) in
+  let facts = [lt n x, le x n] in
+  let lower = Farkas [(1, Derived 0), (1, Hypothesis 0 0)] in
+  let upper = Farkas [(1, Derived 0), (1, Hypothesis 1 0)] in
   let large = AInteger (340282366920938463463374607431768211456 + input) in
-  [ ("three-term bound", accepted bounds (le x n))
+  let top = AInteger 9223372036854775807 in
+  let bottom = AInteger (-9223372036854775807) in
+  let least = AMinus bottom (AInteger 1) in
+  let offset = [le (APlus x (AInteger 8)) y, le y top] in
+  let interval = [le bottom x, le x top] in
+  let cancel = Refutation (Farkas [(1, Hypothesis 0 0), (1, Hypothesis 1 0)]) in
+  let scale = Refutation (Farkas [(4, Hypothesis 0 0)]) in
+  let direct = Refutation (Farkas [(1, Hypothesis 0 0), (1, NegatedGoal 0)]) in
+  [ ("wide interval is consistent", refused interval (le x zero))
+  , ("wide interval omega", case prove-omega interval (le x zero) of None -> True; Some _ -> False)
+  , ("bound addition cannot prove false", not (check-proof interval PFalsehood cancel))
+  , ("bound scaling cannot prove false", not (check-proof [le zero top] PFalsehood scale))
+  , ("coefficient scaling cannot erase a variable", not (check-proof
+        [le (ATimes (AInteger 4611686018427387904) x) (AInteger (-1))] PFalsehood scale))
+  , ("weak lower endpoint", accepted [le zero x] (le least x))
+  , ("offset within word endpoint", accepted offset (le x top))
+  , ("interior offset within word endpoint", accepted offset (le (APlus x (AInteger 4)) top))
+  , ("exact offset within word endpoint", accepted offset (le (APlus x (AInteger 8)) top))
+  , ("offset past word endpoint", refused offset (le (APlus x (AInteger 9)) top))
+  , ("interior offset after cancellation", check-proof offset (le (APlus x (AInteger 4)) top)
+        (Refutation (Farkas [(1, Hypothesis 1 0), (1, Hypothesis 0 0), (1, NegatedGoal 0)])))
+  , ("past endpoint after cancellation", not (check-proof offset (le (APlus x (AInteger 9)) top)
+        (Refutation (Farkas [(1, Hypothesis 1 0), (1, Hypothesis 0 0), (1, NegatedGoal 0)]))))
+  , ("offset cannot gain another unit", refused offset (le x (AMinus top (AInteger 9))))
+  , ("weak upper endpoint", accepted [le x zero] (le x top))
+  , ("strict lower endpoint", check-proof [le n x] (lt bottom x) direct)
+  , ("strict upper endpoint", check-proof [le x n] (lt x top) direct)
+  , ("strict equality rejected", not (check-proof [le x n] (lt x n) direct))
+  , ("unrelated endpoint rejected", not (check-proof [le x n] (lt y top) direct))
+  , ("three-term bound", accepted bounds (le x n))
   , ("three-term substitution", accepted [le (APlus x k) n, le y x] (le (APlus y k) n))
   , ("strict transitivity", accepted [lt x y, le y n] (lt x n))
   , ("equality conjuncts", accepted [PCompare Equal x y] (PCompare Equal (APlus x n) (APlus y n)))
@@ -66,6 +98,12 @@ cases input =
         (Refutation (Farkas [(1, Hypothesis 0 0), (1, NegatedGoal 0)]))))
   , ("actual goal is rechecked", not (check-proof [le x n] (lt x n)
         (Refutation (Farkas [(1, Hypothesis 0 0), (1, NegatedGoal 0)]))))
+  , ("branch-local derived rows", check-proof facts PFalsehood (Refutation (IntSplit x input lower upper)))
+  , ("sibling row rejected", not (check-proof facts PFalsehood (Refutation (IntSplit x input lower lower))))
+  , ("future row rejected", not (check-proof facts PFalsehood
+        (Refutation (IntSplit x input (Farkas [(1, Derived 1), (1, Hypothesis 0 0)]) upper))))
+  , ("older row survives append", check-proof facts PFalsehood
+        (Refutation (IntSplit x input (IntSplit y input lower lower) upper)))
   , ("missing conjunct rejected", not (check-proof [le x n] (le x n)
         (Refutation (Farkas [(1, Hypothesis 0 1), (1, NegatedGoal 0)]))))
   , ("malformed arithmetic rejected", not (check-proof [PFalsehood] (le AArgumentsEnd zero) (Refutation (Farkas [(1, Hypothesis 0 0)]))))
@@ -164,7 +202,7 @@ request doc = case field "mode" doc of
       other -> (2, "invalid proposition")
   other -> (2, "missing mode")
 main: [IO r] Int
-main unit = with (io = newIO ()) in case fs-read (path-from-string "case.txt") of
+main = case fs-read (path-from-string "case.txt") of
   Err error -> 90
   Ok bytes -> let (status, report) = parse-request bytes in
     case fs-write (path-from-string "proof-report.txt") (string-to-bytes report) of

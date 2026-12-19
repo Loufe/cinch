@@ -89,7 +89,7 @@ pub(super) fn lower(program: &mut Program, fresh: &mut Fresh) {
         let Some((op, x, child, before)) = plan(f) else {
             continue;
         };
-        let target = GlobalId::new(format!("{}#acc", f.id.0));
+        let target = GlobalId::new(format!("{}#acc", f.id.symbol()));
         if !symbols.insert(target) {
             continue;
         }

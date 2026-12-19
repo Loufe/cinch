@@ -1,5 +1,6 @@
 -- Checked-Core mutation bridge. Native plugins receive defining identities,
 -- exact types and scoped handles; source projection happens only after decoding.
+import cinch/nominal (GlobalSymbol)
 import algebra/semigroup
 import cinch/ast
 import cinch/ast/codec (source-expression-children)
@@ -11,9 +12,12 @@ import cinch/type/subst (kind-equal, same-shape, union-effects, valid-app-arg-ki
 import cinch/type (Scheme, scheme-body, scheme-params, scheme-requirements, substitute-bound)
 import cinch/builtin (scalar-intrinsic)
 import cinch/instance (CoreInstance, CoreDictionaryField, field-at, find-instance)
-import cinch/export-type (export-global, export-type)
+import cinch/export-type (defining-identity, export-type)
+import cinch/elaboration (CheckedMutationLaw, MutationGlobal)
 import cinch/nominal (interface-global, global-data-core-list, global-data-core-cons, global-data-core-nil, global-data-string-string)
-import cinch/temporal-mc/types (McContext, MkMcContext, McValue, McInt, McBool, McString, McUnit, McTuple, McNominal, McField, McFieldsEnd, mc-fields-from-list, mc-fields-to-list, unpack-list-val, pack-list-val, mc-exact-equal)
+import cinch/temporal-mc/value (McBool, McField, McFieldsEnd, McInt, McNominal, McString)
+import cinch/temporal-mc/value (McTuple, McUnit, McValue)
+import cinch/temporal-mc/types (McContext, MkMcContext, mc-fields-from-list, mc-fields-to-list, unpack-list-val, pack-list-val, mc-exact-equal)
 import cinch/temporal-mc/eval (mc-eval-native-def)
 import data/list (reverse, elem, all, list-length, nth, any, map, filter, concat-map, find, find-map)
 import data/nat (nat-to-int, nat-from-int, nat-div)
@@ -26,12 +30,12 @@ import text/lex (span-start, span-end)
 import text/lex/token (Span)
 import text/show (int-to-string, nat-to-string, show)
 
-export CheckedMutationLaw (..), checked-law-values, typed-clause-mutations
-export defining-identity, reflected-core
+export checked-law-values, typed-clause-mutations
+export reflected-core
 export quotation-representation, closed-mutation-code
 export concrete-law-givens, finite-domain
 export restricted-clause-binders
-export MutationSymbols (..), MutationGlobal (..)
+export MutationSymbols (..)
 
 data MutationSymbols = {
   instances: List CoreInstance,
@@ -40,23 +44,6 @@ data MutationSymbols = {
   globals: List MutationGlobal,
   quotes: List ClosedMutationQuote,
 }
-data MutationGlobal = {
-  identity: String,
-  term: CoreTerm,
-  scheme: Scheme,
-
-}
--- These are checked equations, not the observational sample report. A
--- dictionary and its private self binding remain attached to the equation.
-data CheckedMutationLaw = {
-  identity: String,
-  dictionary: CoreInstance,
-  equation: CoreDefinition,
-  proof-todos: Result String (List String),
-
-}
-defining-identity: String -> String
-defining-identity name = case export-global name of Ok identity -> identity; Err _ -> name
 
 node: String -> List McValue -> McValue
 node name fields = McNominal (interface-global ("effect/test/mutate." <> name)) (mc-fields-from-list fields)
@@ -124,8 +111,8 @@ exact-type pool a b = mc-exact-equal (type-value pool a) (type-value pool b)
 
 selected-symbol: MutationSymbols -> CoreTerm -> Option String
 selected-symbol instances term = case term of
-  CUse sp ty name role actuals -> if role == "intrinsic" then (case intrinsic-identity instances sp name ty of Ok identity -> Some identity; Err _ -> None) else Some name
-  CQualifiedUse sp ty name role actuals [] -> Some name
+  CUse sp ty (GlobalSymbol name) role actuals -> if role == "intrinsic" then (case intrinsic-identity instances sp name ty of Ok identity -> Some identity; Err _ -> None) else Some name
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals [] -> Some name
   CMethod sp ty name owner slot actuals [CEInstance at subject dictionary [] (CEArgumentsEnd end)] ->
     (case find-instance dictionary (instances.instances) of
       Some selected -> if closed-dictionary selected then (case field-at slot (selected.fields) of Some field -> Some (field.field-definition.name); None -> None) else None
@@ -147,7 +134,7 @@ match-intrinsic-origins owner sp runtime ty remaining found = case remaining of
 validate-intrinsic-origins: MutationSymbols -> List CoreTerm -> Result String Unit
 validate-intrinsic-origins symbols remaining = case remaining of
   [] -> Ok ()
-  (CUse sp ty name "intrinsic" actuals) : rest -> (case intrinsic-identity symbols sp name ty of Err e -> Err e; Ok _ -> validate-intrinsic-origins symbols rest)
+  (CUse sp ty (GlobalSymbol name) "intrinsic" actuals) : rest -> (case intrinsic-identity symbols sp name ty of Err e -> Err e; Ok _ -> validate-intrinsic-origins symbols rest)
   _ : rest -> validate-intrinsic-origins symbols rest
 origin-types: List IntrinsicOrigin -> List UType
 origin-types origins = concat-map origin-type origins
@@ -157,7 +144,7 @@ lookup-origin-global: List UType -> String -> UType -> List IntrinsicOrigin -> R
 lookup-origin-global types identity ty remaining = case remaining of
   [] -> Err ("mutator returned unavailable global or wrong instantiation: " <> identity)
   origin : rest -> if (case origin.quoted-source of None -> True; Some _ -> False) && defining-identity (origin.defining-symbol) == identity && exact-type types ty (origin.ty) then
-    Ok (CUse (origin.s) (origin.ty) (origin.runtime-symbol) "intrinsic" [])
+    Ok (CUse (origin.s) (origin.ty) (GlobalSymbol (origin.runtime-symbol)) "intrinsic" [])
     else lookup-origin-global types identity ty rest
 term-handle: CoreTerm -> List CoreTerm -> Nat -> Nat
 term-handle term pool index = case pool of
@@ -171,7 +158,7 @@ encode instances types handles term = let ty = type-value types (core-type term)
   CApply sp t fn arg -> let (head, args) = application term [] in node "CCall" [ty, encode instances types handles head, pack-list-val (encode-terms instances types handles args)]
   CApplyEff sp t (URow UEnd) fn arg -> let (head, args) = application term [] in node "CCall" [ty, encode instances types handles head, pack-list-val (encode-terms instances types handles args)]
   CIf sp t c yes no -> node "CIf" [ty, encode instances types handles c, encode instances types handles yes, encode instances types handles no]
-  CUse sp t name role actuals | (name == "True" || name == "False") && bool-type t -> node "CBool" [McBool (name == "True")]
+  CUse sp t (GlobalSymbol name) role actuals | (name == "True" || name == "False") && bool-type t -> node "CBool" [McBool (name == "True")]
   other -> (case selected-symbol instances term of Some name -> node "CGlobal" [ty, symbol name]; None -> opaque-expression types handles term)
 opaque-expression: List UType -> List CoreTerm -> CoreTerm -> McValue
 opaque-expression types handles term = node "COpaque" [type-value types (core-type term), McInt (2 * nat-to-int (term-handle term handles 0))]
@@ -184,7 +171,7 @@ application term args = case term of CApply sp ty f x -> application f (x : args
 global-types: List CoreDefinition -> List CoreTerm
 global-types definitions = map global-type definitions
 global-type: CoreDefinition -> CoreTerm
-global-type d = CUse (d.s) (scheme-body (d.scheme)) (d.name) "function" []
+global-type d = CUse (d.s) (scheme-body (d.scheme)) (GlobalSymbol (d.name)) "function" []
 constructor-terms: List CoreData -> List CoreTerm
 constructor-terms datas = concat-map data-constructors datas
 data-constructors: CoreData -> List CoreTerm
@@ -192,7 +179,7 @@ data-constructors d = constructors (core-data-constructors d)
 constructors: List CoreConstructor -> List CoreTerm
 constructors cs = map constructor-term cs
 constructor-term: CoreConstructor -> CoreTerm
-constructor-term c = CUse (c.s) (scheme-body (c.constructor-scheme)) (c.constructor-name) "constructor" []
+constructor-term c = CUse (c.s) (scheme-body (c.constructor-scheme)) (GlobalSymbol (c.constructor-name)) "constructor" []
 lookup-local: List UType -> Nat -> UType -> List CoreTerm -> Result String CoreTerm
 lookup-local types id ty handles = case handles of
   [] -> Err "mutator returned a local outside this checked lexical scope"
@@ -231,7 +218,7 @@ decode instances types handles globals sp value = case value of
         Err e -> Err e)
       other -> bad)
     else if tag name "CBool" then (case items of
-      [McBool b] -> Ok (CUse sp (UCon "Bool" KType) (if b then "True" else "False") "constructor" [])
+      [McBool b] -> Ok (CUse sp (UCon "Bool" KType) (GlobalSymbol (if b then "True" else "False")) "constructor" [])
       other -> bad)
     else if tag name "CCall" then (case items of
       [ty, fn, arguments] -> (case (decode-type types ty, unpack-list-val arguments) of
@@ -326,7 +313,7 @@ free-dictionary-children: List String -> List CoreTerm -> List String
 free-dictionary-children bound terms = case terms of [] -> []; term : rest -> free-dictionaries bound term <> free-dictionary-children bound rest
 term-dictionaries: List String -> CoreTerm -> List String
 term-dictionaries bound term = case term of
-  CQualifiedUse sp ty name role actuals evidence -> free-evidences bound evidence
+  CQualifiedUse sp ty _ role actuals evidence -> free-evidences bound evidence
   CMethod sp ty name owner slot actuals evidence -> free-evidences bound evidence
   CQualElim sp ty body evidence -> free-evidences bound evidence
   CScope sp ty region evidence body -> free-evidence bound evidence
@@ -579,8 +566,8 @@ law-proof-term ctx checked term pending = case law-proof-reference ctx checked t
   Ok found -> law-proof-terms ctx checked (term-children term) (case found of Some definition -> definition : pending; None -> pending)
 law-proof-reference: McContext -> CheckedMutationLaw -> CoreTerm -> Result String (Option CoreDefinition)
 law-proof-reference ctx checked term = case term of
-  CUse sp ty name role actuals -> if role == "constructor" || role == "intrinsic" || role == "foreign" then Ok None else law-proof-global ctx name
-  CQualifiedUse sp ty name role actuals evidence -> if role == "constructor" || role == "intrinsic" || role == "foreign" then Ok None else law-proof-global ctx name
+  CUse sp ty (GlobalSymbol name) role actuals -> if role == "constructor" || role == "intrinsic" || role == "foreign" then Ok None else law-proof-global ctx name
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> if role == "constructor" || role == "intrinsic" || role == "foreign" then Ok None else law-proof-global ctx name
   CMethod sp ty name owner slot actuals [CEGiven at subject self] ->
     if given-name self (checked.equation.givens) && same-shape subject (scheme-body (checked.dictionary.scheme)) then law-proof-field slot (checked.dictionary.fields) else Err "mutation law proof dependency has an unavailable lexical dictionary"
   CMethod sp ty name owner slot actuals [CEInstance at subject dictionary [] (CEArgumentsEnd end)] -> case ctx of
@@ -658,9 +645,9 @@ decode-mutants copyable instances types handles globals original plugin values =
 
 core-span: CoreTerm -> Span
 core-span term = case term of
-  CUse sp ty n r a -> sp; CLocal sp ty i n a -> sp; CInt sp ty n -> sp
+  CUse sp ty (GlobalSymbol n) r a -> sp; CLocal sp ty i n a -> sp; CInt sp ty n -> sp
   CApply sp ty f x -> sp; CIf sp ty c a b -> sp; CMethod sp ty n o k a e -> sp
-  CQualifiedUse sp ty n r a e -> sp; CLet sp ty i n sc r b -> sp
+  CQualifiedUse sp ty (GlobalSymbol n) r a e -> sp; CLet sp ty i n sc r b -> sp
   CLambda sp ty p b -> sp; CCase sp ty s a -> sp; CPrimitive sp ty n a -> sp
   CTuple sp ty xs -> sp; CString sp ty t -> sp; CChar sp ty t -> sp; CSymbol sp ty t -> sp
   CUnit sp ty -> sp; CApplyEff sp ty row f x -> sp; CArgument sp x rest -> sp
@@ -713,12 +700,12 @@ reflect-value: Span -> UType -> McValue -> Result String CoreTerm
 reflect-value sp expected value = case value of
   McInt n -> Ok (CInt sp expected (int-to-string n))
   McString s -> Ok (CString sp (UCon global-data-string-string KType) s)
-  McBool b -> Ok (CUse sp (UCon "Bool" KType) (if b then "True" else "False") "constructor" [])
+  McBool b -> Ok (CUse sp (UCon "Bool" KType) (GlobalSymbol (if b then "True" else "False")) "constructor" [])
   McNominal name fields -> (case reflected-fields name expected of
     None -> Err "core-value encountered an unsupported checked reflection constructor"
     Some (field-types, actuals) -> (case reflect-values sp field-types (mc-fields-to-list fields) of
       Err e -> Err e
-      Ok xs -> Ok (apply-constructor sp expected (CUse sp (constructor-arrow xs expected) name "constructor" actuals) xs)))
+      Ok xs -> Ok (apply-constructor sp expected (CUse sp (constructor-arrow xs expected) (GlobalSymbol name) "constructor" actuals) xs)))
   other -> Err "core-value cannot reflect an evaluator-only value"
 #[diverges]
 reflect-values: Span -> List UType -> List McValue -> Result String (List CoreTerm)
@@ -750,16 +737,16 @@ check-reflection: List MutationGlobal -> CoreTerm -> Result String CoreTerm
 check-reflection globals term = let pool = type-table (map (\global -> (global: MutationGlobal).term) globals) in check-reflected-term globals pool term
 check-reflected-term: List MutationGlobal -> List UType -> CoreTerm -> Result String CoreTerm
 check-reflected-term globals pool term = case term of
-  CUse sp ty name "constructor" actuals ->
+  CUse sp ty (GlobalSymbol name) "constructor" actuals ->
     let actual-type = reflection-type pool ty in
-    if bool-type actual-type && (name == "True" || name == "False") then Ok (CUse sp actual-type name "constructor" []) else
+    if bool-type actual-type && (name == "True" || name == "False") then Ok (CUse sp actual-type (GlobalSymbol name) "constructor" []) else
       case reflection-constructor globals name of
         None -> Err ("core-value ABI constructor is unavailable: " <> defining-identity name)
         Some constructor -> case parameter-pairs (scheme-params (constructor.scheme)) (map (reflection-type pool) actuals) of
           None -> Err "core-value ABI constructor type-argument arity mismatch"
           Some pairs -> let declared = substitute-bound pairs (scheme-body (constructor.scheme)) in
             if same-shape declared actual-type && (case scheme-requirements (constructor.scheme) of [] -> True; other -> False) then
-              Ok (CUse sp declared (constructor.identity) "constructor" (map (reflection-type pool) actuals))
+              Ok (CUse sp declared (GlobalSymbol (constructor.identity)) "constructor" (map (reflection-type pool) actuals))
             else Err "core-value ABI constructor disagrees with its actual checked signature"
   CApply sp ty function argument -> case (check-reflected-term globals pool function, check-reflected-term globals pool argument) of
     (Ok fn, Ok value) -> case core-type fn of
@@ -773,7 +760,7 @@ check-reflected-term globals pool term = case term of
 reflection-constructor: List MutationGlobal -> String -> Option MutationGlobal
 reflection-constructor globals name = case globals of
   [] -> None
-  global : rest -> if defining-identity (global.identity) == defining-identity name && (case global.term of CUse sp ty symbol "constructor" actuals -> True; other -> False) then Some global else reflection-constructor rest name
+  global : rest -> if defining-identity (global.identity) == defining-identity name && (case global.term of CUse sp ty (GlobalSymbol symbol) "constructor" actuals -> True; other -> False) then Some global else reflection-constructor rest name
 reflection-type: List UType -> UType -> UType
 reflection-type pool ty = case ty of
   UCon name kind -> reflection-nominal pool name kind ty
@@ -792,7 +779,7 @@ registered-global: List UType -> UType -> MutationGlobal -> Option CoreTerm
 registered-global types wanted global = case scheme-requirements (global.scheme) of
   [] -> case match-global-type (scheme-params (global.scheme)) [] (scheme-body (global.scheme)) wanted of
     Some pairs -> case global-actuals (scheme-params (global.scheme)) pairs of
-      Some actuals -> case global.term of CUse sp ty runtime role prior -> Some (CUse sp wanted runtime role actuals); other -> None
+      Some actuals -> case global.term of CUse sp ty (GlobalSymbol runtime) role prior -> Some (CUse sp wanted (GlobalSymbol runtime) role actuals); other -> None
       None -> None
     None -> None
   other -> None
@@ -864,7 +851,7 @@ comparison-roots: MutationSymbols -> List UType -> List CoreTerm -> List Mutatio
 comparison-roots symbols types remaining registered = concat-map (\term -> comparison-root symbols types registered term) remaining
 comparison-root: MutationSymbols -> List UType -> List MutationGlobal -> CoreTerm -> List McValue
 comparison-root symbols types registered term = case term of
-  CUse sp ty runtime "intrinsic" actuals -> (case (intrinsic-identity symbols sp runtime ty, scalar-intrinsic runtime) of
+  CUse sp ty (GlobalSymbol runtime) "intrinsic" actuals -> (case (intrinsic-identity symbols sp runtime ty, scalar-intrinsic runtime) of
     (Ok identity, Some operation) -> comparison-alternatives types identity ty (operation.operation-code) registered
     other -> [])
   other -> []
@@ -872,7 +859,7 @@ comparison-alternatives: List UType -> String -> UType -> String -> List Mutatio
 comparison-alternatives types identity ty code registered = concat-map (\global -> comparison-alternative types identity ty code global) registered
 comparison-alternative: List UType -> String -> UType -> String -> MutationGlobal -> List McValue
 comparison-alternative types identity ty code global = case global.term of
-  CUse sp other runtime "intrinsic" actuals -> (case scalar-intrinsic runtime of
+  CUse sp other (GlobalSymbol runtime) "intrinsic" actuals -> (case scalar-intrinsic runtime of
     Some operation -> if exact-type types ty other && comparison-opcodes code (operation.operation-code) then [McTuple (mc-fields-from-list [symbol identity, symbol (global.identity)])] else []
     None -> [])
   other -> []
@@ -948,7 +935,7 @@ lower-value-raw symbols site spelling source value term = case value of
       [ty, McInt opaque-id] | int-rem opaque-id 2 == 1 -> quotation-projection symbols site value term "closed quotation lost its retained source occurrence"
       _ -> (case term of
         CMethod sp ty method owner slot actuals evidence -> lower-global spelling term (defining-identity method)
-        CQualifiedUse sp ty method role actuals evidence -> lower-global spelling term (defining-identity method)
+        CQualifiedUse sp ty (GlobalSymbol method) role actuals evidence -> lower-global spelling term (defining-identity method)
         other -> case source-at (core-span term) source of Some original -> Ok original; None -> Err "opaque checked term has no exact retained source span"))
     else bad
   other -> Err "non-CoreExpr projection"
@@ -956,12 +943,12 @@ lower-global: (String -> Result String String) -> CoreTerm -> String -> Result S
 lower-global spelling term identity =
   let source-symbol = (case term of
     CMethod sp ty method owner slot actuals evidence -> method
-    CQualifiedUse sp ty method role actuals evidence -> method
-    CUse sp ty name role actuals -> if role == "intrinsic" then interface-global identity else name
+    CQualifiedUse sp ty (GlobalSymbol method) role actuals evidence -> method
+    CUse sp ty (GlobalSymbol name) role actuals -> if role == "intrinsic" then interface-global identity else name
     other -> interface-global identity) in
   case spelling source-symbol of
     Err message -> Err message
-    Ok visible -> Ok (case term of CUse sp ty name "constructor" args -> ECon sp visible (EArgsEnd sp); other -> EVar (core-span term) visible)
+    Ok visible -> Ok (case term of CUse sp ty (GlobalSymbol name) "constructor" args -> ECon sp visible (EArgsEnd sp); other -> EVar (core-span term) visible)
 #[diverges]
 lower-arguments: MutationSymbols -> Span -> (String -> Result String String) -> Expr -> Span -> Expr -> List McValue -> List CoreTerm -> Result String Expr
 lower-arguments symbols site spelling source sp function values inputs = case (values, inputs) of

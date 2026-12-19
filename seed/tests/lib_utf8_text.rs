@@ -77,7 +77,7 @@ fn utf8_text_matches_804_independent_observations_without_sdk() {
     let groups: Vec<_> = source
         .lines()
         .filter_map(|line| {
-            let name = line.strip_prefix("  ")?.strip_suffix(" :: Unit -> Bool")?;
+            let name = line.strip_suffix(": Unit -> Bool")?;
             (name.starts_with("rows-") || name.starts_with("long-")).then_some(name)
         })
         .collect();

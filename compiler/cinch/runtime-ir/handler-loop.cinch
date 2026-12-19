@@ -1,5 +1,6 @@
 -- Eliminate a closed deep handler by interpreting its replies in
 -- a private copy of the recursive computation. Never change its public ABI.
+import cinch/nominal (GlobalSymbol)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (CAlternativesEnd, CPConstructor, CPDone, CPField, CApply, CApplyEff, CArgument, CArgumentsEnd, CInt, CPrimitive, CHandlerEnd, CCase, CAlternative, CHandle, CHandler, CHandlerOperation, CIf, CLambda, CLet, CLocal, CPVar, CUse, CoreEffect, CorePattern, CoreTerm, core-type, handler-closure-classify, handler-strip-ops, term-children)
 import cinch/partial-eval/domain (pe-spine, pe-rebuild-spine, pe-has-usage-arrow, pe-pats-max-id, pe-term-max-id, pe-max-nat, pe-term-nodes)
@@ -83,14 +84,14 @@ lower loop tail term = if plain term then Some term else case term of
     _ -> None)
   CApplyEff sp ty (URow (UArg label UEnd)) _ _ | same-shape label loop.label ->
     (case pe-spine term [] of
-      (CUse _ _ name "operation" [], args) | all plain args ->
+      (CUse _ _ (GlobalSymbol name) "operation" [], args) | all plain args ->
         (case ev-lookup-op-slot name loop.effects of
           Some slot -> (case reply-for loop.fresh slot loop.operations args of
             Some result | same-shape ty (core-type result) -> Some result
             _ -> None)
           None -> None)
-      (CUse _ _ name "value" [], args) | tail && name == loop.source && list-length args == loop.arity && all plain args ->
-        pe-rebuild-spine sp (CUse sp loop.arrow loop.target "value" []) args
+      (CUse _ _ (GlobalSymbol name) "value" [], args) | tail && name == loop.source && list-length args == loop.arity && all plain args ->
+        pe-rebuild-spine sp (CUse sp loop.arrow (GlobalSymbol loop.target) "value" []) args
       _ -> None)
   _ -> None
 
@@ -124,14 +125,14 @@ context w k value body = case body of
 -- slot is accepted, and every argument of the recursive call is plain.
 counted-step: Loop -> Nat -> CoreTerm -> CoreTerm -> CoreTerm -> Option CoreTerm
 counted-step loop slot reply count term = case term of
-  CLet sp ty id name sc (CApplyEff _ rt (URow (UArg label UEnd)) (CUse _ _ op "operation" []) payload)
+  CLet sp ty id name sc (CApplyEff _ rt (URow (UArg label UEnd)) (CUse _ _ (GlobalSymbol op) "operation" []) payload)
       (CApplyEff loc res (URow (UArg next UEnd)) f x)
     | plain payload && same-shape label loop.label && same-shape next loop.label ->
     (case (ev-lookup-op-slot op loop.effects, pe-spine f [x], bind [] reply [payload]) of
-      (Some key, (CUse _ _ target "value" [], args), Some result)
+      (Some key, (CUse _ _ (GlobalSymbol target) "value" [], args), Some result)
         | key == slot && target == loop.source && all plain args && list-length args == loop.arity && same-shape rt (core-type result) ->
         let push = counter loc "#nat-succ" (core-type count) count in
-        (case pe-rebuild-spine loc (CUse loc loop.arrow loop.target "value" []) (push : args) of
+        (case pe-rebuild-spine loc (CUse loc loop.arrow (GlobalSymbol loop.target) "value" []) (push : args) of
           Some jump -> Some (CLet sp ty id name sc result jump)
           None -> None)
       _ -> None)
@@ -150,7 +151,7 @@ counted w loop d closure args = case (d.clauses, loop.operations, pe-freshen-ter
         depth = CPVar sp nat n "#depth"
         replay = loop.target <> "$replay"
         arrow = UFun nat (UFun ty ty)
-        again = CUse sp arrow replay "value" []
+        again = CUse sp arrow (GlobalSymbol replay) "value" []
         zero = counter sp "#nat-zero" (UCon "Bool" KType) count
         pred = counter sp "#nat-pred" nat count
     in case context w k value expr of
@@ -158,7 +159,7 @@ counted w loop d closure args = case (d.clauses, loop.operations, pe-freshen-ter
         let reply = CLambda a ft p (CLambda b kt (CPVar at domain k name) arg) in
         (case (counted-step loop slot reply count step, pe-rebuild-spine sp again [count, exit],
                pe-rebuild-spine sp again [pred, suffix],
-               pe-rebuild-spine sp (CUse sp loop.arrow loop.target "value" []) ((CInt sp nat "0") : args)) of
+               pe-rebuild-spine sp (CUse sp loop.arrow (GlobalSymbol loop.target) "value" []) ((CInt sp nat "0") : args)) of
           (Some jump, Some finish, Some pop, Some start) ->
             let forward = CoreDefinition d.s loop.target (mono loop.arrow) [] [] []
                   [CoreClause sp (depth : ps) (CIf loc ty test finish jump)]
@@ -173,7 +174,7 @@ counted w loop d closure args = case (d.clauses, loop.operations, pe-freshen-ter
 -- only builds a partial application. No user code runs before k.
 static-pair: HashMap String CoreDefinition -> CoreTerm -> Bool
 static-pair defs head = case head of
-  CUse _ _ name "value" [] -> (case hash-map-lookup name defs of
+  CUse _ _ (GlobalSymbol name) "value" [] -> (case hash-map-lookup name defs of
     Some d -> (case (d.clauses, d.givens, d.openings, d.private-types, scheme-params d.scheme, scheme-requirements d.scheme) of
       ([CoreClause _ [CPVar _ _ _ _, CPVar _ _ _ _] _], [], [], [], [], []) -> not (pe-has-usage-arrow (scheme-body d.scheme))
       _ -> False)
@@ -194,7 +195,7 @@ saved-context defs k value field body = case body of
 saved: HashMap String CoreDefinition -> Loop -> CoreDefinition -> CoreTerm -> List CoreTerm -> Option (CoreDefinition, CoreDefinition, CoreTerm)
 saved defs loop d closure args = case (d.clauses, loop.operations, pe-freshen-term (loop.fresh + 3) [] closure) of
   ([CoreClause sp ps (CIf loc ty test exit (CLet pos t id name sc
-    (CApplyEff _ rt (URow (UArg label UEnd)) (CUse _ _ op "operation" []) payload)
+    (CApplyEff _ rt (URow (UArg label UEnd)) (CUse _ _ (GlobalSymbol op) "operation" []) payload)
     (CApplyEff at res (URow (UArg next UEnd)) f x)))], CHandlerOperation _ slot [] _ _ (CHandlerEnd _),
     (CLambda _ _ (CPVar s elem field var) (CLambda _ _ (CPVar _ _ k _) expr), _))
     | plain test && plain exit && plain expr && plain payload && handler-closure-classify closure == 0 &&
@@ -208,20 +209,20 @@ saved defs loop d closure args = case (d.clauses, loop.operations, pe-freshen-te
         answer = CLocal sp ty value "#answer" []
         param = CPVar sp stack n "#stack"
         cons = UFun elem (UFun stack stack)
-        nil = CUse sp stack global-data-core-nil "constructor" [elem]
-        push = CApply sp stack (CApply sp (UFun stack stack) (CUse sp cons global-data-core-cons "constructor" [elem]) (CLocal s elem field var [])) xs
+        nil = CUse sp stack (GlobalSymbol global-data-core-nil) "constructor" [elem]
+        push = CApply sp stack (CApply sp (UFun stack stack) (CUse sp cons (GlobalSymbol global-data-core-cons) "constructor" [elem]) (CLocal s elem field var [])) xs
         empty = CPConstructor sp stack global-data-core-nil [elem] stack (CPDone sp)
         pop = CPConstructor sp stack global-data-core-cons [elem] cons (CPField s (CPVar s elem field var) (CPField sp (CPVar sp stack tail "#rest") (CPDone sp)))
         replay = loop.target <> "$replay"
         arrow = UFun stack (UFun ty ty)
-        again = CUse sp arrow replay "value" []
+        again = CUse sp arrow (GlobalSymbol replay) "value" []
         -- Append the stack after the original operands. The final
         -- constructor can take ownership of their last uses, and no
         -- user expression moves across another user expression.
         worker-type = foldr (\arg result -> UFun (pattern-type arg) result) (UFun stack ty) ps
-        entry = CUse sp worker-type loop.target "value" []
+        entry = CUse sp worker-type (GlobalSymbol loop.target) "value" []
     in case (ev-lookup-op-slot op loop.effects, pe-spine f [x], saved-context defs k value field expr) of
-      (Some key, (CUse _ _ target "value" [], inputs), Some (reply, suffix))
+      (Some key, (CUse _ _ (GlobalSymbol target) "value" [], inputs), Some (reply, suffix))
         | key == slot && target == loop.source && all plain inputs && list-length inputs == loop.arity &&
           same-shape rt (core-type reply) && same-shape ty (core-type suffix) && closed [field] reply &&
           closed [field, value] suffix && pe-lift-body-ok reply && pe-lift-body-ok suffix ->
@@ -245,7 +246,7 @@ worker defs w effects target d term = case (term, d.clauses, d.givens, d.opening
       (Some arrow, (_, args)) | list-length ps == list-length args && all plain args && same-shape ty (core-type call) ->
         let fresh = 1 + pe-max-nat (pe-term-max-id ops) (pe-max-nat (pe-pats-max-id ps) (pe-term-max-id rhs))
             loop = Loop d.name target arrow (list-length ps) label ops effects fresh
-        in case (lower loop True rhs, pe-rebuild-spine sp (CUse sp arrow target "value" []) args) of
+        in case (lower loop True rhs, pe-rebuild-spine sp (CUse sp arrow (GlobalSymbol target) "value" []) args) of
           (Some body, Some replacement) ->
             (case pe-freshen-term fresh [] body of
               (renamed, _) -> Some ([CoreDefinition d.s target (mono arrow) [] [] [] [CoreClause loc ps renamed]], replacement))
@@ -291,7 +292,7 @@ forward env args = case args of
 
 expose: HashMap String CoreDefinition -> CoreTerm -> CoreTerm
 expose defs original = case pe-spine original [] of
-  (CUse _ _ name "value" [], inputs) -> (case hash-map-lookup name defs of
+  (CUse _ _ (GlobalSymbol name) "value" [], inputs) -> (case hash-map-lookup name defs of
     Some d -> (case (d.clauses, d.givens, d.openings, d.private-types, scheme-params d.scheme, scheme-requirements d.scheme) of
       ([CoreClause _ ps (CHandle sp ty label row call h)], [], [], [], [], [])
           | not (pe-has-usage-arrow (scheme-body d.scheme)) && same-shape ty (core-type original) ->
@@ -312,7 +313,7 @@ specialize-call: (Unit -> Writer) -> List CoreEffect -> HashMap String CoreDefin
 specialize-call w effects defs target body =
   let candidate = expose defs body in case candidate of
     CHandle _ _ _ _ call h -> (case pe-spine call [] of
-      (CUse _ _ name "value" [], _) -> (case hash-map-lookup name defs of
+      (CUse _ _ (GlobalSymbol name) "value" [], _) -> (case hash-map-lookup name defs of
         Some source -> worker defs w effects target source candidate
         None -> None)
       _ -> None)

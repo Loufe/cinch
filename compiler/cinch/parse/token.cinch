@@ -1,7 +1,8 @@
 
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import cinch/ast
 import cinch/report
-import text/lex (span-start, span-end, span-line, span-col, Token, TOp, TInt, TWord, TPunct, TEOF, LToken, lt-span, lt-virtual, lt-token, bytes-slice)
+import text/lex (span-start, span-end, span-line, span-col, Token, TVar, TOp, TInt, TWord, TPunct, TEOF, LToken, lt-span, lt-virtual, lt-token, bytes-slice)
 import text/lex/token (Span)
 import text/parse (ParseError, EFail)
 import text/scan (string-index-of, string-take, string-drop, string-strip, string-split-on, string-starts-with, string-ends-with)
@@ -11,26 +12,27 @@ import data/bool
 import data/bytes
 import data/char
 import data/list hiding (foldr)
-import data/machine (max-bound-u64, eq-u64, lt-u64, checked-u64-to-i64, wrapping-i64-to-u64, wrapping-add-u64)
+import data/machine (bit-and-u8, ne-u8, eq-u64, lt-u64, wrapping-add-u64)
 import data/nat
 import data/option (Option, None, Some)
 import data/string
 import text/show (nat-to-string)
 import algebra/semigroup
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-size)
-import cinch/parse/token-soa (TokenTable, token-table-from-list, scan-fixities-soa, split-top-level-module-ranges-soa)
+import cinch/parse/boundary (delimiter-depth, tok-flag-open, tok-flag-close)
+import cinch/parse/token-soa (token-flags, TokenTable, scan-fixities-soa)
 import cinch/parse/type (is-punct-t, op-name-of, sp-of)
 
 export Fix (..), LocalFunction, LocalMemo, LocalSignature, LocalStrict, LocalSyntax, PTBench, PTBenchOnly, PTErr
 export PTOGroup, PTOIgnore, PTOMeasurement, PTORetries, PTOSamples, PTOSerial, PTOShouldFail, PTOTag
 export PTOThroughputBytes, PTOThroughputElements, PTOTimeout, PTOWarmup, PTOpt, PTTest, PTTestOnly
 export ParsedTestItem, ParsedTestOpt, attach-module-hotpatch-name, compile-fail-attribute, con-name-p
-export consume-to-close, drop-toks, exported-fixities, field-attribute-tail, hotpatch-attribute
-export indexed-exported-fixities, indexed-module-scope-fixes, is-boundary-tok, is-close-tok, is-eof-t
-export is-open-tok, is-word-t, list-end-span, list-start-span, lookup-fix, module-fix-errors
+export recover-decl, recover-field, exported-fixities, field-attribute-tail, hotpatch-attribute
+export indexed-exported-fixities, indexed-module-scope-fixes, is-boundary-tok, is-eof-t
+export resolve-keyword-t, resolve-is-tilde, clause-stop, is-word-t, list-end-span, list-start-span, lookup-fix, module-fix-errors
 export module-scope-fixes, name-seen, op-expr-of, parse-check-mutations-body, profile-attribute, run-span
-export scan-fixities, scan-fixities-table, slice-src, split-top-level-module-ranges, split-top-level-module-ranges-table, str-nat, strip-attr-parens
-export strip-attr-quotes, take-bal, take-term-region, test-attribute
+export scan-fixities-table, slice-src, str-nat, strip-attr-parens
+export strip-attr-quotes, take-region, test-attribute
 
 data Fix = {
   assoc: String,
@@ -52,31 +54,21 @@ is-word-t t s = case t of
   TWord x -> x == s
   _ -> False
 
+resolve-keyword-t: Token -> String -> Bool
+resolve-keyword-t t s = case t of
+  TWord x -> x == s
+  TVar x -> x == s
+  _ -> False
+
+resolve-is-tilde: Token -> Bool
+resolve-is-tilde t = case t of
+  TOp "~" -> True
+  TPunct "~" -> True
+  _ -> False
+
 is-eof-t: Token -> Bool
 is-eof-t t = case t of
   TEOF -> True
-  _ -> False
-
-is-open-tok: Token -> Bool
-is-open-tok t = case t of
-  TPunct p ->
-    case p of
-    "(" -> True
-    "[" -> True
-    "{" -> True
-    "[|" -> True
-    _ -> False
-  _ -> False
-
-is-close-tok: Token -> Bool
-is-close-tok t = case t of
-  TPunct p ->
-    case p of
-    ")" -> True
-    "]" -> True
-    "}" -> True
-    "|]" -> True
-    _ -> False
   _ -> False
 
 op-expr-of: Token -> Option String
@@ -100,25 +92,13 @@ list-end-span ts = case ts of
     _ : _ -> list-end-span rest
   [] -> Span 0 0 1 1
 
-drop-toks: List LToken -> Nat -> List LToken
-drop-toks ts n = drop n ts
-
-parse-tok-nat-to-u64: Nat -> U64
-parse-tok-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
-
-parse-tok-u64-to-nat: U64 -> Nat
-parse-tok-u64-to-nat u = case checked-u64-to-i64 u of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
-  None -> 0
 
 -- The source text a span covers. Every span here came from lexing `src`,
 -- so it lies inside it; the guard restates that, and a span past the end
 -- reads as no text, the same as bytes that do not decode.
 slice-src: Bytes -> Span -> String
 slice-src src s =
-  let finish = parse-tok-u64-to-nat (span-end s) in
+  let finish = u64-to-nat-clamped (span-end s) in
   if finish <= bytes-len src then
     case string-from-bytes (bytes-slice src (span-start s) (span-end s)) of
       Some t -> t
@@ -175,9 +155,6 @@ assoc-word w = case w of
 
 scan-fixities-table: TokenTable -> List (String, Fix)
 scan-fixities-table tbl = map (\(op, assoc, prec) -> (op, Fix assoc prec)) (scan-fixities-soa tbl)
-
-scan-fixities: List LToken -> List (String, Fix)
-scan-fixities toks = scan-fixities-table (token-table-from-list toks)
 
 lookup-fix: String -> List (String, Fix) -> Fix
 lookup-fix op fix =
@@ -527,98 +504,51 @@ prelude-fix op = case op of
 -- Generic token-run consumption (recovery and unmodeled capture).
 -- ------------------------------------------------------------------
 
--- Consume tokens to the next declaration boundary at depth zero,
--- without consuming the boundary itself.
-take-bal: List LToken -> Nat -> List LToken -> List LToken
-take-bal toks depth acc = case toks of
-  [] -> reverse acc
+-- Grammar productions which need to reparse the tokens share one
+-- structural walk. The stopping token stays in the returned suffix.
+take-region: (Token -> Bool) -> List LToken -> (List LToken, List LToken)
+take-region stop toks = region-loop stop toks 0 []
+
+region-loop: (Token -> Bool) -> List LToken -> Nat -> List LToken -> (List LToken, List LToken)
+region-loop stop toks depth acc = case toks of
+  [] -> (reverse acc, [])
   t : rest ->
     let k = lt-token t in
-    if nat-cmp depth 0 == 0 && (is-boundary-tok k) then reverse acc
-    else if is-open-tok k then take-bal rest (depth + 1) (t : acc)
-    else if is-close-tok k then
-      if depth == 0 then take-bal rest 0 (t : acc)
-      else take-bal rest (depth - 1) (t : acc)
-    else take-bal rest depth (t : acc)
+    if depth == 0 && stop k then (reverse acc, toks)
+    else region-loop stop rest (delimiter-depth (token-flags k) depth tok-flag-open tok-flag-close) (t : acc)
+
+clause-stop: Token -> Bool
+clause-stop k = is-boundary-tok k || ne-u8 (bit-and-u8 (token-flags k) tok-flag-close) 0
 
 is-boundary-tok: Token -> Bool
 is-boundary-tok k =
   is-punct-t k ";" || is-punct-t k "}" || is-eof-t k
 
--- Consume tokens to the next terminator at depth zero; used for an
--- expression form the fragment only recognizes.
-take-term-region: List LToken -> Nat -> List LToken -> List LToken
-take-term-region toks depth acc = case toks of
-  [] -> reverse acc
-  t : rest ->
-    let k = lt-token t in
-    if nat-cmp depth 0 == 0 && (is-term-stop k) then reverse acc
-    else if is-open-tok k then take-term-region rest (depth + 1) (t : acc)
-    else if is-close-tok k then
-      if depth == 0 then take-term-region rest 0 (t : acc)
-      else take-term-region rest (depth - 1) (t : acc)
-    else take-term-region rest depth (t : acc)
+-- Return the span and unconsumed suffix directly. Recovery never needs
+-- to copy, reverse, count and then drop the intervening tokens.
+recover-decl: List LToken -> (Span, List LToken)
+recover-decl toks = recover-run toks False 0 (list-start-span toks) (Span 0 0 1 1)
 
-is-term-stop: Token -> Bool
-is-term-stop k = case k of
-  TPunct p ->
-    case p of
-    ";" -> True
-    "}" -> True
-    ")" -> True
-    "]" -> True
-    "," -> True
-    _ -> False
-  TWord w ->
-    case w of
-    "then" -> True
-    "else" -> True
-    "of" -> True
-    "in" -> True
-    "where" -> True
-    _ -> False
-  TEOF -> True
-  _ -> False
+recover-field: List LToken -> (Span, List LToken)
+recover-field toks = recover-run toks True 0 (list-start-span toks) (Span 0 0 1 1)
 
-consume-to-close: List LToken -> String -> List LToken
-consume-to-close toks close = case toks of
-  [] -> []
+recover-run: List LToken -> Bool -> Nat -> Span -> Span -> (Span, List LToken)
+recover-run toks field depth start last = case toks of
+  [] -> (span-join start last, [])
   t : rest ->
-    if is-punct-t (lt-token t) close then []
-    else t : (consume-to-close rest close)
-
-skip-balanced-paren: List LToken -> List LToken
-skip-balanced-paren toks = case toks of
-  t : rest ->
-    if is-punct-t (lt-token t) "(" then skip-bal rest 1
-    else toks
-  [] -> []
-
--- Inside `depth` open parentheses, at least one (the one just passed).
-skip-bal: (1 <= depth) => List LToken -> (depth: Nat) -> List LToken
-skip-bal toks depth = case toks of
-  [] -> []
-  t : rest ->
-    let k = lt-token t in
-    if is-punct-t k "(" then skip-bal rest (depth + 1)
-    else if is-punct-t k ")" then
-      if depth == 1 then rest
-      else skip-bal rest (depth - 1)
-    else skip-bal rest depth
+    let
+      k = lt-token t
+      stop = if field then is-punct-t k "," || is-punct-t k ";" || is-punct-t k "}"
+             else is-boundary-tok k
+    in if depth == 0 && stop then (span-join start last, toks)
+       else
+         -- Record field recovery historically balances only (), [] and {}.
+         let bits = if field && (is-punct-t k "[|" || is-punct-t k "|]") then 0 else token-flags k
+         in recover-run rest field (delimiter-depth bits depth tok-flag-open tok-flag-close) start (lt-span t)
 
 -- ------------------------------------------------------------------
 -- Module header and the block structure.
 -- ------------------------------------------------------------------
-
--- Interface schemes are types, not declarations interpolated into source.
--- Require the entire token stream so an unsupported suffix cannot vanish.
-split-top-level-module-ranges-table: TokenTable -> Nat -> Option (List (Nat, Nat, Nat))
-split-top-level-module-ranges-table = split-top-level-module-ranges-soa
-
-split-top-level-module-ranges: List LToken -> Nat -> List (Nat, Nat, Nat) -> Option (List (Nat, Nat, Nat))
-split-top-level-module-ranges toks src-len acc = case split-top-level-module-ranges-soa (token-table-from-list toks) src-len of
-  Some ranges -> Some (reverse acc <> ranges)
-  None -> None
 
 parse-pool-size-digits: List Char -> Nat -> (Nat, List Char)
 parse-pool-size-digits chars acc = case chars of
@@ -661,7 +591,7 @@ parse-global-alloc-module raw =
       else if inner == "pool" then "global-allocator=pool"
       else if string-starts-with "pool(" inner && string-ends-with ")" inner then
         let nlen = string-length inner
-            body = if nlen >= 6 then string-strip (string-take (parse-tok-nat-to-u64 (nlen - 6)) (string-drop 5 inner)) else ""
+            body = if nlen >= 6 then string-strip (string-take (nat-to-u64-clamped (nlen - 6)) (string-drop 5 inner)) else ""
         in case parse-pool-size-bytes body of
           Ok bytes -> "global-allocator=pool(" <> nat-to-string bytes <> ")"
           Err msg -> "global-allocator-err:" <> msg
@@ -791,7 +721,7 @@ strip-attr-quotes raw =
   let s = string-strip raw
       n = string-length s
   in if 2 <= n && string-starts-with "\"" s && string-ends-with "\"" s then
-    Some (string-strip (string-take (parse-tok-nat-to-u64 (n - 2)) (string-drop 1 s)))
+    Some (string-strip (string-take (nat-to-u64-clamped (n - 2)) (string-drop 1 s)))
   else None
 
 data ParsedTestOpt
@@ -881,9 +811,9 @@ strip-attr-parens raw =
   in case string-index-of "(" t of
     None -> Some (t, None)
     Some open-u ->
-      let open = parse-tok-u64-to-nat open-u in
-      if open + 2 <= n && string-drop (parse-tok-nat-to-u64 (n - 1)) t == ")" then
-        Some (string-strip (string-take open-u t), Some (string-strip (string-take (parse-tok-nat-to-u64 (n - open - 2)) (string-drop (parse-tok-nat-to-u64 (open + 1)) t))))
+      let open = u64-to-nat-clamped open-u in
+      if open + 2 <= n && string-drop (nat-to-u64-clamped (n - 1)) t == ")" then
+        Some (string-strip (string-take open-u t), Some (string-strip (string-take (nat-to-u64-clamped (n - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) t))))
       else None
 
 parse-test-option-item: String -> Result String ParsedTestOpt
@@ -1216,7 +1146,7 @@ parse-check-mutations-body body =
       in if n < 2 || not (string-starts-with "[" rhs) || not (string-ends-with "]" rhs) then
         Err "`mutators = [...]` expects a bracketed list of mutator identifiers"
       else
-        let list-body = string-strip (string-take (parse-tok-nat-to-u64 (n - 2)) (string-drop 1 rhs)) in
+        let list-body = string-strip (string-take (nat-to-u64-clamped (n - 2)) (string-drop 1 rhs)) in
         if string-length list-body == 0 then Ok (MkMutateAttrSpec MutateCheckKind [])
         else case parse-mutator-ident-list (split-attr-items list-body) [] of
           Err msg -> Err msg

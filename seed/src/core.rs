@@ -247,33 +247,78 @@ impl serde::Serialize for InternedStr {
 
 /// A resolved code generation unit name, e.g. `"Prelude.natAdd"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct GlobalId(pub InternedStr);
+pub struct GlobalId { symbol: InternedStr }
+
+/// Borrowed view of a definition-site name. Modules can contain separators,
+/// so only the final dot separates the member. Builtins and entry points
+/// without a module have no qualified view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QualifiedName<'a> {
+    pub module: &'a str,
+    pub member: &'a str,
+}
+
+impl<'a> QualifiedName<'a> {
+    pub fn parse(symbol: &'a str) -> Option<Self> {
+        let (module, member) = symbol.rsplit_once('.')?;
+        (!module.is_empty() && !member.is_empty()).then_some(Self { module, member })
+    }
+}
 
 impl GlobalId {
     #[inline]
+    pub const fn from_interned(symbol: InternedStr) -> Self {
+        Self { symbol }
+    }
+
+    #[inline]
+    pub const fn symbol(self) -> InternedStr {
+        self.symbol
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        self.symbol.as_str()
+    }
+
+    pub fn from_parts(module: &str, member: &str) -> Self {
+        Self::new(format!("{module}.{member}"))
+    }
+
+    #[inline]
+    pub fn qualified(self) -> Option<QualifiedName<'static>> {
+        QualifiedName::parse(self.symbol.as_str())
+    }
+
+    #[inline]
+    pub fn parts(self) -> Option<(&'static str, &'static str)> {
+        self.qualified().map(|name| (name.module, name.member))
+    }
+
+    #[inline]
     #[crate::grows_stack]
     pub fn new(s: impl AsRef<str>) -> Self {
-        Self(InternedStr::intern(s.as_ref()))
+        Self::from_interned(InternedStr::intern(s.as_ref()))
     }
 }
 
 impl From<String> for GlobalId {
     #[inline]
     fn from(s: String) -> Self {
-        Self(InternedStr::intern(&s))
+        Self::from_interned(InternedStr::intern(&s))
     }
 }
 
 impl From<&str> for GlobalId {
     #[inline]
     fn from(s: &str) -> Self {
-        Self(InternedStr::intern(s))
+        Self::from_interned(InternedStr::intern(s))
     }
 }
 
 impl fmt::Display for GlobalId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", self.symbol)
     }
 }
 
@@ -3935,7 +3980,7 @@ impl StageOp {
             SyntaxReifyType => "syntax-reify-type",
 
         };
-        GlobalId(format!("<builtin>.Stage.{n}").into())
+        GlobalId::new(format!("<builtin>.Stage.{n}"))
     }
 }
 
@@ -4599,6 +4644,9 @@ pub enum Crossing {
 #[derive(Clone, Debug, Default)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct FnContract {
+    /// Checked before representation specialization erases the payload to Raw.
+    #[serde(default)]
+    pub result_niche: Option<(usize, i64)>,
     /// The result value's range `[lo, hi)` as canonical words when the
     /// result type is bounded (`U8` and friends, `Bool`, `Fin n`):
     /// `!range` metadata on calls and the `range` attribute on the
@@ -5458,6 +5506,8 @@ pub struct ImportedLssSummary {
 /// Physical unit ABI signature published per unit row in `.cpk` metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImportedUnitAbi {
+    /// Optional direct-call companion. None for objects built before this ABI.
+    pub result_niche: Option<(String, String, usize, i64)>,
     pub params: Vec<Class>,
     pub result: Option<Class>,
 }
@@ -5854,9 +5904,9 @@ fn scan_unit_of(
 ) -> Option<(String, usize)> {
     match e {
         Core::Global(id, _) | Core::Ctor(id, _) => fns
-            .get(id.0.as_str())
-            .or_else(|| insts.get(id.0.as_str()))
-            .map(|a| (id.0.to_string(), *a)),
+            .get(id.as_str())
+            .or_else(|| insts.get(id.as_str()))
+            .map(|a| (id.to_string(), *a)),
         Core::Prim(op) => Some((op.symbol(), op.arity())),
         Core::Foreign(n) => foreigns.get(n).map(|p| (n.clone(), p.arity())),
         _ => None,
@@ -5915,7 +5965,7 @@ pub(crate) fn tail_widths_for_groups(
     groups: &[(TailGroup, Option<usize>)],
 ) -> HashMap<String, usize> {
     let arities: HashMap<&str, usize> =
-        program.fns.iter().map(|f| (f.id.0.as_str(), f.arity())).collect();
+        program.fns.iter().map(|f| (f.id.as_str(), f.arity())).collect();
     let mut widths = HashMap::new();
     for (group, width) in groups {
         let Some(width) = *width else {
@@ -6005,19 +6055,19 @@ pub(crate) fn tail_groups(program: &Program) -> Vec<(TailGroup, Option<usize>)> 
     // symbolic names once at the call edge and use dense IDs thereafter.
     let bodies = program.fns.iter()
         .filter(|f| f.prim.is_none() && f.ctor.is_none())
-        .map(|f| (f.id.0.as_str(), f))
+        .map(|f| (f.id.as_str(), f))
         .collect::<HashMap<_, _>>();
     let mut functions: Vec<_> = bodies.into_values().collect();
-    functions.sort_unstable_by(|a, b| a.id.0.cmp(&b.id.0));
+    functions.sort_unstable_by(|a, b| a.id.symbol().cmp(&b.id.symbol()));
     let index: HashMap<_, _> = functions.iter().enumerate()
-        .map(|(id, f)| (f.id.0.as_str(), id)).collect();
+        .map(|(id, f)| (f.id.as_str(), id)).collect();
 
     #[crate::grows_stack]
     fn collect_edges(e: &Core, index: &HashMap<&str, usize>, out: &mut Vec<usize>) {
         match e {
             Core::App(head, _) => {
                 if let Core::Global(name, _) = &**head {
-                    if let Some(&id) = index.get(name.0.as_str()) {
+                    if let Some(&id) = index.get(name.as_str()) {
                         out.push(id);
                     }
                 }
@@ -6052,7 +6102,7 @@ pub(crate) fn tail_groups(program: &Program) -> Vec<(TailGroup, Option<usize>)> 
             }
             Core::App(head, args) => {
                 if let Core::Global(name, _) = &**head {
-                    apply(&name.0, args.len());
+                    apply(&name.symbol(), args.len());
                 }
             }
             _ => {}
@@ -6086,18 +6136,18 @@ pub(crate) fn tail_groups(program: &Program) -> Vec<(TailGroup, Option<usize>)> 
                 let caller_arity = caller.arity();
                 if args != callee_arity {
                     fallback.get_or_insert_with(|| format!(
-                        "tail call {} -> {name}: applied to {args} arguments, unit arity {callee_arity}", caller.id.0
+                        "tail call {} -> {name}: applied to {args} arguments, unit arity {callee_arity}", caller.id.symbol()
                     ));
                 } else if callee_arity != caller_arity && !widenable {
                     fallback.get_or_insert_with(|| format!(
-                        "tail call {} -> {name}: arity {callee_arity} differs from caller arity {caller_arity}", caller.id.0
+                        "tail call {} -> {name}: arity {callee_arity} differs from caller arity {caller_arity}", caller.id.symbol()
                     ));
                 } else {
                     widen |= callee_arity != caller_arity;
                 }
             });
         }
-        let names = members.iter().map(|&member| functions[member].id.0.to_string()).collect();
+        let names = members.iter().map(|&member| functions[member].id.to_string()).collect();
         let mark = fallback.map_or_else(|| "marked".into(), |reason| format!("fallback ({reason})"));
         groups.push((TailGroup { members: names, mark }, widen.then_some(width)));
     }
@@ -6128,15 +6178,15 @@ pub fn calls_to(
     let mut fns: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut insts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for f in &program.fns {
-        fns.insert(f.id.0.to_string(), f.arity());
+        fns.insert(f.id.to_string(), f.arity());
     }
     for i in &program.instances {
-        insts.insert(format!("{}.mk", i.id.0), i.subdict_count);
+        insts.insert(format!("{}.mk", i.id.symbol()), i.subdict_count);
     }
     let body = program
         .fns
         .iter()
-        .find(|f| f.id.0 == unit && f.prim.is_none() && f.ctor.is_none())
+        .find(|f| f.id.symbol() == unit && f.prim.is_none() && f.ctor.is_none())
         .map(|f| &f.body);
     let Some(body) = body else {
         return Vec::new();
@@ -6167,8 +6217,8 @@ fn calls_walk(
         | Core::SpliceVal(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc
         | Core::SyntaxLit(..) | Core::StrLit(_) => {}
         Core::Reuse { ctor, args, .. } => {
-            if callees.contains(ctor.0.as_str()) {
-                out.push(CallSite { callee: ctor.0.to_string(), tail: false });
+            if callees.contains(ctor.as_str()) {
+                out.push(CallSite { callee: ctor.to_string(), tail: false });
             }
             for a in args {
                 calls_walk(a, false, fns, insts, foreigns, callees, out);
@@ -8991,7 +9041,7 @@ fn has_alloc(e: &Core) -> bool {
             | Core::DeclsQuote { .. } | Core::EvAllocEntry | Core::Bubble => *found = true,
             Core::Prim(PrimOp::Delay | PrimOp::Ev { .. }) => *found = true,
             Core::Reuse { .. } => *found = true,
-            Core::App(head, _) if matches!(&**head, Core::Ctor(id, _) if id.0 == MUTABLE_CELL) => *found = true,
+            Core::App(head, _) if matches!(&**head, Core::Ctor(id, _) if id.symbol() == MUTABLE_CELL) => *found = true,
             Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
             | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_)
             | Core::Fault | Core::Zero(_) | Core::SyntaxLit(..) | Core::StrLit(_)
@@ -9416,22 +9466,22 @@ fn build_purity(program: &Program) -> HashMap<String, bool> {
         } else {
             f.meta.pure && !body_impure(&f.body)
         };
-        pure.insert(f.id.0.to_string(), own);
+        pure.insert(f.id.to_string(), own);
     }
     loop {
         let mut changed = false;
         for f in &program.fns {
-            if !pure.get(f.id.0.as_str()).copied().unwrap_or(false) {
+            if !pure.get(f.id.as_str()).copied().unwrap_or(false) {
                 continue;
             }
             let mut impure = false;
             scan_calls(&f.body, &mut |g: &GlobalId| {
-                if !pure.get(g.0.as_str()).copied().unwrap_or(false) {
+                if !pure.get(g.as_str()).copied().unwrap_or(false) {
                     impure = true;
                 }
             });
             if impure {
-                pure.insert(f.id.0.to_string(), false);
+                pure.insert(f.id.to_string(), false);
                 changed = true;
             }
         }
@@ -9459,7 +9509,7 @@ fn body_impure(e: &Core) -> bool {
             // as opaque to prevent motion or duplication across a write.
             Core::RefSet(..) => *bad = true,
             Core::Proj(_, pf) if pf.mutable => *bad = true,
-            Core::Ctor(id, _) if id.0 == MUTABLE_CELL => *bad = true,
+            Core::Ctor(id, _) if id.symbol() == MUTABLE_CELL => *bad = true,
             Core::Reuse { .. } => {}
             Core::Prim(op) => {
                 if !prim_is_pure(*op) {
@@ -9551,10 +9601,10 @@ fn pure_value(
 ) -> Result<(), String> {
     match v {
         Core::Global(g, _) => {
-            if !cx.pure.get(g.0.as_str()).copied().unwrap_or(false) {
+            if !cx.pure.get(g.as_str()).copied().unwrap_or(false) {
                 return Err("effect barrier: the callback performs effects".to_string());
             }
-            if let Some(f) = defs.get(&g.0) {
+            if let Some(f) = defs.get(&g.symbol()) {
                 if has_alloc(&f.body) {
                     return Err("allocation barrier: the callback allocates a memo cell".to_string());
                 }
@@ -9562,10 +9612,10 @@ fn pure_value(
             Ok(())
         }
         Core::Lam { fn_id, env, .. } => {
-            if !cx.pure.get(fn_id.0.as_str()).copied().unwrap_or(false) {
+            if !cx.pure.get(fn_id.as_str()).copied().unwrap_or(false) {
                 return Err("effect barrier: the callback performs effects".to_string());
             }
-            if let Some(f) = defs.get(&fn_id.0) {
+            if let Some(f) = defs.get(&fn_id.symbol()) {
                 if has_alloc(&f.body) {
                     return Err("allocation barrier: the callback allocates a memo cell".to_string());
                 }
@@ -9650,7 +9700,7 @@ struct ChainStage {
 /// Whether a unit is the prelude unit named by `suffix`, in any
 /// representation copy.
 fn is_unit(g: &GlobalId, suffix: &str) -> bool {
-    crate::repr::base_unit(&g.0).ends_with(suffix)
+    crate::repr::base_unit(&g.symbol()).ends_with(suffix)
 }
 
 /// The class at `i` of a producer library unit's vector: `prod-map` and
@@ -9702,7 +9752,7 @@ struct Driver<'a> {
 impl<'a> Driver<'a> {
     fn site(&mut self, kind: &str, stop: Option<String>) {
         self.sites.push(OptSite {
-            fn_id: self.caller.id.0.to_string(),
+            fn_id: self.caller.id.to_string(),
             kind: kind.to_string(),
             stop,
         });
@@ -9752,12 +9802,12 @@ impl<'a> Driver<'a> {
             let blocked = match c {
                 Core::Global(g, _) => self
                     .defs
-                    .get(&g.0)
+                    .get(&g.symbol())
                     .map(|f| has_alloc(&f.body))
                     .unwrap_or(false),
                 Core::Lam { fn_id, env, .. } => {
                     self.defs
-                        .get(&fn_id.0)
+                        .get(&fn_id.symbol())
                         .map(|f| has_alloc(&f.body))
                         .unwrap_or(false)
                         || env.iter().any(has_alloc)
@@ -9779,7 +9829,7 @@ impl<'a> Driver<'a> {
         let mut env: Vec<Core> = vec![if is_fold { args[1].clone() } else { args[0].clone() }];
         env.extend(maps.iter().cloned());
         let nmaps = maps.len();
-        let gid = GlobalId(format!("$fuse.{}", self.fuse_counter).into());
+        let gid = GlobalId::from_interned(format!("$fuse.{}", self.fuse_counter).into());
         self.fuse_counter += 1;
         let (params, body) = if is_fold {
             let acc = LocalId(nmaps + 1);
@@ -9883,7 +9933,7 @@ impl<'a> Driver<'a> {
         self.fuel_left -= 1;
         self.fused.push(format!(
             "{}: fused {} map stage(s) into the {} state machine (Done/Skip/Yield); eliminated the intermediate step allocation",
-            self.caller.id.0,
+            self.caller.id.symbol(),
             nmaps,
             if is_fold { "fold loop" } else { "map" }
         ));
@@ -10038,7 +10088,7 @@ impl<'a> Driver<'a> {
         let c = Self::resolve_alias(cond, aliases);
         match c {
             Core::App(h, args) => match &**h {
-                Core::Global(g, _) if g.0.ends_with(".not") && args.len() == 1 => {
+                Core::Global(g, _) if g.as_str().ends_with(".not") && args.len() == 1 => {
                     let mut inner = Vec::new();
                     Self::decompose_guard(&args[0], aliases, &mut inner);
                     for mut g in inner {
@@ -10046,11 +10096,11 @@ impl<'a> Driver<'a> {
                         out.push(g);
                     }
                 }
-                Core::Global(g, _) if g.0.ends_with(".&&") && args.len() == 2 => {
+                Core::Global(g, _) if g.as_str().ends_with(".&&") && args.len() == 2 => {
                     Self::decompose_guard(&args[0], aliases, out);
                     Self::decompose_guard(&args[1], aliases, out);
                 }
-                Core::Global(g, _) if g.0.ends_with(".==") && args.len() == 2 => {
+                Core::Global(g, _) if g.as_str().ends_with(".==") && args.len() == 2 => {
                     let lhs = Self::resolve_alias(&args[0], aliases);
                     let rhs = Self::resolve_alias(&args[1], aliases);
                     if let Core::Bool(b) = rhs {
@@ -10073,7 +10123,7 @@ impl<'a> Driver<'a> {
                         }
                     }
                     out.push(ActiveGuard {
-                        cond_fn: g.0.to_string(),
+                        cond_fn: g.to_string(),
                         args: args
                             .iter()
                             .map(|a| Self::resolve_alias(a, aliases).clone())
@@ -10083,7 +10133,7 @@ impl<'a> Driver<'a> {
                 }
                 Core::Global(g, _) => {
                     out.push(ActiveGuard {
-                        cond_fn: g.0.to_string(),
+                        cond_fn: g.to_string(),
                         args: args
                             .iter()
                             .map(|a| Self::resolve_alias(a, aliases).clone())
@@ -10121,7 +10171,7 @@ impl<'a> Driver<'a> {
             },
             Core::Global(g, _) => {
                 out.push(ActiveGuard {
-                    cond_fn: g.0.to_string(),
+                    cond_fn: g.to_string(),
                     args: Vec::new(),
                     sense: true,
                 });
@@ -10360,22 +10410,22 @@ impl<'a> Driver<'a> {
                         if let Some(mid) = inst_def.methods.get(*idx) {
                             let want = self
                                 .defs
-                                .get(&mid.0)
+                                .get(&mid.symbol())
                                 .map(|f| f.params.len())
                                 .or_else(|| {
                                     self.imported_dictionaries
-                                        .get(id.0.as_str())
+                                        .get(id.as_str())
                                         .and_then(|d| d.methods.get(*idx))
                                         .map(|(_, arity)| *arity)
                                 })
-                                .or_else(|| self.imported_units.get(mid.0.as_str()).map(|u| u.params.len()));
+                                .or_else(|| self.imported_units.get(mid.as_str()).map(|u| u.params.len()));
                             let strict_values = self
                                 .imported_dictionaries
-                                .get(id.0.as_str())
+                                .get(id.as_str())
                                 .map_or_else(
                                     || {
                                         inst_def.methods.iter().any(|method| {
-                                            self.defs.get(&method.0).is_some_and(|f| {
+                                            self.defs.get(&method.symbol()).is_some_and(|f| {
                                                 f.arity()
                                                     == inst_def.subdict_count
                                                         + f.repr.dictionary_values.len()
@@ -10432,7 +10482,7 @@ impl<'a> Driver<'a> {
     fn caller_program_instance(&self, id: &GlobalId) -> Option<InstanceDef> {
         self.instances
             .iter()
-            .find(|i| i.id.0 == id.0)
+            .find(|i| i.id.symbol() == id.symbol())
             .cloned()
     }
 
@@ -10463,16 +10513,16 @@ impl<'a> Driver<'a> {
                 }
             }
             Core::Global(g, _) => {
-                if cx.pure.get(g.0.as_str()).copied() == Some(true) {
+                if cx.pure.get(g.as_str()).copied() == Some(true) {
                     Some(out)
                 } else {
-                    cx.fn_effects.get(g.0.as_str()).cloned()
+                    cx.fn_effects.get(g.as_str()).cloned()
                 }
             }
             Core::Lam { fn_id, env, .. } => {
-                if cx.pure.get(fn_id.0.as_str()).copied() == Some(true) {
+                if cx.pure.get(fn_id.as_str()).copied() == Some(true) {
                     // pure closure body; still check captured env
-                } else if let Some(effs) = cx.fn_effects.get(fn_id.0.as_str()) {
+                } else if let Some(effs) = cx.fn_effects.get(fn_id.as_str()) {
                     out.extend(effs.iter().cloned());
                 } else {
                     return None;
@@ -10485,8 +10535,8 @@ impl<'a> Driver<'a> {
             Core::App(h, args) => {
                 match &**h {
                     Core::Global(g, _) => {
-                        if cx.pure.get(g.0.as_str()).copied() != Some(true) {
-                            let effs = cx.fn_effects.get(g.0.as_str())?;
+                        if cx.pure.get(g.as_str()).copied() != Some(true) {
+                            let effs = cx.fn_effects.get(g.as_str())?;
                             out.extend(effs.iter().cloned());
                         }
                     }
@@ -10694,7 +10744,7 @@ impl<'a> Driver<'a> {
     /// callee's body is copied into the caller's parameter space.
     #[crate::grows_stack]
     fn try_unfold(&mut self, g: &GlobalId, v: &[Class], args: &[Core]) -> Option<Core> {
-        if self.cx.opaque.contains(g.0.as_str()) {
+        if self.cx.opaque.contains(g.as_str()) {
             self.site("unfold", Some("opaque boundary: a replaceable dispatch boundary residualizes".to_string()));
             return None;
         }
@@ -10702,7 +10752,7 @@ impl<'a> Driver<'a> {
         // Copy its reference out so updating driver state does not require
         // cloning the callee and its entire Core body before unfolding.
         let definitions = self.defs;
-        let f = definitions.get(&g.0)?;
+        let f = definitions.get(&g.symbol())?;
         if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body || args.len() != f.params.len() {
             return None;
         }
@@ -10715,13 +10765,13 @@ impl<'a> Driver<'a> {
         // Do not even copy a previously optimized callee that exceeds
         // this caller's entire residual allowance. Otherwise expansion
         // can multiply across units before the round-level whistle runs.
-        if self.def_sizes.get(g.0.as_str()).copied().unwrap_or_else(|| size_of(&f.body)) > self.residual_limit {
+        if self.def_sizes.get(g.as_str()).copied().unwrap_or_else(|| size_of(&f.body)) > self.residual_limit {
             self.site("unfold", Some("whistle: the callee exceeds the residual measure bound".to_string()));
             return None;
         }
         // The caller is already active. Keep its constructor-tail recursion
         // residual without allocating an initial stack entry for every unit.
-        if self.caller.id.0 == g.0 || self.stack.iter().any(|s| s == &g.0) {
+        if self.caller.id.symbol() == g.symbol() || self.stack.iter().any(|s| s == &g.symbol()) {
             self.site("unfold", Some("whistle: a repeated configuration folds to a residual call".to_string()));
             return None;
         }
@@ -10788,7 +10838,7 @@ impl<'a> Driver<'a> {
         }
         self.fuel_left -= 1;
         self.changed = true;
-        self.stack.push(g.0.to_string());
+        self.stack.push(g.to_string());
         self.node(&mut body);
         self.stack.pop();
         self.site("unfold", None);
@@ -11027,12 +11077,12 @@ impl PrimOp {
 fn ctor_shape(e: &Core, defs: DefTable<'_>) -> (Option<usize>, Vec<Core>) {
     match e {
         Core::Ctor(g, _) => {
-            let tag = defs.get(&g.0).and_then(|f| f.ctor).map(|(t, _)| t);
+            let tag = defs.get(&g.symbol()).and_then(|f| f.ctor).map(|(t, _)| t);
             (tag, Vec::new())
         }
         Core::App(h, args) => match &**h {
             Core::Ctor(g, _) => {
-                let tag = defs.get(&g.0).and_then(|f| f.ctor).map(|(t, _)| t);
+                let tag = defs.get(&g.symbol()).and_then(|f| f.ctor).map(|(t, _)| t);
                 (tag, args.clone())
             }
             _ => (None, Vec::new()),
@@ -11439,16 +11489,16 @@ pub(crate) fn optimize_with_projection_owned(mut program: Program, profile: &Tar
     let mut def_index: HashMap<String, usize> = HashMap::with_capacity(program.fns.len());
     let mut def_sizes: HashMap<String, usize> = HashMap::with_capacity(program.fns.len());
     for (i, f) in program.fns.iter().enumerate() {
-        def_index.insert(f.id.0.to_string(), i);
-        def_sizes.insert(f.id.0.to_string(), size_of(&f.body));
+        def_index.insert(f.id.to_string(), i);
+        def_sizes.insert(f.id.to_string(), size_of(&f.body));
     }
     let mut ctor_none = None;
     let mut ctor_some = None;
     for f in &program.fns {
-        if f.ctor == Some((0, 0)) && f.id.0.ends_with(".None") {
+        if f.ctor == Some((0, 0)) && f.id.as_str().ends_with(".None") {
             ctor_none = Some(f.id.clone());
         }
-        if f.ctor == Some((1, 1)) && f.id.0.ends_with(".Some") {
+        if f.ctor == Some((1, 1)) && f.id.as_str().ends_with(".Some") {
             ctor_some = Some(f.id.clone());
         }
     }
@@ -11549,7 +11599,7 @@ pub(crate) fn optimize_with_projection_owned(mut program: Program, profile: &Tar
             // the pre-specialization program had it.
             let kept = match verify_residual(orig, &body) {
                 Ok(()) => {
-                    report.rechecked.push(orig.id.0.to_string());
+                    report.rechecked.push(orig.id.to_string());
                     if let (Some(projection), Some(renumbered)) = (drv.projection.as_deref_mut(), renumbered.as_ref()) {
                         projection.rename_unit(&orig.id, renumbered, orig.params.len());
                     }
@@ -11557,7 +11607,7 @@ pub(crate) fn optimize_with_projection_owned(mut program: Program, profile: &Tar
                     Some(body)
                 }
                 Err(why) => {
-                    report.discarded.push(format!("{}: {why}", orig.id.0));
+                    report.discarded.push(format!("{}: {why}", orig.id.symbol()));
                     if let Some(projection) = drv.projection.as_deref_mut() {
                         projection.restore(&orig.id, original_projection);
                         for f in &drv.new_fns { projection.remove(&f.id); }
@@ -11574,7 +11624,7 @@ pub(crate) fn optimize_with_projection_owned(mut program: Program, profile: &Tar
         new_fns.extend(drv_new_fns);
         if let Some(body) = kept {
             let new_size = size_of(&body);
-            let id = program.fns[fi].id.0.to_string();
+            let id = program.fns[fi].id.to_string();
             program.fns[fi].body = body;
             def_sizes.insert(id.to_string(), new_size);
         }
@@ -11702,10 +11752,10 @@ pub fn share_repeated_subterms(program: &mut Program) {
 
 pub(crate) fn share_repeated_subterms_with_projection(program: &mut Program,
     mut projection: Option<&mut crate::production_provenance::ProductionSourceProjection>) {
-    let mut taken: std::collections::HashSet<String> = program.fns.iter().map(|f| f.id.0.to_string()).collect();
+    let mut taken: std::collections::HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
     let mut wide_results: HashMap<String, usize> = program.fns.iter()
         .filter(|f| f.repr.result == Some(Class::Wide))
-        .map(|f| (f.id.0.to_string(), f.arity()))
+        .map(|f| (f.id.to_string(), f.arity()))
         .collect();
     // Shared units are appended and visited in turn: a shared body can
     // hold repeats of its own.
@@ -11725,7 +11775,7 @@ pub(crate) fn share_repeated_subterms_with_projection(program: &mut Program,
                 program.fns[index].body = body;
                 for unit in &shared {
                     if unit.repr.result == Some(Class::Wide) {
-                        wide_results.insert(unit.id.0.to_string(), unit.arity());
+                        wide_results.insert(unit.id.to_string(), unit.arity());
                     }
                 }
                 program.fns.extend(shared);
@@ -11814,7 +11864,7 @@ fn share_in_unit(f: &FnDef, taken: &mut std::collections::HashSet<String>, wide_
                 continue;
             }
             let name = loop {
-                let candidate = format!("{}.shared{counter}", f.id.0);
+                let candidate = format!("{}.shared{counter}", f.id.symbol());
                 counter += 1;
                 if taken.insert(candidate.clone()) {
                     break candidate;
@@ -11828,7 +11878,7 @@ fn share_in_unit(f: &FnDef, taken: &mut std::collections::HashSet<String>, wide_
             let mut shared_hints = FnHints::default();
             shared_hints.required_isa = f.hints.required_isa;
             shared.push(FnDef {
-                id: GlobalId(name.clone().into()),
+                id: GlobalId::from_interned(name.clone().into()),
                 params: (0..free.len()).map(|i| format!("shared{i}")).collect(),
                 body,
                 prim: None,
@@ -11857,7 +11907,7 @@ fn share_in_unit(f: &FnDef, taken: &mut std::collections::HashSet<String>, wide_
                 covered[p..p + nodes[p].size].iter_mut().for_each(|c| *c = true);
                 plan.insert(
                     p,
-                    Core::App(Box::new(Core::Global(GlobalId(name.clone().into()), Vec::new())), args.into_iter().map(Core::Var).collect()),
+                    Core::App(Box::new(Core::Global(GlobalId::from_interned(name.clone().into()), Vec::new())), args.into_iter().map(Core::Var).collect()),
                 );
             }
         }
@@ -11886,11 +11936,11 @@ fn share_returns_wide(e: &Core, classes: &HashMap<usize, Class>, units: &HashMap
         Core::Case { alts, .. } => !alts.is_empty() && alts.iter().all(|alt| wide(&alt.body)),
         Core::Join { body, rest, .. } => wide(body) && wide(rest),
         Core::App(head, args) => match &**head {
-            Core::Global(unit, _) => units.get(unit.0.as_str()) == Some(&args.len()),
+            Core::Global(unit, _) => units.get(unit.as_str()) == Some(&args.len()),
             Core::Prim(op) if op.touches_wide() && op.arity() == args.len() => matches!(op.sig().1, crate::types::Ty::Prim(s) if s.is_wide()),
             _ => false,
         },
-        Core::Global(unit, _) => units.get(unit.0.as_str()) == Some(&0),
+        Core::Global(unit, _) => units.get(unit.as_str()) == Some(&0),
         _ => false,
     }
 }
@@ -12335,8 +12385,8 @@ mod word_folding_tests {
     fn folded(op: PrimOp, values: &[i64]) -> Core {
         let args = values.iter().copied().map(Core::Int).collect::<Vec<_>>();
         fold_prim(op, &args, &FoldCtors {
-            none: Some(GlobalId("Fold.None".into())),
-            some: Some(GlobalId("Fold.Some".into())),
+            none: Some(GlobalId::new("Fold.None")),
+            some: Some(GlobalId::new("Fold.Some")),
         }).expect("constant scalar operation")
     }
 
@@ -12352,8 +12402,8 @@ mod word_folding_tests {
     fn checked(op: PrimOp, values: &[i64]) -> Option<i64> {
         match folded(op, values) {
             Core::App(head, args) => match (head.as_ref(), args.as_slice()) {
-                (Core::Ctor(id, _), []) if id.0 == "Fold.None" => None,
-                (Core::Ctor(id, _), [Core::Int(value)]) if id.0 == "Fold.Some" => Some(*value),
+                (Core::Ctor(id, _), []) if id.symbol() == "Fold.None" => None,
+                (Core::Ctor(id, _), [Core::Int(value)]) if id.symbol() == "Fold.Some" => Some(*value),
                 other => panic!("invalid checked result: {other:?}"),
             },
             other => panic!("expected checked result: {other:?}"),
@@ -12524,7 +12574,7 @@ mod word_folding_tests {
     #[test]
     fn pointer_width_folding_follows_the_compilation_target() {
         let source = Program::from_functions(vec![FnDef {
-            id: GlobalId("Fold.pointer".into()), params: vec![],
+            id: GlobalId::new("Fold.pointer"), params: vec![],
             body: Core::App(Box::new(Core::Prim(PrimOp::Shift {
                 ty: Scalar::Usize, op: ShiftOp::Shr, checked: false,
             })), vec![Core::Int(-1), Core::Int(1)]),
@@ -12544,6 +12594,16 @@ mod word_folding_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_global_preserves_the_full_owner_and_member() {
+        let id = GlobalId::from_parts("unicode/λ.sub", "read-value");
+        assert_eq!(id.parts(), Some(("unicode/λ.sub", "read-value")));
+        assert_ne!(id, GlobalId::from_parts("other", "read-value"));
+        for bare in ["main", ".member", "module."] {
+            assert_eq!(GlobalId::new(bare).qualified(), None);
+        }
+    }
 
     #[test]
     fn symbol_ownership_matches_at_module_boundaries() {
@@ -12569,12 +12629,12 @@ mod tests {
                 Core::Int(value)
             } else {
                 Core::App(
-                    Box::new(Core::Global(GlobalId(format!("Growth.f{}", i - 1).into()), vec![])),
+                    Box::new(Core::Global(GlobalId::from_interned(format!("Growth.f{}", i - 1).into()), vec![])),
                     vec![Core::Var(LocalId(0))],
                 )
             };
             fns.push(FnDef {
-                id: GlobalId(format!("Growth.f{i}").into()),
+                id: GlobalId::new(format!("Growth.f{i}")),
                 params: vec!["condition".into()].into(),
                 body: Core::If(
                     Box::new(Core::Var(LocalId(0))),
@@ -12633,7 +12693,7 @@ mod tests {
                 for (original, result) in program.fns.iter().zip(&residual.fns) {
                     assert!(size_of(&result.body) <= size_of(&original.body) * measure as usize,
                         "{} grew from {} to {} nodes with measure {measure}",
-                        original.id.0, size_of(&original.body), size_of(&result.body));
+                        original.id.symbol(), size_of(&original.body), size_of(&result.body));
                 }
                 if measure == 1 {
                     assert!(report.sites.iter().any(|site|
@@ -12655,12 +12715,12 @@ mod tests {
             Class::Obj,
             Box::new(Core::Var(LocalId(0))),
             Box::new(Core::App(
-                Box::new(Core::Global(GlobalId("T.g".into()), vec![])),
+                Box::new(Core::Global(GlobalId::new("T.g"), vec![])),
                 vec![Core::Var(LocalId(binder)); SHARE_MIN_NODES],
             )),
         );
         let unit = FnDef {
-            id: GlobalId("T.f".into()),
+            id: GlobalId::new("T.f"),
             params: vec!["x".into()].into(),
             body: Core::If(Box::new(Core::Bool(true)), CBranch::new(copy(1)), CBranch::new(copy(2))),
             prim: None,
@@ -12708,13 +12768,13 @@ mod tests {
         share_repeated_subterms(&mut program);
         assert_eq!(program.fns.len(), 2);
         let shared = &program.fns[1];
-        assert_eq!(shared.id.0, "T.f.shared0");
+        assert_eq!(shared.id.symbol(), "T.f.shared0");
         assert_eq!(shared.repr.params, vec![Class::Obj]);
         assert!(matches!(&shared.body, Core::Let(LocalId(1), Class::Obj, value, _) if matches!(**value, Core::Var(LocalId(0)))));
         let Core::If(_, then, otherwise) = &program.fns[0].body else { panic!("the decision stays") };
         for branch in [&then.body, &otherwise.body] {
             assert!(matches!(&**branch, Core::App(head, args)
-                if matches!(&**head, Core::Global(id, _) if id.0 == "T.f.shared0")
+                if matches!(&**head, Core::Global(id, _) if id.symbol() == "T.f.shared0")
                     && matches!(args.as_slice(), [Core::Var(LocalId(0))])));
         }
     }
@@ -12725,7 +12785,7 @@ mod tests {
             id: JoinId(join_id),
             params: vec![(LocalId(param_id), Class::Obj)].into(),
             body: Box::new(Core::App(
-                Box::new(Core::Global(GlobalId("T.g".into()), vec![])),
+                Box::new(Core::Global(GlobalId::new("T.g"), vec![])),
                 vec![Core::Var(LocalId(param_id)); SHARE_MIN_NODES],
             )),
             rest: Box::new(Core::Jump {
@@ -12734,7 +12794,7 @@ mod tests {
             }),
         };
         let unit = FnDef {
-            id: GlobalId("T.fj".into()),
+            id: GlobalId::new("T.fj"),
             params: vec!["x".into()].into(),
             body: Core::If(
                 Box::new(Core::Bool(true)),
@@ -12750,12 +12810,12 @@ mod tests {
         let mut program = Program::from_functions(vec![unit]);
         share_repeated_subterms(&mut program);
         assert_eq!(program.fns.len(), 2, "repeated arms with inner Join/Jump should share one helper");
-        assert_eq!(program.fns[1].id.0, "T.fj.shared0");
+        assert_eq!(program.fns[1].id.symbol(), "T.fj.shared0");
         assert_eq!(program.fns[1].repr.params, vec![Class::Obj]);
         let Core::If(_, then, otherwise) = &program.fns[0].body else { panic!("if stays") };
         for branch in [&then.body, &otherwise.body] {
             assert!(matches!(&**branch, Core::App(head, args)
-                if matches!(&**head, Core::Global(id, _) if id.0 == "T.fj.shared0")
+                if matches!(&**head, Core::Global(id, _) if id.symbol() == "T.fj.shared0")
                     && matches!(args.as_slice(), [Core::Var(LocalId(0))])));
         }
     }
@@ -12774,7 +12834,7 @@ mod tests {
         // Even when a subterm jumps to an outer join, share_repeated_subterms must
         // never outline a subterm containing an unbound Jump into a separate unit.
         let unit = FnDef {
-            id: GlobalId("T.f_outer".into()),
+            id: GlobalId::new("T.f_outer"),
             params: vec!["x".into()].into(),
             body: Core::Join {
                 id: JoinId(100),
@@ -12804,7 +12864,7 @@ mod tests {
         // Even with identical free outer JoinIds, a subterm with an unbound Jump
         // must not be outlined into a standalone helper unit.
         let same_outer = FnDef {
-            id: GlobalId("T.f_same_outer".into()),
+            id: GlobalId::new("T.f_same_outer"),
             params: vec!["x".into()].into(),
             body: Core::Join {
                 id: JoinId(100),
@@ -13138,13 +13198,13 @@ mod production_source_copy_tests {
     #[test]
     fn actual_instantiate_and_renumber_compose_source_binder_edges() {
         let original = FnDef {
-            id: GlobalId("Input.alpha".into()), params: vec!["flag".into()].into(),
+            id: GlobalId::new("Input.alpha"), params: vec!["flag".into()].into(),
             body: Core::Let(LocalId(27), Class::Raw, Box::new(Core::Var(LocalId(0))), Box::new(Core::Var(LocalId(27)))),
             prim: None, ctor: None, hints: FnHints::default(), meta: FnMeta::default(),
             repr: UnitRepr { params: vec![Class::Raw].into(), ..Default::default() },
         };
         let mut projection = crate::production_provenance::ProductionSourceProjection::from_input(&Program::from_functions(vec![original.clone()]));
-        let target = GlobalId("actual-copy".into());
+        let target = GlobalId::new("actual-copy");
         projection.generated(&target, 0);
         let mut trace = HashMap::new();
         let mut next = 100;
@@ -13226,7 +13286,7 @@ mod require_cond_tests {
             fn_effects,
         };
         let caller = FnDef {
-            id: GlobalId("Mod.caller".into()),
+            id: GlobalId::new("Mod.caller"),
             params: vec!["x".into()].into(),
             body: Core::Unit,
             prim: None,
@@ -13248,10 +13308,10 @@ mod require_cond_tests {
 
         // EffectDisjoint: two holes commute only when their effects are disjoint.
         let pure_call = || {
-            Core::App(Box::new(Core::Global(GlobalId("Mod.pure_fn".into()), Vec::new())), vec![Core::Int(1)])
+            Core::App(Box::new(Core::Global(GlobalId::new("Mod.pure_fn"), Vec::new())), vec![Core::Int(1)])
         };
         let io_call = || {
-            Core::App(Box::new(Core::Global(GlobalId("Mod.read_io".into()), Vec::new())), vec![Core::Int(1)])
+            Core::App(Box::new(Core::Global(GlobalId::new("Mod.read_io"), Vec::new())), vec![Core::Int(1)])
         };
         let pure_binds = HashMap::from([(LocalId(0), pure_call()), (LocalId(1), io_call())]);
         let io_binds = HashMap::from([(LocalId(0), io_call()), (LocalId(1), io_call())]);

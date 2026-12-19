@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEGiven, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPConstructor, CPDone, CPField, CPInt, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofRef, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-type)
 import cinch/core/grind/simplex (core-alternative-covers)
 import cinch/type/syntax (KType, Quant, UCon, UFun, URigid, UType)
@@ -18,7 +19,7 @@ import data/string (string-utf8-first)
 import prim/machine (bit-and-u64, bit-or-u64, bit-not-u64, wrapping-shl-u64, wrapping-shr-u64, wrapping-sub-u64, wrapping-mul-u64, trailing-zeros-u64, eq-u64, lt-u64, le-u64, gt-u64, wrapping-i64-to-u64, lt-i64, gt-i64, u32-to-u64, eq-u32)
 import text/lex/token (Span)
 import algebra/semigroup
-import cinch/partial-eval/domain (PeDomain, pe-arg-list, pe-arg-spine, pe-base, pe-bool-term, pe-canon-gvn-global, pe-discardable)
+import cinch/partial-eval/domain (PeDomain, pe-alias-prefix, pe-arg-list, pe-arg-spine, pe-base, pe-bool-term, pe-canon-gvn-global, pe-discardable)
 import cinch/partial-eval/domain (pe-discardable-with, pe-dom-clamp, pe-dom-const, pe-dom-for-scalar, pe-dom-from-const, pe-dom-is-top)
 import cinch/partial-eval/domain (pe-dom-join, pe-dom-nonneg-i64, pe-dom-top, pe-extract-divrem-app, pe-format-word, pe-has-usage-arrow)
 import cinch/partial-eval/domain (pe-int-to-u64-word, pe-is-callable-pure-role, pe-is-closed-method, pe-is-false, pe-is-fixed-word-ty)
@@ -39,7 +40,7 @@ export pe-static-view, pe-restore-call, pe-pat-fields-list, pe-term, pe-wrap-let
 pe-branch-gvn-call: Span -> HashMap Nat CoreTerm -> CoreTerm -> List CoreTerm -> HashMap String CoreTerm -> HashMap String CoreTerm -> (HashMap String CoreTerm, HashMap String CoreTerm)
 pe-branch-gvn-call sp env head args y0 n0 = case args of
   [lhs, rhs] -> case head of
-    CUse _ _ gname role [] ->
+    CUse _ _ (GlobalSymbol gname) role [] ->
       if pe-is-callable-pure-role role gname then
         (case pe-invert-cmp-op gname of
           Some _ -> pe-branch-gvn-cmp sp env gname (pe-type-tag (core-type lhs)) lhs rhs y0 n0
@@ -91,7 +92,7 @@ pe-branch-facts-negated env inner = case pe-env-resolve 8 env inner of
 pe-branch-facts-call: HashMap Nat CoreTerm -> CoreTerm -> List CoreTerm -> (List (Nat, CoreTerm), List (Nat, CoreTerm))
 pe-branch-facts-call env head args = case args of
   [lhs, rhs] -> case head of
-    CUse _ _ gname role [] ->
+    CUse _ _ (GlobalSymbol gname) role [] ->
       if pe-is-callable-pure-role role gname then pe-branch-cmp-facts env gname lhs rhs
       else ([], [])
     other -> case pe-method-op head of
@@ -198,7 +199,7 @@ pe-match-one-pat tables pat scrut = case pat of
     other -> None
   CPConstructor _ _ cname _ _ pfields ->
     case pe-spine scrut [] of
-      (CUse _ _ sname "constructor" _, sargs) ->
+      (CUse _ _ (GlobalSymbol sname) "constructor" _, sargs) ->
         if cname /= sname then None
         else case pe-pat-fields-list pfields of
           Some ps | list-length ps == list-length sargs && pe-all-matchable-values tables sargs ->
@@ -215,7 +216,7 @@ pe-arm-pat-value pat = case pat of
   CPConstructor sp ty cname actuals _ pfields ->
     (case pe-pat-fields-list pfields of
       Some ps -> case pe-arm-field-terms ps of
-        Some args -> pe-rebuild-spine sp (CUse sp ty cname "constructor" actuals) args
+        Some args -> pe-rebuild-spine sp (CUse sp ty (GlobalSymbol cname) "constructor" actuals) args
         None -> None
       None -> None)
   CPTuple sp ty pfields ->
@@ -256,7 +257,7 @@ pe-match-alts tables scrut alts = case alts of
         let definite-miss = case (pat, scrut) of
               (CPConstructor _ _ cname _ _ _, _) ->
                 (case pe-spine scrut [] of
-                  (CUse _ _ sname "constructor" _, _) -> cname /= sname
+                  (CUse _ _ (GlobalSymbol sname) "constructor" _, _) -> cname /= sname
                   other -> False)
               (CPInt _ _ expected, CInt _ _ actual) -> expected /= actual
               other -> False in
@@ -269,7 +270,7 @@ pe-match-alts tables scrut alts = case alts of
 
 pe-is-known-func: HashMap String Nat -> CoreTerm -> Bool
 pe-is-known-func arities term = case term of
-  CUse _ _ gname role [] -> role == "value" && (case hash-map-lookup gname arities of Some n -> n > 0; None -> False)
+  CUse _ _ (GlobalSymbol gname) role [] -> role == "value" && (case hash-map-lookup gname arities of Some n -> n > 0; None -> False)
   other -> False
 
 pe-self-fold-op: Span -> UType -> String -> Option CoreTerm
@@ -316,7 +317,7 @@ pe-gvn-self-fold vals ty term = case term of
     None -> None
   CApply sp _ _ _ -> case pe-spine term [] of
     (head, args) -> case head of
-      CUse _ _ gname role [] ->
+      CUse _ _ (GlobalSymbol gname) role [] ->
         if pe-is-callable-pure-role role gname then pe-gvn-self-fold-bin sp ty vals (pe-canon-gvn-global gname) args
         else None
       other -> case pe-method-op head of
@@ -400,7 +401,7 @@ pe-eval-domain vals doms depth term =
         (case pe-extract-divrem-app resolved of
           Some (mop, sc, a, b) -> pe-eval-call-domain vals doms (depth - 1) mop sc sc [a, b]
           None -> case pe-spine resolved [] of
-            (CUse _ _ gname role [], args) | pe-is-callable-pure-role role gname ->
+            (CUse _ _ (GlobalSymbol gname) role [], args) | pe-is-callable-pure-role role gname ->
               let dec = pe-raw-global-name gname in
               if dec == "data/bytes.bytes-len-i64" || dec == "cinch.runtime.bytesLenI64"
                 || dec == "data/nat.nat-to-i64" || dec == "cinch.runtime.natToI64" then
@@ -490,7 +491,7 @@ pe-extract-cmp-parts term = case term of
       other -> None
     other -> None
   CApply _ _ _ _ -> case pe-spine term [] of
-    (CUse _ _ gname role [], [lhs, rhs]) | pe-is-callable-pure-role role gname ->
+    (CUse _ _ (GlobalSymbol gname) role [], [lhs, rhs]) | pe-is-callable-pure-role role gname ->
       (case pe-prim-scalar-op (pe-raw-global-name gname) of
         Some (mop, sc, _) | mop == "eq" || mop == "ne" || mop == "lt" || mop == "le" || mop == "gt" || mop == "ge" ->
           Some (mop, sc, lhs, rhs)
@@ -507,7 +508,7 @@ pe-extract-cmp-parts term = case term of
 
 pe-split-bit-and-const: CoreTerm -> String -> Option (Nat, U64)
 pe-split-bit-and-const term expected-sc = case pe-spine (pe-unwrap-identity-term term) [] of
-  (CUse _ _ gname role [], [lhs, rhs]) | pe-is-callable-pure-role role gname ->
+  (CUse _ _ (GlobalSymbol gname) role [], [lhs, rhs]) | pe-is-callable-pure-role role gname ->
     (case pe-parse-machine-global gname of
       Some ("bit-and", sc, _) | sc == expected-sc ->
         (case (pe-unwrap-identity-term lhs, pe-unwrap-identity-term rhs) of
@@ -619,7 +620,7 @@ pe-discardable-in-domain ctors vals doms depth term =
     other -> case pe-unwrap-identity-term term of
       CApply _ _ _ _ ->
         (case pe-spine term [] of
-          (CUse _ _ gname role [], args) | pe-is-callable-pure-role role gname && pe-is-pure-gvn-global False gname ->
+          (CUse _ _ (GlobalSymbol gname) role [], args) | pe-is-callable-pure-role role gname && pe-is-pure-gvn-global False gname ->
             pe-all-discardable-in-domain ctors vals doms (depth - 1) args
           other2 -> False)
       CPrimitive _ _ op args | pe-is-pure-prim-op False op && not (pe-is-keepalive-op op) ->
@@ -731,7 +732,7 @@ pe-simplify-domain ctors vals doms sp ty term =
             else None
           other -> None)
       None -> case pe-spine term [] of
-        (CUse _ _ gname role [], args) | pe-is-callable-pure-role role gname ->
+        (CUse _ _ (GlobalSymbol gname) role [], args) | pe-is-callable-pure-role role gname ->
           (case (pe-parse-machine-global gname, args) of
             (Some ("bit-and", sc, _), [a, b]) ->
               (case (pe-scalar-bits-by-name sc, case (pe-unwrap-identity-term a, pe-unwrap-identity-term b) of (x, CInt _ _ s) -> Some (x, s); (CInt _ _ s, x) -> Some (x, s); other -> None) of
@@ -901,7 +902,7 @@ pe-term tables env fuel term =
               None -> r0)
             else r0) in
       let rty = core-type r in
-      let bind-val = is-mono && pe-is-pure-value-with (tables.ctors) (tables.arities) r in
+      let bind-val = is-mono && (pe-is-pure-value-with (tables.ctors) (tables.arities) r || pe-alias-prefix (tables.ctors) (tables.arities) name r) in
       let vals2 = if bind-val then hash-map-insert id r (env.vals) else env.vals in
       let max-id2 = if bind-val then pe-max-nat (env.max-val-id) (pe-max-nat (id + 1) (pe-term-max-id r)) else env.max-val-id in
       let gvn2 = (if is-mono && not (pe-has-usage-arrow rty) then
@@ -953,7 +954,7 @@ pe-term tables env fuel term =
     CWith sp ty given val body ->
       let v = pe-term tables env (fuel - 1) val in
       case v of
-        CUse usp uty factory role actuals | role == "instance" || role == "implicit-instance" ->
+        CUse usp uty (GlobalSymbol factory) role actuals | role == "instance" || role == "implicit-instance" ->
           let repl = CEInstance usp uty factory actuals (CEArgumentsEnd usp) in
           pe-term tables env (fuel - 1) (pe-subst-given-term (given.symbol) v repl body)
         other -> CWith sp ty given v (pe-term tables env (fuel - 1) body)
@@ -1012,7 +1013,7 @@ pe-view-elimination env term = case term of
 
 pe-view-prefix: PeTables -> CoreTerm -> Bool
 pe-view-prefix tables rhs = case pe-spine rhs [] of
-  (CQualifiedUse _ _ name "value" _ _, saved) -> case hash-map-lookup name tables.views of
+  (CQualifiedUse _ _ (GlobalSymbol name) "value" _ _, saved) -> case hash-map-lookup name tables.views of
     Some d -> case d.clauses of
       [CoreClause _ pats _] -> list-length saved < list-length pats && all (pe-is-pure-value-with tables.ctors tables.arities) saved
       _ -> False
@@ -1053,7 +1054,7 @@ view-evidence givens evidence body = case (givens, evidence) of
   ([], []) -> Some body
   (given : rest, CEInstance s ty factory args (CEArgumentsEnd at) : more) ->
     let ev = CEInstance s ty factory args (CEArgumentsEnd at)
-    in view-evidence rest more (pe-subst-given-term given.symbol (CUse s ty factory "implicit-instance" args) ev body)
+    in view-evidence rest more (pe-subst-given-term given.symbol (CUse s ty (GlobalSymbol factory) "implicit-instance" args) ev body)
   _ -> None
 
 pe-static-view: Span -> Nat -> CoreDefinition -> List UType -> List CoreEvidence -> List CoreTerm -> Option CoreTerm
@@ -1074,8 +1075,14 @@ pe-resolve-partial-head tables env head = case head of
   CLocal _ _ _ _ [] ->
     let resolved = pe-env-resolve 8 (env.vals) head in
     (case pe-spine resolved [] of
-      (CUse _ uty gname "value" gactuals, saved) | pe-type-closed uty && pe-types-closed gactuals && list-length saved > 0 ->
+      (CUse _ uty (GlobalSymbol gname) "value" gactuals, saved) | pe-type-closed uty && pe-types-closed gactuals && list-length saved > 0 ->
         (case hash-map-lookup gname (tables.arities) of
+          Some arity | list-length saved < arity -> Some resolved
+          other -> None)
+      -- A constructor prefix saturates the same way: the call builds the
+      -- record in place instead of applying a closure of the constructor.
+      (CUse _ uty (GlobalSymbol cname) "constructor" cactuals, saved) | pe-type-closed uty && pe-types-closed cactuals && list-length saved > 0 ->
+        (case hash-map-lookup cname (tables.ctors) of
           Some arity | list-length saved < arity -> Some resolved
           other -> None)
       other -> None)
@@ -1113,14 +1120,14 @@ pe-app tables env fuel sp ty row-opt f x =
             None -> CApply sp ty f-call x2
             Some row -> CApplyEff sp ty row f-call x2 in
       case pe-spine rebuilt [] of
-        (CUse usp uty uname urole uactuals, args) ->
+        (CUse usp uty (GlobalSymbol uname) urole uactuals, args) ->
           -- 2a. Rewrite saturated `Data.List.(:)` to `Data.Core.Cons` when
           -- `Data.Core.Cons` is in scope, eliminating the out-of-line wrapper
           -- call and exposing list constructors to PE matching & specialization.
           if uname == "i.data$2flist$2e$3a" && urole == "value" && list-length uactuals == 1 && list-length args == 2 then
             (case hash-map-lookup "i.data$2fcore$2eCons" (tables.ctors) of
               Some 2 ->
-                (case pe-rebuild-spine sp (CUse usp uty "i.data$2fcore$2eCons" "constructor" uactuals) args of
+                (case pe-rebuild-spine sp (CUse usp uty (GlobalSymbol "i.data$2fcore$2eCons") "constructor" uactuals) args of
                   Some cons-term -> cons-term
                   None -> rebuilt)
               other2 -> rebuilt)
@@ -1144,7 +1151,7 @@ pe-app tables env fuel sp ty row-opt f x =
                       -- 4. Unfold saturated point-free partial-application wrappers.
                       case (urole, uactuals, hash-map-lookup uname (tables.wrappers)) of
                         ("value", [], Some (PeWrapper callee tactuals saved tarity)) | list-length saved + list-length args >= tarity ->
-                          let callee-head = CUse usp (pe-wrapper-target-ty saved uty) callee "value" tactuals in
+                          let callee-head = CUse usp (pe-wrapper-target-ty saved uty) (GlobalSymbol callee) "value" tactuals in
                           (case pe-rebuild-spine sp callee-head (saved <> args) of
                             Some saturated -> saturated
                             None -> rebuilt)
@@ -1185,7 +1192,7 @@ pe-app tables env fuel sp ty row-opt f x =
                   else rebuilt
               _ -> rebuilt)
             None -> rebuilt
-        (CQualifiedUse _ _ name "value" actuals evidence, args) | fuel > 8 ->
+        (CQualifiedUse _ _ (GlobalSymbol name) "value" actuals evidence, args) | fuel > 8 ->
           case hash-map-lookup name tables.views of
             Some d -> case pe-static-view sp (pe-max-nat (pe-term-max-id rebuilt + 1) (pe-env-max-id env + 1)) d actuals evidence args of
               Some unfolded -> pe-term tables env (fuel - 8) unfolded
@@ -1264,7 +1271,7 @@ pe-subst-given-evs sym repl evs = case evs of
 
 pe-subst-given-term: String -> CoreTerm -> CoreEvidence -> CoreTerm -> CoreTerm
 pe-subst-given-term sym val repl term = case term of
-  CUse sp ty name role actuals | role == "dictionary" && name == sym -> val
+  CUse sp ty (GlobalSymbol name) role actuals | role == "dictionary" && name == sym -> val
   CQualifiedUse sp ty name role actuals evs -> CQualifiedUse sp ty name role actuals (pe-subst-given-evs sym repl evs)
   CMethod sp ty name owner slot actuals evs -> CMethod sp ty name owner slot actuals (pe-subst-given-evs sym repl evs)
   CApply sp ty f x -> CApply sp ty (pe-subst-given-term sym val repl f) (pe-subst-given-term sym val repl x)

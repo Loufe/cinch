@@ -5,8 +5,8 @@ use serde_json::Value;
 
 /// Every embedded implementation changed by this checkpoint is overridden and receipted independently.
 const SOURCES: [(&str, &str); 2] = [
-    ("Data.String", include_str!("../../packages/stdlib/data/string.cinch")),
-    ("Data.Bytes", include_str!("../../packages/stdlib/data/bytes.cinch")),
+    ("data/string", include_str!("../../packages/stdlib/data/string.cinch")),
+    ("data/bytes", include_str!("../../packages/stdlib/data/bytes.cinch")),
 ];
 /// Shared consumers avoid reconstructing expected output with the constructor being tested.
 const HELPERS: &str = include_str!("fixtures/string-construction-consumer.cinchpart");
@@ -65,13 +65,15 @@ fn checks(group: &str, rows: &[Value]) -> Vec<String> {
 fn run(checks: &[String], opt_level: u8, overrides: bool) {
     let directory = tempfile::tempdir().unwrap();
     for (name, module) in [
-        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
-            "Data.Bytes.Word",
+            "data/bytes/word",
             include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
-        std::fs::write(directory.path().join(format!("{name}.cinch")), module).unwrap();
+        let module_path = directory.path().join(format!("{name}.cinch"));
+        std::fs::create_dir_all(module_path.parent().unwrap()).unwrap();
+        std::fs::write(module_path, module).unwrap();
     }
     let mut source = format!(
         "{}\n{EXTRA}\n",
@@ -106,7 +108,9 @@ fn run(checks: &[String], opt_level: u8, overrides: bool) {
             text.to_owned()
         };
         if overrides {
-            std::fs::write(directory.path().join(format!("{name}.cinch")), &chosen).unwrap();
+            let module_path = directory.path().join(format!("{name}.cinch"));
+            std::fs::create_dir_all(module_path.parent().unwrap()).unwrap();
+            std::fs::write(module_path, &chosen).unwrap();
         }
         selected.push((name, chosen));
     }
@@ -224,15 +228,15 @@ fn rust_typed_constructor_changed_declarations_have_canonical_documentation() {
         let parsed = cinch::cinchdoc::parse_source(text, Some(name), name, None, false).unwrap();
         let mut ds = Vec::new();
         cinch::cinchdoc::flatten(&parsed.declarations, &mut ds);
-        let wanted: Vec<&str> = if name == "Data.String" {
+        let wanted: Vec<&str> = if name == "data/string" {
             vec!["pack", "pack-size", "pack-copy"]
         } else {
             vec![
                 "bytes-from-list",
-                "byte-list-size",
-                "bytes-fill-into",
+                "byte-list-size-i64",
+                "bytes-fill-lin",
                 "bytes-from-u8s",
-                "u8s-fill-into",
+                "u8s-fill-lin",
             ]
         };
         for label in wanted {

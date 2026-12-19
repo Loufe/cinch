@@ -1062,6 +1062,9 @@ unsafe fn release_graph(
     }
 }
 
+/// Keep allocator and destructor dispatch out of the scan loop. Inlining
+/// duplicates both at every leaf and tail-descent site.
+///
 /// Free the dead block `p` (header `h`, its kind intact) after releasing
 /// what its runtime box owns outside the block.
 ///
@@ -1069,7 +1072,7 @@ unsafe fn release_graph(
 ///
 /// `p` is a dead heap block whose children have been released; `debug`
 /// and `local` are as [`block::free_in`] takes them.
-#[inline]
+#[inline(never)]
 unsafe fn dispose(p: *mut u8, h: u64, debug: bool, local: Option<&crate::small::Heap>) {
     #[cfg(test)]
     FREE_LOG.with(|log| {
@@ -1202,6 +1205,24 @@ mod tests {
         assert_eq!(rc_of(shared), 1);
         let second = freed_by(|| unsafe { cinch_drop(b) });
         assert_eq!(second, vec![shared as usize, b as usize]);
+    }
+
+    #[test]
+    fn releasing_a_constructor_runs_the_destructor_of_a_shared_array_element_once() {
+        cinch_reclaim_enable();
+        let value = unsafe { crate::abi::cinch_bytes_new(4) };
+        let format = block::SCAN_OBJ as i64;
+        let cell = unsafe { crate::mvar::cinch_mvar_new(value, format, 1) };
+        let array = unsafe { crate::arrays::cinch_array_replicate(2, cell, format) };
+        unsafe { cinch_drop(cell) };
+        let parent = ctor(PAIR_RO, &[0, array]);
+
+        // Only the MVar destructor can release the byte buffer it owns.
+        let mut freed = freed_by(|| unsafe { cinch_drop(parent) });
+        let mut expected = [parent, array, cell, value].map(|w| w as usize);
+        freed.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(freed, expected);
     }
 
     #[test]

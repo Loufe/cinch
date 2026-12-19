@@ -406,3 +406,27 @@ fn test_build_slots_admission_order() {
     env::remove_var("CINCH_BUILD_SLOTS_DIR");
     env::remove_var("CINCH_BUILD_SLOTS");
 }
+
+#[test]
+fn packed_contracts_create_module_directories_under_the_output_root() {
+    use cinch_bootstrap::pack_interfaces::{canonical, pack_refs, PackedInterfaces};
+
+    let temp = TempDir::new("cinch-contract-output-").unwrap();
+    let root = temp.path().join("contracts");
+    for name in ["data/core", "../outside"] {
+        let doc = json::obj([
+            ("module", Json::Str(name.into())),
+            ("exports", json::obj([("values", Json::Array(vec![]))])),
+            ("schema", Json::Int(12)),
+        ]);
+        let data = pack_refs(&[(name, "1", &doc)], None).unwrap();
+        let result = PackedInterfaces::parse(&data).unwrap().write_documents(&root);
+        if name == "data/core" {
+            result.unwrap();
+            assert_eq!(fs::read(root.join("data/core.cinchif")).unwrap(), canonical(&doc));
+        } else {
+            assert!(result.unwrap_err().contains("invalid interface module path"));
+            assert!(!temp.path().join("outside.cinchif").exists());
+        }
+    }
+}

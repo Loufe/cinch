@@ -290,6 +290,15 @@ fn total_constructor_returns_option() {
 }
 
 #[test]
+fn nested_refined_literals_survive_sealing() {
+    expect_run(
+        "nested-refined-literals",
+        common::cinch_corpus::source("refinements", "nested_refined_literals"),
+        0,
+    );
+}
+
+#[test]
 fn direct_construction_checks_and_erases() {
     // Direct construction with the `Dec` discharge: checked at the
     // construction, erased from the runtime form.

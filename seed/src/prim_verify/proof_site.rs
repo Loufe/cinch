@@ -28,7 +28,7 @@ pub fn build_core_proof_obligation_at_local_with_context(
 ) -> Result<Obligation, String> {
     let target = context.target().ok_or("source proof has no checked target profile")?;
     let bits = u16::try_from(target.word_size).map_err(|_| "source proof target width exceeds u16")?;
-    build_core_assertion_obligation_impl(context.program(), &request.owner.0, bits,
+    build_core_assertion_obligation_impl(context.program(), &request.owner.symbol(), bits,
         Some(context), None, false, &[], Some(request), None, CoreActivationContract::AllAmbientStates)
 }
 
@@ -60,7 +60,7 @@ impl ProofSiteEvaluation<'_, '_> {
         } else {
             self.pod.source.ok_or("checked proposition has no actual source metadata")?.scheme(identity)
         };
-        result.map_err(|error| format!("{error} (source index identity={})", identity.0))
+        result.map_err(|error| format!("{error} (source index identity={})", identity.symbol()))
     }
 
     #[crate::grows_stack]
@@ -102,7 +102,7 @@ impl ProofSiteEvaluation<'_, '_> {
             } else {
                 match self.index_primitive(head)? {
                     Some((_, scheme)) => scheme.ty.clone(),
-                    None => self.index_scheme(&crate::core::GlobalId(head.to_string().into()))?.ty.clone(),
+                    None => self.index_scheme(&crate::core::GlobalId::from_interned(head.to_string().into()))?.ty.clone(),
                 }
             }),
             ITerm::Inst(call) => match &call.head {
@@ -111,7 +111,7 @@ impl ProofSiteEvaluation<'_, '_> {
                     Some(if let Some((_, scheme)) = self.boolean_literal(head)? {
                         scheme.ty.clone()
                     } else {
-                        self.index_scheme(&crate::core::GlobalId(head.clone().into()))?.ty.clone()
+                        self.index_scheme(&crate::core::GlobalId::from_interned(head.clone().into()))?.ty.clone()
                     }),
                 _ => return Err("source proof index instantiation requires its actual checked telescope".into()),
             },

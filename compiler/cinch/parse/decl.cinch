@@ -1,7 +1,8 @@
 
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import cinch/ast
 import cinch/report
-import text/lex (span-start, span-line, span-col, Token, TVar, TCon, TColon, TInt, TWord, TPunct, TAttr, TEOF, TOp, LToken, lt-virtual, lt-token)
+import text/lex (span-start, span-line, span-col, Token, TVar, TCon, TColon, TInt, TWord, TPunct, TAttr, TEOF, LToken, lt-virtual, lt-token)
 import text/lex/token (Span)
 import text/scan (string-index-of, string-take, string-drop, string-strip, string-split-on, string-starts-with, string-ends-with)
 import data/array
@@ -9,21 +10,20 @@ import data/bool
 import data/bytes
 import data/char
 import data/list
-import data/machine (max-bound-u64, checked-u64-to-i64, wrapping-i64-to-u64)
 import data/nat
 import data/option (Option, None, Some)
 import data/string
 import text/show (nat-to-string)
 import algebra/semigroup
 import function/combinators (fst)
-import cinch/parse/type (is-colon-t, is-qual-slash-t, PBad, POk, Ps, is-punct-t, op-name-of)
+import cinch/parse/type (token-budget, is-colon-t, is-qual-slash-t, PBad, POk, Ps, is-punct-t, op-name-of)
 import cinch/parse/type (effect-row-items-f, parse-bounds, parse-params, parse-path, parse-type, parens-followed-by-darrow)
 import cinch/parse/type (parse-type-infix, sp-of, parse-type-app, parse-type-atom, starts-type-atom)
 import cinch/parse/token (Fix, PTBench, PTBenchOnly, PTErr, PTOGroup, PTOIgnore, PTOMeasurement, PTORetries, PTOSamples)
 import cinch/parse/token (PTOSerial, PTOShouldFail, PTOTag, PTOThroughputBytes, PTOThroughputElements, PTOTimeout, PTOWarmup)
-import cinch/parse/token (PTOpt, PTTest, PTTestOnly, ParsedTestItem, ParsedTestOpt, compile-fail-attribute, drop-toks)
+import cinch/parse/token (PTOpt, PTTest, PTTestOnly, ParsedTestItem, ParsedTestOpt, compile-fail-attribute, recover-decl, resolve-keyword-t, resolve-is-tilde, is-eof-t)
 import cinch/parse/token (field-attribute-tail, hotpatch-attribute, is-word-t, list-start-span, run-span, slice-src, str-nat)
-import cinch/parse/token (take-bal, test-attribute)
+import cinch/parse/token (is-boundary-tok, take-region, test-attribute)
 import cinch/parse/pattern (expect-colon-t, attach-bad-target-hints, attach-compile-fail-attrs, attach-hints-for-decl, attach-mutate-attrs)
 import cinch/parse/pattern (expect-punct-t, expect-word-t, inline-attribute, inline-subject, mutate-attribute, parse-pats)
 import cinch/parse/pattern (parse-value-name, stage-word-t)
@@ -38,17 +38,17 @@ import cinch/parse/pragma (is-represent-type-head, json-marker-owner, parse-cont
 import cinch/parse/pragma (parse-effect, parse-emitted-value, parse-field-declaration, parse-fields, parse-foreign, parse-machine)
 import cinch/parse/pragma (parse-marked-decl, parse-named-sig-or-eq, parse-opaque, parse-prop-decl, parse-record, parse-refines)
 import cinch/parse/pragma (parse-repr-justify, parse-rewrite, parse-sig-or-eq, parse-static, parse-type-or-family, parse-upgrade)
-import cinch/parse/pragma (parse-when-atoms, split-specialize-clause, when-attribute, wrap-derive-decl)
+import cinch/parse/pragma (liveness-attribute, parse-when-atoms, split-specialize-clause, when-attribute, wrap-derive-decl)
 
-export DeriveExpandState (..), JsonDeriveOptions (..), decls-loop, derive-generic-alias, derive-json-generic-alias
-export derive-json-types-alias, derive-string-alias, meta-attr-marker-owner, parse-block, parse-decl-recover
+export DeriveExpandState (..), JsonDeriveOptions (..), derive-generic-alias, derive-json-generic-alias
+export derive-json-types-alias, derive-string-alias, meta-attr-marker-owner, parse-block
 export parse-json-attr-bool, parse-json-attr-casing, submodule-marker-owner, unquote-json-attr-str
 
-decl-fuel: List LToken -> Nat
-decl-fuel toks = (list-length toks) * 16 + 128
+decl-fuel: List LToken -> Bytes -> Nat
+decl-fuel toks src = token-budget toks src * 16 + 128
 
 parse-block: List LToken -> Bytes -> List (String, Fix) -> Ps (List Decl)
-parse-block toks src fix = parse-block-f (decl-fuel toks) toks src fix
+parse-block toks src fix = parse-block-f (decl-fuel toks src) toks src fix
 
 #[decreases(fuel)]
 parse-block-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps (List Decl)
@@ -60,9 +60,6 @@ parse-block-f fuel toks src fix =
       else PBad
     [] -> PBad
 
-decls-loop: List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
-decls-loop toks src fix acc = decls-loop-f (decl-fuel toks) toks src fix acc
-
 #[decreases(fuel)]
 decls-loop-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
 decls-loop-f fuel toks src fix acc =
@@ -71,7 +68,7 @@ decls-loop-f fuel toks src fix acc =
     t : rest -> case lt-token t of
       TPunct p ->
         if p == ";" then decls-loop-f (fuel - 1) rest src fix acc
-        else if p == "}" then POk (finish-declarations acc) rest
+        else if p == "}" then POk (finish-declarations fix acc) rest
         else decl-step (fuel - 1) toks src fix acc
       TAttr text -> (if string-strip text == "capability" then capability-decl (fuel - 1) (sp-of t) rest src fix acc
         else case derive-attribute text of
@@ -103,9 +100,9 @@ decls-loop-f fuel toks src fix acc =
                           None -> case when-attribute (sp-of t) text of
                             Some wres -> when-attr-decl (fuel - 1) (sp-of t) wres rest src fix acc
                             None -> meta-attr-decl (fuel - 1) (sp-of t) [text] rest src fix acc))))))
-      TEOF -> POk (finish-declarations acc) toks
+      TEOF -> POk (finish-declarations fix acc) toks
       _ -> decl-step (fuel - 1) toks src fix acc
-    [] -> POk (finish-declarations acc) []
+    [] -> POk (finish-declarations fix acc) []
 
 finalize-hotpatch-decl: Span -> Result String HotpatchSpec -> Decl -> List Decl -> List Decl
 finalize-hotpatch-decl site hp d acc = case hp of
@@ -145,26 +142,16 @@ hotpatch-decl fuel site hp toks src fix acc =
           PBad -> PBad
     [] -> PBad
 
-parse-decl-nat-to-u64: Nat -> U64
-parse-decl-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
-
-parse-decl-u64-to-nat: U64 -> Nat
-parse-decl-u64-to-nat u = case checked-u64-to-i64 u of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
-  None -> 0
-
 repr-arguments: String -> Option String
 repr-arguments = attribute-argument "repr"
 
 attribute-argument: String -> String -> Option String
 attribute-argument family text = let trimmed = string-strip text in
   case string-index-of "(" trimmed of
-    Some open-u -> let open = parse-decl-u64-to-nat open-u in let end = string-length trimmed in
+    Some open-u -> let open = u64-to-nat-clamped open-u in let end = string-length trimmed in
       if string-strip (string-take open-u trimmed) == family && open + 2 <= end
-        && string-drop (parse-decl-nat-to-u64 (end - 1)) trimmed == ")"
-      then Some (string-strip (string-take (parse-decl-nat-to-u64 (end - open - 2)) (string-drop (parse-decl-nat-to-u64 (open + 1)) trimmed))) else None
+        && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")"
+      then Some (string-strip (string-take (nat-to-u64-clamped (end - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) trimmed))) else None
     None -> None
 has-repr-item: String -> List String -> Bool
 has-repr-item item args = any (\arg -> string-strip arg == item) args
@@ -177,19 +164,24 @@ submodule-marker-owner = "__cinch_submodule__"
 
 -- Keep the named predicate in the program. The model checker evaluates the
 -- same function as callers do, through the ordinary contract elaborator.
-machine-property: Span -> String -> List String -> Decl -> List Decl -> Option Decl
-machine-property site attr modifiers d declarations =
+machine-property: List (String, Fix) -> Span -> String -> List String -> Decl -> List Decl -> Option Decl
+machine-property fix site attr modifiers d declarations =
   let property = attribute-argument "invariant" attr
       live = attribute-argument "liveness" attr
       deadlock = attribute-argument "deadlock-free" attr
       refinement = attribute-argument "refines" attr
       bad = DUnmodeled site "expected a machine property signature"
   in case (property, live, deadlock, refinement) of
-    (None, None, None, None) -> None
+    (None, None, None, None) -> case (attribute-argument "stable" attr, modifiers, d) of
+      (Some machine, [], DSig _ name (TFun _ _ _)) -> Some (DContract site "stability" name machine [ContractFormula site "stable" (EVar site name)])
+      (Some _, _, _) -> Some bad
+      _ -> None
     other -> Some (case d of
       DSig _ name (TFun _ domain _) -> case (other, modifiers) of
         ((Some machine, _, _, _), []) -> DContract site "safety" name machine [ContractFormula site "always" (EVar site name)]
-        ((_, Some machine, _, _), []) -> DContract site "liveness" name machine [ContractFormula site "eventually" (EVar site name)]
+        ((_, Some argument, _, _), []) -> case liveness-attribute site name argument fix of
+          Some (machine, clauses) -> DContract site "liveness" name machine clauses
+          None -> DUnmodeled site "`#[liveness(...)]` names its machine, then the clauses `to`, `assume`, `fair`, `strong_fair`, `fair_each` and `strong_fair_each`"
         ((_, _, Some machine, _), []) -> DContract site "safety" name machine [ContractDeadlockFree site "deadlock_free"]
         ((_, _, _, Some target), rest) -> case (domain, rest) of
           (TName _ state, []) -> machine-view site declarations state target name None
@@ -199,6 +191,27 @@ machine-property site attr modifiers d declarations =
           _ -> bad
         _ -> bad
       _ -> bad)
+
+-- `#[recurrence(M, fair = [...])]` on a machine of this block states
+-- `recur (P)`. The same attribute naming a definition is the depth-bound
+-- form and is left to that reading. The hint carries the target, then the
+-- whole argument on a second line when clauses follow the target.
+recurrence-hint: List (String, Fix) -> Span -> String -> String -> List Decl -> Decl
+recurrence-hint fix site name value declarations =
+  let written = string-drop 11 value
+      (target, argument) = case string-index-of "\n" written of
+        Some cut -> (string-take cut written, string-drop (nat-to-u64-clamped (u64-to-nat-clamped cut + 1)) written)
+        None -> (written, written)
+      names-machine = any (\item -> case item of DMachine _ declared _ -> declared == target; _ -> False) declarations
+      leads = any (\clause -> case clause of ContractLeadsTo _ _ _ _ -> True; _ -> False)
+      recur = map (\clause -> case clause of
+        ContractFormula at "eventually" body -> ContractFormula at "recur" body
+        other -> other)
+  in if not names-machine then DInlineHint site name (Ok ("recurrence:" <> target))
+  else case liveness-attribute site name argument fix of
+    Some (machine, clauses) | not (leads clauses) -> DContract site "recurrence" name machine (recur clauses)
+    Some _ -> DUnmodeled site "`#[recurrence(...)]` takes no `to` clause: its formula is `[]<> P` (P recurs on every fair run), not `P ~> Q` (use `#[liveness(M, to = Q)]` for leads-to)"
+    None -> DUnmodeled site "`#[recurrence(...)]` names its machine, then the clauses `assume`, `fair`, `strong_fair`, `fair_each` and `strong_fair_each`"
 
 machine-view: Span -> List Decl -> String -> String -> String -> Option Expr -> Decl
 machine-view site declarations state target name rank =
@@ -210,11 +223,11 @@ machine-view site declarations state target name rank =
     _ -> DUnmodeled site "a refinement view needs exactly one concrete machine with its domain type"
 
 -- Resolve a view against all machines in the block, including later ones.
-finish-declarations: List Decl -> List Decl
-finish-declarations declarations =
+finish-declarations: List (String, Fix) -> List Decl -> List Decl
+finish-declarations fix declarations =
   let add = \acc item -> case item of
         DGeneratedGroup site owner attr body | owner == meta-attr-marker-owner ->
-          let attach = \mods d -> case machine-property site attr mods d declarations of
+          let attach = \mods d -> case machine-property fix site attr mods d declarations of
                 Some property -> d : property : acc
                 None -> item : acc
           in case decls-of body of
@@ -223,8 +236,24 @@ finish-declarations declarations =
               _ -> item : acc
             [d] -> attach [] d
             _ -> item : acc
+        DInlineHint site name (Ok value) | string-starts-with "recurrence:" value ->
+          recurrence-hint fix site name value declarations : acc
+        DForeign site "import" abi symbol name written -> case written of
+          TApp _ (TName _ "Thunk") (TArg _ row (TArg _ result (TArgsEnd _))) ->
+            nullary-foreign-import site abi symbol name row result written <> acc
+          _ -> item : acc
         _ -> item : acc
   in foldl add [] declarations
+
+-- A foreign import with no parameters, `name: [E] T`, is a C function of no
+-- arguments run each time `name` is: the import takes `Unit`, which the C
+-- boundary passes as nothing, and `name` applies it.
+nullary-foreign-import: Span -> String -> String -> String -> TypeExpr -> TypeExpr -> TypeExpr -> List Decl
+nullary-foreign-import site abi symbol name row result written =
+  let entry = name <> "-foreign-entry" in
+  [ DForeign site "import" abi symbol entry (TFunEff site (TName site "Unit") row result)
+  , DSig site name written
+  , DFun site name [([], EApp site (EVar site entry) (EUnit site))] ]
 
 wrap-meta-attrs: Span -> List String -> Decl -> Decl
 wrap-meta-attrs site attrs d = case attrs of
@@ -372,14 +401,14 @@ static-attribute: String -> Option (Result String (Option Bool, Option Nat))
 static-attribute text =
   let trimmed = string-strip text in
   let end = string-length trimmed in
-  let open = (case string-index-of "(" trimmed of Some pos -> parse-decl-u64-to-nat pos; None -> end) in
-  let family = string-strip (string-take (parse-decl-nat-to-u64 open) trimmed)
-      arg = (if open + 2 <= end && string-drop (parse-decl-nat-to-u64 (end - 1)) trimmed == ")" then string-strip (string-take (parse-decl-nat-to-u64 (end - (open + 2))) (string-drop (parse-decl-nat-to-u64 (open + 1)) trimmed)) else "")
+  let open = (case string-index-of "(" trimmed of Some pos -> u64-to-nat-clamped pos; None -> end) in
+  let family = string-strip (string-take (nat-to-u64-clamped open) trimmed)
+      arg = (if open + 2 <= end && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")" then string-strip (string-take (nat-to-u64-clamped (end - (open + 2))) (string-drop (nat-to-u64-clamped (open + 1)) trimmed)) else "")
   in if family == "static_mut" || family == "static-mut" || family == "thread_local" || family == "thread-local" then
     let is-tls = family == "thread_local" || family == "thread-local" in
     if open == end then Some (Ok (Some is-tls, None))
     else if string-starts-with "align(" arg && string-ends-with ")" arg && 7 <= string-length arg then
-      let inner = string-take (parse-decl-nat-to-u64 (string-length arg - 7)) (string-drop 6 arg) in
+      let inner = string-take (nat-to-u64-clamped (string-length arg - 7)) (string-drop 6 arg) in
       Some (case parse-static-align inner of Ok al -> Ok (Some is-tls, Some al); Err msg -> Err msg)
     else Some (Err (string-concat-all ["`#[", family, "]` takes no arguments or `align(N)`"]))
   else if family == "align" then
@@ -717,9 +746,6 @@ decl-step fuel toks src fix acc =
         POk d rest -> decls-loop-f (fuel - 1) rest src fix (prepend-flat-decl d acc)
         PBad -> POk (reverse acc) toks
 
-parse-decl-recover: List LToken -> Bytes -> List (String, Fix) -> Ps Decl
-parse-decl-recover toks src fix = parse-decl-recover-f (decl-fuel toks) toks src fix
-
 #[decreases(fuel)]
 parse-decl-recover-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
 parse-decl-recover-f fuel toks src fix =
@@ -727,11 +753,12 @@ parse-decl-recover-f fuel toks src fix =
   else case refuse-retired toks of
     Some refusal ->
       let sp = retired-span refusal in
-      POk (DUnmodeled sp (retired-message refusal)) (drop-toks toks (list-length (take-bal toks 0 [])))
+      case recover-decl toks of
+        (_, tail) -> POk (DUnmodeled sp (retired-message refusal)) tail
     None -> case parse-decl (fuel - 1) toks src fix of
       POk d rest -> POk d rest
-      PBad -> case take-bal toks 0 [] of
-        consumed -> POk (DUnmodeled (run-span toks consumed) (slice-src src (run-span toks consumed))) (drop-toks toks (list-length consumed))
+      PBad -> case recover-decl toks of
+        (sp, tail) -> POk (DUnmodeled sp (slice-src src sp)) tail
 
 -- ------------------------------------------------------------------
 -- Declarations.
@@ -920,7 +947,7 @@ parse-compile-time-declaration fuel staged toks src fix =
         POk patterns (equals : quote : tail) | is-punct-t (lt-token equals) "=" && stage-word-t (lt-token quote) "quoteDecls" ->
           let (site, block) = case expect-word-t tail "where" of POk wsp after -> (wsp, after); PBad -> (sp-of quote, tail) in
           (case parse-block-f (fuel - 1) block src fix of
-            POk declarations rest -> let end = case rest of next : more -> span-start (sp-of next); [] -> parse-decl-nat-to-u64 (bytes-len src) in
+            POk declarations rest -> let end = case rest of next : more -> span-start (sp-of next); [] -> nat-to-u64-clamped (bytes-len src) in
               let range = Span (span-start site) end (span-line site) (span-col site)
                   body = DDeclarationMacro (sp-of keyword) name patterns (decl-spine range declarations)
               in POk (if staged then DStage (sp-of keyword) body else body) rest
@@ -1073,14 +1100,14 @@ hiding-open toks = case toks of
 -- accepts; the accumulator reverses at the closing parenthesis.
 parse-export: List LToken -> Bytes -> Ps Decl
 parse-export toks src = case toks of
-  t : rest -> case export-sub-list (take-bal rest 0 []) of
+  t : rest -> let (body, boundary) = take-region is-boundary-tok rest in case export-sub-list body of
     -- A sub-list that is not `(..)` belongs to the export item, so it is
     -- refused by name instead of being read as a plain export of the
     -- name before the parenthesis.
-    Some (site, message) -> POk (DUnmodeled site message) (drop-toks toks (list-length (take-bal toks 0 [])))
-    None -> case export-items (list-length rest + 1) rest [] of
+    Some (site, message) -> POk (DUnmodeled site message) boundary
+    None -> case export-items (list-length body + 1) rest [] of
       POk items rest1 -> if at-boundary rest1 then
-        POk (DExport (sp-of t) (slice-src src (run-span toks (take-bal rest 0 []))) items) rest1
+        POk (DExport (sp-of t) (slice-src src (run-span toks body)) items) rest1
         else PBad
       PBad -> PBad
   [] -> PBad
@@ -1117,21 +1144,21 @@ same-source-line first second = span-line first == span-line second
 export-items: Nat -> List LToken -> List ExportItem -> Ps (List ExportItem)
 export-items fuel toks acc =
   if fuel == 0 then PBad
-  else case export-item toks of
+  else case export-item fuel toks of
     POk item rest -> case rest of
       t : rest1 -> if is-punct-t (lt-token t) "," then export-items (fuel - 1) rest1 (item : acc)
         else POk (reverse (item : acc)) rest
       [] -> POk (reverse (item : acc)) []
     PBad -> PBad
 
-export-item: List LToken -> Ps ExportItem
-export-item toks = case toks of
+export-item: Nat -> List LToken -> Ps ExportItem
+export-item fuel toks = case toks of
   t : rest ->
     if is-word-t (lt-token t) "module" then
       case parse-path rest of
         POk path rest1 -> POk (ExportModule (sp-of t) path) rest1
         PBad -> PBad
-    else case export-name-parts (list-length toks + 1) toks [] of
+    else case export-name-parts fuel toks [] of
       POk parts rest1 -> case rest1 of
         -- `T (..)` exports the type with everything that names it: its
         -- constructors, and for a record its field access. The plain
@@ -1232,7 +1259,7 @@ parse-law: List LToken -> Bytes -> List (String, Fix) -> Ps Decl
 parse-law toks src fix = case expect-word-t toks "law" of
   POk sp rest -> case parse-value-name rest of
     POk name tail -> case expect-colon-t tail of
-      POk separator body -> case law-syntax (list-length body + 1) body src fix of
+      POk separator body -> case law-syntax (token-budget body src + 1) body src fix of
         POk syntax more -> POk (DLaw sp name syntax) more
         PBad -> PBad
       PBad -> PBad
@@ -1294,23 +1321,6 @@ law-arrow fuel toks src fix =
         PBad -> PBad
       PBad -> POk (LawProposition domain) rest
     PBad -> PBad
-
-resolve-eof-token: Token -> Bool
-resolve-eof-token k = case k of
-  TEOF -> True
-  _ -> False
-
-resolve-keyword-t: Token -> String -> Bool
-resolve-keyword-t t s = case t of
-  TWord x -> x == s
-  TVar x -> x == s
-  _ -> False
-
-resolve-is-tilde: Token -> Bool
-resolve-is-tilde t = case t of
-  TOp "~" -> True
-  TPunct "~" -> True
-  _ -> False
 
 resolve-app-type: TypeExpr -> List TypeExpr -> TypeExpr
 resolve-app-type head args = case args of
@@ -1392,7 +1402,7 @@ resolve-clause-members fuel toks src fix acc =
   else case toks of
     t : rest ->
       let k = lt-token t in
-      if is-punct-t k "|" || is-punct-t k "}" || resolve-eof-token k then POk (reverse acc) toks
+      if is-punct-t k "|" || is-punct-t k "}" || is-eof-t k then POk (reverse acc) toks
       else if is-punct-t k ";" then resolve-clause-members (fuel - 1) rest src fix acc
       else case parse-decl-recover-f (fuel - 1) toks src fix of
         PBad -> PBad
@@ -1428,7 +1438,7 @@ resolve-clause-list fuel toks src fix acc =
     t : rest ->
       let k = lt-token t in
       if is-punct-t k "}" then POk (reverse acc) toks
-      else if resolve-eof-token k then POk (reverse acc) toks
+      else if is-eof-t k then POk (reverse acc) toks
       else if is-punct-t k ";" then resolve-clause-list (fuel - 1) rest src fix acc
       else case resolve-clause-parse (fuel - 1) toks src fix of
         PBad -> PBad
@@ -1497,7 +1507,7 @@ parse-resolve-instance-head fuel sp named toks src fix =
             POk (first : more) after-clauses ->
               let ladder = case name of
                     Some n -> n
-                    None -> string-concat-all ["r", nat-to-string (parse-decl-u64-to-nat (span-line sp)), "_", nat-to-string (parse-decl-u64-to-nat (span-col sp))]
+                    None -> string-concat-all ["r", nat-to-string (u64-to-nat-clamped (span-line sp)), "_", nat-to-string (u64-to-nat-clamped (span-col sp))]
                   free = reverse (collect-free-inst-vars target (inst-param-names explicit) [])
                   params = explicit <> map (\v -> TypeParam sp v None False) free
                   declaration = DResolve sp (not named) ladder params target parent (decl-spine sp (first : more))
@@ -1798,10 +1808,10 @@ derive-attribute text =
     Some (Err "`#[derive(...)]` expects a parenthesized list of class names")
   else case string-index-of "(" trimmed of
     Some open-u ->
-      let open = parse-decl-u64-to-nat open-u
+      let open = u64-to-nat-clamped open-u
           end = string-length trimmed
-      in if string-strip (string-take open-u trimmed) == "derive" && open + 2 <= end && string-drop (parse-decl-nat-to-u64 (end - 1)) trimmed == ")" then
-        let inner = string-strip (string-take (parse-decl-nat-to-u64 (end - open - 2)) (string-drop (parse-decl-nat-to-u64 (open + 1)) trimmed))
+      in if string-strip (string-take open-u trimmed) == "derive" && open + 2 <= end && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")" then
+        let inner = string-strip (string-take (nat-to-u64-clamped (end - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) trimmed))
             items = parse-csv-nonempty inner
         in case items of
           [] -> Some (Err "`#[derive(...)]` requires at least one class name")
@@ -1816,10 +1826,10 @@ json-attribute text =
     Some (Err "`#[json(...)]` expects a parenthesized list of options")
   else case string-index-of "(" trimmed of
     Some open-u ->
-      let open = parse-decl-u64-to-nat open-u
+      let open = u64-to-nat-clamped open-u
           end = string-length trimmed
-      in if string-strip (string-take open-u trimmed) == "json" && open + 2 <= end && string-drop (parse-decl-nat-to-u64 (end - 1)) trimmed == ")" then
-        let inner = string-strip (string-take (parse-decl-nat-to-u64 (end - open - 2)) (string-drop (parse-decl-nat-to-u64 (open + 1)) trimmed)) in
+      in if string-strip (string-take open-u trimmed) == "json" && open + 2 <= end && string-drop (nat-to-u64-clamped (end - 1)) trimmed == ")" then
+        let inner = string-strip (string-take (nat-to-u64-clamped (end - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) trimmed)) in
         if inner == "" then Some (Err "`#[json(...)]` requires at least one option")
         else Some (Ok inner)
       else None
@@ -1940,10 +1950,10 @@ unquote-json-attr-str: String -> String -> Result String String
 unquote-json-attr-str raw key =
   let s = string-strip raw
       n = string-length s
-  in if n < 2 || string-take 1 s /= "\"" || string-drop (parse-decl-nat-to-u64 (n - 1)) s /= "\"" then
+  in if n < 2 || string-take 1 s /= "\"" || string-drop (nat-to-u64-clamped (n - 1)) s /= "\"" then
     Err ("`#[json(" <> key <> " = ...)]` expects a quoted string literal")
   else
-    let inner = string-take (parse-decl-nat-to-u64 (n - 2)) (string-drop 1 s) in
+    let inner = string-take (nat-to-u64-clamped (n - 2)) (string-drop 1 s) in
     case unescape-json-attr-chars (unpack inner) of
       Err e -> Err e
       Ok cs -> Ok (pack cs)

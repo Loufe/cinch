@@ -263,7 +263,7 @@ fn stage3_fails_fast_before_clang_link_when_ir_diverges_from_stage2() {
         false,
         None,
         None,
-        Some(&stage2_dir),
+        Some(bootstrap::PreviousStage::Compare(&stage2_dir)),
     );
     std::env::remove_var("CINCH_CLANG");
     let err = res.unwrap_err();

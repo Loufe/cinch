@@ -1,13 +1,14 @@
 
-import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgumentsEnd, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProved, CQualElim, CQualIntro, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CorePattern, CoreTerm, core-effects, core-type)
+import cinch/soa/index (nat-to-u64-clamped)
+import cinch/nominal (GlobalSymbol)
+import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgumentsEnd, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProved, CQualElim, CQualIntro, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CorePattern, CoreTerm, core-effects, core-type, CAlternativesEnd)
 import cinch/type/syntax (KType, Quant, UApp, UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff, UMeta, UPi, UProofFun, UQual, URefine, URequire, URigid, URow, URowJoin, UTuple, UType, UUsageArrow, UVia)
 import cinch/type/subst (refinement-view)
 import cinch/type (arrow-shape)
 import cinch/nominal (raw-interface-global)
 import data/hash-map (HashMap, hash-map-empty, hash-map-lookup)
 import data/list (all, list-length, reverse)
-import data/nat (nat-to-int, nat-from-int, checked-div, checked-rem, checked-nat-to-i64)
-import data/machine (max-bound-u64)
+import data/nat (nat-to-int, nat-from-int, checked-div, checked-rem)
 import data/int (int-neg, int-from-i64, checked-int-to-i64)
 import data/string (string-to-bytes, string-length)
 import data/bytes (bytes-len, bytes-get)
@@ -18,7 +19,7 @@ import text/lex/token (Span)
 import algebra/semigroup
 
 export PeDomain (..), pe-all-pure-values-with, pe-arg-list, pe-arg-spine, pe-base, pe-bool-term, pe-bool-ty
-export pe-canon-gvn-global, pe-discardable, pe-discardable-with, pe-dom-clamp, pe-dom-const
+export pe-alias-prefix, pe-canon-gvn-global, pe-discardable, pe-discardable-with, pe-dom-clamp, pe-dom-const
 export pe-dom-for-scalar, pe-dom-from-const, pe-dom-is-top, pe-dom-join, pe-dom-meet, pe-dom-nonneg-i64
 export pe-dom-normalize, pe-dom-top, pe-dom-truncate-kb, pe-dom-width-bounds, pe-extract-divrem-app
 export pe-format-word, pe-has-usage-arrow, pe-i64-in-range, pe-i64-max, pe-i64-min, pe-int-abs
@@ -81,23 +82,23 @@ pe-named ty wanted = case pe-base ty of
 
 pe-is-true: CoreTerm -> Bool
 pe-is-true term = case term of
-  CUse _ ty name _ _ -> pe-named ty "Bool" && name == "True"
+  CUse _ ty (GlobalSymbol name) _ _ -> pe-named ty "Bool" && name == "True"
   other -> False
 
 pe-is-false: CoreTerm -> Bool
 pe-is-false term = case term of
-  CUse _ ty name _ _ -> pe-named ty "Bool" && name == "False"
+  CUse _ ty (GlobalSymbol name) _ _ -> pe-named ty "Bool" && name == "False"
   other -> False
 
 pe-bool-term: Span -> Bool -> CoreTerm
-pe-bool-term sp b = CUse sp pe-bool-ty (if b then "True" else "False") "constructor" []
+pe-bool-term sp b = CUse sp pe-bool-ty (GlobalSymbol (if b then "True" else "False")) "constructor" []
 
 pe-is-scalar-const: CoreTerm -> Bool
 pe-is-scalar-const term = case term of
   CInt _ _ _ -> True
   CUnit _ _ -> True
   CChar _ _ _ -> True
-  CUse _ ty name _ _ -> pe-named ty "Bool" && (name == "True" || name == "False")
+  CUse _ ty (GlobalSymbol name) _ _ -> pe-named ty "Bool" && (name == "True" || name == "False")
   other -> False
 
 pe-spine: CoreTerm -> List CoreTerm -> (CoreTerm, List CoreTerm)
@@ -199,11 +200,11 @@ pe-is-pure-value-with ctors arities term = case term of
     Some fs -> pe-all-pure-values-with ctors arities fs
     None -> False
   CApply _ _ _ _ -> case pe-spine term [] of
-    (CUse _ _ cname "constructor" _, args) ->
+    (CUse _ _ (GlobalSymbol cname) "constructor" _, args) ->
       (case hash-map-lookup cname ctors of
         Some arity -> list-length args == arity && pe-all-pure-values-with ctors arities args
         None -> False)
-    (CUse _ uty gname "value" gactuals, args) ->
+    (CUse _ uty (GlobalSymbol gname) "value" gactuals, args) ->
       if pe-type-closed uty && pe-types-closed gactuals && list-length args > 0 then
         (case hash-map-lookup gname arities of
           Some arity -> list-length args < arity && pe-all-pure-values-with ctors arities args
@@ -258,13 +259,13 @@ pe-discardable-with ctors arities term =
           None -> False)
       else False
     CApply _ _ _ _ -> case pe-spine term [] of
-      (CUse _ _ cname "constructor" _, args) ->
+      (CUse _ _ (GlobalSymbol cname) "constructor" _, args) ->
         (case hash-map-lookup cname ctors of
           Some arity -> list-length args <= arity && pe-all-discardable-with ctors arities args
           None -> False)
-      (CUse _ _ gname "value" _, args) | (case hash-map-lookup gname arities of Some arity -> list-length args > 0 && list-length args < arity; None -> False) ->
+      (CUse _ _ (GlobalSymbol gname) "value" _, args) | (case hash-map-lookup gname arities of Some arity -> list-length args > 0 && list-length args < arity; None -> False) ->
         pe-all-discardable-with ctors arities args
-      (CUse _ _ gname role [], args) | pe-is-callable-pure-role role gname && pe-is-pure-gvn-global False gname && not (pe-is-keepalive-op (pe-canon-gvn-global gname)) ->
+      (CUse _ _ (GlobalSymbol gname) role [], args) | pe-is-callable-pure-role role gname && pe-is-pure-gvn-global False gname && not (pe-is-keepalive-op (pe-canon-gvn-global gname)) ->
         pe-all-discardable-with ctors arities args
       (head, args) ->
         (case pe-method-op head of
@@ -278,6 +279,31 @@ pe-discardable-with ctors arities term =
     CRequire _ _ inner -> pe-discardable-with ctors arities inner
     CDischarge _ _ _ _ inner -> pe-discardable-with ctors arities inner
     other -> False
+
+-- | The prefix an `#argument-function` alias captures, when copying it into
+-- the alias's one call is free: a partial call of a known function, or of a
+-- constructor, whose arguments are already values. The elaborator gives the
+-- alias exactly one use, the saturated call, so the copy runs once.
+pe-alias-prefix: HashMap String Nat -> HashMap String Nat -> String -> CoreTerm -> Bool
+pe-alias-prefix ctors arities name rhs =
+  (name == "#argument-function" || name == "#dependent-function")
+    && pe-is-pure-row (core-effects rhs)
+    && not (pe-has-usage-arrow (core-type rhs))
+    && (pe-is-pure-value-with ctors arities rhs || pe-constructor-prefix ctors arities rhs)
+
+pe-constructor-prefix: HashMap String Nat -> HashMap String Nat -> CoreTerm -> Bool
+pe-constructor-prefix ctors arities rhs = case pe-spine rhs [] of
+  (CUse _ _ (GlobalSymbol cname) "constructor" _, args) -> (case hash-map-lookup cname ctors of
+    Some arity -> list-length args < arity && all (\arg -> pe-is-pure-value-with ctors arities arg || pe-field-read arg) args
+    None -> False)
+  other -> False
+
+-- | `r.field` of a local record: a read that cannot fail, has no effect and
+-- gives the same word wherever it runs.
+pe-field-read: CoreTerm -> Bool
+pe-field-read term = case term of
+  CCase _ _ (CLocal _ _ _ _ []) (CAlternative _ (CPConstructor _ _ _ _ _ _) (CLocal _ _ _ _ []) (CAlternativesEnd _)) -> True
+  other -> False
 
 pe-all-discardable: HashMap String Nat -> List CoreTerm -> Bool
 pe-all-discardable ctors terms = pe-all-discardable-with ctors hash-map-empty terms
@@ -443,7 +469,7 @@ pe-is-not-op op = case op of
 
 pe-is-nil-term: CoreTerm -> Bool
 pe-is-nil-term term = case term of
-  CUse _ _ "i.data$2fcore$2eNil" "constructor" _ -> True
+  CUse _ _ (GlobalSymbol "i.data$2fcore$2eNil") "constructor" _ -> True
   other -> False
 
 pe-is-empty-str: CoreTerm -> Bool
@@ -559,11 +585,6 @@ pe-split-last-dash acc xs = case xs of
     other -> Some (pe-join-dashes (reverse acc), last)
   first : rest -> pe-split-last-dash (first : acc) rest
 
-pe-nat-to-u64: Nat -> U64
-pe-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
-
 pe-parse-cinch-prim-scalar: String -> Option (String, String, String)
 pe-parse-cinch-prim-scalar name =
   if not (string-starts-with "cinch.prim." name) then None
@@ -571,7 +592,7 @@ pe-parse-cinch-prim-scalar name =
     let rest = string-drop 11 name in
     let try-pair = (\prefix canonical ->
           if string-starts-with prefix rest then
-            let suf = string-drop (pe-nat-to-u64 (string-length prefix)) rest in
+            let suf = string-drop (nat-to-u64-clamped (string-length prefix)) rest in
             case pe-scalar-bits-by-name suf of
               Some _ -> Some (canonical, pe-scalar-canon-name suf, if canonical == "eq" || canonical == "ne" || canonical == "lt" || canonical == "le" || canonical == "gt" || canonical == "ge" then "Bool" else pe-scalar-canon-name suf)
               None -> None
@@ -711,7 +732,7 @@ pe-extract-divrem-app: CoreTerm -> Option (String, String, CoreTerm, CoreTerm)
 pe-extract-divrem-app term =
   let base = pe-strip-erased-tail term in
   case pe-spine base [] of
-    (CUse _ _ gname role [], [a, b]) | role == "value" || role == "external" || role == "foreign" || role == "intrinsic" ->
+    (CUse _ _ (GlobalSymbol gname) role [], [a, b]) | role == "value" || role == "external" || role == "foreign" || role == "intrinsic" ->
       (case pe-parse-machine-divrem-global gname of
         Some (op, sc, _) -> Some (op, sc, a, b)
         None -> None)

@@ -161,6 +161,7 @@ fn eval_core_val_node(
                 PRIM_ADD => li.wrapping_add(ri),
                 PRIM_SUB => li.wrapping_sub(ri),
                 PRIM_MUL => li.wrapping_mul(ri),
+                PRIM_UMULH => ((li as u64 as u128 * ri as u64 as u128) >> 64) as i64,
                 PRIM_DIV => if ri != 0 { li.wrapping_div(ri) } else { 0 },
                 PRIM_MOD => if ri != 0 { li.wrapping_rem(ri) } else { 0 },
                 PRIM_EQ => i64::from(l == r),
@@ -205,6 +206,7 @@ fn eval_core_val_node(
             let scrut_tag = scrut.as_i64();
             for k in 1..el {
                 let alt = core.extra[es + k] as usize;
+                if core.tag.get(alt) == Some(&CORE_GUARDED_ALT) { return None; }
                 if alt < core.tag.len() && core.tag[alt] == CORE_ALT {
                     let pat_tag = core.data_a[alt];
                     if pat_tag == NO_CORE || pat_tag as i64 == scrut_tag {
@@ -469,7 +471,7 @@ pub fn collect_external_machine_attrs(
                         }
                     }
                     if let (Some(rm), Some(mf)) = (pending_refines_machine.take(), pending_measure_fn.take()) {
-                        if let Some(did) = hdr.mod_tables[m_idx].get(mf).or_else(|| hdr.global_syms.get(mf)) {
+                        if let Some(did) = hdr.resolve_global(m_idx, mf) {
                             extra_measures.insert(rm, did);
                         }
                     } else {

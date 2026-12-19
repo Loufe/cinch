@@ -321,6 +321,10 @@ data AstSlab = {
   as-dname: Int,      -- ByteBuf (U64 per decl)
   as-droot: Int,      -- ByteBuf (U32 per decl)
   as-darity: Int,     -- ByteBuf (U32 per decl)
+  as-dstart: Int,      -- declaration start token, including generated methods
+  as-fields: FlatMap,   -- shared by verification and machine code emission
+  as-key: Int,         -- global identity by token, populated after merging
+  as-dkey: Int,        -- resolved global key for each declaration
   as-dbody: Int,      -- ByteBuf (U32 per decl)
 }
 
@@ -343,7 +347,7 @@ ast-slab-new est-nodes =
     dr = buf-new 4096
     da = buf-new 4096
     db = buf-new 4096
-  in AstSlab tg aa bb tk ex dk dn dr da db
+  in AstSlab tg aa bb tk ex dk dn dr da (buf-new 4096) (fm-new 8) (buf-new 8) (buf-new 8192) db
 
 ast-push : AstSlab -> Int -> Int -> Int -> Int -> Int
 ast-push aslab tag a b tok =
@@ -491,18 +495,9 @@ parse-pat-tuple-items p tmp =
       let _ = ps-bump p in parse-pat-tuple-items p tmp
     else parse-pat-tuple-items p tmp
 
-skip-until-rparen-or-comma : Parser -> Int -> Int
-skip-until-rparen-or-comma p depth =
-  if ps-at-end p then 0
-  else if depth == 0 && (ps-is-punct p p.ps-kw.kw-rparen || ps-is-punct p p.ps-kw.kw-comma) then 0
-  else
-    let
-      fl = ps-flags p
-      nd = if band-u64 fl fl-open-delim /= 0 then depth + 1
-           else if band-u64 fl fl-close-delim /= 0 && depth > 0 then depth - 1
-           else depth
-      _ = ps-bump p
-    in skip-until-rparen-or-comma p nd
+skip-until-rparen-or-comma : Parser -> Int
+skip-until-rparen-or-comma p =
+  ps-set-pos p (scan-boundary p.ps-ts.ts-flags (ps-pos p) (ps-end p) 0 tuple-stop tok-flag-open tok-flag-close)
 
 -- Check if current `tk-con` is a module qualifier `Mod/sym` (zero whitespace around `/`)
 ps-is-qual-prefix : Parser -> Bool
@@ -542,7 +537,7 @@ parse-pat-atom p =
   else if k == tk-punct && h == kw.kw-lbrace then
     let
       _ = ps-bump p
-      _ = skip-balanced-braces p 1
+      _ = skip-balanced-braces p
     in ast-push p.ps-as p-wild 0 0 0
   else if k == tk-op && h == kw.kw-minus then
     let
@@ -563,7 +558,7 @@ parse-pat-atom p =
       let
         first = parse-pat p
         _ = if ps-kind p == tk-colon then
-          let _ = ps-bump p in skip-until-rparen-or-comma p 0
+          let _ = ps-bump p in skip-until-rparen-or-comma p
         else 0
       in if ps-eat-punct p kw.kw-comma then
         let
@@ -579,18 +574,12 @@ parse-pat-atom p =
         in first
   else n-none
 
-skip-balanced-braces : Parser -> Int -> Int
-skip-balanced-braces p depth =
-  if ps-at-end p || depth <= 0 then 0
-  else
-    let
-      k = ps-kind p
-      h = ps-hash p
-      nd = if k == tk-punct && h == p.ps-kw.kw-lbrace then depth + 1
-           else if k == tk-punct && h == p.ps-kw.kw-rbrace then depth - 1
-           else depth
-      _ = ps-bump p
-    in skip-balanced-braces p nd
+skip-balanced-braces : Parser -> Int
+skip-balanced-braces p =
+  let
+    end = ps-end p
+    close = scan-brace-end p.ps-ts.ts-flags (ps-pos p) end
+  in ps-set-pos p (if close < end then close + 1 else end)
 
 pat-arg-starts : Parser -> Bool
 pat-arg-starts p =
@@ -691,7 +680,7 @@ parse-tuple-rest p tmp =
       p0 = ps-pos p
       e = parse-expr p 0
       _ = if ps-kind p == tk-colon then
-        let _ = ps-bump p in skip-until-rparen-or-comma p 0
+        let _ = ps-bump p in skip-until-rparen-or-comma p
       else 0
       _ = u32v-push tmp e
       _ = ps-eat-punct p p.ps-kw.kw-comma
@@ -729,7 +718,9 @@ parse-let-binds p tmp min-col =
         _ = if pat /= n-none && not (ps-is-op p p.ps-kw.kw-eq) then parse-fn-params p ptmp else 0
         np = u32v-len ptmp
         _ = ps-eat-op p p.ps-kw.kw-eq
-        rhs0 = parse-expr p 0
+        -- A continuation need only indent past the binding, even when
+        -- the first argument starts far to the right of the equals sign.
+        rhs0 = parse-expr-at p 0 (sh-min min-col (ps-col p))
         rhs = if np > 0 then wrap-lam-nodes p.ps-as ptmp (np - 1) rhs0 else rhs0
         _ = buf-free ptmp
         _ = u32v-push tmp pat
@@ -811,9 +802,7 @@ skip-until-arrow p min-col depth =
   else
     let
       fl = ps-flags p
-      nd = if band-u64 fl fl-open-delim /= 0 then depth + 1
-           else if band-u64 fl fl-close-delim /= 0 && depth > 0 then depth - 1
-           else depth
+      nd = delimiter-depth fl depth tok-flag-open tok-flag-close
       _ = ps-bump p
     in skip-until-arrow p min-col nd
 
@@ -877,8 +866,9 @@ parse-postfix-proj p lhs =
 parse-atom : Parser -> Int
 parse-atom p =
   let
-    -- Handle qualified module expressions like `Plain/JNull` or `Map/empty`
-    _ = if ps-is-qual-prefix p then
+    -- Retain the qualifier token (+1 for presence) for lexical shadowing.
+    qualifier = if ps-is-qual-prefix p then ps-pos p + 1 else 0
+    _ = if qualifier /= 0 then
       let
         _ = ps-bump p
         _ = ps-bump p
@@ -977,7 +967,7 @@ parse-atom p =
     else
       let
         t = ps-bump p
-        base = ast-push p.ps-as n-var 0 0 t
+        base = ast-push p.ps-as n-var qualifier 0 t
       in parse-postfix-proj p base
   else if k == tk-punct && h == kw.kw-bslash then
     let
@@ -1000,7 +990,7 @@ parse-atom p =
       let
         first = parse-expr p 0
         _ = if ps-kind p == tk-colon then
-          let _ = ps-bump p in skip-until-rparen-or-comma p 0
+          let _ = ps-bump p in skip-until-rparen-or-comma p
         else 0
       in if ps-eat-punct p kw.kw-comma then
         let
@@ -1060,9 +1050,11 @@ parse-app-loop p lhs min-col =
       in parse-app-loop p next min-col
 
 parse-app : Parser -> Int
-parse-app p =
+parse-app p = parse-app-at p (ps-col p)
+
+parse-app-at : Parser -> Int -> Int
+parse-app-at p start-col =
   let
-    start-col = ps-col p
     head = parse-atom p
   in if head == n-none then n-none
   else parse-app-loop p head start-col
@@ -1085,9 +1077,12 @@ parse-binop-loop p lhs min-prec =
       in parse-binop-loop p node min-prec
 
 parse-expr : Parser -> Int -> Int
-parse-expr p min-prec =
+parse-expr p min-prec = parse-expr-at p min-prec (ps-col p)
+
+parse-expr-at : Parser -> Int -> Int -> Int
+parse-expr-at p min-prec col =
   let
-    lhs = parse-app p
+    lhs = parse-app-at p col
   in if lhs == n-none then n-none
   else parse-binop-loop p lhs min-prec
 
@@ -1138,9 +1133,7 @@ count-ctor-arrows p depth acc =
   else
     let
       fl = ps-flags p
-      nd = if band-u64 fl fl-open-delim /= 0 then depth + 1
-           else if band-u64 fl fl-close-delim /= 0 && depth > 0 then depth - 1
-           else depth
+      nd = delimiter-depth fl depth tok-flag-open tok-flag-close
       na = if depth == 0 && ps-is-op p p.ps-kw.kw-arrow then acc + 1 else acc
       _ = ps-bump p
     in count-ctor-arrows p nd na
@@ -1232,6 +1225,7 @@ parse-one-decl p s e =
     k = ps-kind p
     h = ps-hash p
     kw = p.ps-kw
+    operator = h == kw.kw-lparen && s + 2 < e && buf-get-u8 p.ps-ts.ts-kind (s + 1) == tk-op && u64v-get p.ps-ts.ts-hash (s + 2) == kw.kw-rparen
   in if k == tk-eof then 0
   else if k == tk-word && h == kw.kw-data then
     let
@@ -1300,13 +1294,15 @@ parse-one-decl p s e =
   else if k == tk-word && h == kw.kw-foreign then
     let nh = if s + 1 < e then u64v-get p.ps-ts.ts-hash (s + 1) else 0
     in ast-push-decl p.ps-as dk-foreign nh s e s
-  else if k == tk-word then
+  else if k == tk-word || operator then
     -- Check if type signature `name: ...` or `name : ...` vs value/function def `name p0 p1 = body [where ...]`
     if s + 1 < e && (buf-get-u8 p.ps-ts.ts-kind (s + 1) == tk-colon || (buf-get-u8 p.ps-ts.ts-kind (s + 1) == tk-op && u64v-get p.ps-ts.ts-hash (s + 1) == sh-hash-str ":")) then
       ast-push-decl p.ps-as dk-val-sig h s e s
     else
       let
+        _ = if operator then ps-bump p else 0
         ntok = ps-bump p
+        _ = if operator then ps-bump p else 0
         nh = u64v-get p.ps-ts.ts-hash ntok
         tmp = buf-new 32
         _ = parse-fn-params p tmp
@@ -1330,6 +1326,13 @@ parse-one-decl p s e =
       else 0
   else 0
 
+ast-mark-source : AstSlab -> Int -> Int
+ast-mark-source slab start =
+  if u32v-len slab.as-dstart >= buf-len slab.as-dkind then 0
+  else
+    let _ = u32v-push slab.as-dstart start in
+    ast-mark-source slab start
+
 parse-all-decls-loop : Parser -> Int -> Int -> Int
 parse-all-decls-loop p i n =
   if i >= n then 0
@@ -1338,6 +1341,7 @@ parse-all-decls-loop p i n =
       s = u32v-get p.ps-ts.ts-decl-start i
       e = u32v-get p.ps-ts.ts-decl-end i
       _ = parse-one-decl p s e
+      _ = ast-mark-source p.ps-as s
     in parse-all-decls-loop p (i + 1) n
 
 -- ── Multi-Core `par-for` Parallel Declaration Parsing & Rebased Merge ──────
@@ -1441,6 +1445,11 @@ merge-ast-slab-into dst src =
     _ = buf-push-buf dst.as-extra src.as-extra 0 (buf-len src.as-extra)
     _ = rebase-nodes-loop dst src 1 nnodes nbase ebase
     _ = rebase-decls-loop dst src 0 ndecls nbase ebase
+    _ = buf-push-buf dst.as-dstart src.as-dstart 0 (buf-len src.as-dstart)
+    _ = buf-free src.as-dstart
+    _ = fm-free src.as-fields
+    _ = buf-free src.as-key
+    _ = buf-free src.as-dkey
     _ = buf-free src.as-tag
     _ = buf-free src.as-a
     _ = buf-free src.as-b

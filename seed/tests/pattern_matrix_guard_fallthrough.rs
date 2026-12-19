@@ -20,24 +20,27 @@ fn zero_results(body: &Core) -> usize {
 
 fn boolean_matrix(arity: usize) -> String {
     let names: Vec<_> = (0..arity).map(|i| format!("x{i}")).collect();
-    let mut source = format!(
-        "choose: {}Int\nchoose gate {} = case ({}) of\n",
-        "Bool -> ".repeat(arity + 1), names.join(" "), names.join(", "),
-    );
+    let row = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "boolean_matrix_row");
+    let mut rows = String::new();
     for first in 0..arity {
         let pats: Vec<_> = (0..arity).map(|i| if i == first { "True" } else { "_" }).collect();
-        source.push_str(&format!("    ({}) | gate -> {first}\n", pats.join(", ")));
+        rows.push_str(&common::cinch_corpus::fill(row, &[
+            ("patterns", &pats.join(", ")), ("result", &first.to_string()),
+        ]));
     }
-    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "boolean_matrix"), &[("_n_arity", &(arity).to_string())]));
-    source
+    let template = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "boolean_matrix");
+    common::cinch_corpus::fill(template, &[
+        ("types", &"Bool -> ".repeat(arity + 1)), ("params", &names.join(" ")),
+        ("tuple", &names.join(", ")), ("rows", &rows), ("arity", &arity.to_string()),
+    ])
 }
 
 #[test]
 fn a_ready_guard_body_is_not_copied_into_later_column_combinations() {
     for arity in 2..=5 {
-        let program = cinch::driver::check_sources(&boolean_matrix(arity), "<pattern-matrix>")
+        let program = cinch::driver::check_sources(&boolean_matrix(arity), "Main.cinch")
             .expect("the real source checker accepts a covered matrix");
-        let choose = program.fns.iter().find(|f| f.id.0 == "Main.choose")
+        let choose = program.fns.iter().find(|f| f.id.symbol() == "Main.choose")
             .expect("the checked function is present");
         // Inspect actual Core, including mathematical integer literals rather
         // than mistaking them for the raw machine-word Int representation.
@@ -64,11 +67,10 @@ fn guard_only_coverage_and_first_row_alias_escape_are_rejected() {
 
 #[test]
 fn guard_refinement_is_available_only_on_its_success_path() {
-    let prefix = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "guard_refinement_is_available_only_on_its_success_path");
-    let valid = format!("{prefix}  choose _ 0 True = 0\n  choose _ n _ = n\n");
-    check_sources(&valid, "<guard-refinement>").expect("the true guard establishes its row's precondition");
-    let invalid = format!("{prefix}  choose _ n True = previous n\n  choose _ n _ = n\n");
-    let error = check_sources(&invalid, "<guard-refinement-leak>").expect_err("failed guards do not establish positive preconditions");
+    let valid = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "guard_refinement_is_available_only_on_its_success_path");
+    check_sources(valid, "<guard-refinement>").expect("the true guard establishes its row's precondition");
+    let invalid = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "guard_refinement_leak");
+    let error = check_sources(invalid, "<guard-refinement-leak>").expect_err("failed guards do not establish positive preconditions");
     assert!(error.contains("n > 0") && error.contains("evidence"), "{error}");
 }
 

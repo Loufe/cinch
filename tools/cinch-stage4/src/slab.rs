@@ -7,31 +7,8 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-pub const TOK_VAR: u8 = 0;
-pub const TOK_CON: u8 = 1;
-pub const TOK_OP: u8 = 2;
-pub const TOK_INT: u8 = 3;
-pub const TOK_FLOAT: u8 = 4;
-pub const TOK_STR: u8 = 5;
-pub const TOK_CHAR: u8 = 6;
-pub const TOK_WORD: u8 = 7;
-pub const TOK_PUNCT: u8 = 8;
-pub const TOK_ATTR: u8 = 9;
-pub const TOK_INNER_ATTR: u8 = 10;
-pub const TOK_COLON: u8 = 11;
-pub const TOK_QUAL_SLASH: u8 = 12;
-pub const TOK_PROJ_DOT: u8 = 13;
-pub const TOK_OPTIC_DOT: u8 = 14;
-pub const TOK_LARROW_OPT: u8 = 15;
-pub const TOK_PRIM_FRAG: u8 = 16;
-pub const TOK_TICK_NAME: u8 = 17;
-pub const TOK_TICK_TYPE: u8 = 18;
-pub const TOK_EOF: u8 = 19;
-
-pub const FLAG_LINE_START: u8 = 1;
-pub const FLAG_COL0: u8 = 2;
-pub const FLAG_OPEN_DELIM: u8 = 4;
-pub const FLAG_CLOSE_DELIM: u8 = 8;
+// Token tags and boundary flags come from the Cinch parser.
+include!(concat!(env!("OUT_DIR"), "/token_tags.rs"));
 
 /// `SliceDesc.flags`: bit 31 = slice starts mid-line, bit 30 = CPU-outlier pre-lexed slice, bits 0..29 = initial column / outlier index.
 pub const SLICE_FLAG_MIDLINE: u32 = 1u32 << 31;

@@ -69,7 +69,7 @@ fn restore_poly_instances(source: &mut Program, templates: &[FnDef]) {
 
     let mut methods = HashMap::new();
     for template in templates {
-        let Some((_, ordinal)) = template.id.0.rsplit_once(".poly") else { continue };
+        let Some((_, ordinal)) = template.id.as_str().rsplit_once(".poly") else { continue };
         if ordinal.parse::<usize>().is_ok() {
             methods.insert(crate::check::poly_instance_id(&template.id), template);
         }
@@ -108,7 +108,7 @@ fn restore_poly_instances(source: &mut Program, templates: &[FnDef]) {
 impl Instantiator {
     pub fn new(mut source: Program, templates: Vec<FnDef>, contracts: Vec<(String, String)>) -> Instantiator {
         restore_poly_instances(&mut source, &templates);
-        let template_ids = templates.iter().map(|f| f.id.0.to_string()).collect();
+        let template_ids = templates.iter().map(|f| f.id.to_string()).collect();
         Instantiator { source, templates, template_ids, contracts }
     }
 
@@ -129,18 +129,18 @@ impl Instantiator {
     /// name order: what its copies are made from.
     fn closure(&self, unit: &str) -> Vec<&FnDef> {
         let by_id: std::collections::HashMap<&str, &FnDef> =
-            self.templates.iter().map(|f| (&*f.id.0, f)).collect();
+            self.templates.iter().map(|f| (f.id.as_str(), f)).collect();
         // InstDict references the factory, not its method. A change to a
         // private rank-n body must invalidate the instantiation just like a
         // direct reference to the same template.
         let poly_methods: std::collections::HashMap<&str, &str> = self.source.instances.iter()
             .filter(|i| i.class.starts_with("#poly."))
-            .map(|i| (i.id.0.as_str(), i.methods[0].0.as_str())).collect();
+            .map(|i| (i.id.as_str(), i.methods[0].as_str())).collect();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut work = vec![unit];
         while let Some(name) = work.pop() {
             let Some(f) = by_id.get(name) else { continue };
-            if !seen.insert(&*f.id.0) {
+            if !seen.insert(f.id.as_str()) {
                 continue;
             }
             let mut names = Vec::new();
@@ -169,7 +169,7 @@ impl Instantiator {
                         },
                         _ => None,
                     };
-                    if let Some(id) = target { roots.insert(id.0.to_string()); }
+                    if let Some(id) = target { roots.insert(id.to_string()); }
                 }
                 visit(head, methods, roots);
             }
@@ -219,7 +219,7 @@ impl Instantiator {
             }
             line(format!(
                 "template={}\ntparams={}\nparams={}\nresult={:?}\nctor={:?}\nfields={}\nbody={body}",
-                template.id.0,
+                template.id.symbol(),
                 template.repr.tparams,
                 crate::repr::letters(&template.repr.params),
                 template.repr.result,
@@ -306,7 +306,7 @@ pub(crate) fn bind_dictionary_slots(program: &mut Program, templates: &[FnDef]) 
         for method in &mut instance.methods {
             if present.contains(method) { continue; }
             let Some(template) = methods.get(method) else { continue };
-            let wrapper = GlobalId::new(format!("{}#dict-entry", method.0));
+            let wrapper = GlobalId::new(format!("{}#dict-entry", method.symbol()));
             if present.insert(wrapper) {
                 let classes = (0..template.repr.tparams).map(|i| Class::Param(i as u16)).collect();
                 let args = (0..template.params.len()).map(|i| Core::Var(LocalId(i))).collect();
@@ -331,8 +331,8 @@ pub(crate) fn bind_dictionary_slots(program: &mut Program, templates: &[FnDef]) 
 #[crate::grows_stack]
 fn referenced_units<'a>(e: &'a Core, out: &mut Vec<&'a str>) {
     match e {
-        Core::Global(g, _) | Core::Ctor(g, _) | Core::InstDict(g, _, _) => out.push(&g.0),
-        Core::Lam { fn_id, .. } => out.push(&fn_id.0),
+        Core::Global(g, _) | Core::Ctor(g, _) | Core::InstDict(g, _, _) => out.push(g.as_str()),
+        Core::Lam { fn_id, .. } => out.push(fn_id.as_str()),
         Core::App(head, _) => referenced_units(head, out),
         _ => {}
     }

@@ -244,7 +244,7 @@ fn generated_pattern_join_reaches_the_actual_proof_checkpoint() {
         let profile = cinch::core::TargetProfile::native();
         let checked = cinch::driver::check_sources_profile_with_source(&program, "Main.cinch", &profile)
             .unwrap_or_else(|error| panic!("the actual generated join proof must seal: {error}"));
-        let owner = cinch::core::GlobalId("Main.joinedCopyContents".into());
+        let owner = cinch::core::GlobalId::new("Main.joinedCopyContents");
         let markers = checked.proof_sites().iter().filter(|site| site.owner == owner)
             .map(|site| site.original_marker).collect::<std::collections::HashSet<_>>();
         assert!(!markers.is_empty(), "the source proof must use its actual native checkpoint");

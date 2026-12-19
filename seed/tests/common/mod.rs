@@ -187,7 +187,7 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     }
     // Use the selected provider's inventory for implicit dependencies.
     // Explicit project files above, including overrides, always stay put.
-    let base_modules: HashSet<String> = match external_frontend::configured()
+    let mut base_modules: HashSet<String> = match external_frontend::configured()
         .expect("selected fixture frontend")
     {
         Some(frontend) => external_frontend::validate_interfaces(&frontend.interfaces)
@@ -215,7 +215,7 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
                         return true;
                     }
                     if matches!(dep.as_str(),
-                        "cinch/runtime-abi" | "cinch/index" | "cinch/core-body" | "cinch/total")
+                        "cinch/runtime-abi" | "cinch/runtime-artifact" | "cinch/index" | "cinch/core-body" | "cinch/total")
                     {
                         return true;
                     }
@@ -223,6 +223,16 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
                 }));
                 provided.insert(module);
             }
+        }
+    }
+    // Only compiler fixtures enqueue transitive imports. Their staged
+    // provider may include more modules than the seed's minimal base.
+    if !pending.is_empty() {
+        if let Ok(Some(frontend)) = external_frontend::configured() {
+            base_modules.extend(
+                external_frontend::validate_interfaces(&frontend.interfaces)
+                    .expect("read selected compiler's interface directory"),
+            );
         }
     }
     let bootstrap_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../compiler");
@@ -237,7 +247,7 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
         }
         let source = if module == "cinch/host" {
             host_module(&dir)
-        } else if module == "cinch/runtime-abi" {
+        } else if matches!(module.as_str(), "cinch/runtime-abi" | "cinch/runtime-artifact") {
             let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
             let lock_text = std::fs::read_to_string(repo_root.join("compiler/pins/library-provider.lock.json"))
                 .expect("read library-provider.lock.json");
@@ -245,13 +255,12 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
             let runtime_abi = lock["runtime_abi"]
                 .as_i64()
                 .expect("runtime_abi integer in library-provider.lock.json");
-            let mut src = String::from_utf8(
-                cinch_bootstrap::bootstrap::runtime_abi_source_for_root(&repo_root, runtime_abi)
-                    .expect("generate cinch/runtime-abi from actual runtime source"),
-            )
-            .expect("RuntimeABI UTF-8");
-            src.push_str(&cinch_bootstrap::bootstrap::runtime_abi_manifest::cinch_selected_runtime_declarations(None, None));
-            src
+            let source = if module == "cinch/runtime-abi" {
+                cinch_bootstrap::bootstrap::runtime_abi_source(runtime_abi)
+            } else {
+                cinch_bootstrap::bootstrap::runtime_artifact_source(&repo_root, runtime_abi)
+            };
+            String::from_utf8(source.expect("generate runtime module")).expect("runtime source UTF-8")
         } else if module.starts_with("cinch/") {
             match std::fs::read_to_string(bootstrap_dir.join(&name)) {
                 Ok(source) => source,
@@ -488,6 +497,12 @@ pub fn project_interfaces(dir: &Path, entry: &str) -> Result<Vec<cinch::interfac
     let name = Path::new(entry).file_stem().expect("fixture entry name");
     let mut path = dir.join("build").join(name);
     path.as_mut_os_string().push(".cpk");
+    // A selected compiler that only checked wrote no package: ask it for one.
+    if !path.is_file() {
+        if let Some(frontend) = external_frontend::configured()? {
+            external_frontend::publish_interfaces(&frontend, dir, entry)?;
+        }
+    }
     cinch::interface::read_package(&path)
         .map(|rows| rows.into_iter().map(|(iface, _)| iface).collect())
         .map_err(|error| error.to_string())

@@ -2804,6 +2804,7 @@ fn eval_core_node(
             let scrut = eval_core_node(core, def_to_fn, locals, core.extra[es], fuel)?;
             for k in 1..el {
                 let alt = core.extra[es + k] as usize;
+                if core.tag.get(alt) == Some(&CORE_GUARDED_ALT) { return None; }
                 if alt < core.tag.len() && core.tag[alt] == CORE_ALT {
                     let pat_tag = core.data_a[alt];
                     if pat_tag == NO_CORE || pat_tag as i64 == scrut {
@@ -3496,9 +3497,7 @@ fn verify_program_impl(
             let mut max_states = 256usize;
 
             let resolve_fn = |h: u64| -> Option<u32> {
-                hdr.mod_tables[mid as usize]
-                    .get(h)
-                    .or_else(|| hdr.global_syms.get(h))
+                hdr.resolve_global(mid as usize, h)
             };
 
             if s < e && e <= tokens.hash.len() {

@@ -1,6 +1,8 @@
 -- Scope-checked lexical dictionary evidence. Instance selection is a
 -- separate step: a display instance target is never executable evidence.
 
+import cinch/core/scheme (scheme-equivalent)
+import cinch/nominal (GlobalSymbol)
 import cinch/type/syntax (KEffect, KFun, KRegion, KRow, KType, Kind, Quant, ReplaceMeta, Store, UApp, UArg, UBound, UCon, UEnd, UError, UFun, UFunEff, UMeta, UProofFun, URigid, URow, URowJoin, USigma, UTuple, UType, add-error, carrier-tree, kind-is-ground, effect-head, store-error-count, type-text)
 import cinch/type/pretty (enter-level, restore-level, store-active-reprs)
 import cinch/dictionary/answers (unique-substitution)
@@ -13,7 +15,6 @@ import cinch/type (Requirement, Scheme, boxed-marker-carrier, copy-marker-carrie
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet, CMemoScope, CMethod, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CWith, CoreEvidence, CoreGiven, CoreTerm, core-type, evidence-type, map-evidence, term-children)
 import cinch/type (types-apart)
 import cinch/core/ops (CoreClause, CoreDefinition)
-import cinch/instance (scheme-equivalent)
 import cinch/export-type (diagnostic-member-name, export-global)
 import cinch/nominal (interface-global, global-data-core-list, global-data-fromlist-fromlist)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
@@ -30,7 +31,8 @@ export check-row-property-tree
 export resolve-dictionary-definition, resolve-dictionary-term
 export resolve-dictionary-definition-with, resolve-dictionary-term-with, resolve-ready-term, check-instance-coherence
 export DictTable, module-dict-table, resolve-tabled-definition, defer-method-search
-export InstanceInventory (..), resolve-inventory-term, resolve-inventory-definition
+export InstanceInventory, resolve-inventory-term, resolve-inventory-definition
+export inventory-candidates, inventory-capabilities, empty-inventory, add-factory, add-conditional, add-capability
 export law-context-resolves
 export check-law-term-evidence
 
@@ -66,8 +68,47 @@ data InstanceInventory = {
   candidates: List (String, Scheme),
   conditional: List (String, UType),
   capabilities: List String,
-
+  by-class: Option (HashMap String (List (String, Scheme))),
 }
+
+-- Build the class buckets in lexical order alongside the scope. A head
+-- without a nominal root may match any class, so retain the ordered search
+-- for such scopes. Goals with no known owner also need the full inventory.
+empty-inventory: InstanceInventory
+empty-inventory = InstanceInventory [] [] [] (Some hash-map-empty)
+
+inventory-candidates: InstanceInventory -> List (String, Scheme)
+inventory-candidates inventory = inventory.candidates
+
+inventory-capabilities: InstanceInventory -> List String
+inventory-capabilities inventory = inventory.capabilities
+
+add-factory: String -> Scheme -> InstanceInventory -> InstanceInventory
+add-factory name sc (InstanceInventory factories guarded caps index) =
+  let
+    factory = (name, sc)
+    next = case index of
+      None -> None
+      Some buckets -> case class-root (scheme-body sc) of
+        None -> None
+        Some (owner, _) ->
+          let prior = (case hash-map-lookup owner buckets of Some rows -> rows; None -> []) in
+          Some (hash-map-insert owner (factory : prior) buckets)
+  in InstanceInventory (factory : factories) guarded caps next
+
+add-conditional: String -> UType -> InstanceInventory -> InstanceInventory
+add-conditional dictionary head inventory =
+  InstanceInventory { ..inventory, conditional = (dictionary, head) : inventory.conditional }
+
+add-capability: String -> InstanceInventory -> InstanceInventory
+add-capability name inventory =
+  InstanceInventory { ..inventory, capabilities = name : inventory.capabilities }
+
+factory-inventory: List (String, Scheme) -> InstanceInventory
+factory-inventory factories = case factories of
+  [] -> empty-inventory
+  (name, sc) : rest -> add-factory name sc (factory-inventory rest)
+
 -- Tabled typeclass/dictionary resolution following Selsam, Ullrich, and de Moura,
 -- "Tabled Typeclass Resolution" (2020, arXiv:2001.04301):
 -- - `active` tracks alpha-canonicalized goals on the current DFS stack to catch
@@ -255,22 +296,22 @@ step-to-pair step = case step of
   DictErr ev table st _ _ -> (ev, table, st)
 
 resolve-dictionary-term: List (String, Kind) -> List CoreGiven -> CoreTerm -> Store -> (CoreTerm, Store)
-resolve-dictionary-term kinds scope term st = resolve-dictionary-term-in (Resolution kinds (InstanceInventory [] [] []) False 64 []) scope term st
+resolve-dictionary-term kinds scope term st = resolve-dictionary-term-in (Resolution kinds empty-inventory False 64 []) scope term st
 resolve-dictionary-term-with: List (String, Kind) -> List (String, Scheme) -> List CoreGiven -> CoreTerm -> Store -> (CoreTerm, Store)
-resolve-dictionary-term-with kinds instances scope term st = resolve-dictionary-term-in (Resolution kinds (InstanceInventory instances [] []) False 64 []) scope term st
+resolve-dictionary-term-with kinds instances scope term st = resolve-dictionary-term-in (Resolution kinds (factory-inventory instances) False 64 []) scope term st
 resolve-ready-term: List (String, Kind) -> List (String, Scheme) -> List CoreGiven -> CoreTerm -> Store -> (CoreTerm, Store)
-resolve-ready-term kinds instances scope term st = resolve-dictionary-term-in (Resolution kinds (InstanceInventory instances [] []) True 64 []) scope term st
+resolve-ready-term kinds instances scope term st = resolve-dictionary-term-in (Resolution kinds (factory-inventory instances) True 64 []) scope term st
 resolve-inventory-term: Bool -> List (String, Kind) -> InstanceInventory -> List CoreGiven -> CoreTerm -> Store -> (CoreTerm, Store)
 resolve-inventory-term deferred kinds inventory scope term st = resolve-dictionary-term-in (Resolution kinds inventory deferred 64 []) scope term st
 -- Generic laws may assume a dictionary determined by their binders.
 -- No evidence from this pass is used by the sampler or emitted as Core.
 check-law-term-evidence: List (String, Kind) -> List CoreGiven -> CoreTerm -> Store -> Store
-check-law-term-evidence kinds scope term st = case resolve-dictionary-term-in (Resolution kinds (InstanceInventory [] [] []) False 64 []) scope term st of
+check-law-term-evidence kinds scope term st = case resolve-dictionary-term-in (Resolution kinds empty-inventory False 64 []) scope term st of
   (checked, done) -> done
 resolve-dictionary-definition: List (String, Kind) -> CoreDefinition -> Store -> (CoreDefinition, Store)
 resolve-dictionary-definition kinds definition st = resolve-dictionary-definition-with kinds [] definition st
 resolve-dictionary-definition-with: List (String, Kind) -> List (String, Scheme) -> CoreDefinition -> Store -> (CoreDefinition, Store)
-resolve-dictionary-definition-with kinds instances definition st = resolve-inventory-definition kinds (InstanceInventory instances [] []) definition st
+resolve-dictionary-definition-with kinds instances definition st = resolve-inventory-definition kinds (factory-inventory instances) definition st
 resolve-inventory-definition: List (String, Kind) -> InstanceInventory -> CoreDefinition -> Store -> (CoreDefinition, Store)
 resolve-inventory-definition kinds inventory definition st =
   case resolve-tabled-definition kinds inventory module-dict-table definition st of
@@ -659,8 +700,8 @@ resolve-term context scope table term st = case term of
     (out, t1, next) -> case resolve-term context scope t1 rest next of (more, t2, done) -> (CHandlerOperation sp slot openings row out more, t2, done)
   CDecision sp ty predicate condition -> case resolve-term context scope table condition st of (out, t1, done) -> (CDecision sp ty predicate out, t1, done)
   CErasedApply sp ty row fun witness -> case resolve-term context scope table fun st of (out, t1, done) -> (CErasedApply sp ty row out witness, t1, done)
-  CQualifiedUse sp ty name role actuals evidence -> case resolve-evidences context scope table evidence st of
-    (resolved, t1, checked) -> (CQualifiedUse sp ty name role actuals resolved, t1, checked)
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> case resolve-evidences context scope table evidence st of
+    (resolved, t1, checked) -> (CQualifiedUse sp ty (GlobalSymbol name) role actuals resolved, t1, checked)
   CMethod sp ty name owner slot actuals evidence -> case evidence of
     [] -> (CError sp, table, add-error sp "method projection has no class dictionary" st)
     first : rest -> case class-root (normalize st (evidence-type first)) of
@@ -845,7 +886,7 @@ finish-premises sp slots table st = case slots of
 
 law-context-resolves: List (String, Kind) -> List (String, Scheme) -> Span -> List Requirement -> Store -> Bool
 law-context-resolves kinds instances sp requirements st =
-  case instance-arguments (Resolution kinds (InstanceInventory instances [] []) False 64 []) [] (empty-dict-table st []) sp requirements st of
+  case instance-arguments (Resolution kinds (factory-inventory instances) False 64 []) [] (empty-dict-table st []) sp requirements st of
     DictOk _ _ checked -> clean checked
     DictErr _ _ _ _ _ -> False
 -- A factory may retain a type variable already present in the wanted
@@ -950,17 +991,24 @@ resolve-requirement-ok context allowed sp req st =
   case class-root ty of
     Some (owner, _) ->
       if any (\given -> clean (unify sp ty (given: CoreGiven).ty st)) allowed then True
-      else let candidates = class-candidates owner (resolution-instances context) in
+      else let candidates = class-candidates owner (context.instances) in
         if not (resolve-type-ground ty) then any (\(_, sc) -> head-possible ty st sc) candidates
         else case matching-heads (descend-resolution context) allowed sp ty candidates st of [] -> False; _ -> True
     None -> True
 
 -- Only factories for the requested nominal signature can unify with it.
 -- Keep non-constructor heads for the full checker to resolve.
-class-candidates: String -> List (String, Scheme) -> List (String, Scheme)
-class-candidates owner instances = case instances of
+class-candidates: String -> InstanceInventory -> List (String, Scheme)
+class-candidates owner inventory = case inventory.by-class of
+  Some buckets -> case hash-map-lookup owner buckets of
+    Some rows -> rows
+    None -> []
+  None -> filter-candidates owner (inventory.candidates)
+
+filter-candidates: String -> List (String, Scheme) -> List (String, Scheme)
+filter-candidates owner instances = case instances of
   [] -> []
-  (symbol, sc) : rest -> let more = class-candidates owner rest in
+  (symbol, sc) : rest -> let more = filter-candidates owner rest in
     case class-root (scheme-body sc) of
       Some (name, kind) | name /= owner -> more
       other -> (symbol, sc) : more
@@ -1060,7 +1108,7 @@ expand-answers: Resolution -> Span -> Store -> UType -> Option (List (List UType
 expand-answers context sp st goal = case class-root goal of
   None -> None
   Some (owner, _) ->
-    let candidates = class-candidates owner (resolution-instances context) in
+    let candidates = class-candidates owner (context.instances) in
     Some (answer-trials context sp st goal candidates)
 
 improve: Resolution -> Span -> Store -> List UType -> Option Store
@@ -1085,7 +1133,7 @@ select-instance-head context allowed table sp wanted heads st = case heads of
           DictErr _ next-table done msg root ->
             DictErr (CENeeded sp (normalize done wanted) allowed) next-table done msg root
       else fail-step sp wanted (string-concat "dictionary instance resolution failed: no applicable instance for " (diagnostic-dictionary (normalize st wanted))) table st
-  [] -> (case context of Resolution kinds (InstanceInventory factories guarded caps) deferred fuel active -> fail-step sp wanted (missing-instance (normalize st wanted) guarded) table st)
+  [] -> (case context of Resolution kinds (InstanceInventory factories guarded caps _) deferred fuel active -> fail-step sp wanted (missing-instance (normalize st wanted) guarded) table st)
   other ->
     let ambiguous = fail-step sp wanted "ambiguous implicit dictionary instances" table st in
     case allowed of
@@ -1112,7 +1160,7 @@ choose-instance context allowed table sp wanted st =
   if context.fuel == 0 && answer-budget 513 (normalize st wanted) == 0 then fail-step sp wanted "dictionary instance resolution cycle or search depth exceeded" table st
   else let defaulted = collection-default wanted st in
     let candidates = case class-root (normalize defaulted wanted) of
-          Some (owner, kind) -> class-candidates owner (resolution-instances context)
+          Some (owner, kind) -> class-candidates owner (context.instances)
           None -> resolution-instances context in
     let heads = matching-heads context allowed sp wanted candidates defaulted in
     let (regular, resolved) = resolve-split-heads heads in
@@ -1259,8 +1307,8 @@ index-coherence-rows reversed position classes symbols indexed = case reversed o
 
 report-instance-overlap: String -> String -> Store -> Store
 report-instance-overlap name other st =
-  add-error (Span 0 0 1 1) (string-concat-all ["ambiguous instance: overlapping implicit contracts for ",
-    instance-display name, " and ", instance-display other]) st
+  add-error (Span 0 0 1 1) (string-concat-all ["ambiguous instance: ", diagnostic-member-name name, " and ",
+    diagnostic-member-name other, " have unifiable targets (", instance-display name, " and ", instance-display other, ")"]) st
 
 check-instance-pair: String -> Scheme -> CoherenceCandidate -> Store -> Store
 check-instance-pair name sc (CoherenceCandidate position other candidate) st =
@@ -1340,8 +1388,9 @@ check-strata instances negative st = case negative of
       None -> checked) st negative
 
 check-instance-coherence: List (String, Scheme) -> Store -> Store
+-- Registration prepends bindings. The index consumes newest first.
 check-instance-coherence instances st =
   let regular = filter (\(name, sc) -> not (resolve-name-p name)) instances
       negative = filter (\(name, sc) -> has-fallback name) instances
-      checked = check-coherence-rows (index-coherence-rows (reverse regular) 0 hash-map-empty hash-map-empty []) st
+      checked = check-coherence-rows (index-coherence-rows regular 0 hash-map-empty hash-map-empty []) st
   in check-strata instances negative checked

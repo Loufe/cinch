@@ -203,8 +203,8 @@ impl Checker {
         visiting: &mut Vec<GlobalId>, span: ast::Span,
     ) -> Result<()> {
         let unsupported = || Error::at(span, format!(
-            "an erased proof let must terminate: {} has no checked termination argument", id.0));
-        if let Some((module, name)) = id.0.rsplit_once('.') {
+            "an erased proof let must terminate: {} has no checked termination argument", id.symbol()));
+        if let Some((module, name)) = id.parts() {
             if self.corec.contains(&(module.to_string(), name.to_string())) {
                 // Productive `corec` definitions construct one codata layer in finite steps.
                 return Ok(());
@@ -213,7 +213,7 @@ impl Checker {
         if let Some(unit) = self.fns.iter().find(|unit| unit.id == *id) {
             if unit.ctor.is_some()
                 || unit.prim.is_some_and(|op| total_primitive(op).is_some())
-                || (unit.meta.prim_body && self.lookup_prim(&unit.id.0).is_some_and(|p| p.pure))
+                || (unit.meta.prim_body && self.lookup_prim(&unit.id.symbol()).is_some_and(|p| p.pure))
             {
                 return Ok(());
             }
@@ -223,7 +223,7 @@ impl Checker {
         // mistake a verified first-order call for arbitrary overapplication.
         if arguments.len() < parameters.len() { return Ok(()) }
         if arguments.len() > parameters.len() { return Err(unsupported()); }
-        self.check_termination(id, parameters, body, span, &id.0)?;
+        self.check_termination(id, parameters, body, span, &id.symbol())?;
         if visiting.last() == Some(id) { return Ok(()) }
         if visiting.contains(id) { return Err(unsupported()); }
         visiting.push(id.clone());

@@ -1,25 +1,25 @@
 -- Independent reference checking over retained global contracts. The context
 -- comes from checked declarations/interfaces, never from a term's annotations.
 -- Full term typing, totality and semantic proof authority are separate checks.
+import cinch/core/scheme (contract-scheme-closed, contract-scheme-refusal, scheme-equivalent)
+import cinch/nominal (GlobalSymbol)
 import cinch/type/syntax (KProp, KType, Quant, TypeFamilyRuleSet, UApp, UArg, UBound, UCon, UEnd, UError, UFun, UFunEff, UIndex, UPi, UProofFun, URefine, URequire, URigid, URow, UTuple, UType)
-import cinch/type/pretty (empty-store)
-import cinch/type/subst (kind-equal, refinement-view, store-errors, type-kind, unify, valid-app-arg-kind, valid-type)
-import cinch/type (Requirement, Scheme, boxed-marker-carrier, copy-marker-carrier, kernel-marker-carrier, map-kind-types, map-requirements, mono, nonempty-marker-carrier, reduce-types, scheme-body, scheme-params, scheme-requirements, share-marker-carrier, substitute-bound, with-families-and-promoted, without-index-levels)
+import cinch/type/subst (kind-equal, refinement-view, type-kind, valid-app-arg-kind, valid-type)
+import cinch/type (Requirement, Scheme, boxed-marker-carrier, copy-marker-carrier, kernel-marker-carrier, map-kind-types, map-requirements, mono, nonempty-marker-carrier, reduce-types, scheme-body, scheme-params, scheme-requirements, share-marker-carrier, substitute-bound, unify-without-index-levels-in)
 import cinch/promote (PromotedFn)
 import cinch/index
 import cinch/body-contract
 import cinch/guarded
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-type, evidence-type, scheme-closed)
 import cinch/core/ops (CoreClause, CoreDefinition, TotalCoreSources, core-definition-has-proof-todo, opening-value-types, scheme-concludes-prop, unique)
-import cinch/core/total (make-proof-scope, with-checked-body-bindings)
+import cinch/core/obligations (make-proof-scope, with-checked-body-bindings)
 import cinch/core/grind/simplex (core-definition-identical, indexed-source-definition, structural-core-definition-authorized, with-guarded-bindings, with-proof-core-sources)
 import cinch/core/reduce (core-proof-definitions-total, core-proof-first-non-total)
-import cinch/core/bytes (contract-scheme-closed, contract-scheme-refusal, core-definition-result-types-with-sources, core-total-function-names, decision-constructor-scheme, indexed-source-function, replace-source-definition, structural-core-context-valid, structural-core-registry)
+import cinch/core/bytes (core-definition-result-types-with-sources, core-total-function-names, decision-constructor-scheme, indexed-source-function, replace-source-definition, structural-core-context-valid, structural-core-registry)
 import cinch/core (structural-core-definitions-authorized, total-core-sources-with-declarations)
 import cinch/target (TargetProfile)
 import cinch/total (total-function-equal)
 import cinch/export-type (export-global)
-import cinch/instance (scheme-equivalent)
 import text/lex/token (Span)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/list (all, elem, find, filter-map, concat-map, map, lookup)
@@ -123,7 +123,7 @@ same-body first second = case (first, second) of
 equal-type: UType -> UType -> Bool
 equal-type a b = equal-type-in [] [] a b
 equal-type-in: List TypeFamilyRuleSet -> List PromotedFn -> UType -> UType -> Bool
-equal-type-in fams proms a b = valid-type a && valid-type b && (case store-errors (unify (Span 0 0 1 1) (without-index-levels a) (without-index-levels b) (with-families-and-promoted fams proms (empty-store "global reference"))) of [] -> True; other -> False)
+equal-type-in fams proms a b = valid-type a && valid-type b && unify-without-index-levels-in fams proms a b
 lookup-global: String -> List CoreGlobal -> Option CoreGlobal
 lookup-global name declarations = find (\declaration -> name == global-name declaration) declarations
 lookup-base-global: String -> HashMap String CoreGlobal -> Option CoreGlobal
@@ -202,7 +202,8 @@ globals-closed: List CoreGlobal -> Bool
 globals-closed declarations = case checked-global-index declarations hash-map-empty of
   None -> False
   Some table -> let bindings = declaration-bodies declarations in
-    guarded-bindings-closed (declaration-guarded-bodies declarations) && body-bindings-closed bindings && declarations-body-authorized bindings declarations
+    guarded-bindings-closed (declaration-guarded-bodies declarations) &&
+      (case check-body-bindings bindings of Some checked -> declarations-body-authorized checked declarations; None -> False)
 
 -- `globals-closed` folds four unrelated tests into one `Bool`, so a refusal
 -- names nothing. These two report the FIRST declaration that fails, in the
@@ -213,9 +214,9 @@ globals-refusal: List CoreGlobal -> Option String
 globals-refusal declarations = case first-unclosed-global declarations hash-map-empty of
   Some reason -> Some reason
   None -> if not (guarded-bindings-closed (declaration-guarded-bodies declarations)) then Some "a guarded body is not closed"
-    else if not (body-bindings-closed (declaration-bodies declarations)) then Some "a body binding is not closed"
-    else if not (declarations-body-authorized (declaration-bodies declarations) declarations) then Some "a scheme names a body it is not authorized to"
-    else None
+    else case check-body-bindings (declaration-bodies declarations) of
+      None -> Some "a body binding is not closed"
+      Some checked -> if declarations-body-authorized checked declarations then None else Some "a scheme names a body it is not authorized to"
 first-unclosed-global: List CoreGlobal -> HashMap String () -> Option String
 first-unclosed-global declarations names = case declarations of
   [] -> None
@@ -243,7 +244,7 @@ global-role-valid declaration = case base-global declaration of
   GlobalMethod symbol owner slot sc -> string-length owner > 0 && method-self owner sc
   GlobalIntrinsicViews symbol views -> intrinsic-views-valid views
   other -> False
-declarations-body-authorized: List BodyBinding -> List CoreGlobal -> Bool
+declarations-body-authorized: BodyBindings -> List CoreGlobal -> Bool
 declarations-body-authorized bindings declarations = all (\declaration -> all (body-scheme-authorized bindings) (global-schemes declaration)) declarations
 close-globals: List CoreGlobal -> Option CoreGlobals
 close-globals declarations = close-globals-with-definitions declarations []
@@ -476,8 +477,8 @@ patterns-locals: List TypeFamilyRuleSet -> List PromotedFn -> HashMap String Cor
 patterns-locals fams proms globals locals patterns = case patterns of [] -> Some locals; first : rest -> case pattern-locals fams proms globals locals first of Some bound -> patterns-locals fams proms globals bound rest; None -> None
 term-references: List TypeFamilyRuleSet -> List PromotedFn -> HashMap String CoreGlobal -> List (Nat, Scheme) -> List CoreGiven -> CoreTerm -> Bool
 term-references fams proms globals locals givens term = case term of
-  CUse sp ty name role actuals -> value-reference fams proms globals givens ty name role actuals []
-  CQualifiedUse sp ty name role actuals evidence -> value-reference fams proms globals givens ty name role actuals evidence
+  CUse sp ty (GlobalSymbol name) role actuals -> value-reference fams proms globals givens ty name role actuals []
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> value-reference fams proms globals givens ty name role actuals evidence
   CMethod sp ty name owner slot actuals evidence -> method-reference fams proms globals givens ty name owner slot actuals evidence
   CLocal sp ty id name actuals -> local-reference fams proms locals ty id actuals
   CProofRef sp predicate id name -> kind-equal (type-kind predicate) KProp && local-reference fams proms locals predicate id []

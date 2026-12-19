@@ -387,13 +387,7 @@ fn run_inspect_package(args: &[String]) -> ExitCode {
                 let contracts = Path::new(arg.ok_or("inspect-package editable requires contracts dir")?);
                 fs::create_dir_all(contracts)
                     .map_err(|e| format!("create {}: {e}", contracts.display()))?;
-                for (name, _, doc) in pkg.documents()? {
-                    fs::write(
-                        contracts.join(format!("{name}.cinchif")),
-                        pack_interfaces::canonical(&doc),
-                    )
-                    .map_err(|e| format!("write {name}.cinchif: {e}"))?;
-                }
+                pkg.write_documents(contracts)?;
                 pkg.full_metadata().unwrap_or_else(|_| Json::Object(BTreeMap::new()))
             } else {
                 pkg.full_metadata()?
