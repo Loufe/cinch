@@ -103,3 +103,8 @@ fn two_column_fill_reuses_slots() {
 fn owns_buffer_across_resume() {
     run("resume", 42);
 }
+
+#[test]
+fn specialized_workers_preserve_arguments_across_resume() {
+    run("specialized_resume", 42);
+}

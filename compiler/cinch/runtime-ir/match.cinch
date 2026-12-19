@@ -20,7 +20,7 @@ import text/lex/token (Span)
 import data/array
 import cinch/ownership (term-uses-id, arm-has-reuse-alloc, alts-have-reuse-alloc)
 import cinch/document
-import cinch/runtime-ir/plan (ChainDispatch, HeaderDispatch, ImmediateDispatch, NoArm, RuntimeContext, TagArm, WordArm, Writer, arguments, arity, arm-plan, base, call, case-dispatch, cat, constructor, continue-if, count-boxed-ctor-arms, data-declaration, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, entry, ev-in-ev-function, flat-pattern-fields, fresh, head, insn-parts, insn2, insn3, insn5, insn6, is-value-type, join, line, line-label, list-at-least-two, list-null, local, named, program-has-view-proxies, refuse, resolve-view-proxy, row-guarded, scheme-supported, source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev, value-llvm, value-llvms, wide-type, with-representations, word-class, word-type, worker-definition, writer-program, ww-plan)
+import cinch/runtime-ir/plan (ChainDispatch, HeaderDispatch, ImmediateDispatch, NoArm, RuntimeContext, TagArm, WordArm, Writer, arguments, arity, arm-plan, base, call, case-dispatch, cat, constructor, continue-if, count-boxed-ctor-arms, data-declaration, definition-context, definition-parameters, definition-value-dependencies, entry, ev-in-ev-function, flat-pattern-fields, fresh, head, insn-parts, insn2, insn3, insn5, insn6, is-value-type, join, line, line-label, list-at-least-two, list-null, local, named, program-has-view-proxies, refuse, resolve-view-proxy, row-guarded, scheme-supported, source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev, value-llvm, value-llvms, wide-type, with-representations, word-class, word-type, WorkerBinding, worker-binding, worker-definition, writer-program, ww-plan)
 import cinch/runtime-ir/llvm (pattern-is-dead, same-classes, all-i64-llvms, any-arm-guarded, best-discriminating-pos, branch-direct-cmp, branch-select-i1, branch-unwrap-not, can-sink-reset-reuse, class-vector, constructor-context, constructor-tag-for, count-op, data-descriptor, drop-unused-reset-fields, dup-used-reset-fields, emit-phi-join, fields-are-dead, flat-field-ids, fvals-as-borrowed, gep-i64-slot, group-strings-by-byte, group-strings-by-len, has-top-guard, load-reset-fields, load-word, local-function-value, nat-switch-entries, prepare-match, request-data, runtime-source-bindings, single-ctor-fields, static-word, store-fields, string-bytes, trivial-pure-arm, unsupported, val-code, value-live-in-body, wide-code)
 import cinch/runtime-ir/ownership (request-tuple-shape, SwitchJoin, alternatives-llvm, borrowed-local-word, call-spine, clause-pattern-irrefutable, collect-string-arms, collect-tag-groups, deferred-constructor, drop-locals, erased-constructor-call, field-words, flat-field-types, free-reuse-token, fval-field-ids, inline-body-shape, is-bare-value-local, is-string-type, knot-local, knot-pointer, local-isa-scope, matching-reuse-ctor, request-layout, reset-partition-fields, stamp-reuse-header, store-reuse-words, switch-join, tag-group-switch-entries, term-fields, term-types, typed-call, typed-values, val-refusal, wide-refusal, writer-type-is-non-nullary-unique)
 import cinch/runtime-ir/array (all-clause-patterns-irrefutable, allocate-knots, args-have-frame-borrowed, clear-knots, cpr-agg-type, cpr-plan, function-is-multiversion, inline-admitted, inline-depth, parameter-locals, parameter-value, pop-inline, push-inline, release-terms, runtime-source-position, runtime-source-restore, wide-knot, ww-flatten-args, ww-param-llvms)
@@ -146,8 +146,8 @@ inline-producer w name = case w.globals.source-trace of
   Some _ -> None
   None -> if not (inline-admitted (w.context) name) || inline-depth (w.context) >= 6
       || function-is-multiversion (writer-program w) name then None
-    else case worker-definition name w of
-      Some d | list-null (scheme-params (d.scheme)) && not (definition-uses-ev d) -> inline-body-shape d
+    else case worker-binding name w of
+      Some (WorkerBinding d False _) | list-null (scheme-params (d.scheme)) -> inline-body-shape d
       other -> None
 
 -- A case whose scrutinee is a saturated constructor application already
@@ -188,9 +188,9 @@ fold-case-body hooks definitions locals w args fields body =
 -- The binders of a folded alternative, in argument order, as borrowed
 -- reads of the evaluated arguments. Only reached after the field check
 -- admitted the spine, so the walk consumes every word that is there.
-inline-call: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> CoreDefinition -> List Nat -> List String -> List CoreTerm -> Option (Writer, String)
-inline-call hooks definitions locals w sp d classes givens args =
-  if not (inline-admitted (w.context) (d.name)) || definition-uses-ev d then None
+inline-call: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> WorkerBinding -> List Nat -> List String -> List CoreTerm -> Option (Writer, String)
+inline-call hooks definitions locals w sp (WorkerBinding d uses-ev _) classes givens args =
+  if not (inline-admitted (w.context) (d.name)) || uses-ev then None
   else if function-is-multiversion (writer-program w) (d.name) && (case local-isa-scope locals of None -> True; other -> False) then None
   else if inline-depth (w.context) >= 6 then None
   else if (case givens of [] -> True; other -> False) then
@@ -1140,8 +1140,8 @@ ordinary-worker-result hooks definitions locals roots w failed body =
     (done, word) -> (drop-locals remaining done, word)
 fold-cpr-case: ExprHooks -> List CoreDefinition -> List Local -> Writer -> CoreTerm -> CoreTerm -> Option (Writer, String)
 fold-cpr-case hooks definitions locals w value alternatives = case call-spine value [] of
-  Some (name, actuals, args) -> if args-have-frame-borrowed locals args then None else case worker-definition name w of
-    Some d -> if list-length args /= list-length (definition-parameters d) || definition-uses-ev d then None else
+  Some (name, actuals, args) -> if args-have-frame-borrowed locals args then None else case worker-binding name w of
+    Some (WorkerBinding d uses-ev _) -> if list-length args /= list-length (definition-parameters d) || uses-ev then None else
       (case source-scheme-classes (w.context) (scheme-params (d.scheme)) actuals of
         Some classes -> case cpr-plan w d classes of
           Some (ctor, fclasses, fllvms) -> case fold-alternatives alternatives ctor (list-length fclasses) of
