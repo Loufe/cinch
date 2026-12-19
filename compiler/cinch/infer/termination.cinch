@@ -20,7 +20,7 @@ import cinch/ast (Decl, DCorec, DForeign, DInlineHint, DModuleProfile, DPrim, DP
 import cinch/index (fold-graph-components, graph-walk, graph-neighbors, reverse-graph-edges)
 import cinch/document (Json, JArr, JNull, JObj, JStr)
 import cinch/nominal (interface-global)
-import cinch/proof (AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast, AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth, Proposition)
+import cinch/proof (arithmetic-equal, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast, AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth, Proposition)
 import cinch/type/syntax (Store, UError, UType, add-error)
 import cinch/type (Scheme, mono, scheme-body)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CErasedApply, CGuard, CIf, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CUse, CoreData, CorePattern, CoreTerm, core-type, term-children, CWith, CoreGiven)
@@ -736,12 +736,14 @@ first-clause-params clauses = case clauses of
   [] -> None
   CoreClause _ pats _ : _ -> Some pats
 
-call-descent: List CoreDefinition -> Arithmetic -> Arithmetic -> CallSite -> Descent
-call-descent group shape m cs = case callee-measure group shape cs of
+call-descent: String -> List CoreDefinition -> Arithmetic -> Arithmetic -> CallSite -> Descent
+call-descent caller group shape m cs = case callee-measure group shape cs of
   None -> Unproved
   Some (env, rm) ->
     let hyps = env.te-hyps in
     if prove-omega hyps (PCompare AtLeast m (AInteger 0)) && prove-omega hyps (PCompare Less rm m) then Strict
+    -- A level self-edge already forms a cycle. Only strict descent can work.
+    else if caller == cs.cs-callee then Unproved
     else if prove-omega hyps (PCompare AtMost rm m) then Level
     else Unproved
 
@@ -750,7 +752,7 @@ call-descent group shape m cs = case callee-measure group shape cs of
 level-calls: List CoreDefinition -> Arithmetic -> Arithmetic -> String -> List CallSite -> Option (List (String, String))
 level-calls group shape m caller calls = case calls of
   [] -> Some []
-  cs : rest -> case call-descent group shape m cs of
+  cs : rest -> case call-descent caller group shape m cs of
     Unproved -> None
     Strict -> level-calls group shape m caller rest
     Level -> case level-calls group shape m caller rest of
@@ -764,9 +766,11 @@ frames-level-calls group shape frames = case frames of
     [] -> frames-level-calls group shape rest
     _ -> case measure-at (fr.params) shape of
       None -> None
-      Some m -> case (level-calls group shape m (fr.owner) (fr.calls), frames-level-calls group shape rest) of
-        (Some here, Some more) -> Some (here <> more)
-        other -> None
+      Some m -> case level-calls group shape m (fr.owner) (fr.calls) of
+        None -> None
+        Some here -> case frames-level-calls group shape rest of
+          None -> None
+          Some more -> Some (here <> more)
 
 has-source: String -> List (String, String) -> Bool
 has-source name edges = case edges of
@@ -797,12 +801,22 @@ shape-proves-group group frames shape = case frames-level-calls group shape fram
   None -> False
   Some edges -> level-calls-acyclic (list-length edges + 1) edges
 
+-- Distinct clauses often propose the same positional measure. Keep the
+-- original search window and skip only shapes already proved insufficient.
+try-shapes: List CoreDefinition -> List Frame -> List Arithmetic -> List Arithmetic -> Bool
+try-shapes group frames seen shapes = case shapes of
+  [] -> False
+  shape : rest ->
+    if any (arithmetic-equal shape) seen then try-shapes group frames seen rest
+    else if shape-proves-group group frames shape then True
+    else try-shapes group frames (shape : seen) rest
+
 -- | Some guard-derived measure proves every member of the group terminating.
 synth-group-ok: TermEnv -> List CoreDefinition -> Bool
 synth-group-ok base-env group =
   let names = map (\d -> (d: CoreDefinition).name) group in
   let frames = concat-map (def-frames names base-env) group in
-  any (shape-proves-group group frames) (take 64 (concat-map frame-shapes frames))
+  try-shapes group frames [] (take 64 (concat-map frame-shapes frames))
 
 -- ---------------------------------------------------------------------------
 -- Local CRecursiveFunctions verification + top-level SCC verification
