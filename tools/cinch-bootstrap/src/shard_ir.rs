@@ -2077,7 +2077,7 @@ pub fn compile_shards(
 /// Resolve Apple's system launcher once for a batch of IR files. The launcher
 /// selects both the toolchain and the SDK. Bypassing it without the latter
 /// changes the target SDK recorded by Clang. Leave custom drivers alone.
-pub(crate) fn ir_driver(
+pub fn ir_driver(
     clang: &str,
     environment: Option<&BTreeMap<String, String>>,
     extra: &[String],
@@ -2119,7 +2119,7 @@ pub(crate) fn ir_driver(
 /// Shared defaults for compiling LLVM IR to an object. Apple Clang otherwise
 /// launches a separate cc1 process for each module or shard. Keep extra flags
 /// last so explicit driver options still take precedence.
-pub(crate) fn ir_compile_flags(opt: impl std::fmt::Display) -> Vec<String> {
+pub fn ir_compile_flags(opt: impl std::fmt::Display) -> Vec<String> {
     let mut flags = vec![format!("-O{opt}"), "-Wno-override-module".to_string()];
     if cfg!(target_os = "macos") {
         flags.push("-fintegrated-cc1".into());
