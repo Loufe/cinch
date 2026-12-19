@@ -37,7 +37,7 @@ import cinch/document
 import cinch/target (TargetProfile, host-profile)
 import data/list (split-at, map, any, all, foldl, foldr, concat-map, find, partition)
 
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/hash-map (HashMap, hash-map-empty, hash-map-is-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
 import cinch/runtime-ir/plan (BindingIndex, CallableBindings, DataIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, UnfoldShape, WorkerQueue, Writer, arguments, arity, assemble-ir-module, base, cat, constructor, definition-all-parameters, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, demand-key, display-global-name, empty-queue, entry, erased-kind, exposed-worker, field-owner, fresh, function-open, index-data, insn4, insn6, is-val-class, is-wasm-arch, join, line, line-label, list-is-singleton, list-non-empty, list-null, named, nat-to-i64-clamped, pattern-type, program-ownership, program-returns-unique, refuse, render-globals, runtime-givens, runtime-source-class, specialized-name, symbol, target-caps-of-wasm, type-value-size-align, wide-scalar, word-class, WorkerBinding, worker-definition, writer-program, ww-plan)
 import cinch/runtime-ir/llvm (class-owner, count-line-class-obj, count-line-leaf, immortal-word, instance-binding, is-immortal-enum-type, is-leaf-drop-type, is-published-monomorphic-dict, is-source-dict-name, method-at, method-own-classes, method-reference, request-shape-for, runtime-source-count, same-classes, unsupported)
 import cinch/runtime-ir/ownership (apply-words, builtin-known, count-line-class, emit-bubble-walk, external-prim-isa-mask, foreign-c-result, foreign-c-type-for, foreign-marshal-one, in-loop-locals, inline-body-shape, lookup-hints, name-listed, program-imported-borrows, typed-call, wide-refusal)
@@ -703,10 +703,6 @@ emit-one-demand definitions info plan demand =
       let new-versions = drop-prefix-versions base-version-count (after-info.versions) in
       EmittedUnit key (sb-finish own-globals) (reverse shared) (finalize-unit-ir (sb-finish code)) serial (reverse errors) (reverse layouts) (arraylist-to-list pending) new-versions dict source-trace
 
-emit-demand-batch: List CoreDefinition -> ProgramInfo -> InlinePlan -> List Demand -> List EmittedUnit -> List EmittedUnit
-emit-demand-batch definitions info plan demands backwards = reverse backwards <> map (emit-one-demand definitions info plan) demands
-
-
 join-replaced-sb: String -> List String -> StringBuilder %1 -> StringBuilder
 join-replaced-sb replacement parts sb = case parts of
   [] -> sb
@@ -799,17 +795,17 @@ demand-cacheable dirty-names dirty-keys demand =
       DictionaryDemand name classes -> False
       other -> True
 
-partition-frontier-cache: HashMap String EmittedUnit -> HashMap String Nat -> HashMap String Nat -> List Demand -> List Demand -> List Demand -> (List Demand, List Demand)
-partition-frontier-cache cache dirty-names dirty-keys frontier hits-rev misses-rev = case frontier of
+-- Both map and parMap preserve input order. Record where to splice
+-- cached units back in, so only misses enter the worker pool and the
+-- results need no second hash index. Positions count all prior waves.
+partition-frontier-cache: HashMap String EmittedUnit -> HashMap String Nat -> HashMap String Nat -> List Demand -> Nat -> List (Nat, EmittedUnit) -> List Demand -> (List (Nat, EmittedUnit), List Demand)
+partition-frontier-cache cache dirty-names dirty-keys frontier pos hits-rev misses-rev = case frontier of
   [] -> (reverse hits-rev, reverse misses-rev)
   d : rest ->
-    let hit = if not (demand-cacheable dirty-names dirty-keys d) then False else (case hash-map-lookup (demand-key d) cache of Some found -> True; None -> False) in
-    if hit then partition-frontier-cache cache dirty-names dirty-keys rest (d : hits-rev) misses-rev
-    else partition-frontier-cache cache dirty-names dirty-keys rest hits-rev (d : misses-rev)
-
-index-emitted-units: List EmittedUnit -> HashMap String EmittedUnit -> HashMap String EmittedUnit
-index-emitted-units units acc = foldl (\acc unit -> case unit of EmittedUnit key g s c m e l p v d source-trace -> hash-map-insert key unit acc) acc units
-
+    let hit = if demand-cacheable dirty-names dirty-keys d then hash-map-lookup (demand-key d) cache else None in
+    case hit of
+      Some unit -> partition-frontier-cache cache dirty-names dirty-keys rest (pos + 1) ((pos, unit) : hits-rev) misses-rev
+      None -> partition-frontier-cache cache dirty-names dirty-keys rest (pos + 1) hits-rev (d : misses-rev)
 
 data FrontierState = {
   globals: GlobalOutput,
@@ -820,38 +816,44 @@ data FrontierState = {
   dict: Bool,
   serial: Nat,
   info: ProgramInfo,
-  collected: HashMap String EmittedUnit,
+  collected: Option (HashMap String EmittedUnit),
   dirty-keys: HashMap String Nat,
   emitted-n: Nat,
   reused-n: Nat,
 
 }
-merge-frontier-ordered: List Demand -> HashMap String EmittedUnit -> HashMap String EmittedUnit -> FrontierState -> List Demand -> (FrontierState, List Demand)
-merge-frontier-ordered frontier cache fresh-map state next-backwards = case frontier of
-  [] -> (state, reverse next-backwards)
-  demand : rest ->
-    let key = demand-key demand in
-    let (unit, from-miss) = case hash-map-lookup key fresh-map of
-          Some fresh-unit -> (fresh-unit, True)
-          None -> case hash-map-lookup key cache of
-            Some cached-unit -> (cached-unit, False)
-            None -> (EmittedUnit key "" [] "" 0 [] [] [] [] False None, True) in
-    case state of
-      FrontierState globals code errors layouts seen dict serial info collected dirty-keys emitted-n reused-n -> case unit of
-        EmittedUnit ukey ug ushared ucode umeta uerrors ulayouts upending uversions udict unit-trace ->
-          let fixed-globals = renumber-meta umeta serial ug in
-          let fixed-code = renumber-meta umeta serial ucode in
-          let merged-globals = case merge-shared-globals ushared globals of
-                GlobalOutput out def sh source-trace -> GlobalOutput (append-sb-text fixed-globals out) def sh (merge-source-trace unit-trace source-trace) in
-          let merged-code = append-sb-text fixed-code code in
-          let merged-errors = errors <> uerrors in
-          let merged-layouts = merge-unit-layouts ulayouts layouts in
-          let merged-versions = merge-unit-versions uversions (info.versions) in
-          let merged-info = with-versions merged-versions info in
-          let merged-collected = hash-map-insert ukey unit collected in
-          let (next-seen, next-dirty, more-next) = enqueue-frontier-demands from-miss upending seen dirty-keys next-backwards in
-          let next-state = FrontierState merged-globals merged-code merged-errors merged-layouts next-seen (dict || udict) (serial + umeta) merged-info merged-collected next-dirty (if from-miss then emitted-n + 1 else emitted-n) (if from-miss then reused-n else reused-n + 1) in
-          merge-frontier-ordered rest cache fresh-map next-state more-next
+merge-frontier-ordered: List (Nat, EmittedUnit) -> List EmittedUnit -> (FrontierState, List Demand) -> (FrontierState, List Demand)
+merge-frontier-ordered hits fresh acc = case fresh of
+  [] -> case hits of
+    [] -> case acc of (state, backwards) -> (state, reverse backwards)
+    (pos, cached) : later -> merge-frontier-ordered later fresh (merge-unit cached False acc)
+  unit : rest -> case hits of
+    [] -> merge-frontier-ordered hits rest (merge-unit unit True acc)
+    (pos, cached) : later -> case acc of
+      (state, backwards) ->
+        if pos == state.emitted-n + state.reused-n then merge-frontier-ordered later fresh (merge-unit cached False acc)
+        else merge-frontier-ordered hits rest (merge-unit unit True acc)
+
+merge-unit: EmittedUnit -> Bool -> (FrontierState, List Demand) -> (FrontierState, List Demand)
+merge-unit unit from-miss acc = case acc of
+  (state, next-backwards) -> case state of
+    FrontierState globals code errors layouts seen dict serial info collected dirty-keys emitted-n reused-n -> case unit of
+      EmittedUnit ukey ug ushared ucode umeta uerrors ulayouts upending uversions udict unit-trace ->
+        let fixed-globals = renumber-meta umeta serial ug in
+        let fixed-code = renumber-meta umeta serial ucode in
+        let merged-globals = case merge-shared-globals ushared globals of
+              GlobalOutput out def sh source-trace -> GlobalOutput (append-sb-text fixed-globals out) def sh (merge-source-trace unit-trace source-trace) in
+        let merged-code = append-sb-text fixed-code code in
+        let merged-errors = errors <> uerrors in
+        let merged-layouts = merge-unit-layouts ulayouts layouts in
+        let merged-versions = merge-unit-versions uversions (info.versions) in
+        let merged-info = with-versions merged-versions info in
+        let merged-collected = case collected of
+              None -> None
+              Some units -> Some (hash-map-insert ukey unit units) in
+        let (next-seen, next-dirty, more-next) = enqueue-frontier-demands from-miss upending seen dirty-keys next-backwards in
+        let next-state = FrontierState merged-globals merged-code merged-errors merged-layouts next-seen (dict || udict) (serial + umeta) merged-info merged-collected next-dirty (if from-miss then emitted-n + 1 else emitted-n) (if from-miss then reused-n else reused-n + 1) in
+        (next-state, more-next)
 
 #[diverges]
 workers-frontier-loop: CompileTuning -> List CoreDefinition -> InlinePlan -> HashMap String EmittedUnit -> HashMap String Nat -> List Demand -> FrontierState -> FrontierState
@@ -859,25 +861,24 @@ workers-frontier-loop tuning definitions plan cache dirty-names frontier state =
   [] -> state
   first : rest -> case state of
     FrontierState globals code errors layouts seen dict serial info collected dirty-keys emitted-n reused-n ->
-      let (hits, misses) = partition-frontier-cache cache dirty-names dirty-keys frontier [] [] in
-      let miss-count = list-length misses in
-      let fresh-units =
-            if miss-count == 0 then []
-            else if miss-count == 1 then emit-demand-batch definitions info plan misses []
-            else
-              let chunks = chunk-list (tuning-chunk-size tuning miss-count) misses
-                  batches = parMap (\batch -> emit-demand-batch definitions info plan batch []) chunks
-              in flatten-lists batches in
-      let fresh-map = index-emitted-units fresh-units hash-map-empty in
-      case merge-frontier-ordered frontier cache fresh-map state [] of
+      let (hits, misses) = if hash-map-is-empty cache then ([], frontier)
+            else partition-frontier-cache cache dirty-names dirty-keys frontier (emitted-n + reused-n) [] [] in
+      let fresh-units = case misses of
+            [] -> []
+            [only] -> [emit-one-demand definitions info plan only]
+            many ->
+              let width = tuning-chunk-size tuning (list-length many) in
+              if width == 1 then parMap (emit-one-demand definitions info plan) many
+              else flatten-lists (parMap (\batch -> map (emit-one-demand definitions info plan) batch) (chunk-list width many)) in
+      case merge-frontier-ordered hits fresh-units (state, []) of
         (next-state, next-frontier) ->
           workers-frontier-loop tuning definitions plan cache dirty-names next-frontier next-state
 
-workers-frontier-tuned: CompileTuning -> List CoreDefinition -> HashMap String EmittedUnit -> HashMap String Nat -> Writer -> (Writer, HashMap String EmittedUnit, Nat, Nat)
-workers-frontier-tuned tuning definitions cache dirty-names w = case w of
+workers-frontier-tuned: Bool -> CompileTuning -> List CoreDefinition -> HashMap String EmittedUnit -> HashMap String Nat -> Writer -> (Writer, Option (HashMap String EmittedUnit), Nat, Nat)
+workers-frontier-tuned retain tuning definitions cache dirty-names w = case w of
   Writer next globals code errors (LayoutPlan layouts) (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode) plan) blk ->
     let initial-frontier = arraylist-to-list pending
-        start = FrontierState globals code errors layouts keys dict serial info hash-map-empty hash-map-empty 0 0
+        start = FrontierState globals code errors layouts keys dict serial info (if retain then Some hash-map-empty else None) hash-map-empty 0 0
     in case workers-frontier-loop tuning definitions plan cache dirty-names initial-frontier start of
       FrontierState fg fc fe fl fs fd fserial finfo collected fdirty emitted-n reused-n ->
         (Writer 0 fg fc fe (LayoutPlan fl) (RuntimeContext finfo [] [] (WorkerQueue arraylist-empty fs fd "" fserial False) plan) "entry", collected, emitted-n, reused-n)
@@ -1362,11 +1363,10 @@ settled-workers: List CoreDefinition -> List (String, List Nat) -> ProgramInfo -
 settled-workers definitions roots info = settled-workers-with-plan NoInline definitions roots info
 settled-workers-with-plan: InlinePlan -> List CoreDefinition -> List (String, List Nat) -> ProgramInfo -> Writer
 settled-workers-with-plan plan definitions roots info =
-  case settled-workers-with-plan-cached default-tuning plan definitions roots info empty-unit-ir-cache hash-map-empty of
-    (emitted, cache, emitted-n, reused-n) -> emitted
+  settled-workers-with-plan-tuned default-tuning plan definitions roots info
 settled-workers-with-plan-tuned: CompileTuning -> InlinePlan -> List CoreDefinition -> List (String, List Nat) -> ProgramInfo -> Writer
 settled-workers-with-plan-tuned tuning plan definitions roots info =
-  case settled-workers-with-plan-cached tuning plan definitions roots info empty-unit-ir-cache hash-map-empty of
+  case settled-workers-with-plan-cached tuning plan definitions roots info None hash-map-empty of
     (emitted, cache, emitted-n, reused-n) -> emitted
 def-frame-borrow-unsafe: Writer -> CoreDefinition -> Bool
 def-frame-borrow-unsafe w0 d =
@@ -1386,7 +1386,9 @@ collect-frame-unsafe-defs: List CoreDefinition -> Writer -> HashMap String Bool 
 collect-frame-unsafe-defs defs w0 acc = foldl (\acc d -> if def-frame-borrow-unsafe w0 d then hash-map-insert (d.name) True acc else acc) acc defs
 
 
-settled-workers-with-plan-cached: CompileTuning -> InlinePlan -> List CoreDefinition -> List (String, List Nat) -> ProgramInfo -> UnitIrCache -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
+-- None means a one-shot build. Some empty-unit-ir-cache starts a
+-- resident session and must retain the first build for later edits.
+settled-workers-with-plan-cached: CompileTuning -> InlinePlan -> List CoreDefinition -> List (String, List Nat) -> ProgramInfo -> Option UnitIrCache -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
 settled-workers-with-plan-cached tuning plan definitions roots info cache dirty-names =
   let scope = tuning-lowering-scope tuning in
   let allow-cross-def = lowering-scope-allows-cross-def scope in
@@ -1405,25 +1407,29 @@ settled-workers-with-plan-cached tuning plan definitions roots info cache dirty-
   let new-ownership = OwnershipPlan new-borrows new-frame-borrows new-consumed new-arenas new-concurrent new-ret-uniq in
   let planned = with-ownership-plan new-ownership planned-tails in
   let usable = case (plan, cache) of
-        (NoInline, UnitIrCache old-units old-tails old-ownership old-versions old-count) ->
+        (NoInline, Some (UnitIrCache old-units old-tails old-ownership old-versions old-count)) ->
           if old-count > 0 && same-tail-groups old-tails new-tails && same-ownership-plan definitions old-ownership new-ownership then
             (old-units, with-versions old-versions planned)
           else (hash-map-empty, planned)
         other -> (hash-map-empty, planned) in
+  let retain = case cache of None -> False; Some _ -> True in
   case usable of
     (seed-units, seeded-info) ->
-      settle-method-versions-cached tuning plan definitions roots seeded-info seed-units dirty-names
+      settle-method-versions-cached retain tuning plan definitions roots seeded-info seed-units dirty-names
 #[diverges]
-settle-method-versions-cached: CompileTuning -> InlinePlan -> List CoreDefinition -> List (String, List Nat) -> ProgramInfo -> HashMap String EmittedUnit -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
-settle-method-versions-cached tuning plan definitions roots info seed-units dirty-names =
-  case workers-frontier-tuned tuning definitions seed-units dirty-names (demand-roots roots (empty-writer-with-plan info plan)) of
+settle-method-versions-cached: Bool -> CompileTuning -> InlinePlan -> List CoreDefinition -> List (String, List Nat) -> ProgramInfo -> HashMap String EmittedUnit -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
+settle-method-versions-cached retain tuning plan definitions roots info seed-units dirty-names =
+  case workers-frontier-tuned retain tuning definitions seed-units dirty-names (demand-roots roots (empty-writer-with-plan info plan)) of
     (emitted, collected, emitted-n, reused-n) ->
       let after-info = writer-program emitted in
       if list-length (after-info.versions) == list-length (info.versions) then
-        (emitted, UnitIrCache collected (after-info.tail-groups) (program-ownership after-info) (after-info.versions) (emitted-n + reused-n), emitted-n, reused-n)
+        let next-cache = case collected of
+              None -> empty-unit-ir-cache
+              Some units -> UnitIrCache units (after-info.tail-groups) (program-ownership after-info) (after-info.versions) (emitted-n + reused-n) in
+        (emitted, next-cache, emitted-n, reused-n)
       else
         -- Method versions grew: re-settle cleanly without stale cached units.
-        settle-method-versions-cached tuning plan definitions roots after-info hash-map-empty dirty-names
+        settle-method-versions-cached retain tuning plan definitions roots after-info hash-map-empty dirty-names
 root-symbols: List (String, List Nat) -> List String
 root-symbols roots = case roots of [] -> []; (name, classes) : rest -> (specialized-name name classes) : (root-symbols rest)
 demand-roots: List (String, List Nat) -> Writer -> Writer
