@@ -67,6 +67,7 @@ LIBRARY_PROBES = [
     ("cinch_stage4/wide_words", 42),
     ("cinch_stage4/offset_bounds", 42),
     ("direct_apply_pe/retained_word", 42),
+    ("cinch_stage4/unary_apply", 42),
     ("cinch_stage4/wide_divisor", 42),
     ("cinch_stage4/descriptor_mask", 42),
     ("cinch_stage4/arena_reuse", 42),
@@ -80,6 +81,11 @@ LIBRARY_PROBES = [
 
 
 def run_probe(work, compiler, source, expected, ir, *objects):
+    if source == "cinch_stage4/unary_apply":
+        shapes = [body for body in (work / ir).read_bytes().split(b"\ndefine ")
+                  if b"#apply." in body.split(b"\n", 1)[0]]
+        if not shapes or any(b" = alloca " in body.split(b"\n}", 1)[0] for body in shapes):
+            raise RuntimeError(f"{compiler} expected a frame-free word callback")
     if source == "cinch_stage4/descriptor_mask":
         # Exit status alone cannot detect missing pointer bits on immediates.
         mask = b"[i64 0, i64 65, i64 -9223372036854775808, i64 1]"
