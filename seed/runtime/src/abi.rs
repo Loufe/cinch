@@ -273,6 +273,7 @@ pub(crate) fn box_sym(v: crate::sym::SymCell) -> i64 {
 ///
 /// `p` is the payload pointer of a live block whose header kind is
 /// `header_kind`, and is not read again.
+#[inline(always)]
 pub(crate) unsafe fn drop_box_payload(p: *mut u8, header_kind: u8) {
     use crate::block::{KIND_BYTES as B, KIND_INT as I, KIND_NAT as N};
     match header_kind {
