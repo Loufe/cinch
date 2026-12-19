@@ -26,6 +26,7 @@ import cinch/runtime-ir/array (all-i64-types, allocate-typed-loop-args, borrowed
 import cinch/runtime-ir/alloc (runtime-source-demand, runtime-source-worker)
 import cinch/runtime-ir/ev (arena-helper-worker, ev-catch-dispatch-worker, ev-dispatch-worker)
 import cinch/runtime-ir/prim (array-worker, builtin-borrow-worker, builtin-worker, foreign-worker, mvar-worker, primitive-intrinsic-worker)
+import cinch/runtime-ir/foreign (move-result-inputs)
 import cinch/runtime-ir/match (match-clause, worker-result)
 import cinch/runtime-ir/expr (app-stub, apply-shape, dictionary-worker, expr-hooks, expression, external-dict-worker, external-word-worker, external-worker, recursive-locals)
 import cinch/runtime-ir/tail (constructor-worker, cpr-worker, cpr-ww-worker, csr-worker, ev-worker, global-tail-clauses, lambda-worker, self-loop-return, tail-borrow-operands, tail-result, trmc-loop-worker-borrowed, worker, worker-clauses, worker-clauses-arena, worker-clauses-sret, ww-worker)
@@ -94,11 +95,12 @@ self-loop-result-borrowed definitions self classes param-llvms result locals roo
       (ready, value) -> self-loop-result-borrowed definitions self classes param-llvms result locals roots mask (continue-if ready value failed) failed body)
   CLet sp ty id name sc rhs body -> case scheme-params sc of
     [] -> if scheme-supported (w.context) sc && word-type (w.context) (scheme-body sc) then
-      (case expression definitions locals w rhs of
+      let (inputs, remaining) = move-result-inputs locals roots w term in
+      (case expression definitions inputs w rhs of
         (ready, value) ->
           let bound = Local id (scheme-body sc) value in
           let scoped = bound : locals in
-          let owned = (Discard (scheme-body sc) value) : roots in
+          let owned = (Discard (scheme-body sc) value) : remaining in
           let (one, cleanup) = fresh ready "tailcleanup" in
           let emitted = self-loop-result-borrowed definitions self classes param-llvms result scoped owned mask one cleanup body
               released = count-op False (scheme-body sc) value (line-label emitted cleanup)
@@ -112,7 +114,7 @@ self-loop-result-borrowed definitions self classes param-llvms result locals roo
   CDischarge sp ty ev _ body -> self-loop-result-borrowed definitions self classes param-llvms result locals roots mask w failed body
   CForget sp ty body -> self-loop-result-borrowed definitions self classes param-llvms result locals roots mask w failed body
   other -> case self-loop-call-args self classes (list-length param-llvms) w term of
-    Some args -> case tail-borrow-operands definitions locals roots w args mask of
+    Some args -> case tail-borrow-operands definitions [] locals roots w args mask of
       (evaluated, values, remaining) ->
         let ready = drop-locals remaining evaluated in
         line (store-typed-loop-args param-llvms values 0 ready) "  br label %self.loop"

@@ -43,7 +43,7 @@ import cinch/document
 import cinch/target (TargetProfile, host-profile, selection-arch)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-is-empty)
 
-export ArmPlan, BindingIndex (..), CallableBindings (..), CaseDispatch, ChainDispatch, DataIndex (..), ForeignBindings (..), GlobalOutput (..), HeaderDispatch, ImmediateDispatch, InlinePlan (..), NoArm, NoInline, ProgramInfo (..), RuntimeContext (..), TagArm, TargetCaps (..), UnfoldShape (..), WordArm, WorkerQueue (..), Writer (..), WwKeep, WwParam, WwUnboxed, active-niche-layout, allocate-loop-arguments, arg-word-classes, argument-words, arguments, arity, arm-plan, array-symbol, assemble-ir-module, base, call, case-dispatch, cat, char-word, checked-string-word, class-bindings, constructor, continue-if, count-boxed-ctor-arms, data-declaration, decimal-bytes, decision-word-type, definition-all-parameters, definition-context, definition-parameters, definition-rigids, definition-uses-ev, definition-value-dependencies, demand-key, dictionary-name, display-global-name, drop-givens, emit-lines, empty-queue, entry, entry-with-alloc, erased-decision-fields, erased-kind, ev-in-ev-function, ev-label-key, ev-specialized-name, ev-string-hash, exposed-worker, field-owner, flat-pattern-fields, foreign-type-equal, former-kind, fresh, fresh-serial, function-open, given-bindings, given-roots, given-types, global, global-parts, head, immediate-literal, index-data, insn-parts, insn2, insn3, insn4, insn5, insn6, irrefutable-fields, is-operation-head, is-val-class, is-value-type, is-wasm-arch, join, knot-slot-type, line, line-label, list-at-least-two, list-is-singleton, list-non-empty, list-null, load-loop-arguments, local, loop-metadata, named, nat-to-i64-clamped, number, padding-words, pattern-type, program-arch, program-borrow-modes, program-has-view-proxies, program-ownership, program-returns-unique, program-wasm, program-wasm32, program-word-bits, proof-stage-arities, quant-word-class, raw-integer, recursive-call, refuse, render-globals, representation, resolve-view-proxy, row-can-yield, row-guarded, runtime-givens, runtime-parameters, runtime-source-call, runtime-source-class, runtime-source-pop, runtime-source-push, runtime-source-set-trace, runtime-source-slots, runtime-source-word-call, scheme-supported, shared-global, source-scheme-classes, specialized-name, start-tail-worker, store-loop-arguments, strict-value-field, symbol, tail-move-call, tail-worker-name, take-parameter-root, target-caps-of-profile, target-caps-of-wasm, term-can-yield, term-local-use, term-uses-ev, type-arg-list, type-head, type-value-size-align, uniform-owner, val-class-align, val-class-size, value-dependencies, value-llvm, value-llvms, value-parameters, wide-scalar, wide-type, with-representations, word-aliases-unused, word-class, word-type, worker-definition, worker-linkage, worker-open, writer-program, ww-plan
+export ArmPlan, BindingIndex (..), CallableBindings (..), CaseDispatch, ChainDispatch, DataIndex (..), ForeignBindings (..), GlobalOutput (..), HeaderDispatch, ImmediateDispatch, InlinePlan (..), NoArm, NoInline, ProgramInfo (..), RuntimeContext (..), TagArm, TargetCaps (..), UnfoldShape (..), WordArm, WorkerQueue (..), Writer (..), WwKeep, WwParam, WwUnboxed, active-niche-layout, allocate-loop-arguments, arg-word-classes, argument-words, arguments, arity, arm-plan, array-symbol, assemble-ir-module, base, call, case-dispatch, cat, char-word, checked-string-word, class-bindings, constructor, continue-if, count-boxed-ctor-arms, data-declaration, decimal-bytes, decision-word-type, definition-all-parameters, definition-context, definition-parameters, definition-rigids, definition-uses-ev, definition-value-dependencies, demand-key, dictionary-name, display-global-name, drop-givens, emit-lines, empty-queue, entry, entry-with-alloc, erased-decision-fields, erased-kind, ev-in-ev-function, ev-label-key, ev-specialized-name, ev-string-hash, exposed-worker, field-owner, flat-pattern-fields, foreign-type-equal, former-kind, fresh, fresh-serial, function-open, given-bindings, given-roots, given-types, global, global-parts, head, immediate-literal, index-data, insn-parts, insn2, insn3, insn4, insn5, insn6, irrefutable-fields, is-operation-head, is-val-class, is-value-type, is-wasm-arch, join, knot-slot-type, line, line-label, list-at-least-two, list-is-singleton, list-non-empty, list-null, load-loop-arguments, local, loop-metadata, named, nat-to-i64-clamped, number, padding-words, pattern-type, program-arch, program-borrow-modes, program-has-view-proxies, program-ownership, program-returns-unique, program-wasm, program-wasm32, program-word-bits, proof-stage-arities, quant-word-class, raw-integer, recursive-call, refuse, render-globals, representation, resolve-view-proxy, row-can-yield, row-guarded, runtime-givens, runtime-parameters, runtime-source-call, runtime-source-class, runtime-source-pop, runtime-source-push, runtime-source-set-trace, runtime-source-slots, runtime-source-word-call, scheme-supported, shared-global, source-scheme-classes, specialized-name, start-tail-worker, store-loop-arguments, strict-value-field, symbol, move-scope-safe, tail-move-call, tail-move-call-args, tail-worker-name, take-parameter-root, target-caps-of-profile, target-caps-of-wasm, term-can-yield, term-local-use, term-uses-ev, type-arg-list, type-head, type-value-size-align, uniform-owner, val-class-align, val-class-size, value-dependencies, value-llvm, value-llvms, value-parameters, wide-scalar, wide-type, with-representations, word-aliases-unused, word-class, word-type, worker-definition, worker-linkage, worker-open, writer-program, ww-plan
 
 data CallableBindings = {
   methods: HashMap String (List CheckedBinding),
@@ -1541,18 +1541,28 @@ tail-move-call-args locals roots all-args cur-args mask has-borrow idx = case cu
           None -> next)
       other -> next)
 
-tail-move-call: List CoreDefinition -> List Local -> List Local -> Writer -> CoreTerm -> Option (List Local, List Local)
-tail-move-call definitions locals roots w term =
-  if ev-in-ev-function locals || term-can-yield term then None
-  else (case head term of
+-- Every ordinary worker has an EvFunction cleanup marker. A pure
+-- transfer cannot bubble to it. An active handler, deferred expression
+-- or known closure can reference words outside the visible argument tree.
+move-scope-safe: List Local -> Bool
+move-scope-safe locals = case locals of
+  [] -> True
+  EvScope _ : _ -> False
+  DeferredConstructor _ _ _ _ _ : _ -> False
+  KnownWorker _ _ _ _ _ : _ -> False
+  _ : rest -> move-scope-safe rest
+
+tail-move-call: List CoreTerm -> List Local -> List Local -> Writer -> CoreTerm -> Option (List Local, List Local)
+tail-move-call live locals roots w term =
+  (case head term of
     CUse sp ty (GlobalSymbol name) role actuals | role /= "foreign" && role /= "dictionary" && role /= "operation" ->
       let args = arguments term []
           arity = list-length args
-      in if arity < 2 then None
+      in if arity == 0 then None
       else (case constructor name (writer-program w) of
         Some (owner, tag, c) ->
           if arity == list-length (core-constructor-fields c) then
-            Some (tail-move-call-args locals roots args args [] False 0)
+            Some (tail-move-call-args locals roots (args <> live) args [] False 0)
           else None
         None -> (case worker-definition name w of
           Some d ->
@@ -1564,12 +1574,12 @@ tail-move-call definitions locals roots w term =
               || definition-uses-ev d then None
             else (case source-scheme-classes (w.context) (scheme-params (d.scheme)) actuals of
               Some classes ->
-                if (case ww-plan w d classes of Some _ -> True; None -> False) then None
-                else
+                -- A direct local is never flattened by the worker wrapper.
+                -- Deferred constructors are excluded by move-scope-safe.
                   let (mask, has-borrow) = (case hash-map-lookup (d.name) (program-borrow-modes (writer-program w)) of
                         Some m | list-length m == arity && any-borrowed m -> (m, True)
                         other -> ([], False)) in
-                  Some (tail-move-call-args locals roots args args mask has-borrow 0)
+                  Some (tail-move-call-args locals roots (args <> live) args mask has-borrow 0)
               None -> None)
           None -> None))
     other -> None)
