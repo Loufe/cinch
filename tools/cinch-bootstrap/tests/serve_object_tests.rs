@@ -213,3 +213,29 @@ fn inline_tag_width() {
         assert_eq!(body.contains("escaped-tag"), escaped, "{name}");
     }
 }
+
+#[test]
+fn nested_package_error_reaches_worker_before_startup() {
+    let suite = Suite::new();
+    let path = suite.path("base.cpk");
+    let mut package = fs::read(&path).unwrap();
+    let [_, _, _, _, _, _, _, documents, abi] =
+        cinch_bootstrap::pack_interfaces::packed_sections(&package).unwrap();
+    // The first document begins with an object tag, field count and first key.
+    // Replace its first value with an array containing one invalid child.
+    assert_eq!(&documents[..4], &6u32.to_le_bytes());
+    let first_value = package.len() - abi.len() - documents.len() + 12;
+    for (slot, word) in package[first_value..]
+        .chunks_exact_mut(4)
+        .zip([5, 1, u32::MAX])
+    {
+        slot.copy_from_slice(&word.to_le_bytes());
+    }
+    fs::write(path, package).unwrap();
+    let output = worker(&suite).wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "error: bootstrap.interfaces: unknown structured contract tag"
+    );
+}
