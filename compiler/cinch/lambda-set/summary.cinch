@@ -1,6 +1,6 @@
 
 import cinch/nominal (GlobalSymbol)
-import cinch/lambda-set/analysis (LssDefInfo, lss-ext-defs-info, lss-index-defs-info, lss-provider-lss)
+import cinch/lambda-set/analysis (LssDefInfo, lss-imported-summary, lss-index-defs-info)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDischarge, CErasedApply, CForget, CGuard, CHandle)
 import cinch/core/syntax (CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CPAs, CPVar, CPWild)
 import cinch/core/syntax (CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRequire, CScope)
@@ -175,30 +175,30 @@ lss-sum-bind-pat-scrut pat sv env scan = case pat of
   CPAs _ _ id _ inner -> lss-sum-bind-pat-scrut inner sv (hash-map-insert id sv env) scan
   other -> (env, lss-sum-mark-called sv scan)
 
-lss-sum-eval-list: HashMap String LssDefInfo -> HashMap String LssUnitSummary -> HashMap Nat LssSumVal -> LssScan -> List CoreTerm -> (List LssSumVal, LssScan)
-lss-sum-eval-list defs-info ext-lss env scan xs = case xs of
+lss-sum-eval-list: HashMap String LssDefInfo -> Option RuntimeObject -> HashMap Nat LssSumVal -> LssScan -> List CoreTerm -> (List LssSumVal, LssScan)
+lss-sum-eval-list defs-info provider env scan xs = case xs of
   [] -> ([], scan)
-  first : rest -> case lss-sum-eval defs-info ext-lss env scan first of
-    (v1, c1) -> case lss-sum-eval-list defs-info ext-lss env c1 rest of
+  first : rest -> case lss-sum-eval defs-info provider env scan first of
+    (v1, c1) -> case lss-sum-eval-list defs-info provider env c1 rest of
       (vs, c2) -> (v1 : vs, c2)
 
-lss-sum-eval-alts: HashMap String LssDefInfo -> HashMap String LssUnitSummary -> HashMap Nat LssSumVal -> LssSumVal -> LssScan -> CoreTerm -> LssSumVal -> (LssSumVal, LssScan)
-lss-sum-eval-alts defs-info ext-lss env sv scan alts acc = case alts of
+lss-sum-eval-alts: HashMap String LssDefInfo -> Option RuntimeObject -> HashMap Nat LssSumVal -> LssSumVal -> LssScan -> CoreTerm -> LssSumVal -> (LssSumVal, LssScan)
+lss-sum-eval-alts defs-info provider env sv scan alts acc = case alts of
   CAlternative _ pat body rest ->
     case lss-sum-bind-pat-scrut pat sv env scan of
       (env1, c1) ->
         let next = case body of
               CGuard _ _ g inner ->
-                case lss-sum-eval defs-info ext-lss env1 c1 g of
-                  (gv, c2) -> lss-sum-eval defs-info ext-lss env1 (lss-sum-mark-called gv c2) inner
-              other -> lss-sum-eval defs-info ext-lss env1 c1 body in
+                case lss-sum-eval defs-info provider env1 c1 g of
+                  (gv, c2) -> lss-sum-eval defs-info provider env1 (lss-sum-mark-called gv c2) inner
+              other -> lss-sum-eval defs-info provider env1 c1 body in
         case next of
-          (bv, c2) -> lss-sum-eval-alts defs-info ext-lss env sv c2 rest (lss-sum-join acc bv)
+          (bv, c2) -> lss-sum-eval-alts defs-info provider env sv c2 rest (lss-sum-join acc bv)
   other -> (acc, scan)
 
 #[diverges]
-lss-sum-eval: HashMap String LssDefInfo -> HashMap String LssUnitSummary -> HashMap Nat LssSumVal -> LssScan -> CoreTerm -> (LssSumVal, LssScan)
-lss-sum-eval defs-info ext-lss env scan term = case term of
+lss-sum-eval: HashMap String LssDefInfo -> Option RuntimeObject -> HashMap Nat LssSumVal -> LssScan -> CoreTerm -> (LssSumVal, LssScan)
+lss-sum-eval defs-info provider env scan term = case term of
   CLocal _ _ id _ [] ->
     let v = case hash-map-lookup id env of Some hit -> hit; None -> lss-sum-bot in
     (v, scan)
@@ -219,42 +219,38 @@ lss-sum-eval defs-info ext-lss env scan term = case term of
         if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then (lss-sum-bot, scan)
         else (lss-sum-top, scan)
   CLet _ _ id _ sc rhs body ->
-    case lss-sum-eval defs-info ext-lss env scan rhs of
+    case lss-sum-eval defs-info provider env scan rhs of
       (rv, c1) ->
         let is-mono = (case (scheme-params sc, scheme-requirements sc) of ([], []) -> True; other -> False) in
         let env1 = hash-map-insert id (if is-mono then rv else lss-sum-top) env in
-        lss-sum-eval defs-info ext-lss env1 c1 body
+        lss-sum-eval defs-info provider env1 c1 body
   CIf _ _ c y n ->
-    case lss-sum-eval defs-info ext-lss env scan c of
-      (_, c1) -> case lss-sum-eval defs-info ext-lss env c1 y of
-        (yv, c2) -> case lss-sum-eval defs-info ext-lss env c2 n of
+    case lss-sum-eval defs-info provider env scan c of
+      (_, c1) -> case lss-sum-eval defs-info provider env c1 y of
+        (yv, c2) -> case lss-sum-eval defs-info provider env c2 n of
           (nv, c3) -> (lss-sum-join yv nv, c3)
   CCase _ _ s alts ->
-    case lss-sum-eval defs-info ext-lss env scan s of
-      (sv, c1) -> lss-sum-eval-alts defs-info ext-lss env sv c1 alts lss-sum-bot
-  CProved _ _ _ b -> lss-sum-eval defs-info ext-lss env scan b
-  CRefine _ _ _ b -> lss-sum-eval defs-info ext-lss env scan b
-  CForget _ _ b -> lss-sum-eval defs-info ext-lss env scan b
-  CCast _ _ b -> lss-sum-eval defs-info ext-lss env scan b
-  CRequire _ _ b -> lss-sum-eval defs-info ext-lss env scan b
-  CDischarge _ _ _ _ b -> lss-sum-eval defs-info ext-lss env scan b
-  CPolyIntro _ _ _ b -> lss-sum-eval defs-info ext-lss env scan b
-  CQualIntro _ _ _ b -> lss-sum-eval defs-info ext-lss env scan b
-  CMemoScope _ _ _ b -> lss-sum-eval defs-info ext-lss env scan b
+    case lss-sum-eval defs-info provider env scan s of
+      (sv, c1) -> lss-sum-eval-alts defs-info provider env sv c1 alts lss-sum-bot
+  CProved _ _ _ b -> lss-sum-eval defs-info provider env scan b
+  CRefine _ _ _ b -> lss-sum-eval defs-info provider env scan b
+  CForget _ _ b -> lss-sum-eval defs-info provider env scan b
+  CCast _ _ b -> lss-sum-eval defs-info provider env scan b
+  CRequire _ _ b -> lss-sum-eval defs-info provider env scan b
+  CDischarge _ _ _ _ b -> lss-sum-eval defs-info provider env scan b
+  CPolyIntro _ _ _ b -> lss-sum-eval defs-info provider env scan b
+  CQualIntro _ _ _ b -> lss-sum-eval defs-info provider env scan b
+  CMemoScope _ _ _ b -> lss-sum-eval defs-info provider env scan b
   CApply _ _ _ _ -> case pe-spine term [] of
     (CUse _ _ (GlobalSymbol gname) "value" gactuals, args) ->
-      case lss-sum-eval-list defs-info ext-lss env scan args of
+      case lss-sum-eval-list defs-info provider env scan args of
         (avals, c1) ->
           if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then (lss-sum-bot, c1)
           else case hash-map-lookup gname defs-info of
             Some info ->
               let n = list-length args
                   ar = info.arity
-              in if info.is-external then
-                (case hash-map-lookup gname ext-lss of
-                  Some esum | n == ar -> lss-sum-inst-imported esum avals c1
-                  other -> (lss-sum-top, lss-sum-mark-list-called avals c1))
-              else if not (info.is-mono-plain) then
+              in if not (info.is-mono-plain) then
                 (lss-sum-top, lss-sum-mark-list-called avals c1)
               else if n == ar then
                 lss-sum-inst-callee gname avals c1
@@ -264,13 +260,15 @@ lss-sum-eval defs-info ext-lss env scan term = case term of
                     if is-mono-use && info.eligible-target then (LssSumVal True [] [(gname, n)], c2)
                     else (lss-sum-top, c2)
               else (lss-sum-top, lss-sum-mark-list-called avals c1)
-            None -> (lss-sum-top, lss-sum-mark-list-called avals c1)
+            None -> case lss-imported-summary provider gname (list-length avals) of
+              Some esum -> lss-sum-inst-imported esum avals c1
+              None -> (lss-sum-top, lss-sum-mark-list-called avals c1)
     (CUse _ _ (GlobalSymbol cname) "constructor" _, args) ->
-      case lss-sum-eval-list defs-info ext-lss env scan args of
+      case lss-sum-eval-list defs-info provider env scan args of
         (avals, c1) -> (lss-sum-top, lss-sum-mark-list-called avals c1)
     (head, args) ->
-      case lss-sum-eval defs-info ext-lss env scan head of
-        (hv, c1) -> case lss-sum-eval-list defs-info ext-lss env (lss-sum-mark-called hv c1) args of
+      case lss-sum-eval defs-info provider env scan head of
+        (hv, c1) -> case lss-sum-eval-list defs-info provider env (lss-sum-mark-called hv c1) args of
             (avals, c3) -> (lss-sum-top, lss-sum-mark-list-called avals c3)
   other ->
     (lss-sum-top, lss-sum-escape-term env scan term)
@@ -336,15 +334,15 @@ lss-sum-dirty pass states names = case names of
     Some entry | entry.changed-at + 1 >= pass -> True
     other -> lss-sum-dirty pass states rest
 
-lss-sum-eval-defs: HashMap String LssDefInfo -> HashMap String LssUnitSummary -> List CoreDefinition -> HashMap String LssFnSum -> Nat -> Bool -> (HashMap String LssFnSum, Bool)
-lss-sum-eval-defs defs-info ext-lss defs states pass changed = case defs of
+lss-sum-eval-defs: HashMap String LssDefInfo -> Option RuntimeObject -> List CoreDefinition -> HashMap String LssFnSum -> Nat -> Bool -> (HashMap String LssFnSum, Bool)
+lss-sum-eval-defs defs-info provider defs states pass changed = case defs of
   [] -> (states, changed)
   d : rest ->
     let (next, again) = case (hash-map-lookup (d.name) states, d.clauses) of
           (Some old, [CoreClause _ pats body]) | pass == 1 || lss-sum-dirty pass states (old.dependencies) ->
             let start = LssScan (d.name) states (old.fn-called) [] in
             let (env, initial) = lss-sum-bind-pats pats 0 hash-map-empty start in
-            let (rv, done) = lss-sum-eval defs-info ext-lss env initial body in
+            let (rv, done) = lss-sum-eval defs-info provider env initial body in
             let joined = lss-sum-join (old.fn-ret) rv
                 updated = not (lss-sum-val-eq (old.fn-ret) joined) || old.fn-called /= done.called
                 stamp = if updated then pass else old.changed-at
@@ -352,13 +350,13 @@ lss-sum-eval-defs defs-info ext-lss defs states pass changed = case defs of
               (hash-map-insert (d.name) (LssFnSum joined (done.called) (done.reads) stamp) states, changed || updated)
             else (states, changed)
           other -> (states, changed) in
-    lss-sum-eval-defs defs-info ext-lss rest next pass again
+    lss-sum-eval-defs defs-info provider rest next pass again
 
-lss-sum-fixpoint: HashMap String LssDefInfo -> HashMap String LssUnitSummary -> List CoreDefinition -> HashMap String LssFnSum -> Nat -> Nat -> HashMap String LssFnSum
-lss-sum-fixpoint defs-info ext-lss defs states pass fuel =
+lss-sum-fixpoint: HashMap String LssDefInfo -> Option RuntimeObject -> List CoreDefinition -> HashMap String LssFnSum -> Nat -> Nat -> HashMap String LssFnSum
+lss-sum-fixpoint defs-info provider defs states pass fuel =
   if fuel == 0 then states
-  else case lss-sum-eval-defs defs-info ext-lss defs states pass False of
-    (s1, True) -> lss-sum-fixpoint defs-info ext-lss defs s1 (pass + 1) (fuel - 1)
+  else case lss-sum-eval-defs defs-info provider defs states pass False of
+    (s1, True) -> lss-sum-fixpoint defs-info provider defs s1 (pass + 1) (fuel - 1)
     (s1, False) -> s1
 
 lss-sum-insert-tgt: LssTarget -> List LssTarget -> List LssTarget
@@ -417,10 +415,8 @@ lss-sum-collect-exports defs-info non-words root-map states roots acc = case roo
 lss-compute-export-summaries: List CoreData -> List (String, List Nat, String) -> Option RuntimeObject -> List CoreDefinition -> HashMap String LssUnitSummary
 lss-compute-export-summaries datas roots provider defs =
   let non-words = pe-index-non-word-datas datas hash-map-empty
-      local-info = lss-index-defs-info non-words hash-map-empty hash-map-empty defs hash-map-empty
-      defs-info = lss-ext-defs-info provider local-info
-      ext-lss = lss-provider-lss provider
+      defs-info = lss-index-defs-info non-words hash-map-empty hash-map-empty defs hash-map-empty
       root-map = lss-sum-root-map roots hash-map-empty
       init-st = lss-sum-init-states defs-info defs hash-map-empty
-      settled = lss-sum-fixpoint defs-info ext-lss defs init-st 1 8
+      settled = lss-sum-fixpoint defs-info provider defs init-st 1 8
   in lss-sum-collect-exports defs-info non-words root-map settled roots hash-map-empty

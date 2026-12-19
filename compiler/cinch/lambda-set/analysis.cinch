@@ -11,7 +11,7 @@ import cinch/type/syntax (KType, UApp, UCon, UFun, UFunEff, UPi, UType)
 import cinch/type (mono, scheme-body, scheme-params, scheme-requirements)
 import cinch/instance (CoreDictionaryField, CoreInstance)
 import cinch/nominal (interface-global)
-import cinch/object (LssTarget, LssUnitSummary, RuntimeObject, RuntimeUnit, object-exported-units, object-lss-summaries)
+import cinch/object (LssTarget, LssUnitSummary, RuntimeObject, RuntimeUnit, object-exported-unit, object-exported-units, object-lss-summaries)
 import cinch/partial-eval/domain (pe-arg-list, pe-base, pe-bool-ty, pe-has-usage-arrow, pe-method-op, pe-named, pe-parse-int, pe-rebuild-spine, pe-spine, pe-unit-ty)
 import cinch/partial-eval/online (pe-pat-fields-list)
 import cinch/partial-eval/spec (pe-all-var-or-wild, pe-all-word-types, pe-in-string-set, pe-is-word-type, pe-nat-in)
@@ -31,7 +31,7 @@ export LssCtorKnown, LssCtorSet, LssCtorTop, LssCtx (..), LssDefInfo (..), LssDi
 export LssLam (..), LssLamKnown, LssLamOpen, LssLamSet, LssLamTop, LssSingleCtor (..), LssState (..), LssStats (..)
 export LssVal (..), lss-all-in-closed-web, lss-apply-lams, lss-bind-all-top, lss-bind-args-lr, lss-bind-pat, lss-bind-pat-list
 export lss-bot, lss-build-cascade, lss-classify-fields, lss-clauses-have-indirect, lss-closure-env-info, lss-closure-is-info, lss-ctor-top-val
-export lss-empty-stats, lss-env-set, lss-eval-closure-env, lss-eval-defs, lss-eval-dict-use, lss-eval-method, lss-ext-defs-info
+export lss-empty-stats, lss-env-set, lss-eval-closure-env, lss-eval-defs, lss-eval-dict-use, lss-eval-method, lss-ext-defs-info, lss-imported-summary
 export lss-ext-overapply-ok, lss-extract-trivial-partial, lss-filter-excluded, lss-fixpoint, lss-fun-chain, lss-index-defs-info, lss-index-instances, lss-init-state
 export lss-is-fun-ty, lss-is-pure-spine, lss-is-scalar-prim-op, lss-is-trivial-arg, lss-join, lss-join-matching-sites, lss-narrow-closure-is
 export lss-parse-slot-idx, lss-program-has-indirect, lss-provider-lss, lss-rebuild-curried-call, lss-rec-env, lss-ro-imported-summary, lss-stats-add
@@ -441,6 +441,22 @@ lss-ext-synth-ret-ty res-opt = case res-opt of
   Some 2 -> UCon "Int" KType
   other -> UFun (UCon "I64" KType) (UCon "I64" KType)
 
+lss-ext-supported: RuntimeUnit -> Bool
+lss-ext-supported u =
+  let ok-res = case u.result of Some c -> lss-ext-single-word-code c; None -> True in
+  ok-res && all lss-ext-single-word-code (u.params)
+
+-- A summary consumer needs only the matching ABI, never the synthesized
+-- function types used by the full flow analysis.
+lss-imported-summary: Option RuntimeObject -> String -> Nat -> Option LssUnitSummary
+lss-imported-summary provider name arity = case provider of
+  None -> None
+  Some obj -> case hash-map-lookup name (object-lss-summaries obj) of
+    None -> None
+    Some summary -> case object-exported-unit name obj of
+      Some u | list-length (u.params) == arity && lss-ext-supported u -> Some summary
+      other -> None
+
 lss-index-ext-units: List RuntimeUnit -> HashMap String LssDefInfo -> HashMap String LssDefInfo
 lss-index-ext-units units acc = case units of
   [] -> acc
@@ -449,8 +465,7 @@ lss-index-ext-units units acc = case units of
     let next = case hash-map-lookup i-name acc of
           Some _ -> acc
           None ->
-            let ok-res = case u.result of Some c -> lss-ext-single-word-code c; None -> True in
-            if ok-res && all lss-ext-single-word-code (u.params) then
+            if lss-ext-supported u then
               let ptys = map lss-ext-synth-param-ty (u.params)
                   rty = lss-ext-synth-ret-ty (u.result)
                   fty = lss-fun-chain ptys rty
