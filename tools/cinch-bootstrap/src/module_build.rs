@@ -753,6 +753,12 @@ impl ServeObjectPool {
             }
             ServedOutput::Client { publish_interfaces } => {
                 fields.push(("client", s(if publish_interfaces { "interfaces" } else { "ir" })));
+                if publish_interfaces {
+                    // The builder publishes compiler.ll.cpk from the module rows and
+                    // main.ll.cpk. Avoid also encoding the base and every dependency
+                    // into the worker's standalone build/<entry>.cpk.
+                    fields.push(("save_build", Json::Bool(false)));
+                }
             }
         }
         let request = pack_interfaces::canonical(&json::obj(fields));
@@ -2304,7 +2310,11 @@ impl Builder {
         Err("root requests did not settle".into())
     }
 
-    fn link(&mut self, output: &Path) -> Result<(String, Option<Row>), String> {
+    fn link(
+        &mut self,
+        output: &Path,
+        start_package: impl FnOnce(Vec<Arc<Built>>, Row),
+    ) -> Result<String, String> {
         for _ in 0..64 {
             let c = &self.config;
             let cacheable = c.backend_key.is_some();
@@ -2474,6 +2484,12 @@ impl Builder {
                 println!("entry: drained {pending} object results in {:.2} s",
                     wait_started.elapsed().as_secs_f64());
             }
+            // The graph is settled and finish_objects has made its last
+            // cache-entry updates. Share the immutable rows with the packer
+            // while hashing and linking, including on a link cache hit.
+            if let Some(main) = main_row {
+                start_package(self.built.values().cloned().collect(), main);
+            }
             let c = &self.config;
             let link_key = hash(&array([
                 s(io(sha256::file_hash(&c.base.runtime))?),
@@ -2513,7 +2529,7 @@ impl Builder {
                 && (!c.publish_interfaces || main_cpk.is_file())
             {
                 println!("entry: reused");
-                return Ok((main_ll_sha, main_row));
+                return Ok(main_ll_sha);
             }
             remove(&link_stamp)?;
             if build_main && !queued_main {
@@ -2593,7 +2609,7 @@ impl Builder {
                 if c.skip_link { " (link skipped)" } else { " and linked" },
                 started.elapsed().as_secs_f64()
             );
-            return Ok((main_ll_sha, main_row));
+            return Ok(main_ll_sha);
         }
         Err("entry root requests did not settle".into())
     }
@@ -2731,23 +2747,30 @@ pub fn run_pass(
         .output_bin
         .clone()
         .unwrap_or_else(|| pass_out.join("cinch"));
-    let result = builder.run().and_then(|()| builder.link(&executable));
-    let serve_usage = builder.serve_pool.shutdown();
-    merge_usage(&mut builder.frontend_usage, &serve_usage);
-    let (main_ll_sha256, main_row) = result?;
-    if opts.publish_interfaces {
-        let mut all_rows: Vec<Row> = builder
-            .built
-            .values()
-            .map(|b| b.row.clone())
-            .collect();
-        if let Some(row) = main_row {
-            all_rows.push(row);
+    let main_ll_sha256 = thread::scope(|scope| -> Result<_, String> {
+        let mut package = None;
+        let result = builder.run().and_then(|()| {
+            builder.link(&executable, |modules, main| {
+                package = Some(scope.spawn(move || {
+                    let mut rows: Vec<_> = modules.iter().map(|m| &m.row)
+                        .chain(std::iter::once(&main))
+                        .map(|(name, digest, doc)| (name.as_str(), digest.as_str(), doc))
+                        .collect();
+                    rows.sort_by_key(|row| row.0);
+                    pack_interfaces::pack_refs(&rows, None)
+                }));
+            })
+        });
+        let serve_usage = builder.serve_pool.shutdown();
+        merge_usage(&mut builder.frontend_usage, &serve_usage);
+        let digest = result?;
+        // Never publish the package for a failed link.
+        if let Some(job) = package {
+            let packed = job.join().map_err(|_| "interface packer panicked")??;
+            pack_interfaces::publish(&pass_out.join("compiler.ll.cpk"), &packed)?;
         }
-        all_rows.sort_by(|a, b| a.0.cmp(&b.0));
-        let packed = pack_interfaces::pack(&all_rows, None)?;
-        pack_interfaces::publish(&pass_out.join("compiler.ll.cpk"), &packed)?;
-    }
+        Ok(digest)
+    })?;
     let executable_sha256 = if opts.skip_link {
         String::new()
     } else {

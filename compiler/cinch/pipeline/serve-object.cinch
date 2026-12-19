@@ -9,7 +9,7 @@ import algebra/semigroup
 import category/foldable (foldl)
 import cinch/ast (Module, module-name-index)
 import cinch/contracts (interface-fixity-header, interface-fixity-headers)
-import cinch/document (Json, JObj, JArr, JArrEnd, JStr, JNull, parse-json)
+import cinch/document (Json, JObj, JArr, JArrEnd, JStr, JNull, JBool, parse-json)
 import cinch/inputs (read-validated-interfaces)
 import cinch/infer/body (ContractCache, empty-contract-cache, cache-interface-contracts)
 import cinch/load (LoadedInterface, BaseInterfaceContext, prepare-base-interface-context, extend-validated-interfaces, validate-interfaces, load-packed-contract)
@@ -19,7 +19,7 @@ import cinch/package (read-package-documents, package-contract)
 import cinch/parallel (CompileTuning)
 import cinch/pipeline (emit-served-library-object-tuned)
 import cinch/pipeline/cli (
-  PipelineMode, IrOnly, EmitWithInterfaces, emit-object-client-tuned,
+  PipelineMode, IrOnly, EmitWithInterfaces, emit-object-client-using-tuned,
   arena-new, arena-leave, phase-arena-first-chunk,
   prepare-object-client-cached, effective-inlining, parse-for-tuning,
   provider-matches-profile, read-stdin-line, replace-object-package,
@@ -54,7 +54,7 @@ data LayerRef = {
 
 data ServedOutput
   | LibraryLayer: String -> ServedOutput
-  | ObjectClient: PipelineMode -> ServedOutput
+  | ObjectClient: PipelineMode -> Bool -> ServedOutput
 
 data ServeObjectRequest = {
   req-name: String,
@@ -96,8 +96,14 @@ parse-serve-request line = case parse-json "<serve-object>" (string-to-bytes lin
     let roots = case json-field "roots" doc of JStr r -> r; _ -> "" in
     case (json-field "name" doc, json-field "source" doc, json-field "ir" doc, json-field "abi" doc, json-field "client" doc, parse-layer-refs (json-field "layers" doc)) of
       (JStr name, JStr src, JStr ir, JStr abi, JNull, Some layers) -> Ok (ServeObjectRequest name src ir (LibraryLayer abi) roots layers)
-      (JStr name, JStr src, JStr ir, JNull, JStr "ir", Some layers) -> Ok (ServeObjectRequest name src ir (ObjectClient IrOnly) roots layers)
-      (JStr name, JStr src, JStr ir, JNull, JStr "interfaces", Some layers) -> Ok (ServeObjectRequest name src ir (ObjectClient EmitWithInterfaces) roots layers)
+      (JStr name, JStr src, JStr ir, JNull, JStr "ir", Some layers) -> Ok (ServeObjectRequest name src ir (ObjectClient IrOnly False) roots layers)
+      (JStr name, JStr src, JStr ir, JNull, JStr "interfaces", Some layers) ->
+        -- Bootstrap publishes its own assembled compiler package. It still
+        -- needs the entry interface and manifest alongside the requested IR.
+        (case json-field "save_build" doc of
+          JNull -> Ok (ServeObjectRequest name src ir (ObjectClient EmitWithInterfaces True) roots layers)
+          JBool save -> Ok (ServeObjectRequest name src ir (ObjectClient EmitWithInterfaces save) roots layers)
+          _ -> Err "invalid save_build flag")
       _ -> Err "malformed serve-object request"
   _ -> Err "invalid JSON in serve-object request"
 
@@ -154,7 +160,7 @@ run-served-module base contracts req layers =
     profile = base.base-profile
     inlining = base.base-inlining
   in case (case req.req-output of
-    ObjectClient _ -> Ok ()
+    ObjectClient _ _ -> Ok ()
     LibraryLayer path -> replace-object-package (path-from-string path) (string-to-bytes "")) of
     Err _ -> pipeline-write-failed
     Ok _ ->
@@ -164,35 +170,39 @@ run-served-module base contracts req layers =
         ctx = base.base-ctx
         checked-interfaces = case req.req-output of
           LibraryLayer _ -> extend-validated-interfaces ctx added-ifaces
-          ObjectClient _ -> case added-ifaces of
+          ObjectClient _ _ -> case added-ifaces of
             [] -> Ok ctx.base-validated
             _ -> validate-interfaces (sort-by compare-interface-names (((ctx.base-validated).interfaces-members) <> added-ifaces))
       in case checked-interfaces of
         Err msg -> write-failure ir ("bootstrap.interfaces: " <> msg) pipeline-interface-failed
         Ok admitted -> case extend-runtime-object (base.base-provider) added-pairs of
           Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-interface-failed
-          Ok provider -> case req.req-output of
-            ObjectClient mode -> emit-object-client-tuned tuning inlining False True profile mode admitted provider source ir
-            LibraryLayer path -> do
-              let abi = path-from-string path
-                  fixities = foldl (\m l -> let f = (l: CachedLayer).layer-fixity in hash-map-insert (f.name) f m) (base.base-fixities) layers
-              roots-res <- if string-length (req.req-roots) == 0 then Ok []
-                           else read-object-unit-roots (req.req-roots)
-              case roots-res of
-                Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-emit-refused
-                Ok requested -> case fs-read (path-from-string source) of
-                  Err _ -> write-failure ir "bootstrap.object: cannot read source" pipeline-read-failed
-                  Ok bytes -> case parse-for-tuning tuning name bytes fixities of
-                    Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
-                    Parsed program [] -> case target-and-meta-view-io name profile bytes program of
-                      Err msg -> write-failure ir msg pipeline-check-refused
-                      Ok view -> let check = prepare-object-client-cached contracts tuning profile admitted bytes in case check view of
+          Ok provider ->
+            let fixities = foldl (\m l -> let f = (l: CachedLayer).layer-fixity in hash-map-insert (f.name) f m) (base.base-fixities) layers
+            in case req.req-output of
+              ObjectClient mode save ->
+                emit-object-client-using-tuned tuning inlining False True profile mode save admitted.interfaces-members provider
+                  (\module-name src -> parse-for-tuning tuning module-name src fixities)
+                  (prepare-object-client-cached contracts tuning profile admitted) source ir
+              LibraryLayer path -> do
+                let abi = path-from-string path
+                roots-res <- if string-length (req.req-roots) == 0 then Ok []
+                             else read-object-unit-roots (req.req-roots)
+                case roots-res of
+                  Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-emit-refused
+                  Ok requested -> case fs-read (path-from-string source) of
+                    Err _ -> write-failure ir "bootstrap.object: cannot read source" pipeline-read-failed
+                    Ok bytes -> case parse-for-tuning tuning name bytes fixities of
+                      Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
+                      Parsed program [] -> case target-and-meta-view-io name profile bytes program of
                         Err msg -> write-failure ir msg pipeline-check-refused
-                        Ok checked ->
-                          emit-served-library-object-tuned tuning profile inlining requested view
-                            check
-                            checked admitted bytes provider ir abi
-                    Parsed program errors -> write-failure ir (render-bundle (Bundle name bytes errors)) pipeline-parse-failed
+                        Ok view -> let check = prepare-object-client-cached contracts tuning profile admitted bytes in case check view of
+                          Err msg -> write-failure ir msg pipeline-check-refused
+                          Ok checked ->
+                            emit-served-library-object-tuned tuning profile inlining requested view
+                              check
+                              checked admitted bytes provider ir abi
+                      Parsed program errors -> write-failure ir (render-bundle (Bundle name bytes errors)) pipeline-parse-failed
 
 #[diverges]
 serve-object-loop: forall r. Bytes -> Bytes -> ServeObjectBase -> WorkerCache -> [IO r] Int

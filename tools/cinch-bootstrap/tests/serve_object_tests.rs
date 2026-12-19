@@ -14,6 +14,12 @@ fn resident_clients_match_standalone_emission_across_requests() {
     let suite = Suite::new();
     let cases = [
         ("ir", Some(("arrays", "array_test_interfaces")), "ir", 0),
+        (
+            "entry",
+            Some(("arrays", "array_test_interfaces")),
+            "interfaces",
+            0,
+        ),
         // A failed read must leave the worker usable for the next client.
         ("missing", None, "ir", 2),
         (
@@ -39,15 +45,24 @@ fn resident_clients_match_standalone_emission_across_requests() {
             "--emit-ir-with-interfaces"
         };
         suite.raw(&[flag, &name, &standalone]).code(status);
-        let request = json::obj([
+        let mut request = json::obj([
             ("name", Json::Str(name.clone())),
             ("source", Json::Str(name)),
             ("ir", Json::Str(format!("resident-{id}.ll"))),
             ("client", Json::Str(mode.into())),
             ("layers", Json::Array(Vec::new())),
         ]);
+        if id == "entry" {
+            request
+                .as_object_mut()
+                .unwrap()
+                .insert("save_build".into(), Json::Bool(false));
+        }
         writeln!(requests, "{}", request.to_canonical()).unwrap();
     }
+    // Keep the standalone outputs separate so they cannot mask a worker
+    // writing the full dependency package on the bootstrap path.
+    fs::rename(suite.path("build"), suite.path("standalone-build")).unwrap();
     let mut child = worker(&suite);
     child.stdin.take().unwrap().write_all(&requests).unwrap();
     let output = child.wait_with_output().unwrap();
@@ -78,6 +93,19 @@ fn resident_clients_match_standalone_emission_across_requests() {
         }
     }
     assert!(lines.next().is_none());
+    for suffix in ["cpk", "manifest.json"] {
+        assert!(suite
+            .path(&format!("standalone-build/entry.{suffix}"))
+            .is_file());
+        assert!(!suite.path(&format!("build/entry.{suffix}")).exists());
+        let ordinary = format!("interfaces.{suffix}");
+        let actual = fs::read(suite.path(&format!("build/{ordinary}"))).unwrap();
+        let expected = fs::read(suite.path(&format!("standalone-build/{ordinary}"))).unwrap();
+        assert!(
+            actual == expected,
+            "standalone artifact differs for {ordinary}"
+        );
+    }
 }
 
 fn worker(suite: &Suite) -> std::process::Child {

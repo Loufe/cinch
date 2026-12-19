@@ -126,6 +126,13 @@ def main():
             outputs.append(ir)
             requests.append(json.dumps(dict(client="ir", name="Main", source=path,
                                             ir=ir.name, layers=[])))
+        # Exercise the entry request with interface publication enabled.
+        # Neither worker should repack its dependencies into build/.
+        entry = work / "entry.cinch"
+        shutil.copyfile(ROOT / "seed/tests/cinch/cinch_stage4/family_lengths.cinch", entry)
+        entry_files = [work / ("entry.ll" + suffix) for suffix in ("", ".cpk", ".manifest.json")]
+        requests.append(json.dumps(dict(client="interfaces", save_build=False, name=entry.name,
+                                        source=entry.name, ir=entry_files[0].name, layers=[])))
         # Exercise library compilation too. Identical IR can still hide
         # lost method families in the packed interface used by dependents.
         layers = {}
@@ -145,7 +152,7 @@ def main():
         data = ("\n".join(requests) + "\nquit\n").encode()
         reference = None
         for compiler in (stage / "cinch", image):
-            for ir in [*outputs, *layers]:
+            for ir in [*outputs, *entry_files, *layers]:
                 ir.unlink(missing_ok=True)
                 ir.with_suffix(".ll.diagnostics").unlink(missing_ok=True)
             worker = subprocess.run(
@@ -156,17 +163,24 @@ def main():
             expected = b'ready\n{"status":1}\n' + b'{"status":0}\n' * (len(requests) - 1)
             if worker.returncode or worker.stdout != expected or worker.stderr:
                 raise RuntimeError(f"{compiler} failed the worker protocol probe: {worker!r}")
+            if any((work / "build" / ("entry" + suffix)).exists()
+                   for suffix in (".cpk", ".manifest.json")):
+                raise RuntimeError(f"{compiler} wrote an unrequested standalone package")
             emitted = [ir.read_bytes() for ir in outputs]
             if not all(emitted) or len(set(emitted)) != len(outputs):
                 raise RuntimeError(f"{compiler} emitted empty or stale IR")
+            for path in entry_files:
+                if not path.stat().st_size:
+                    raise RuntimeError(f"{compiler} emitted an empty {path.name}")
+                emitted.append(path.read_bytes())
             if reference is not None and emitted != reference:
-                raise RuntimeError("fast and normal worker IR differ")
+                raise RuntimeError("fast and normal worker outputs differ")
             for artifact, original in layers.items():
                 if artifact.read_bytes() != original.read_bytes():
                     raise RuntimeError(f"{compiler} differs from Stage 3 for {original}")
             reference = emitted
             print(f"{compiler.name} recovered from invalid input and compiled {len(PROBES)} clients")
-        print(f"worker LLVM IR and {len(modules)} compiler module interfaces match byte for byte")
+        print(f"worker LLVM IR, entry outputs and {len(modules)} compiler module interfaces match byte for byte")
 
 
 if __name__ == "__main__":
