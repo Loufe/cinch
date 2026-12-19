@@ -2223,7 +2223,7 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         let output = std::process::Command::new(&exe).output().unwrap();
         std::fs::remove_file(exe).unwrap();
         assert_eq!(output.status.code(), Some(42));
-        assert_eq!(output.stdout, "ready\ncafé\n".as_bytes());
+        assert_eq!(output.stdout, "ready\ncaféé💡!\n".as_bytes());
         assert!(output.stderr.is_empty());
     }
 

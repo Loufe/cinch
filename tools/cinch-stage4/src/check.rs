@@ -17,6 +17,28 @@ use crate::type_slab::*;
 use rayon::prelude::*;
 use std::time::Instant;
 
+/// Decode one escape, including its leading backslash, and return the
+/// number of source bytes consumed. Literals share the same scalar rules.
+pub(crate) fn decode_escape(input: &[u8]) -> Option<(char, usize)> {
+    let tail = input.strip_prefix(b"\\")?;
+    let ch = match *tail.first()? {
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'0' => '\0',
+        b'u' => {
+            let digits = tail.strip_prefix(b"u{")?;
+            let end = digits.iter().position(|&b| b == b'}')?;
+            let hex = std::str::from_utf8(&digits[..end]).ok()?;
+            let scalar = u32::from_str_radix(hex, 16).ok()?;
+            return Some((char::from_u32(scalar)?, end + 4));
+        }
+        byte => char::from(byte),
+    };
+    Some((ch, 2))
+}
+
+
 // ── Precomputed primitive type & operator hashes ────────────────────────────
 const H_TY_INT: u64 = fnv1a(b"Int");
 const H_TY_I64: u64 = fnv1a(b"I64");
@@ -1274,20 +1296,8 @@ impl<'a> BodyChecker<'a> {
             return 0;
         }
         if inner[0] == b'\\' && inner.len() >= 2 {
-            match inner[1] {
-                b'n' => b'\n' as u32,
-                b'r' => b'\r' as u32,
-                b't' => b'\t' as u32,
-                b'\\' => b'\\' as u32,
-                b'\'' => b'\'' as u32,
-                b'"' => b'"' as u32,
-                b'0' => 0,
-                b'u' => inner.strip_prefix(b"\\u{").and_then(|s| s.strip_suffix(b"}"))
-                    .and_then(|s| std::str::from_utf8(s).ok())
-                    .and_then(|digits| u32::from_str_radix(digits, 16).ok())
-                    .and_then(char::from_u32).map_or(0, |c| c as u32),
-                other => other as u32,
-            }
+            decode_escape(inner).filter(|&(_, used)| used == inner.len())
+                .map_or(0, |(ch, _)| ch as u32)
         } else {
             std::str::from_utf8(inner).ok().and_then(|s| s.chars().next()).map_or(0, |c| c as u32)
         }

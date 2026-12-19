@@ -169,18 +169,13 @@ impl LocalIrChunk {
         let mut i = 0usize;
         while i < inner.len() {
             if inner[i] == b'\\' && i + 1 < inner.len() {
-                let b = match inner[i + 1] {
-                    b'n' => b'\n',
-                    b'r' => b'\r',
-                    b't' => b'\t',
-                    b'\\' => b'\\',
-                    b'"' => b'"',
-                    b'\'' => b'\'',
-                    b'0' => 0,
-                    other => other,
-                };
-                self.rodata.push(b);
-                i += 2;
+                if let Some((ch, used)) = crate::check::decode_escape(&inner[i..]) {
+                    self.rodata.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                    i += used;
+                } else {
+                    self.rodata.push(inner[i + 1]);
+                    i += 2;
+                }
             } else {
                 self.rodata.push(inner[i]);
                 i += 1;
