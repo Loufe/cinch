@@ -20,7 +20,8 @@ import cinch/instance
 import cinch/global
 import cinch/contracts (ImportedClasses, imported-class-row, referenced)
 import cinch/contracts (imported-class-methods)
-import cinch/load (InterfaceSet, admitted-packed-function)
+import cinch/usage (UsageCache, empty-usage-cache, cache-usage-row)
+import cinch/load (LoadedInterface, contract-usage-nominals, InterfaceSet, admitted-packed-function)
 import cinch/export-type (diagnostic-member-name, constructor-field-erasure)
 import cinch/builtin (intrinsic-contract, mvar-plan, u32-wrapping-operation)
 import cinch/parse/type (parse-scheme)
@@ -55,6 +56,7 @@ import cinch/infer/promoted (convert, convert-index, convert-promoted, imported-
 import cinch/infer/imports (context-add-alias, context-add-data-param-kinds, context-add-kind, context-add-promoted-ctor, context-add-promoted-fn, context-add-promoted-rejection, context-data-families, context-promoted-fns, context-set-data-families, context-set-type-families, contract-text, indexed)
 import cinch/infer/proof (array-or-ad-canonical, bind-family-pat-vars, closed-imported-kind, collect-pat-var-names-list, find-data-param-kinds, foreign-defining-owner, has-any-pdk, imported-kinds, imported-refinement, infer-nat-vars-in-arg, infer-nat-vars-in-pats, infer-pat-var-kinds, kernel-canonical-type, kind-arrow, kind-domains, param-data-kinds-of, register-nominal-kind, rewrite-wildcards-list, source-effect-kind, upsert-data-family, upsert-type-family)
 
+export ContractCache (..), empty-contract-cache, cache-interface-contracts
 export NominalStep, add-binding, applied-family, byte-length-body, check-defining-foreign-scheme, check-imported-constructor, check-imported-contract, check-imported-foreign-scheme, check-imported-refinements, check-imported-value, checked-imported-classes, class-kinds, clause-index, collect-body-contracts, collect-family-metadata, collect-nominal-kinds, collect-nominal-rows, context-add-total, context-native-transitions, context-with-import-indexes, context-with-native-transitions, core-value-scheme, decl-has-hint, decl-trust-contract, erase-intrinsic-param-guards, foreign-opaque-names, imported-foreign-row, imported-foreign-value, imported-runtime-class-kinds, indexed-clauses, json-length, json-rows, method-slot-valid, native-transition-instance, prepare-import-syntax, prepare-instance-syntax, prepare-interface-nominal-plan, qualify-foreign-type, register-foreign, register-imported-core-value, register-total-value, reverse-prepend, source-instance-nominals, source-native-transition-contracts, split-body-context, stage-generated-context, typed-class
 
 ctor-field-pdks: TypeContext -> TypeExpr -> PromotedDataKind
@@ -791,18 +793,46 @@ method-slot-in owner name slot rows = case rows of
   other -> False
 
 -- | Inspect actual kind carriers rather than granting effects from a display spelling.
-prepare-instance-syntax: Json -> HashMap String ImportedSyntax -> HashMap String ImportedSyntax
-prepare-instance-syntax rows parsed = case rows of
-  JArr row rest -> case (field "id" row, resolved-text row) of
-    (JStr identity, Some text) -> let syntax = read-import-scheme text in
-      let entry = (case syntax of
-        Some ty -> (case qualify-resolved row ty of
-          (qualified, []) -> QualifiedImport (field "resolved" row) qualified
-          errors -> ParsedImport text syntax)
-        None -> ParsedImport text syntax) in
-      prepare-instance-syntax rest (hash-map-insert identity entry parsed)
-    other -> prepare-instance-syntax rest parsed
+-- Only immutable syntax belongs in a worker. Elaboration still checks
+-- kinds, constructor tags and field contracts in the current module.
+-- imported-scheme verifies the resolved document before using a qualified
+-- entry, or the exact scheme text before using a parse alone.
+data ContractCache = {
+  ownership-rows: UsageCache,
+  imported-syntax: HashMap String ImportedSyntax,
+}
+empty-contract-cache: ContractCache
+empty-contract-cache = ContractCache empty-usage-cache hash-map-empty
+
+cache-interface-contracts: ContractCache -> LoadedInterface -> ContractCache
+cache-interface-contracts (ContractCache usage parsed) iface =
+  let exports = field "exports" (iface.doc)
+      ownership = foldl cache-usage-row usage (contract-usage-nominals (iface.doc))
+      constructors = prepare-constructor-syntax (field "types" exports) parsed
+  in ContractCache ownership (prepare-instance-syntax (field "instances" exports) constructors)
+
+prepare-constructor-syntax: Json -> HashMap String ImportedSyntax -> HashMap String ImportedSyntax
+prepare-constructor-syntax types parsed = case types of
+  JArr row rest -> prepare-constructor-syntax rest (prepare-resolved-rows "symbol" (field "ctors" row) parsed)
   other -> parsed
+prepare-instance-syntax: Json -> HashMap String ImportedSyntax -> HashMap String ImportedSyntax
+prepare-instance-syntax rows parsed = prepare-resolved-rows "id" rows parsed
+prepare-resolved-rows: String -> Json -> HashMap String ImportedSyntax -> HashMap String ImportedSyntax
+prepare-resolved-rows key rows parsed = case rows of
+  JArr row rest -> (case (field key row, resolved-text row) of
+    (JStr identity, Some text) -> (case hash-map-lookup identity parsed of
+      Some (QualifiedImport prior ty) | json-eq prior (field "resolved" row) -> prepare-resolved-rows key rest parsed
+      other -> let entry = prepare-resolved-row row text in
+        prepare-resolved-rows key rest (hash-map-insert identity entry parsed))
+    other -> prepare-resolved-rows key rest parsed)
+  other -> parsed
+prepare-resolved-row: Json -> String -> ImportedSyntax
+prepare-resolved-row row text = let syntax = read-import-scheme text in
+  case syntax of
+    Some ty -> (case qualify-resolved row ty of
+      (qualified, []) -> QualifiedImport (field "resolved" row) qualified
+      errors -> ParsedImport text syntax)
+    None -> ParsedImport text syntax
 
 -- Resolution already parsed and qualified each materialized value against
 -- its defining contract. Only the retained resolver supplies that witness;

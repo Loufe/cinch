@@ -5,7 +5,7 @@ mod support;
 
 use cinch_bootstrap::json::{self, Json};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use support::Suite;
 
@@ -48,19 +48,7 @@ fn resident_clients_match_standalone_emission_across_requests() {
         ]);
         writeln!(requests, "{}", request.to_canonical()).unwrap();
     }
-    let mut child = Command::new(&suite.compiler)
-        .current_dir(suite.temp.path())
-        .args([
-            "--serve-object",
-            "--interfaces",
-            "base.cpk",
-            "--objects",
-            "objects.json",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = worker(&suite);
     child.stdin.take().unwrap().write_all(&requests).unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
@@ -90,4 +78,83 @@ fn resident_clients_match_standalone_emission_across_requests() {
         }
     }
     assert!(lines.next().is_none());
+}
+
+fn worker(suite: &Suite) -> std::process::Child {
+    Command::new(&suite.compiler)
+        .current_dir(suite.temp.path())
+        .args([
+            "--serve-object",
+            "--interfaces",
+            "base.cpk",
+            "--objects",
+            "objects.json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn same_symbol_in_replaced_layer_uses_current_constructor_contract() {
+    use cinch_bootstrap::{module_build::delta_of, pack_interfaces::PackedInterfaces, sha256};
+    let suite = Suite::new();
+    let fixture = |name| suite.fixture("private_constructor_interfaces", name);
+    let base = fs::read(suite.path("provider.cpk")).unwrap();
+    let manifest = PackedInterfaces::parse(&base)
+        .unwrap()
+        .full_metadata()
+        .unwrap();
+    let mut child = worker(&suite);
+    let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(replies.next().unwrap().unwrap(), "ready");
+    let mut compile = |name: &str, file: &str, layers: Vec<Json>| {
+        let request = json::obj([
+            ("name", Json::Str(name.into())),
+            ("source", Json::Str(format!("{name}.cinch"))),
+            ("ir", Json::Str(format!("{file}.ll"))),
+            ("abi", Json::Str(format!("{file}.cpk"))),
+            ("layers", Json::Array(layers)),
+        ]);
+        writeln!(child.stdin.as_mut().unwrap(), "{}", request.to_canonical()).unwrap();
+        let reply = json::parse_unique(&replies.next().unwrap().unwrap()).unwrap();
+        reply.get_i64("status").unwrap()
+    };
+    suite.source("branch.cinch", &fixture("runtime_branch"));
+    let mut first = None;
+    for (id, variant, status) in [
+        ("initial", "runtime_leaf", 0),
+        ("changed", "runtime_leaf_bool", 4),
+        ("restored", "runtime_leaf", 0),
+    ] {
+        suite.source("leaf.cinch", &fixture(variant));
+        assert_eq!(compile("leaf", id, vec![]), 0);
+        let bytes = fs::read(suite.path(&format!("{id}.cpk"))).unwrap();
+        let mut package = PackedInterfaces::parse(&bytes).unwrap();
+        let identity = &package.documents().unwrap()[0].1;
+        let delta = delta_of("leaf", identity, &package.metadata().unwrap(), &manifest).unwrap();
+        suite.source(&format!("{id}.json"), &delta.to_canonical());
+        let layer = json::obj([
+            ("key", Json::Str(sha256::digest(&bytes))),
+            ("cpk", Json::Str(format!("{id}.cpk"))),
+            ("delta", Json::Str(format!("{id}.json"))),
+        ]);
+        let out = format!("branch-{id}");
+        let actual = compile("branch", &out, vec![layer]);
+        let diagnostics =
+            fs::read_to_string(suite.path(&format!("{out}.ll.diagnostics"))).unwrap_or_default();
+        assert_eq!(actual, status, "{id}: {diagnostics}");
+        if status == 0 {
+            let ir = fs::read(suite.path(&format!("{out}.ll"))).unwrap();
+            assert!(first.get_or_insert_with(|| ir.clone()) == &ir);
+        } else {
+            assert!(
+                diagnostics.contains("Bool") && diagnostics.contains("Int"),
+                "{diagnostics}"
+            );
+        }
+    }
+    child.stdin.take();
+    assert!(child.wait().unwrap().success());
 }

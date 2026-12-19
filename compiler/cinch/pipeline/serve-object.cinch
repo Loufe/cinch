@@ -11,8 +11,8 @@ import cinch/ast (Module, module-name-index)
 import cinch/contracts (interface-fixity-header, interface-fixity-headers)
 import cinch/document (Json, JObj, JArr, JArrEnd, JStr, JNull, parse-json)
 import cinch/inputs (read-validated-interfaces)
-import cinch/usage (UsageCache, empty-usage-cache, cache-usage-row)
-import cinch/load (contract-usage-nominals, LoadedInterface, BaseInterfaceContext, prepare-base-interface-context, extend-validated-interfaces, validate-interfaces, load-packed-contract)
+import cinch/infer/body (ContractCache, empty-contract-cache, cache-interface-contracts)
+import cinch/load (LoadedInterface, BaseInterfaceContext, prepare-base-interface-context, extend-validated-interfaces, validate-interfaces, load-packed-contract)
 import cinch/object (RuntimeObject, extend-runtime-object, read-object-unit-roots)
 import cinch/object/admission (read-runtime-object-client-mode)
 import cinch/package (read-package-documents, package-contract)
@@ -117,10 +117,7 @@ load-single-layer ref = case read-package-documents (ref.ref-cpk) of
 
 -- Populate the cache outside the per-request arena. Layer documents
 -- and their parsed field syntax have the same worker lifetime.
-data WorkerCache = { layers: HashMap String CachedLayer, usage: UsageCache }
-cache-interface-usage: UsageCache -> LoadedInterface -> UsageCache
-cache-interface-usage usage iface = foldl cache-usage-row usage (contract-usage-nominals (iface.doc))
-
+data WorkerCache = { layers: HashMap String CachedLayer, contracts: ContractCache }
 load-request-layers: forall r.
   List LayerRef ->
   WorkerCache ->
@@ -134,7 +131,7 @@ load-request-layers refs cache = case refs of
     None -> case load-single-layer ref of
       Err msg -> Err msg
       Ok loaded ->
-        let cache1 = WorkerCache (hash-map-insert (ref.ref-key) loaded (cache.layers)) (cache-interface-usage (cache.usage) (loaded.layer-iface)) in
+        let cache1 = WorkerCache (hash-map-insert (ref.ref-key) loaded (cache.layers)) (cache-interface-contracts (cache.contracts) (loaded.layer-iface)) in
         case load-request-layers rest cache1 of
           Err msg -> Err msg
           Ok (more, cache2) -> Ok (loaded : more, cache2)
@@ -147,8 +144,8 @@ compare-interface-names left right =
   let order = string-compare (left.name) (right.name) in
   if order < 0 then LT else if order > 0 then GT else EQ
 
-run-served-module: forall r. ServeObjectBase -> UsageCache -> ServeObjectRequest -> List CachedLayer -> [IO r] Int
-run-served-module base usage req layers =
+run-served-module: forall r. ServeObjectBase -> ContractCache -> ServeObjectRequest -> List CachedLayer -> [IO r] Int
+run-served-module base contracts req layers =
   let
     ir = path-from-string (req.req-ir)
     name = req.req-name
@@ -189,7 +186,7 @@ run-served-module base usage req layers =
                     Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
                     Parsed program [] -> case target-and-meta-view-io name profile bytes program of
                       Err msg -> write-failure ir msg pipeline-check-refused
-                      Ok view -> let check = prepare-object-client-cached usage tuning profile admitted bytes in case check view of
+                      Ok view -> let check = prepare-object-client-cached contracts tuning profile admitted bytes in case check view of
                         Err msg -> write-failure ir msg pipeline-check-refused
                         Ok checked ->
                           emit-served-library-object-tuned tuning profile inlining requested view
@@ -213,7 +210,7 @@ serve-object-loop newline cr base cache = case read-stdin-line newline cr [] of
           serve-object-loop newline cr base cache
         Ok (layers, next-cache) -> do
           arena <- arena-new phase-arena-first-chunk
-          status <- run-served-module base (next-cache.usage) req layers
+          status <- run-served-module base (next-cache.contracts) req layers
           arena-leave arena
           _ <- ioWrite (string-to-bytes ("{\"status\":" <> int-to-string status <> "}\n"))
           serve-object-loop newline cr base next-cache
@@ -232,7 +229,7 @@ serve-object-worker-tuned tuning inlining profile manifest configuration =
           else
             let
               fixities = module-name-index (interface-fixity-headers ((base-ctx.base-validated).interfaces-members))
-              usage = foldl cache-interface-usage empty-usage-cache ((base-ctx.base-validated).interfaces-members)
+              contracts = foldl cache-interface-contracts empty-contract-cache ((base-ctx.base-validated).interfaces-members)
               base = ServeObjectBase base-ctx provider fixities tuning (effective-inlining tuning inlining) profile
             in case ioWrite (string-to-bytes "ready\n") of
-              _ -> serve-object-loop (string-to-bytes "\n") (string-to-bytes "\r") base (WorkerCache hash-map-empty usage)
+              _ -> serve-object-loop (string-to-bytes "\n") (string-to-bytes "\r") base (WorkerCache hash-map-empty contracts)
