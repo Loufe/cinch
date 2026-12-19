@@ -1462,15 +1462,16 @@ fn a_with_supplied_wrapping_instance_reads_as_its_intrinsic() {
 fn a_with_supplied_wrapping_instance_still_needs_its_side_condition() {
     // The same supply, but the step runs under a guard that does not bound
     // it: `lt-i64 n 100` gives no `1 <= n`, so the wrapping subtraction's
-    // exactness side is unproved and the increment has no reading. A
+    // exactness side is unproved and the decrement has no reading. A
     // dictionary-supplied instance grants the intrinsic's meaning, never a
     // reading free of the intrinsic's side conditions.
     let source = common::cinch_corpus::source("termination_regressions", "a_with_supplied_wrapping_instance_still_needs_its_side_condition");
     match crate::common::source_frontend::check_sources(source, "with-supplied-wrapping-refused.cinch") {
         Ok(()) => panic!("with-supplied-wrapping-refused: expected the module to be refused"),
         Err(e) => assert!(
-            e.contains("not a decidable arithmetic expression"),
-            "with-supplied-wrapping-refused: error {e:?} does not name the unreadable step"
+            e.contains("truncating step whose exactness")
+                || e.contains("could not prove `#[decreases(n)]` decreases on every recursive call in `walk`"),
+            "with-supplied-wrapping-refused: expected the unproved decrement to fail the measure, got {e:?}"
         ),
     }
 }
