@@ -15,7 +15,7 @@ import text/lex/token (Span)
 import text/scan (string-drop, string-ends-with, string-index-of, string-starts-with, string-strip, string-take)
 import text/show (nat-to-string)
 import cinch/index (IndexTerm, IBound, IInteger, IRigid, IAdd, ISubtract, IMultiply)
-import cinch/proof (AArgument, AArgumentsEnd, ACall, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast, AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth, Proposition, Unequal)
+import cinch/proof (exact-add, exact-scale, AArgument, AArgumentsEnd, ACall, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast, AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth, Proposition, Unequal)
 import cinch/type/syntax (KType, Store, UApp, UArg, UEnd, UBound, UCompare, UCon, UFun, UFunEff, UIndex, UIndexByteLength, UIndexForget, UIndexMath, UIndexPromote, UPi, UProofFun, UPropAnd, UPropApp, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropPositive, URefine, URequire, URigid, UType, UUsageArrow)
 import cinch/type/subst (refinement-view)
 import cinch/type (Requirement, Scheme, scheme-body, scheme-requirements)
@@ -343,12 +343,20 @@ signed-type-bounds name =
   else if name == "I64" then Some (i64-min, 9223372036854775807)
   else None
 
-unsigned-upper-bound: String -> Option Int
+-- An unsigned carrier has maximum 2 * signed-max + 1. When the evaluator
+-- cannot represent it, use the same opaque constant in range facts and
+-- no-wrap goals. A proof then has to hold for every value of that constant.
+unsigned-limit: Int -> Arithmetic
+unsigned-limit signed-max = case exact-add signed-max signed-max of
+  Some twice -> AInteger (twice + 1)
+  None -> ACall "#unsigned-limit" (AArgument (AInteger signed-max) AArgumentsEnd)
+
+unsigned-upper-bound: String -> Option Arithmetic
 unsigned-upper-bound name =
-  if name == "U8" then Some 255
-  else if name == "U16" then Some 65535
-  else if name == "U32" then Some 4294967295
-  else if name == "U64" then Some 18446744073709551615
+  if name == "U8" then Some (AInteger 255)
+  else if name == "U16" then Some (AInteger 65535)
+  else if name == "U32" then Some (AInteger 4294967295)
+  else if name == "U64" then Some (unsigned-limit 9223372036854775807)
   else None
 
 is-nonneg-type-name: String -> Bool
@@ -375,20 +383,26 @@ type-bounds-for-var: Arithmetic -> UType -> List Proposition
 type-bounds-for-var var ty = case unwrap-carrier ty of
   UCon name KType ->
     let low = if is-nonneg-type-name name then [PCompare AtLeast var (AInteger 0)] else [] in
-    let high = case unsigned-upper-bound name of Some hi -> [PCompare AtMost var (AInteger hi)]; None -> [] in
+    let high = case unsigned-upper-bound name of Some hi -> [PCompare AtMost var hi]; None -> [] in
     let sb = case signed-type-bounds name of
           Some (lo, hi) -> [PCompare AtLeast var (AInteger lo), PCompare AtMost var (AInteger hi)]
           None -> [] in
     low <> high <> sb
   other -> []
 
-parse-dec-digits: List Char -> Int -> Option Int
-parse-dec-digits cs acc = case cs of
+-- Accumulate with the final sign so the most negative word stays exact.
+parse-dec-digits: Bool -> List Char -> Int -> Option Int
+parse-dec-digits negative cs acc = case cs of
   [] -> Some acc
   ch : rest ->
     let code = char-code ch in
-    if 48 <= code && code <= 57 then parse-dec-digits rest (acc * 10 + nat-to-int (code - 48))
-    else None
+    if code < 48 || code > 57 then None else
+      let digit = nat-to-int (code - 48) in
+      case exact-scale 10 acc of
+        None -> None
+        Some tens -> case exact-add tens (if negative then 0 - digit else digit) of
+          None -> None
+          Some next -> parse-dec-digits negative rest next
 
 parse-int-literal: String -> Option Int
 parse-int-literal raw =
@@ -396,8 +410,8 @@ parse-int-literal raw =
   case unpack s of
     [] -> None
     ch : rest ->
-      if char-code ch == 45 then (case rest of [] -> None; _ -> case parse-dec-digits rest 0 of Some n -> Some (0 - n); None -> None)
-      else parse-dec-digits (ch : rest) 0
+      if char-code ch == 45 then (case rest of [] -> None; _ -> parse-dec-digits True rest 0)
+      else parse-dec-digits False (ch : rest) 0
 
 pow2-nat: Nat -> Option Int
 pow2-nat k =
@@ -617,12 +631,12 @@ extract-len-var env short arg = case unwrap-wrappers arg of
     else None
   other -> None
 
-unsigned-max-for-short: String -> Option Int
+unsigned-max-for-short: String -> Option Arithmetic
 unsigned-max-for-short short =
-  if string-ends-with "-u8" short then Some 255
-  else if string-ends-with "-u16" short then Some 65535
-  else if string-ends-with "-u32" short then Some 4294967295
-  else if string-ends-with "-u64" short then Some 18446744073709551615
+  if string-ends-with "-u8" short then unsigned-upper-bound "U8"
+  else if string-ends-with "-u16" short then unsigned-upper-bound "U16"
+  else if string-ends-with "-u32" short then unsigned-upper-bound "U32"
+  else if string-ends-with "-u64" short then unsigned-upper-bound "U64"
   else None
 
 signed-bounds-for-short: String -> Option (Int, Int)
@@ -693,7 +707,7 @@ app-arith f env res-ty fn-name sp =
           else if is-wrapping-unsigned-add short then
             (case (term-arith f env a, term-arith f env b, unsigned-max-for-short short) of
               (Some x, Some y, Some mx) ->
-                if prove-omega (env.te-hyps) (PCompare AtMost (APlus x y) (AInteger mx)) then Some (APlus x y) else None
+                if prove-omega (env.te-hyps) (PCompare AtMost (APlus x y) mx) then Some (APlus x y) else None
               other3 -> None)
           else if is-wrapping-unsigned-sub short then
             (case (term-arith f env a, term-arith f env b) of
@@ -1264,7 +1278,7 @@ case-arm-facts env scrut pat =
 data CheckedStep = {
   climbs: Bool,
   bottom: Int,
-  top: Int,
+  top: Arithmetic,
   stepped: Arithmetic,
   amount: Arithmetic,
 }
@@ -1280,7 +1294,9 @@ checked-step env scrut =
                       else None in
       let range = case unsigned-max-for-short short of
             Some most -> Some (0, most)
-            None -> signed-bounds-for-short short in
+            None -> case signed-bounds-for-short short of
+              Some (lo, hi) -> Some (lo, AInteger hi)
+              None -> None in
       (case (direction, range, term-arith 12 env1 a, term-arith 12 env1 b) of
         (Some up, Some (lo, hi), Some x, Some y) -> Some (CheckedStep up lo hi x y)
         other -> None)
@@ -1303,7 +1319,7 @@ checked-step-fact env scrut pat = case pat of
 checked-step-measures: TermEnv -> CoreTerm -> List Arithmetic
 checked-step-measures env scrut = case checked-step env scrut of
   Some step ->
-    if step.climbs then [AMinus (AInteger (step.top)) (step.stepped)]
+    if step.climbs then [AMinus (step.top) (step.stepped)]
     else [AMinus (step.stepped) (AInteger (step.bottom))]
   None -> []
 

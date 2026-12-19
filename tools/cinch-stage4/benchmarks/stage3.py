@@ -65,6 +65,7 @@ PROBES = [
 # base interface package and the corresponding library object at link time.
 LIBRARY_PROBES = [
     ("cinch_stage4/wide_words", 42),
+    ("cinch_stage4/guarded_counter", 42),
     ("cinch_stage4/offset_bounds", 42),
     ("direct_apply_pe/retained_word", 42),
     ("cinch_stage4/unary_apply", 42),
@@ -256,11 +257,20 @@ def main():
         # recovery from invalid input and cleanup between phase arenas.
         # Check both sides of NonZero. The wide divisor in LIBRARY_PROBES
         # has the same low word as the invalid literal here.
-        zero = ROOT / "seed/tests/cinch/safe_division/a_zero_literal_divisor_is_refused.cinch"
-        shutil.copyfile(zero, work / "zero.cinch")
-        zero_diagnostics = work / "zero.ll.diagnostics"
-        requests = ["invalid", json.dumps(dict(client="ir", name="Main", source="zero.cinch",
-                                               ir="zero.ll", layers=[]))]
+        refusals = [
+            ("safe_division/a_zero_literal_divisor_is_refused", "integer literal 0 is not a NonZero Nat"),
+            ("cinch_stage4/wrapping_counter", "not proved terminating"),
+        ]
+        requests = ["invalid"]
+        diagnostics = {}
+        for source, message in refusals:
+            path = ROOT / "seed/tests/cinch" / (source + ".cinch")
+            shutil.copyfile(path, work / path.name)
+            ir = path.stem + ".ll"
+            diagnostics[work / (ir + ".diagnostics")] = message
+            requests.append(json.dumps(dict(client="ir", name="Main", source=path.name,
+                                            ir=ir, layers=[])))
+        first_valid = len(requests)
         outputs = []
         for i, (source, _) in enumerate(PROBES + LIBRARY_PROBES):
             path = f"entrée{i}.cinch"
@@ -319,13 +329,14 @@ def main():
         # Recover from malformed imports before loading their valid versions.
         if not invalid_layers:
             raise RuntimeError("missing layered interface fixture")
-        requests[2:2] = [job for job, _, _ in invalid_layers]
+        requests[first_valid:first_valid] = [job for job, _, _ in invalid_layers]
         # Recover after invalid UTF-8, preserve raw multibyte paths across
         # individual reads, accept CRLF and dispatch the last line at EOF.
         data = b"\xff\n" + "\r\n".join(requests).encode()
         reference = None
         for compiler in (stage / "cinch", image):
-            zero_diagnostics.unlink(missing_ok=True)
+            for diagnostic in diagnostics:
+                diagnostic.unlink(missing_ok=True)
             for _, diagnostic, _ in invalid_layers:
                 diagnostic.unlink(missing_ok=True)
             for ir in [*outputs, *entry_files, *layers]:
@@ -336,16 +347,18 @@ def main():
                  "--objects", stage / "serve-base-objects.json"],
                 input=data, cwd=work, capture_output=True, timeout=20, check=False,
             )
-            expected = b'ready\n{"status":1}\n{"status":1}\n{"status":4}\n'
+            expected = b'ready\n{"status":1}\n{"status":1}\n'
+            expected += b'{"status":4}\n' * len(refusals)
             expected += b'{"status":7}\n' * len(invalid_layers)
-            expected += b'{"status":0}\n' * (len(requests) - 2 - len(invalid_layers))
+            expected += b'{"status":0}\n' * (len(requests) - first_valid - len(invalid_layers))
             if worker.returncode or worker.stdout != expected or worker.stderr:
                 raise RuntimeError(f"{compiler} failed the worker protocol probe: {worker!r}")
             for _, diagnostic, message in invalid_layers:
                 if diagnostic.read_text().strip() != message:
                     raise RuntimeError(f"{compiler} gave the wrong layer error in {diagnostic}")
-            if "integer literal 0 is not a NonZero Nat" not in zero_diagnostics.read_text():
-                raise RuntimeError(f"{compiler} failed to diagnose the zero divisor")
+            for diagnostic, message in diagnostics.items():
+                if message not in diagnostic.read_text():
+                    raise RuntimeError(f"{compiler} failed to diagnose {diagnostic.name}")
             if any((work / "build" / ("entry" + suffix)).exists()
                    for suffix in (".cpk", ".manifest.json")):
                 raise RuntimeError(f"{compiler} wrote an unrequested standalone package")
