@@ -181,26 +181,34 @@ pack-nibbles16 nibs =
 -- | Fill complete 128-bit SIMD blocks, a four-byte SWAR block, and the exact scalar tail.
 encode-buffer-from: Bytes -> Nat -> Bytes -> Nat -> Unit
 encode-buffer-from b i out oi =
-  if i <= bytes-len b && oi <= bytes-len out then
-    encode-loop8 b (nat-to-i64 i) out (nat-to-i64 oi)
+  let
+    nb = bytes-len b
+    no = bytes-len out
+  in if i <= nb && oi <= no then
+    let
+      src = nat-to-i64 i
+      dst = nat-to-i64 oi
+    in if 8 <= nb && 16 <= no then
+      let
+        src-limit = nb - 8
+        dst-limit = no - 16
+      in encode-loop8 b src-limit (nat-to-i64 src-limit) out dst-limit (nat-to-i64 dst-limit) src dst
+    else encode-loop4 b src out dst
   else ()
 
--- | Tail-recursive 128-bit SIMD encoding loop: eight input bytes to sixteen hex bytes.
-encode-loop8: Bytes -> I64 -> Bytes -> I64 -> Unit
-encode-loop8 b i out oi =
-  let nb = bytes-len-i64 b in
-  let no = bytes-len-i64 out in
-  if 8 <= nb && 16 <= no && 0 <= i && 0 <= oi then
-    let nnb = nat-from-i64 nb in
-    let nno = nat-from-i64 no in
-    if 8 <= nnb && 16 <= nno then
-      let ni = nat-from-i64 i in
-      let noi = nat-from-i64 oi in
-      if ni <= nnb - 8 && noi <= nno - 16 then
-        let stored = bytes-store-u128-at out oi (encode8 (bytes-load-le64-at b i)) in
-        encode-loop8 b (wrapping-add-i64 i 8) out (wrapping-add-i64 oi 16)
-      else encode-loop4 b i out oi
-    else encode-loop4 b i out oi
+-- | Eight input bytes to sixteen hex bytes per iteration. Keep the range proof
+-- outside the loop, following LLVM's loop predication approach to invariant bounds.
+-- The source limit also leaves room for the eight-byte induction step.
+-- https://llvm.org/doxygen/LoopPredication_8cpp_source.html
+#[decreases(bytes-len b - i)]
+encode-loop8: (src-limit + 8 <= bytes-len b, dst-limit + 16 <= bytes-len out)
+  => (b: Bytes) -> (src-limit: Nat) -> (last-src: { r: I64 | r == src-limit && r <= 9223372036854775799 })
+  -> (out: Bytes) -> (dst-limit: Nat) -> (last-dst: { r: I64 | r == dst-limit })
+  -> I64 -> I64 -> Unit
+encode-loop8 b src-limit last-src out dst-limit last-dst i oi =
+  if 0 <= i && i <= last-src && 0 <= oi && oi <= last-dst then
+    let stored = bytes-store-u128-at out oi (encode8 (bytes-load-le64-at b i)) in
+    encode-loop8 b src-limit last-src out dst-limit last-dst (wrapping-add-i64 i 8) (wrapping-add-i64 oi 16)
   else encode-loop4 b i out oi
 
 -- | Encode an optional four-byte SWAR block before the exact scalar tail.
