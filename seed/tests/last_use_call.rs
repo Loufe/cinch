@@ -108,3 +108,39 @@ fn owns_buffer_across_resume() {
 fn specialized_workers_preserve_arguments_across_resume() {
     run("specialized_resume", 42);
 }
+
+#[test]
+fn conditional_returns_transfer_the_selected_owner() {
+    run("conditional", 42);
+    if std::env::var_os("CINCH_TEST_COMPILER").is_none() {
+        return;
+    }
+    let source = common::cinch_corpus::source("last_use_call", "conditional");
+    let ir =
+        common::source_frontend::emit_project_source_ir_profile(source, &TargetProfile::native())
+            .expect("emit conditional IR");
+    let body = worker(&ir, "Main.maybe$2dappend");
+    // Constant flags would specialize away the branch and mask a regression.
+    assert!(
+        body.contains("br i1") && body.contains("Main.append"),
+        "{body}"
+    );
+    let choose = worker(&ir, "Main.choose");
+    assert!(!choose.contains(".rc.dup"), "{choose}");
+    for owner in ["%arg1", "%arg2"] {
+        assert_eq!(
+            choose
+                .lines()
+                .filter(|line| line.contains(".rc.drop") && line.contains(owner))
+                .count(),
+            1,
+            "{choose}"
+        );
+    }
+    assert!(
+        !body
+            .lines()
+            .any(|line| line.contains(".rc.") && line.contains("(i64 %arg0)")),
+        "{body}"
+    );
+}

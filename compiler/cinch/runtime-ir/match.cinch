@@ -1060,24 +1060,35 @@ branch hooks definitions locals w sp test yes no = case branch-unwrap-not test o
         None -> if trivial-pure-arm (writer-program tested) (tested.context) no 4 then
           let (w1, right) = hooks.hook-expr definitions locals tested no in
           branch-select-i1 w1 (value-llvm (w1.context) (core-type yes)) predicate left right
-          else (branch-diamond-i1 hooks) definitions locals tested predicate yes no
+          else (branch-diamond-i1 hooks) definitions locals [] tested predicate yes no
       None -> if trivial-pure-arm (writer-program tested) (tested.context) yes 4 && trivial-pure-arm (writer-program tested) (tested.context) no 4 then
         let (w1, left) = hooks.hook-expr definitions locals tested yes in
         let (w2, right) = hooks.hook-expr definitions locals w1 no in
         branch-select-i1 w2 (value-llvm (w2.context) (core-type yes)) predicate left right
-        else (branch-diamond-i1 hooks) definitions locals tested predicate yes no
--- Both arms are already words, so one select chooses between them and the
--- branch disappears.
-branch-diamond-i1: ExprHooks -> List CoreDefinition -> List Local -> Writer -> String -> CoreTerm -> CoreTerm -> (Writer, String)
-branch-diamond-i1 hooks definitions locals w predicate yes no =
+        else (branch-diamond-i1 hooks) definitions locals [] tested predicate yes no
+-- Only a worker result supplies roots. The predicate has finished and
+-- exactly one arm runs, so each arm can spend the same ownership budget.
+-- Nested expressions leave all enclosing roots with their caller.
+branch-arm: ExprHooks -> List CoreDefinition -> List Local -> List Local -> Writer -> CoreTerm -> (Writer, String)
+branch-arm hooks definitions locals roots w body = case roots of
+  [] -> hooks.hook-expr definitions locals w body
+  first : rest -> case parameter-value locals roots body of
+    Some (word, remaining) -> (drop-locals remaining w, word)
+    None ->
+      let (inputs, remaining) = move-result-inputs locals roots w body in
+      case hooks.hook-expr definitions inputs w body of
+        (done, word) -> (drop-locals remaining done, word)
+
+branch-diamond-i1: ExprHooks -> List CoreDefinition -> List Local -> List Local -> Writer -> String -> CoreTerm -> CoreTerm -> (Writer, String)
+branch-diamond-i1 hooks definitions locals roots w predicate yes no =
   let (two, left) = fresh w "yes" in
   let (three, right) = fresh two "no" in
   let (six, end) = fresh three "join" in
   let split = insn6 six "  br i1 " predicate ", label %" left ", label %" right in
-  let (first, a) = hooks.hook-expr definitions locals (line-label split left) yes in
+  let (first, a) = branch-arm hooks definitions locals roots (line-label split left) yes in
   let left-pred = first.block in
   let middle = line-label (insn2 first "  br label %" end) right in
-  let (second, b) = hooks.hook-expr definitions locals middle no in
+  let (second, b) = branch-arm hooks definitions locals roots middle no in
   let right-pred = second.block in
   let joined = line-label (insn2 second "  br label %" end) end in
   let (ready, result) = fresh joined "%v" in
@@ -1127,6 +1138,12 @@ worker-result: ExprHooks -> List CoreDefinition -> List Local -> List Local -> W
 worker-result hooks definitions locals roots w failed body =
   if term-uses-ev body then (ordinary-worker-result hooks) definitions locals roots w failed body
   else case body of
+    CIf sp ty test yes no | not (list-null roots) && not (term-can-yield body) &&
+        (case parameter-value locals roots yes of
+          Some _ -> True
+          None -> case parameter-value locals roots no of Some _ -> True; None -> False) ->
+      let (tested, predicate) = (branch-eval-pred hooks) definitions locals w test in
+      branch-diamond-i1 hooks definitions locals roots tested predicate yes no
     CCase sp ty scrutinee alternatives -> (case parameter-value locals roots scrutinee of
       Some (word, remaining) -> (case (case-value hooks) definitions locals w (core-type scrutinee) word alternatives of
         (done, result) -> (drop-locals remaining done, result))
