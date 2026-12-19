@@ -28,7 +28,7 @@ import cinch/global
 import cinch/eager (check-eager-values)
 import cinch/contracts (declaration-references, expr-references, ImportedClasses, imported-classes, reference-index)
 import cinch/contracts (prepare-imported-class-methods)
-import cinch/load (LoadedInterface, InterfaceSet, load-body-interfaces-with-known, load-body-interfaces-with-admission, prepare-body-interface-load, ValidatedInterfaces, contract-usage-nominals)
+import cinch/load (LoadedInterface, InterfaceSet, load-body-interfaces-with-known, load-body-interfaces-with-admission, prepare-body-interface-load, ValidatedInterfaces)
 import cinch/usage (UsageShape, read-usage-shape)
 import cinch/typing/context (mutation-copyable, wf)
 import cinch/dictionary (module-dict-table, resolve-inventory-term)
@@ -68,7 +68,7 @@ import cinch/infer/imports (env-givens, env-inventory, indexed, merge-mutation-s
 import cinch/infer/singleton (obligation-text)
 import cinch/infer/expr (check, infer-closed-quotation)
 import cinch/infer/proof (imported-carrier-kinds)
-import cinch/infer/body (ContractCache, NominalIndex, project-interfaces, empty-contract-cache, checked-imported-classes, clause-index, decl-has-hint, prepare-import-syntax, prepare-instance-syntax)
+import cinch/infer/body (ContractCache, empty-nominal-index, projected-usage, project-interfaces, empty-contract-cache, checked-imported-classes, clause-index, decl-has-hint, prepare-import-syntax, prepare-instance-syntax)
 import cinch/infer/alloc (checked-export-declarations, data-graph, find-core-definition, imported-families, index-foreign-declarations, register, wrapped-interface-present)
 import cinch/infer/laws (ElaborationImports, InstanceBodyPlans, SourceBodyRun, SourceModuleRun, codata-cycle-member, collect-defs-proof-todos, native-source-headers)
 import cinch/infer/temporal (check-bodies, check-global-core, check-global-core-retaining, collect-body-work, collect-usage, complete-runtime-data, conditional-declarations, finish-bindings, has-imported-method-body, instance-exports, module-has-jpl-profile, source-body-definition-order, source-check-declarations, source-complete-native, source-module-core, source-module-families)
@@ -94,17 +94,17 @@ elaborate-module-inner: Bool -> Bool -> CompileTuning -> Bool -> (List Decl -> (
 elaborate-module-inner collect-goals inspect-models tuning materialized load label m =
   let declarations = module-decls m in
   let (interfaces, prepared) = load declarations in
-  let (classes, ordered, nominal-rows, read-usage, plans, carrier-kinds, foreign-rows, instance-syntax, total-instances) = (case prepared of
-    Some (PreparedContracts (rows, ordered) (nominals, distinct) usage planned headers foreign-index parsed instances) ->
-      (rows, ordered, (projected-nominals nominals, Some (projected-nominals distinct)), prepared-usage-read usage,
-        (\home -> hash-map-lookup home planned), Some headers, Some foreign-index, parsed, instances)
+  let (classes, ordered, nominal-rows, read-usage, carrier-kinds, foreign-rows, instance-syntax, total-instances) = (case prepared of
+    Some (PreparedContracts (rows, ordered) distinct usage indexed headers foreign-index parsed instances) ->
+      (rows, ordered, (indexed, Some (projected-nominals distinct)), prepared-usage-read usage,
+        Some headers, Some foreign-index, parsed, instances)
     None -> let foreign-index = if wrapped-interface-present declarations then None else Some (index-foreign-declarations declarations hash-map-empty) in
       let rows = imported-classes declarations in
-      (rows, rows.class-rows, ((\name doc -> contract-usage-nominals doc), None),
-        read-usage-shape, (\home -> None), None, foreign-index, hash-map-empty, None)) in
+      (rows, rows.class-rows, (empty-nominal-index, None),
+        read-usage-shape, None, foreign-index, hash-map-empty, None)) in
   let syntax = prepare-import-syntax materialized declarations instance-syntax
       families = imported-families declarations
-      imports = ElaborationImports interfaces classes (syntax, foreign-rows) ordered families nominal-rows read-usage plans (carrier-kinds, total-instances)
+      imports = ElaborationImports interfaces classes (syntax, foreign-rows) ordered families nominal-rows read-usage (carrier-kinds, total-instances)
       prepared-mod = prepare-module-with-goals collect-goals imports label (module-decls m)
   in finish-module-context-native-inner inspect-models tuning imports True (m.name) prepared-mod
 #[diverges]
@@ -930,12 +930,12 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
   let word-bits = tuning.word-size in
   let rw-cfg = (word-bits, tuning.jpl || module-has-jpl-profile ds, tuning.prim-verify, tuning.proof-cache, tuning.replay-only) in
   let (rows, ordered-classes, nominals, distinct, read-usage) = case imports of
-        ElaborationImports admitted signatures syntax ordered external (nominal-rows, unique) reader plans headers -> (signatures, ordered, nominal-rows, unique, reader) in
+        ElaborationImports admitted signatures syntax ordered external (nominal-rows, unique) reader headers -> (signatures, ordered, nominal-rows, unique, reader) in
   let admitted = case store-errors (run.run-store) of [] -> check-source-laws classes kinds families env ds (run.run-store); other -> run.run-store in
   let initialized = case store-errors admitted of [] -> check-eager-values ordinary-core admitted; other -> admitted in
   let (declared-data, declared-store) = (run.run-data, initialized) in
-  let (runtime-data, sd) = case store-errors declared-store of [] -> complete-runtime-data ds classes linked-kinds declared-data declared-store; other -> (declared-data, declared-store) in
-  let (usage, usage-store) = case store-errors sd of [] -> collect-usage nominals distinct read-usage ds (\name -> context-kind name linked-kinds) sd; other -> ([], sd) in
+  let (runtime-data, sd) = case store-errors declared-store of [] -> complete-runtime-data nominals ds classes linked-kinds declared-data declared-store; other -> (declared-data, declared-store) in
+  let (usage, usage-store) = case store-errors sd of [] -> collect-usage (projected-usage nominals) distinct read-usage ds (\name -> context-kind name linked-kinds) sd; other -> ([], sd) in
   let (datas, raw-layout-store) = case store-errors usage-store of [] -> check-unpacked-records ds (check-layouts-for word-bits ds runtime-data usage usage-store); other -> (runtime-data, usage-store) in
   let layout-store = case store-errors raw-layout-store of [] -> check-value-rules word-bits ds datas core raw-layout-store; other -> raw-layout-store in
   let sampler = LawSampling (LawEnvironment instances (env-body-context env) (core <> native-primitive-definitions env)) datas in
@@ -972,7 +972,7 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
         [] -> check-proof-todos tuning home ds raw-todos verified
         other -> ([], verified) in
   let imported-div = case imports of
-        ElaborationImports (Ok loaded) _ _ _ _ _ _ _ _ -> imported-diverging (map (\member -> ((member: LoadedInterface).name, member.doc)) (loaded.set-members))
+        ElaborationImports (Ok loaded) _ _ _ _ _ _ _ -> imported-diverging (map (\member -> ((member: LoadedInterface).name, member.doc)) (loaded.set-members))
         other -> [] in
   let (redundant-div-rows, divergence-rows, term-store) = case store-errors verified of
         [] -> (case check-termination-and-redundant-diverges tuning home ds imported-div specs core todo-store of
@@ -1147,16 +1147,14 @@ prepare-admitted-elaboration-cached cache admitted label =
   let interfaces = admitted.interfaces-members in
   let declarations = map (\i -> let iface = (i: LoadedInterface) in DInterface zero iface.name iface.hash iface.doc) interfaces in
   let indexed = (case cache.request-nominals of Some index -> index; None -> project-interfaces interfaces) in
-  let nominals = indexed.nominal-rows in
-  let planned = indexed.nominal-plans in
-  let (usage, distinct) = prepare-contract-usage (cache.ownership-rows) declarations nominals (hash-map-empty, hash-map-empty) in
+  let (usage, distinct) = prepare-contract-usage (cache.ownership-rows) declarations indexed (hash-map-empty, hash-map-empty) in
   let headers = imported-carrier-kinds declarations primitive-kinds in
   let foreign-rows = index-foreign-declarations declarations hash-map-empty in
   let classes = prepare-imported-class-methods (imported-classes declarations) in
   let (resident, load) = prepare-body-interface-load admitted in
   let (instance-syntax, body-instances) = prepare-instance-imports resident declarations (cache.imported-syntax) (InstanceBodyPlans hash-map-empty hash-map-empty) in
   let total-instances = (case resident of Some ready -> Some body-instances; None -> None) in
-  let facts = PreparedContracts (classes, classes.class-rows) (nominals, distinct) usage planned headers foreign-rows instance-syntax total-instances in
+  let facts = PreparedContracts (classes, classes.class-rows) distinct usage indexed headers foreign-rows instance-syntax total-instances in
   let import-view = \declarations -> case load (total-interface-inputs declarations) of
         (checked, exact) -> (checked, if exact then Some facts else None) in
   \tuning retained program -> case resident of

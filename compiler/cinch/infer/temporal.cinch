@@ -69,7 +69,7 @@ import cinch/infer/record (conditional-erasure, env-proof-lemmas, record-express
 import cinch/infer/bisim (index-record-scopes)
 import cinch/infer/expr (check)
 import cinch/infer/proof (collect-kinds-with, imported-kinds, kind-arrow, phantom-signature-groups, refine-phantom-data-kinds, validate-refinements)
-import cinch/infer/body (add-binding, check-imported-refinements, class-kinds, clause-index, collect-body-contracts, collect-family-metadata, collect-nominal-kinds, context-add-total, context-native-transitions, context-with-native-transitions, imported-runtime-class-kinds, json-rows, native-transition-instance, source-instance-nominals, source-native-transition-contracts, typed-class)
+import cinch/infer/body (NominalIndex, RuntimeTable, interface-tables, add-binding, check-imported-refinements, class-kinds, clause-index, collect-body-contracts, collect-family-metadata, collect-nominal-kinds, context-add-total, context-native-transitions, context-with-native-transitions, imported-runtime-class-kinds, json-rows, native-transition-instance, source-instance-nominals, source-native-transition-contracts, typed-class)
 import cinch/infer/alloc (DataGraph, add-families, cache-body-context, checked-data, checked-data-declaration, closed-conditional-scheme, collect-source-classes, conditional-precondition, data-graph, env-body-bindings, extend-external-families, families-of, imported-families, register-with-verify, registration-index, source-class-kinds, source-default-definitions)
 import cinch/infer/laws (BodyErr, BodyOk, BodyOutcome, BodyWork, CheckFunctionWork, CheckMissingWork, ElaborationImports, InstanceBodyPlans, SourceBodyRun, SourceModuleRun, check-body-work-parallel, check-corec-proof-rules-loop, checked-effects, checked-source-instances-with, has-native-source-header, index-native-contracts, name-set, native-defining-header, proof-signatures, proof-syntax-concludes-bisim, proof-syntax-is-quantified, register-source-proofs, source-dictionary-instance-definitions, source-group-definitions, source-group-failed, source-group-instances, source-header-contracts-indexed, source-header-descriptions, source-header-primitives, source-publish-group, source-run-store, source-unit-declarations)
 
@@ -204,7 +204,7 @@ source-module-core current =
 source-check-declarations: CompileTuning -> ElaborationImports -> List (String, Kind) -> ConstructorFamilies -> List Decl -> List Decl -> SourceBodyRun -> SourceBodyRun
 source-check-declarations tuning imports classes families all declarations run =
   let transitions = context-native-transitions (run.run-kinds) in
-  let rows = case imports of ElaborationImports admitted signatures syntax ordered imported-families nominals reader plans seed -> signatures in
+  let rows = case imports of ElaborationImports admitted signatures syntax ordered imported-families nominals reader seed -> signatures in
   let defaults = source-default-definitions declarations ((run.run-kinds).source-classes)
       body-declarations = defaults <> conditional-declarations declarations <> declarations
       spec-defs = collect-spec-defs all
@@ -234,7 +234,7 @@ source-check-declarations tuning imports classes families all declarations run =
       in source-check-waves tuning imports vcfg (data-graph all) rows classes families all contract-index body-clauses plan (source-plan-waves plan) ready
 source-module-families: ElaborationImports -> List Decl -> ConstructorFamilies
 source-module-families imports declarations = case imports of
-  ElaborationImports admitted rows syntax ordered external nominals reader plans seed ->
+  ElaborationImports admitted rows syntax ordered external nominals reader seed ->
     add-families (reverse (("Bool", ["True", "False"]) : ("Same", ["Refl"]) : ("b.Dec", ["b.Yes", "b.No"]) : families-of declarations)) (extend-external-families declarations external)
 source-retired-names: Bool -> List Decl -> HashMap String Bool -> HashMap String Bool
 source-retired-names types declarations names = case declarations of
@@ -386,8 +386,8 @@ source-native-retained-observations retired observations = case observations of
     if stale then source-native-retained-observations retired rest else first : source-native-retained-observations retired rest
 source-retire-native-transitions: ElaborationImports -> List (String, Kind) -> HashMap String Json -> List Decl -> List Decl -> List Decl -> SourceBodyRun -> SourceBodyRun
 source-retire-native-transitions imports classes transitions original added retired run = if hash-map-is-empty transitions then run else case imports of
-  ElaborationImports (Err message) descriptions syntax ordered families nominals reader plans seed -> source-run-store (add-error zero message (run.run-store)) run
-  ElaborationImports (Ok interfaces) descriptions syntax ordered families nominals reader plans seed ->
+  ElaborationImports (Err message) descriptions syntax ordered families nominals reader seed -> source-run-store (add-error zero message (run.run-store)) run
+  ElaborationImports (Ok interfaces) descriptions syntax ordered families nominals reader seed ->
     let (names, checked) = source-native-retirement-names interfaces descriptions classes transitions original added retired (run.run-kinds) (run.run-bindings) hash-map-empty (run.run-store) in
     if hash-map-is-empty names || store-error-count checked /= store-error-count (run.run-store) then source-run-store checked run else
       let kinds = (case run.run-kinds of
@@ -744,22 +744,10 @@ constructor-carrier-data rows kinds datas st = case rows of
 -- Materialization can retain a constructor use without the source type
 -- declaration. Keep candidate tables in interface order, but check a table
 -- only once, when its carrier is reachable. Partial tables stay abstract.
-runtime-tables: Json -> ArrayList (String, Json) -> ArrayList (String, Json)
-runtime-tables rows tables = case rows of
-  JArr row rest -> (case (field "identity" row, field "kind" row, field "ctors" row) of
-    (JStr identity, JStr variety, JArr first tail) -> if variety == "data" || variety == "record" then
-      runtime-tables rest (arraylist-push tables (interface-global identity, row))
-      else runtime-tables rest tables
-    other -> runtime-tables rest tables)
-  other -> tables
-interface-tables: ArrayList (String, Json) -> Decl -> ArrayList (String, Json)
-interface-tables tables decl = case decl of
-  DInterface sp name hash metadata -> runtime-tables (field "types" (field "exports" metadata)) tables
-  other -> tables
-data CarrierPass = CarrierPass RuntimeCarriers (ArrayList (String, Json)) Store
-complete-table: List (String, Kind) -> TypeContext -> CarrierPass -> (String, Json) -> CarrierPass
-complete-table classes kinds pass table = case (pass, table) of
-  (CarrierPass carriers pending st, (name, row)) -> (case carrier-slot name carriers of
+data CarrierPass = CarrierPass RuntimeCarriers (ArrayList RuntimeTable) Store
+complete-table: List (String, Kind) -> TypeContext -> CarrierPass -> RuntimeTable -> CarrierPass
+complete-table classes kinds pass table = case pass of
+  CarrierPass carriers pending st -> let name = table.carrier-name in let row = table.carrier-row in (case carrier-slot name carriers of
     None -> CarrierPass carriers (arraylist-push pending table) st
     Some slot -> if runtime-constructors-complete name (field "ctors" row) then
       (case checked-data-declaration classes kinds [] [] (DExternal zero name "type" None row) st of
@@ -770,21 +758,27 @@ complete-table classes kinds pass table = case (pass, table) of
             None -> CarrierPass carriers pending (add-error zero "invalid runtime carrier slot" checked)))
         (None, checked) -> CarrierPass carriers pending checked)
       else pass)
+-- Fold the cached arrays directly. Only rows whose carriers have not
+-- been reached yet need a place in the next pass.
+complete-interface: NominalIndex -> List (String, Kind) -> TypeContext -> CarrierPass -> Decl -> CarrierPass
+complete-interface index classes kinds pass decl = case decl of
+  DInterface sp name hash metadata -> arraylist-foldl (complete-table classes kinds) pass (interface-tables index name metadata)
+  other -> pass
 -- A later table can reveal a field carrier from an earlier interface.
 -- Retry only deferred rows, and only while the reachable set grows.
 #[diverges]
-complete-tables: List (String, Kind) -> TypeContext -> RuntimeCarriers -> ArrayList (String, Json) -> Store -> (RuntimeCarriers, Store)
-complete-tables classes kinds carriers tables st =
-  let before = carrier-count carriers in
-  case arraylist-foldl (complete-table classes kinds) (CarrierPass carriers arraylist-empty st) tables of
-    CarrierPass more pending checked -> if carrier-count more == before || arraylist-length pending == 0 then (more, checked)
-      else complete-tables classes kinds more pending checked
-complete-runtime-data: List Decl -> List (String, Kind) -> TypeContext -> List CoreData -> Store -> (List CoreData, Store)
-complete-runtime-data ds classes kinds datas st =
+complete-tables: List (String, Kind) -> TypeContext -> U64 -> CarrierPass -> (RuntimeCarriers, Store)
+complete-tables classes kinds before (CarrierPass more pending checked) =
+  let count = carrier-count more in
+  if count == before || arraylist-length pending == 0 then (more, checked)
+  else complete-tables classes kinds count (arraylist-foldl (complete-table classes kinds) (CarrierPass more arraylist-empty checked) pending)
+complete-runtime-data: NominalIndex -> List Decl -> List (String, Kind) -> TypeContext -> List CoreData -> Store -> (List CoreData, Store)
+complete-runtime-data index ds classes kinds datas st =
   let initial = foldl register-carrier (RuntimeCarriers hash-map-empty arraylist-empty) (reverse datas) in
   let (seeded, checked) = checked-nominal-data ds kinds initial st in
   let (completed, final) = case store-errors checked of
-        [] -> complete-tables classes kinds seeded (foldl interface-tables arraylist-empty ds) checked
+        [] -> complete-tables classes kinds (carrier-count seeded)
+          (foldl (complete-interface index classes kinds) (CarrierPass seeded arraylist-empty checked) ds)
         other -> (seeded, checked) in
   case completed of
     RuntimeCarriers slots entries -> (arraylist-foldl (\acc entry -> entry : acc) [] entries, final)
@@ -1003,14 +997,14 @@ source-preparation-base declarations st = case source-declaration-plan declarati
 -- contracts are converted only when their actual prerequisite groups finish.
 prepare-source-declarations-with: List Decl -> ElaborationImports -> Bool -> List (String, Kind) -> List Decl -> TypeContext -> Store -> (List Decl, List (String, Kind), TypeContext, Store)
 prepare-source-declarations-with authority imports initial prior-classes unkinded base-kinds contracts =
-  let (interfaces, rows, ordered-classes, nominals, plans, total-instances) = case imports of
-        ElaborationImports admitted signatures syntax ordered families (nominal-rows, distinct) reader planned (seed, instances) -> (admitted, signatures, ordered, nominal-rows, planned, instances) in
+  let (interfaces, rows, ordered-classes, nominals, total-instances) = case imports of
+        ElaborationImports admitted signatures syntax ordered families (nominal-rows, distinct) reader (seed, instances) -> (admitted, signatures, ordered, nominal-rows, instances) in
   let transitions = context-native-transitions base-kinds in
   let (preliminary-kinds, preliminary-store) = collect-kinds-with authority unkinded base-kinds contracts in
   let (ds, source-kinds, source-store) = refine-phantom-data-kinds (phantom-signature-groups unkinded hash-map-empty) unkinded base-kinds preliminary-kinds contracts preliminary-store in
   let (base, planned-store) = source-preparation-base ds source-store in
   let (instance-kinds, instance-store) = source-instance-nominals base rows source-kinds planned-store in
-  let (nominal-kinds, nominal-store) = collect-nominal-kinds nominals plans base instance-kinds instance-store in
+  let (nominal-kinds, nominal-store) = collect-nominal-kinds nominals base instance-kinds instance-store in
   let (runtime-kinds, runtime-store) = if initial then imported-runtime-class-kinds ordered-classes nominal-kinds nominal-store else (nominal-kinds, nominal-store) in
   let (family-kinds, family-store) = collect-family-metadata base runtime-kinds runtime-store in
   let imported-classes = if initial then ("b.Io", KFun KRegion KType) : ("Copy", KFun KType KType) : ("Kernel", KFun KType KType) : ("Boxed", KFun KType KType) : ("Share", KFun KType KType) : ("Nonempty", KFun KType KType) : ("Direct", KFun KRow KType) : ("Concurrent", KFun KRow KType) : ("ParSafe", KFun KRow KType) : ("Runtime", KFun KRegion KType) : class-kinds ordered-classes family-kinds hash-map-empty [] else prior-classes in
@@ -1025,9 +1019,9 @@ prepare-source-header-metadata: ElaborationImports -> List (String, Kind) -> Lis
 prepare-source-header-metadata imports classes headers kinds st = case headers of
   [] -> (kinds, st)
   first : rest ->
-    let (rows, nominals, plans) = case imports of ElaborationImports admitted signatures syntax ordered families (nominal-rows, distinct) reader planned seed -> (signatures, nominal-rows, planned) in
+    let (rows, nominals) = case imports of ElaborationImports admitted signatures syntax ordered families (nominal-rows, distinct) reader seed -> (signatures, nominal-rows) in
     let (instance-kinds, instance-store) = source-instance-nominals headers rows kinds st in
-    let (nominal-kinds, nominal-store) = collect-nominal-kinds nominals plans headers instance-kinds instance-store in
+    let (nominal-kinds, nominal-store) = collect-nominal-kinds nominals headers instance-kinds instance-store in
     let (family-kinds, family-store) = collect-family-metadata headers nominal-kinds nominal-store in
     let (class-kinds, class-store) = collect-source-classes headers classes family-kinds (validate-refinements family-kinds headers family-store) in
     (prepare-record-scopes class-kinds, with-families-and-promoted (context-type-families class-kinds) (context-promoted-fns class-kinds) class-store)
