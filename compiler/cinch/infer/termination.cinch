@@ -22,7 +22,7 @@ import cinch/type/syntax (Store, UError, UType, add-error)
 import cinch/type (Scheme, mono, scheme-body)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CErasedApply, CGuard, CIf, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CUse, CoreData, CorePattern, CoreTerm, core-type, term-children)
 import cinch/core/ops (CoreClause, CoreDefinition, core-def-index, scheme-concludes-prop, total-core-has)
-import cinch/logical (check-runtime-sct-reason, check-runtime-sct-scc-reason)
+import cinch/logical (check-local-sct, check-runtime-sct-reason, check-runtime-sct-scc-reason)
 import cinch/parallel (CompileTuning)
 import cinch/infer/termination/arith (MeasureExpr, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MVar, TermEnv, empty-term-env, with-hyp, prove-omega, prove-unsat, arith-var, decode-global-name, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id, parse-decreases-measures, eval-measure-at, type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, guard-measures-in-term, cond-branch-facts, has-diverge-effect)
 
@@ -35,6 +35,7 @@ data CallSite = {
 }
 
 data LocalRecGroup = {
+  lrg-members: CoreTerm,
   lrg-defs: List CoreDefinition,
   lrg-env: TermEnv,
 }
@@ -343,7 +344,7 @@ collect-call-sites f targets env term =
       (cc <> cb, lc <> lb)
     CRecursiveFunctions sp _ members body ->
       let ldefs = extract-local-rec-defs sp members in
-      let grp = LocalRecGroup ldefs env in
+      let grp = LocalRecGroup members ldefs env in
       let (cb, lb) = collect-calls-in-term f targets env body in
       (cb, grp : lb)
     CApply _ _ _ _ -> collect-app-calls f targets env term
@@ -630,17 +631,10 @@ collect-local-groups-clauses def base-env clauses = case clauses of
 verify-local-rec-group: Store -> LocalRecGroup -> Bool
 verify-local-rec-group st grp =
   let defs = grp.lrg-defs in
-  let env = grp.lrg-env in
-  case defs of
-    [] -> True
-    [single] ->
-      (case check-runtime-sct-reason st single of
-        None -> True
-        Some _ -> all-synth-clauses-ok single env (single.clauses))
-    many ->
-      case check-runtime-sct-scc-reason st many of
-        None -> True
-        Some _ -> False
+  if check-local-sct st defs (grp.lrg-members) then True
+  else case defs of
+    [single] -> all-synth-clauses-ok single (grp.lrg-env) (single.clauses)
+    other -> False
 
 verify-all-local-groups: Store -> List LocalRecGroup -> Bool
 verify-all-local-groups st grps = case grps of

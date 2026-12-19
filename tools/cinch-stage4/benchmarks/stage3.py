@@ -37,6 +37,7 @@ PROBES = [
     ("salsa_compiler/cinch_build_default_query_cache_end_to_end", 42),
     ("arrays/array_test_interfaces", 0),
     ("cinch_stage4/shared_apply", 42),
+    ("termination_regressions/a_local_letrec_member_descending_structurally_is_admitted", 0),
     ("cinch_stage4/tuple_rows", 70),
     ("cinch_stage4/tuple_borrow", 42),
     ("cinch_stage4/family_lengths", 42),
@@ -83,6 +84,17 @@ def smoke(work, compiler, archive):
             if b"call ptr @cinch.typed.alloc.ctor." in ir:
                 raise RuntimeError(f"{compiler} allocated a tuple for local pattern matching")
         run_probe(work, compiler, source, expected, "probe.ll", archive)
+
+    # Recursive local calls use binder IDs, including calls between siblings.
+    for fixture in ("a_local_letrec_self_loop_is_refused", "a_local_letrec_sibling_cycle_is_refused"):
+        source = ROOT / "seed/tests/cinch/termination_regressions" / (fixture + ".cinch")
+        shutil.copyfile(source, work / "probe.cinch")
+        diagnostics = work / "probe.ll.diagnostics"
+        diagnostics.unlink(missing_ok=True)
+        result = subprocess.run([compiler, "--emit-ir-only", "probe.cinch", "probe.ll"],
+                                cwd=work, timeout=15)
+        if result.returncode != 4 or b"local recursive function" not in diagnostics.read_bytes():
+            raise RuntimeError(f"{compiler} failed to diagnose {fixture}")
 
 
 def worker_refusal(work, compiler, package, config, expected):
