@@ -241,6 +241,12 @@ fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
         // A pattern-bound value can inherit it from another argument
         // sharing the binder, such as a collection of those values.
         let mut receiver = |slot: usize| {
+            let sources = classes.signatures.receivers.get(&(t.function.def_id, slot));
+            if let Some(paths) = sources {
+                if ClassSlab::default_integer(core, args[slot]) {
+                    return classes.binder_type(core, params, index, &args, paths, true);
+                }
+            }
             if let Some(key) = classes.argument_hash(core, params, index, args[slot]) {
                 // An open application cannot supply new element evidence.
                 // Keep the original edge for a later concrete clone.
@@ -250,16 +256,7 @@ fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
                 }
                 return Some(key);
             }
-            let mut key = 0;
-            if let Some(sources) = classes.signatures.receivers.get(&(t.function.def_id, slot)) {
-                for source in sources {
-                    let Some(&arg) = args.get(source.slot) else { continue };
-                    if let Some(other) = classes.source_type(core, params, index, arg, source) {
-                        key = classes.common_type(key, other)?;
-                    }
-                }
-            }
-            (key != 0).then_some(key)
+            classes.binder_type(core, params, index, &args, sources?, false)
         };
         let Some(mut keys) = t.receivers.iter().copied().map(&mut receiver)
             .collect::<Option<Vec<_>>>() else { continue };

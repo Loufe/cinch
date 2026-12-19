@@ -2118,6 +2118,27 @@ impl ClassSlab {
         if right == generic { Some(left) } else if left == generic { Some(right) } else { None }
     }
 
+    // An unannotated integer literal defaults to Int only after the other
+    // occurrences of its binder have supplied their types.
+    fn default_integer(core: &CoreSlab, node: usize) -> bool {
+        core.tag[node] == CORE_LIT_INT && core.rep[node] != crate::type_slab::CT_BOOL
+            && core.nominals.binary_search_by_key(&(node as u32), |&(n, _)| n).is_err()
+    }
+
+    fn binder_type(&self, core: &CoreSlab, params: &[u64], index: &mut CallIndex,
+                   args: &[usize], sources: &[signatures::Source], mut literal: bool) -> Option<u64> {
+        let mut common = 0;
+        for source in sources {
+            let &arg = args.get(source.slot)?;
+            if source.path.is_empty() && Self::default_integer(core, arg) {
+                literal = true;
+            } else if let Some(ty) = self.source_type(core, params, index, arg, source) {
+                common = self.common_type(common, ty)?;
+            }
+        }
+        if common != 0 { Some(common) } else { literal.then(|| fnv1a(b"Int")) }
+    }
+
     fn source_type(&self, core: &CoreSlab, params: &[u64], index: &mut CallIndex, arg: usize,
                    source: &signatures::Source) -> Option<u64> {
         let mut ty = self.argument_hash(core, params, index, arg)?;
@@ -2194,14 +2215,7 @@ impl ClassSlab {
                                 if let Some(&known) = index.projected.get(&(arg, param)) { break known?; }
                                 index.projected.insert((arg, param), None);
                                 let args = index.arguments(core, arg);
-                                let mut common = 0;
-                                for source in sources {
-                                    let actual = *args.get(source.slot)?;
-                                    if let Some(ty) = self.source_type(core, params, index, actual, source) {
-                                        common = self.common_type(common, ty)?;
-                                    }
-                                }
-                                if common == 0 { return None; }
+                                let common = self.binder_type(core, params, index, &args, sources, false)?;
                                 index.projected.insert((arg, param), Some(common));
                                 break common;
                             }
@@ -2220,7 +2234,16 @@ impl ClassSlab {
                         self.infer_method_arguments(core, params, arg, method, &args, index)?;
                         break index.results.get(&arg).copied().flatten()?;
                     }
-                    self.signatures.result(id, applied)?
+                    if let Some(known) = self.signatures.result(id, applied) { break known; }
+                    if applied != self.signatures.parameters(id).len() { return None; }
+                    let original = self.signatures.origins.get(&id).copied().unwrap_or(id);
+                    let sources = self.signatures.outputs.get(&(original, 0))?;
+                    if let Some(&known) = index.results.get(&arg) { break known?; }
+                    index.results.insert(arg, None);
+                    let args = index.arguments(core, arg);
+                    let ty = self.binder_type(core, params, index, &args, sources, false)?;
+                    index.results.insert(arg, Some(ty));
+                    ty
                 }
                 _ if applied != 0 => return None,
                 CORE_LET if (core.data_b[arg] as usize) < arg => { arg = core.data_b[arg] as usize; continue; }
@@ -2280,8 +2303,13 @@ impl ClassSlab {
         let class = self.classes[method.class_id as usize];
         if class.arity > 4 { return None; }
         let mut query = DictGoalQuery { class_id: method.class_id, arity: class.arity as u8, ..Default::default() };
+        let mut literals = [false; 4];
         for &MethodArgument { slot, parameter: i, applied } in method.slots(&self.argument_slots) {
             let Some(&arg) = args.get(slot) else { continue };
+            if applied == 0 && Self::default_integer(core, arg) {
+                literals[i] = true;
+                continue;
+            }
             let Some(h) = self.argument_hash(core, params, index, arg) else { continue };
             let h = if applied == 0 {
                 self.reduce_type_family(h, &[]).unwrap_or(h)
@@ -2289,6 +2317,9 @@ impl ClassSlab {
                 self.constructor_key(h, applied)?
             };
             query.arg_hashes[i] = self.common_type(query.arg_hashes[i], h)?;
+        }
+        for (ty, literal) in query.arg_hashes.iter_mut().zip(literals) {
+            if literal && *ty == 0 { *ty = fnv1a(b"Int"); }
         }
         // Preserve the actual result before dictionary lookup erases
         // element types for instances polymorphic in their arguments.

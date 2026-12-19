@@ -364,6 +364,13 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
             }
             let mut node = output;
             let result = slab.signature_type(scope, ast, tokens, node, &mut batch.facts);
+            // Projection zero denotes the result itself. A bare constrained
+            // binder can be recovered from the same argument paths as a
+            // constructor's type parameters (numbered from one).
+            if ast.tag.get(node) == Some(&AST_TY_VAR)
+                && constrained(ast, tokens, sig.sig_node as usize, tokens.hash[ast.tok[node] as usize]) {
+                sources(scope, ast, tokens, signature, node, |source| batch.outputs.push(((id, 0), source)));
+            }
             // A constructor can pick out a single type parameter even
             // when the complete application is open or has nested arguments.
             let mut head = node;
