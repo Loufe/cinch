@@ -243,38 +243,45 @@ zip-args-to-subst-at idx env pats args = case (pats, args) of
       other -> None)
   other -> (env, None)
 
--- Collect all referenced global names inside a CoreTerm
-collect-term-refs: Nat -> CoreTerm -> List String
-collect-term-refs fuel term =
-  if fuel == 0 then [] else
+-- Collect call edges in first-use order and remember which definitions
+-- can require a second, path-sensitive walk for local recursion. References
+-- in implicit type arguments contain no recursive function bindings.
+data CallSummary = {
+  reversed-edges: List String,
+  needs-local-check: Bool,
+}
+
+require-local-check: CallSummary -> CallSummary
+require-local-check summary = if summary.needs-local-check then summary else CallSummary (summary.reversed-edges) True
+
+record-edge: HashMap String CoreDefinition -> String -> CallSummary -> CallSummary
+record-edge definitions name summary = case hash-map-lookup name definitions of
+  None -> summary
+  Some _ -> if total-core-has name (summary.reversed-edges) then summary
+    else CallSummary (name : (summary.reversed-edges)) (summary.needs-local-check)
+
+collect-term-refs: Nat -> HashMap String CoreDefinition -> CoreTerm -> CallSummary -> CallSummary
+collect-term-refs fuel definitions term summary =
+  if fuel == 0 then require-local-check summary else
   case term of
-    CUse _ _ (GlobalSymbol name) role _ -> if role == "constructor" then [] else [name]
-    CQualifiedUse _ _ (GlobalSymbol name) role _ _ -> if role == "constructor" then [] else [name]
-    CMethod _ _ name _ _ _ _ -> [name]
-    other -> collect-terms-refs (fuel - 1) (term-children other)
+    CUse _ _ (GlobalSymbol name) role _ -> if role == "constructor" then summary else record-edge definitions name summary
+    CQualifiedUse _ _ (GlobalSymbol name) role _ _ -> if role == "constructor" then summary else record-edge definitions name summary
+    CMethod _ _ name _ _ _ _ -> record-edge definitions name summary
+    CRecursiveFunctions _ _ _ _ ->
+      collect-terms-refs (fuel - 1) definitions (term-children term) (require-local-check summary)
+    other -> collect-terms-refs (fuel - 1) definitions (term-children other) summary
 
-collect-terms-refs: Nat -> List CoreTerm -> List String
-collect-terms-refs fuel ts =
-  if fuel == 0 then [] else
+collect-terms-refs: Nat -> HashMap String CoreDefinition -> List CoreTerm -> CallSummary -> CallSummary
+collect-terms-refs fuel definitions ts summary =
+  if fuel == 0 then require-local-check summary else
   case ts of
-    [] -> []
-    t : rest -> collect-term-refs (fuel - 1) t <> collect-terms-refs (fuel - 1) rest
+    [] -> summary
+    t : rest -> collect-terms-refs (fuel - 1) definitions rest (collect-term-refs (fuel - 1) definitions t summary)
 
-unique-strs: List String -> List String
-unique-strs xs = unique-strs-acc xs []
-
-unique-strs-acc: List String -> List String -> List String
-unique-strs-acc xs seen = case xs of
-  [] -> reverse seen
-  x : rest -> if total-core-has x seen then unique-strs-acc rest seen else unique-strs-acc rest (x : seen)
-
-collect-def-refs: CoreDefinition -> List String
-collect-def-refs def = unique-strs (collect-clauses-refs (def.clauses))
-
-collect-clauses-refs: List CoreClause -> List String
-collect-clauses-refs cs = case cs of
-  [] -> []
-  (CoreClause _ _ body) : rest -> collect-term-refs 2048 body <> collect-clauses-refs rest
+collect-clauses-refs: HashMap String CoreDefinition -> List CoreClause -> CallSummary -> CallSummary
+collect-clauses-refs definitions cs summary = case cs of
+  [] -> summary
+  (CoreClause _ _ body) : rest -> collect-clauses-refs definitions rest (collect-term-refs 2048 definitions body summary)
 
 collect-term-div-effect-refs: Nat -> CoreTerm -> Bool
 collect-term-div-effect-refs fuel term =
@@ -708,19 +715,22 @@ any-def-has-decreases ds defs = case defs of
 -- ---------------------------------------------------------------------------
 -- SCC decomposition & redundant-diverges propagation
 
-build-call-graph: List CoreDefinition -> HashMap String CoreDefinition -> HashMap String (List String) -> HashMap String (List String) -> (HashMap String (List String), HashMap String (List String))
-build-call-graph defs all-names fwd bwd = case defs of
-  [] -> (fwd, bwd)
-  d : rest ->
-    let refs = filter-in-set all-names (collect-def-refs d) in
-    build-call-graph rest all-names (hash-map-insert (d.name) refs fwd) (reverse-graph-edges (d.name) refs bwd)
+data CallGraph = {
+  callees: HashMap String (List String),
+  callers: HashMap String (List String),
+  local-owners: HashMap String (),
+}
 
-filter-in-set: HashMap String CoreDefinition -> List String -> List String
-filter-in-set allowed xs = case xs of
-  [] -> []
-  x : rest -> case hash-map-lookup x allowed of
-    Some _ -> x : filter-in-set allowed rest
-    None -> filter-in-set allowed rest
+build-call-graph: List CoreDefinition -> HashMap String CoreDefinition -> CallGraph -> CallGraph
+build-call-graph defs indexed graph = case defs of
+  [] -> graph
+  d : rest -> case collect-clauses-refs indexed (d.clauses) (CallSummary [] False) of
+    CallSummary edges local ->
+      let refs = reverse edges
+          fwd = hash-map-insert (d.name) refs (graph.callees)
+          bwd = reverse-graph-edges (d.name) refs (graph.callers)
+          owners = if local then hash-map-insert (d.name) () (graph.local-owners) else graph.local-owners
+      in build-call-graph rest indexed (CallGraph fwd bwd owners)
 
 map-scc-defs: List String -> HashMap String CoreDefinition -> List CoreDefinition
 map-scc-defs members all-defs = case members of
@@ -750,27 +760,27 @@ termination-attributes ds = case ds of
   other : rest -> termination-attributes rest
 
 -- Probe each definition & check non-diverges ones
-process-sccs: CompileTuning -> String -> List Decl -> Store -> HashMap String (List String) -> HashMap String CoreDefinition -> List (List String) -> (List CandidateInfo, List String, Store)
-process-sccs tuning home ds st fwd all-defs sccs = case sccs of
+process-sccs: CompileTuning -> String -> List Decl -> Store -> CallGraph -> HashMap String CoreDefinition -> List (List String) -> (List CandidateInfo, List String, Store)
+process-sccs tuning home ds st graph all-defs sccs = case sccs of
   [] -> ([], [], st)
   members : rest ->
-    let (more-cands, more-proved, st1) = process-sccs tuning home ds st fwd all-defs rest in
+    let (more-cands, more-proved, st1) = process-sccs tuning home ds st graph all-defs rest in
     let scc-defs = map-scc-defs members all-defs in
     let any-div = any-def-diverges ds scc-defs in
     let st2 = if any-div && any-def-jpl tuning home ds scc-defs then report-jpl-diverges ds scc-defs st1 else st1 in
     if not any-div then
       let hd = head-def scc-defs in
-      case verify-scc-terminates st2 ds empty-term-env fwd scc-defs of
+      case verify-scc-terminates st2 ds empty-term-env (graph.callees) scc-defs of
         Some reason -> (more-cands, more-proved, add-error (hd.s) reason st2)
         None ->
-          if check-all-local-groups st2 scc-defs then (more-cands, more-proved, st2)
+          if check-all-local-groups st2 (graph.local-owners) scc-defs then (more-cands, more-proved, st2)
           else (more-cands, more-proved, add-error (hd.s) ("local recursive function in `" <> short-global-name (hd.name) <> "` must terminate (add `#[decreases(...)]` or `#[diverges]`)") st2)
     else
       -- Non-fatal probe for #[diverges] members in this SCC.
       -- Matches seed: non-#[diverges] members in a mixed non-cancellable SCC
       -- are allowed because #[diverges] breaks the mutual recursion cycle.
-      let scc-ok = case verify-scc-terminates st2 ds empty-term-env fwd scc-defs of None -> True; Some _ -> False in
-      let locals-ok = check-all-local-groups st2 scc-defs in
+      let scc-ok = case verify-scc-terminates st2 ds empty-term-env (graph.callees) scc-defs of None -> True; Some _ -> False in
+      let locals-ok = check-all-local-groups st2 (graph.local-owners) scc-defs in
       if scc-ok && locals-ok then
         let new-cands = make-candidates home ds scc-defs True in
         (new-cands <> more-cands, members <> more-proved, st2)
@@ -803,10 +813,13 @@ report-jpl-diverges ds defs st = case defs of
           else st in
     report-jpl-diverges ds rest st1
 
-check-all-local-groups: Store -> List CoreDefinition -> Bool
-check-all-local-groups st defs = case defs of
+check-all-local-groups: Store -> HashMap String () -> List CoreDefinition -> Bool
+check-all-local-groups st owners defs = case defs of
   [] -> True
-  d : rest -> verify-all-local-groups st (collect-all-local-groups-def empty-term-env d) && check-all-local-groups st rest
+  d : rest -> (case hash-map-lookup (d.name) owners of
+    None -> True
+    Some _ -> verify-all-local-groups st (collect-all-local-groups-def empty-term-env d))
+    && check-all-local-groups st owners rest
 
 make-candidates: String -> List Decl -> List CoreDefinition -> Bool -> List CandidateInfo
 make-candidates home ds defs self-ok = case defs of
@@ -855,10 +868,12 @@ check-termination-and-redundant-diverges tuning home ds _ specs all-defs st =
   let defs = filter-runtime-defs skipped all-defs in
   let names = map (\d -> (d: CoreDefinition).name) defs in
   let indexed = core-def-index defs in
-  let (fwd, bwd) = build-call-graph defs indexed hash-map-empty hash-map-empty in
+  let graph = build-call-graph defs indexed (CallGraph hash-map-empty hash-map-empty hash-map-empty) in
+  let fwd = graph.callees in
+  let bwd = graph.callers in
   let sccs = reverse (fold-graph-components fwd bwd names (\_ _ members acc -> members : acc) []) in
   let attrs = termination-attributes ds in
-  case process-sccs tuning home attrs st fwd indexed sccs of
+  case process-sccs tuning home attrs st graph indexed sccs of
     ([], _, checked) -> ([], checked)
     (cands, proved, checked) ->
       let residual = subtract-proved proved (collect-initial-div attrs defs) in
