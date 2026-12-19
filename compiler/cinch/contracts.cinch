@@ -25,7 +25,7 @@ export interface-headers, interface-fixity-header, interface-fixity-headers, int
 export overload-candidates, overload-references, sequencing-providers, materialize-externals, reference-index, reference-index-from, referenced, declaration-references, param-references, type-references, expr-references, imported-class-references, kernel-references
 export ImportedClasses (..), imported-classes, imported-class-row
 export prepare-imported-class-methods, imported-class-methods
-export PreparedExternals (..), prepare-externals, prepared-externals-all, select-externals, has-native-proof-roots
+export PreparedExternals (..), prepare-externals, extend-externals, prepared-externals-all, select-externals, has-native-proof-roots
 export materialize-native-instances, materialize-native-instance-extension, materialize-native-proof-extension, restore-external
 
 zero: Span
@@ -166,21 +166,29 @@ data PreparedExternals = {
   field0: List Decl,
   field1: List (Nat, Decl),
   field2: HashMap String (List (Nat, Decl)),
+  next-position: Nat,
 }
 prepare-externals: List Decl -> PreparedExternals
-prepare-externals declarations = index-externals declarations declarations 0 [] hash-map-empty
+prepare-externals declarations = extend-externals (PreparedExternals [] [] hash-map-empty 0) declarations
 
-index-externals: List Decl -> List Decl -> Nat -> List (Nat, Decl) -> HashMap String (List (Nat, Decl)) -> PreparedExternals
-index-externals original declarations position kept index = case declarations of
-  [] -> PreparedExternals original (reverse kept) index
+extend-externals: PreparedExternals -> List Decl -> PreparedExternals
+extend-externals prior additions = case additions of
+  [] -> prior
+  _ -> case prior of
+    PreparedExternals original kept index position ->
+      index-externals (original <> additions) kept additions position [] index
+
+index-externals: List Decl -> List (Nat, Decl) -> List Decl -> Nat -> List (Nat, Decl) -> HashMap String (List (Nat, Decl)) -> PreparedExternals
+index-externals original prefix declarations position kept index = case declarations of
+  [] -> PreparedExternals original (prefix <> reverse kept) index position
   declaration : rest -> case declaration of
     DExternal sp name category syntax metadata ->
       let earlier = (case hash-map-lookup name index of Some prior -> prior; None -> []) in
-      index-externals original rest (position + 1) kept (hash-map-insert name ((position, declaration) : earlier) index)
-    other -> index-externals original rest (position + 1) ((position, declaration) : kept) index
+      index-externals original prefix rest (position + 1) kept (hash-map-insert name ((position, declaration) : earlier) index)
+    other -> index-externals original prefix rest (position + 1) ((position, declaration) : kept) index
 
 prepared-externals-all: PreparedExternals -> List Decl
-prepared-externals-all (PreparedExternals original _ _) = original
+prepared-externals-all (PreparedExternals original _ _ _) = original
 
 has-native-proof-roots: List Decl -> Bool
 has-native-proof-roots = any (\d -> case d of DSource _ "#native-proof-roots" _ -> True; _ -> False)
@@ -189,7 +197,7 @@ has-native-proof-roots = any (\d -> case d of DSource _ "#native-proof-roots" _ 
 -- once per name, including native roots absent from the external index.
 -- Restore source order before merging so hash iteration cannot break ties.
 select-externals: HashMap String Bool -> PreparedExternals -> List Decl
-select-externals refs (PreparedExternals original kept index) =
+select-externals refs (PreparedExternals original kept index _) =
   if native-root-requested (\name -> referenced name refs) original then original else
     case foldr (collect-external index) (Some []) (hash-map-keys refs) of
       None -> original

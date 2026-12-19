@@ -11,7 +11,7 @@ import cinch/report (Diagnostic)
 import cinch/load (LoadedInterface, loaded-entry, validate-interface-set, ValidatedInterfaces, canonical-interface-validation)
 import cinch/inputs (embedded-library-home)
 import cinch/contracts (public-global, interface-fixity-header, interface-declarations, overload-references, materialize-externals, reference-index, reference-index-from, referenced, declaration-references, imported-class-references, kernel-references)
-import cinch/contracts (prepare-externals, prepared-externals-all, select-externals, has-native-proof-roots)
+import cinch/contracts (prepare-externals, extend-externals, prepared-externals-all, select-externals, has-native-proof-roots)
 import cinch/parse/token (indexed-exported-fixities)
 import cinch/parse/island (try-resolve-syntax-island)
 import text/lex (span-start, span-end)
@@ -19,7 +19,7 @@ import text/lex/token (Span)
 import text/scan (string-drop, string-starts-with, string-strip)
 import cinch/document
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (any, find-map, foldl, reverse)
+import data/list (any, filter, find-map, foldl, reverse)
 import data/machine (checked-u64-to-i64)
 import data/nat (nat-from-i64)
 import algebra/semigroup
@@ -36,6 +36,7 @@ import cinch/resolve/scope (select-phase, short-name, source-effect-name, stage-
 import cinch/resolve/scope (vector-alternative, view-index, visible-lookup, visible-origin, visible-scopes, split-symbol-slash)
 
 export MacroNamespaces (..), lookup-macro, macro-namespaces, mutation-source-spelling
+export ResolutionCache, empty-resolution-cache, prepare-resolution-cache, add-resolution-scope
 export PreparedScope (..), prepare-interface-scope, prepare-admitted-resolution-with, prepare-admitted-resolution, render-cycle, resolve-admitted-signature-overlays
 export resolve-checked-mutation-selector, resolve-overlay-with, resolve-program, resolve-program-with
 export resolve-signature-overlays, source-import-closure, stage-operation-available, unshadowed-interfaces
@@ -1087,8 +1088,7 @@ interface-scope: LoadedInterface -> Bool -> (Scoped, Module)
 interface-scope i exposed =
   (Scoped (i.name) (if exposed then interface-bindings i else []) (interface-declarations i) [] (interface-abstracts i), interface-fixity-header i)
 
--- Only the interface's own lexical surface is independent of the client.
--- Never reuse the merged declaration index or a client's shadowing decision.
+-- A single interface scope can be reused independently of admission order.
 data PreparedScope = {
   scope-hash: String,
   scope-member: Scoped,
@@ -1159,23 +1159,77 @@ resolve-admitted-signature-overlays p admitted checked = case admitted of
 -- for the session. The result records whether the resolved program kept
 -- the original package declarations in order.
 prepare-admitted-resolution: Result String ValidatedInterfaces -> (Program -> List LoadedInterface -> (Program, List Diagnostic, Bool))
-prepare-admitted-resolution admitted = prepare-admitted-resolution-with hash-map-empty admitted
+prepare-admitted-resolution admitted = prepare-admitted-resolution-with empty-resolution-cache admitted
 
-prepare-admitted-resolution-with: HashMap String PreparedScope -> Result String ValidatedInterfaces -> (Program -> List LoadedInterface -> (Program, List Diagnostic, Bool))
+-- Keep only the worker's validated base outside the request arena. Layer
+-- scopes may be reused individually even when admission reorders interfaces.
+data ResolutionCache = {
+  cached-scopes: HashMap String PreparedScope,
+  cached-prefix: Option (List LoadedInterface, PreparedDeclarations),
+}
+
+empty-resolution-cache: ResolutionCache
+empty-resolution-cache = ResolutionCache hash-map-empty None
+
+prepare-resolution-cache: HashMap String PreparedScope -> ValidatedInterfaces -> ResolutionCache
+prepare-resolution-cache scopes ready =
+  let ordered = ready.interfaces-members in
+  ResolutionCache scopes (Some (ordered, extend-declarations scopes initial-declarations ordered))
+
+add-resolution-scope: PreparedScope -> ResolutionCache -> ResolutionCache
+add-resolution-scope entry (ResolutionCache scopes prefix) =
+  ResolutionCache (hash-map-insert (entry.scope-header.name) entry scopes) prefix
+
+-- Declaration positions determine precedence. Reuse requires the exact
+-- ordered prefix, even when every individual digest is already cached.
+resolution-suffix: List LoadedInterface -> List LoadedInterface -> Option (List LoadedInterface)
+resolution-suffix prefix ordered = case prefix of
+  [] -> Some ordered
+  expected : more -> case ordered of
+    current : rest | expected.name == current.name && expected.hash == current.hash -> resolution-suffix more rest
+    _ -> None
+
+initial-declarations: PreparedDeclarations
+initial-declarations =
+  let records = imported-record-symbols builtin-declarations in
+  PreparedDeclarations (prepare-externals builtin-declarations) records (reference-index records) hash-map-empty hash-map-empty hash-map-empty
+
+extend-declarations: HashMap String PreparedScope -> PreparedDeclarations -> List LoadedInterface -> PreparedDeclarations
+extend-declarations cached prior additions = case additions of
+  [] -> prior
+  _ -> case prior of
+    PreparedDeclarations externals records indexed headers imported scopes ->
+      let known = reference-index-from (map (\r -> (r: LoadedInterface).name) additions) imported in
+      case interface-contexts cached known additions of
+        (members, extra-headers) ->
+          let
+            extra = scoped-decls members
+            added = imported-record-symbols extra
+            -- The last occurrence of a record determines its position.
+            names = (case added of
+              [] -> records
+              _ -> let seen = reference-index added in filter (\name -> not (referenced name seen)) records <> added)
+          in PreparedDeclarations (extend-externals externals extra) names (reference-index-from added indexed)
+            (index-module-names (reverse extra-headers) headers) known (scope-index members scopes)
+
+admitted-declarations: ResolutionCache -> List LoadedInterface -> PreparedDeclarations
+admitted-declarations (ResolutionCache cached prefix) ordered = case prefix of
+  Some (base, prepared) -> case resolution-suffix base ordered of
+    Some rest -> extend-declarations cached prepared rest
+    None -> extend-declarations cached initial-declarations ordered
+  None -> extend-declarations cached initial-declarations ordered
+
+prepare-admitted-resolution-with: ResolutionCache -> Result String ValidatedInterfaces -> (Program -> List LoadedInterface -> (Program, List Diagnostic, Bool))
 prepare-admitted-resolution-with cached admitted = case admitted of
   Err message -> \p checked -> (p, fail (p.span) message, False)
-  Ok ready -> let ordered = ready.interfaces-members in
-    let imported = reference-index (map (\r -> (r: LoadedInterface).name) ordered) in
-    case interface-contexts cached imported ordered of
-      (members, headers) ->
-        let scopes = scope-index members hash-map-empty
-            base = builtin-declarations <> scoped-decls members
-            records = imported-record-symbols base
-            prepared = PreparedDeclarations (prepare-externals base) records (reference-index records) (module-name-index headers) imported scopes
-        in \p checked -> let modules = p.modules in
-          if shadows-admitted-interface imported modules
-            then resolve-context-with None p (unshadowed-interfaces modules ordered) [] checked
-            else resolve-context-with (Some prepared) p ordered [] checked
+  Ok ready ->
+    let ordered = ready.interfaces-members
+        prepared = admitted-declarations cached ordered
+    in case prepared of
+      PreparedDeclarations _ _ _ _ imported _ -> \p checked -> let modules = p.modules in
+        if shadows-admitted-interface imported modules
+          then resolve-context-with None p (unshadowed-interfaces modules ordered) [] checked
+          else resolve-context-with (Some prepared) p ordered [] checked
 
 shadows-admitted-interface: HashMap String Bool -> List Module -> Bool
 shadows-admitted-interface imported modules = case modules of
