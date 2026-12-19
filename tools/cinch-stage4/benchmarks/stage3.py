@@ -19,9 +19,26 @@ ROOT = Path(__file__).resolve().parents[3]
 BUILDER = ROOT / "tools/cinch-stage4/target/release/cinch-stage4"
 
 
+def check_profile_names(stage, names):
+    # LLVM uses the input path when source_filename is absent. A shared
+    # synthetic name also aliases private helpers in unrelated modules.
+    owners = {}
+    for name in names:
+        ir = "main.ll" if name == "Main" else "unit.ll"
+        path = stage / "modules" / name.replace("/", "__") / ir
+        with path.open("rb") as source:
+            identity = next((line.strip() for line in source if line.startswith(b"source_filename = ")), None)
+        if not identity or b'""' in identity or b"/" in identity or b"\\" in identity:
+            raise RuntimeError(f"missing or path-dependent profile name for {name}: {identity!r}")
+        if identity in owners:
+            raise RuntimeError(f"{name} and {owners[identity]} share a profile name")
+        owners[identity] = name
+
+
 def materialize(stage, corpus):
     modules = json.loads((stage / "modules.json").read_text())["modules"]
     names = sorted(set(modules) - {"Main"}) + ["Main"]
+    check_profile_names(stage, names)
     manifest = []
     for name in names:
         path = name + ".cinch"
