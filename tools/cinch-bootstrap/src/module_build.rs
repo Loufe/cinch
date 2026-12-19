@@ -232,38 +232,68 @@ pub fn module_graph(files: BTreeMap<String, Vec<u8>>) -> Result<Graph, String> {
 /// Scheduling ready modules highest-weight-first (LPT) prioritizes modules
 /// that unblock the longest downstream chains.
 pub fn critical_path_weights(graph: &Graph) -> BTreeMap<String, u64> {
-    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (module, deps) in &graph.imports {
-        if module == "Main" {
-            continue;
+    // Reverse topological order means all clients have contributed their
+    // maximum weight before we add the module's own bytes.
+    let mut weights = BTreeMap::<String, u64>::new();
+    for name in graph.order.iter().rev().filter(|n| *n != "Main") {
+        let own = graph.sources.get(name).map_or(0, |source| source.len() as u64);
+        let weight = own.saturating_add(weights.get(name).copied().unwrap_or(0));
+        weights.insert(name.clone(), weight);
+        for dep in &graph.imports[name] {
+            if dep != "Main" && weight > weights.get(dep).copied().unwrap_or(0) {
+                weights.insert(dep.clone(), weight);
+            }
         }
-        for dep in deps {
-            dependents
-                .entry(dep.as_str())
-                .or_default()
-                .push(module.as_str());
-        }
-    }
-    let mut weights: BTreeMap<String, u64> = BTreeMap::new();
-    for name in graph.order.iter().rev() {
-        if name == "Main" {
-            continue;
-        }
-        let own = graph
-            .sources
-            .get(name)
-            .map(|b| b.len() as u64)
-            .unwrap_or(0);
-        let downstream = dependents
-            .get(name.as_str())
-            .into_iter()
-            .flatten()
-            .filter_map(|dep| weights.get(*dep).copied())
-            .max()
-            .unwrap_or(0);
-        weights.insert(name.clone(), own.saturating_add(downstream));
     }
     weights
+}
+
+// A module's index is also its scheduling priority. Only publication of
+// an immediate dependency can make a new module eligible for lookup.
+struct ModuleSchedule<'a> {
+    modules: Vec<(&'a String, u64)>,
+    index: BTreeMap<&'a str, usize>,
+    dependents: Vec<Vec<usize>>,
+    remaining: Vec<usize>,
+    ready: BTreeSet<usize>,
+}
+
+impl<'a> ModuleSchedule<'a> {
+    fn new(graph: &'a Graph) -> Self {
+        let weights = critical_path_weights(graph);
+        let mut modules: Vec<_> = graph.order.iter()
+            .filter(|n| *n != "Main")
+            .map(|name| (name, weights[name]))
+            .collect();
+        modules.sort_unstable_by_key(|&(name, weight)| (std::cmp::Reverse(weight), name));
+        let index: BTreeMap<_, _> = modules.iter().enumerate()
+            .map(|(i, (name, _))| (name.as_str(), i))
+            .collect();
+        let mut dependents = vec![Vec::new(); modules.len()];
+        let mut remaining = vec![0; modules.len()];
+        let mut ready = BTreeSet::new();
+        for (i, &(name, _)) in modules.iter().enumerate() {
+            for dep in &graph.imports[name] {
+                if dep != "Main" {
+                    dependents[index[dep.as_str()]].push(i);
+                    remaining[i] += 1;
+                }
+            }
+            if remaining[i] == 0 {
+                ready.insert(i);
+            }
+        }
+        Self { modules, index, dependents, remaining, ready }
+    }
+
+    fn published(&mut self, name: &str) {
+        for &client in &self.dependents[self.index[name]] {
+            self.remaining[client] -= 1;
+            if self.remaining[client] == 0 {
+                self.ready.insert(client);
+            }
+        }
+    }
 }
 
 pub fn fnv_decimal(data: &[u8]) -> String {
@@ -2188,24 +2218,10 @@ impl Builder {
     }
 
     fn walk(&mut self) -> Result<Vec<(String, Json)>, String> {
-        let weights = critical_path_weights(&self.config.graph);
-        let mut modules: Vec<_> = self
-            .config
-            .graph
-            .order
-            .iter()
-            .filter(|n| n.as_str() != "Main")
-            .cloned()
-            .collect();
-        modules.sort_by(|a, b| {
-            let wa = weights.get(a).copied().unwrap_or(0);
-            let wb = weights.get(b).copied().unwrap_or(0);
-            wb.cmp(&wa).then_with(|| a.cmp(b))
-        });
-        let mut queued = BTreeSet::new();
-        let mut completed = BTreeSet::new();
+        let config = self.config.clone();
+        let mut schedule = ModuleSchedule::new(&config.graph);
         let mut running = 0;
-        let mut misses = BTreeMap::new();
+        let mut misses = Vec::from_iter(schedule.modules.iter().map(|_| None));
         let mut compiling = BTreeSet::new();
         let mut starting = false;
         let mut requested = Vec::new();
@@ -2216,16 +2232,16 @@ impl Builder {
         loop {
             if errors.is_empty() {
                 let capacity = self.serve_pool.capacity();
-                for name in &modules {
-                    if misses.contains_key(name) {
-                        let weight = weights[name];
+                schedule.ready.retain(|&i| {
+                    let (name, weight) = schedule.modules[i];
+                    if misses[i].is_some() {
                         match dispatch_miss(
                             compiling.len(),
                             capacity,
                             self.pool.threads.len(),
                             starting,
                         ) {
-                            MissAction::Wait => {}
+                            MissAction::Wait => return true,
                             MissAction::Start => {
                                 let pool = self.serve_pool.clone();
                                 let tx = self.tx.clone();
@@ -2233,9 +2249,10 @@ impl Builder {
                                     let _ = tx.send(Event::WorkerReady(pool.start_worker()));
                                 });
                                 starting = true;
+                                return true;
                             }
                             MissAction::Compile => {
-                                let job = misses.remove(name).unwrap();
+                                let job = misses[i].take().unwrap();
                                 let config = self.config.clone();
                                 let pool = self.serve_pool.clone();
                                 compiling.insert(name.clone());
@@ -2248,17 +2265,13 @@ impl Builder {
                                 );
                             }
                         }
-                    } else if !queued.contains(name)
-                        && dispatch_before_restart(&self.config.graph.imports[name], &requested)
-                        && self.config.graph.imports[name]
-                            .iter()
-                            .all(|n| n == "Main" || completed.contains(n))
-                    {
-                        queued.insert(name.clone());
+                    } else {
+                        if !dispatch_before_restart(&self.config.graph.imports[name], &requested) {
+                            return true;
+                        }
                         running += 1;
                         let config = self.config.clone();
                         let cache_dir = self.cache.directory.clone();
-                        let weight = weights.get(name).copied().unwrap_or(0);
                         let name = name.clone();
                         let built = self.config.graph.closure[&name]
                             .iter()
@@ -2270,7 +2283,8 @@ impl Builder {
                             lookup_module(&config, &cache_dir, name, roots, built)
                         });
                     }
-                }
+                    false
+                });
             }
             drop(handoff.take());
             if running == 0 && !starting {
@@ -2294,7 +2308,9 @@ impl Builder {
                     compiling.remove(&name);
                     match result {
                         Ok(Front::Miss(job)) => {
-                            misses.insert(name, job);
+                            let i = schedule.index[name.as_str()];
+                            misses[i] = Some(job);
+                            schedule.ready.insert(i);
                         }
                         Err(e) => errors.push(e),
                         Ok(Front::Partial(b, text)) if self.roots_from(&text).is_empty() => {
@@ -2306,7 +2322,7 @@ impl Builder {
                             partial_modules.push(name.clone());
                             self.compiled += 1;
                             self.built.insert(name.clone(), Arc::new(b));
-                            completed.insert(name);
+                            schedule.published(&name);
                         }
                         Ok(Front::Partial(_, text)) | Ok(Front::Refused(text)) => {
                             let wanted = self.roots_from(&text);
@@ -2328,7 +2344,7 @@ impl Builder {
                                 if let Err(e) = self.prune_module_roots_to_pinned(&name) {
                                     errors.push(e);
                                 } else {
-                                    queued.remove(&name);
+                                    schedule.ready.insert(schedule.index[name.as_str()]);
                                 }
                             } else {
                                 errors.push(format!(
@@ -2376,7 +2392,7 @@ impl Builder {
                                 self.schedule_objects(&name, &b);
                             }
                             self.built.insert(name.clone(), Arc::new(b));
-                            completed.insert(name);
+                            schedule.published(&name);
                         }
                     }
                 }
@@ -3503,6 +3519,18 @@ mod tests {
         assert!(weights["Root"] > weights["Heavy"]);
         assert!(weights["Heavy"] > weights["Light"]);
         assert!(weights["Light"] > weights["Alone"]);
+
+        let mut schedule = ModuleSchedule::new(&graph);
+        let next = |s: &mut ModuleSchedule| s.ready.pop_first().map(|i| s.modules[i].0.clone());
+        assert_eq!(next(&mut schedule).as_deref(), Some("Root"));
+        schedule.published("Root");
+        assert_eq!(next(&mut schedule).as_deref(), Some("Heavy"));
+        assert_eq!(next(&mut schedule).as_deref(), Some("Light"));
+        schedule.published("Light");
+        assert_eq!(next(&mut schedule).as_deref(), Some("Alone"));
+        assert_eq!(next(&mut schedule), None);
+        schedule.published("Heavy");
+        assert_eq!(next(&mut schedule).as_deref(), Some("Leaf"));
     }
 
     #[test]
