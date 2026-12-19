@@ -36,6 +36,7 @@ import text/lex (span-line, span-col)
 import text/lex/token (Span)
 import algebra/semigroup
 import data/array
+import data/array-list (ArrayList, arraylist-empty, arraylist-length, arraylist-push, arraylist-set, arraylist-foldl)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-is-empty, hash-map-fold)
 import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size, chunk-list, flatten-lists)
 import cinch/target (TargetProfile)
@@ -71,7 +72,7 @@ import cinch/infer/body (add-binding, check-imported-refinements, class-kinds, c
 import cinch/infer/alloc (DataGraph, checked-data, checked-data-declaration, closed-conditional-scheme, collect-source-classes, conditional-precondition, register-with-verify, registration-index, source-class-kinds, source-default-definitions)
 import cinch/infer/laws (BodyErr, BodyOk, BodyOutcome, BodyWork, CheckFunctionWork, CheckMissingWork, ElaborationImports, InstanceBodyPlans, SourceBodyRun, SourceModuleRun, add-families, cache-body-context, check-body-work-parallel, check-corec-proof-rules-loop, checked-effects, checked-source-instances-with, data-graph, env-body-bindings, extend-external-families, families-of, has-native-source-header, imported-families, index-native-contracts, name-set, native-defining-header, proof-signatures, proof-syntax-concludes-bisim, proof-syntax-is-quantified, register-source-proofs, source-dictionary-instance-definitions, source-group-definitions, source-group-failed, source-group-instances, source-header-contracts-indexed, source-header-descriptions, source-header-primitives, source-publish-group, source-run-store, source-unit-declarations)
 
-export add-record-shape, attach-proof-equations, check-bodies, check-global-core, check-global-core-retaining, checked-nominal-data, codata-present, collect-body-work, collect-spec-record-defs, collect-usage, complete-runtime-data, conditional-declarations, env-instances, finish-bindings, has-imported-method-body, index-codata-cycles, instance-exports, module-has-jpl-profile, prepare-source-declarations-with, proof-declarations, record-declarations, record-definitions-present, record-shapes, source-body-definition-order, source-check-declarations, source-complete-native, source-module-core, source-module-families, unwrap-corec, unwrap-corec-declarations
+export add-record-shape, attach-proof-equations, check-bodies, check-global-core, check-global-core-retaining, codata-present, collect-body-work, collect-spec-record-defs, collect-usage, complete-runtime-data, conditional-declarations, env-instances, finish-bindings, has-imported-method-body, index-codata-cycles, instance-exports, module-has-jpl-profile, prepare-source-declarations-with, proof-declarations, record-declarations, record-definitions-present, record-shapes, source-body-definition-order, source-check-declarations, source-complete-native, source-module-core, source-module-families, unwrap-corec, unwrap-corec-declarations
 
 source-check-groups: CompileTuning -> ElaborationImports -> (Option TargetProfile, Nat, Bool, String, List SpecDef, List (String, String), Bool) -> DataGraph -> ImportedClasses -> List (String, Kind) -> ConstructorFamilies -> List Decl -> HashMap String (List (List Pat, Expr)) -> SourceDeclarationPlan -> List (List String) -> SourceBodyRun -> SourceBodyRun
 source-check-groups tuning imports vcfg graph rows classes families all clauses plan groups run =
@@ -695,45 +696,38 @@ check-global-core-retaining tuning kinds bindings instances datas definitions us
       in (checked, if store-error-count checked == 0 then Some typed else None)
     Some closed -> (add-error zero "a tactic lemma lacks its exact checked theorem definition" st, None)
     None -> (add-error zero (string-concat "global declaration environment is not closed: " (closure-refusal (headers.kinds) (globals.global-declarations) (kinds.effects) datas definitions)) st, None)
--- Reuse the schemes registered and checked above. Re-reading a surface
--- constructor type here would discard the exact nominal identities.
-nominal-runtime-data: Json -> TypeContext -> List CoreData -> Store -> (List CoreData, Store)
+-- Slots are assigned in reverse declaration order so discovery appends and
+-- the final fold restores the original prepend order. Only the resolved
+-- global name identifies a carrier, including across interface boundaries.
+data RuntimeCarriers = RuntimeCarriers (HashMap String U64) (ArrayList CoreData)
+register-carrier: RuntimeCarriers -> CoreData -> RuntimeCarriers
+register-carrier carriers entry = case carriers of
+  RuntimeCarriers slots entries -> RuntimeCarriers (hash-map-insert (core-data-name entry) (arraylist-length entries) slots) (arraylist-push entries entry)
+carrier-slot: String -> RuntimeCarriers -> Option U64
+carrier-slot name carriers = case carriers of
+  RuntimeCarriers slots entries -> hash-map-lookup name slots
+carrier-count: RuntimeCarriers -> U64
+carrier-count carriers = case carriers of
+  RuntimeCarriers slots entries -> arraylist-length entries
+runtime-data-present: String -> RuntimeCarriers -> Bool
+runtime-data-present name carriers = case carrier-slot name carriers of
+  Some slot -> True
+  None -> False
+nominal-runtime-data: Json -> TypeContext -> RuntimeCarriers -> Store -> (RuntimeCarriers, Store)
 nominal-runtime-data rows kinds datas st = case rows of
   JArr row rest -> (case (field "kind" row, field "identity" row) of
     (JStr variety, JStr identity) -> if (variety == "data" || variety == "capability") && not (runtime-data-present (interface-global identity) datas) then
       (case imported-kinds kinds (field "parameters" row) st of
-        (params, checked) -> nominal-runtime-data rest kinds ((MkCoreData zero (interface-global identity) (kind-arrow params) params []) : datas) checked)
+        (params, checked) -> nominal-runtime-data rest kinds (register-carrier datas (MkCoreData zero (interface-global identity) (kind-arrow params) params [])) checked)
       else nominal-runtime-data rest kinds datas st
     other -> nominal-runtime-data rest kinds datas st)
   other -> (datas, st)
-runtime-data-present: String -> List CoreData -> Bool
-runtime-data-present name datas = any (\first -> name == core-data-name first) datas
-checked-nominal-data: List Decl -> TypeContext -> List CoreData -> Store -> (List CoreData, Store)
+checked-nominal-data: List Decl -> TypeContext -> RuntimeCarriers -> Store -> (RuntimeCarriers, Store)
 checked-nominal-data ds kinds datas st = case ds of
   [] -> (datas, st)
   (DExternal sp name category syntax metadata) : rest -> (case nominal-runtime-data (resolved-nominals metadata) kinds datas st of
     (more, checked) -> checked-nominal-data rest kinds more checked)
   other : rest -> checked-nominal-data rest kinds datas st
-replace-runtime-data: CoreData -> List CoreData -> List CoreData
-replace-runtime-data actual datas = case datas of
-  [] -> []
-  first : rest -> if core-data-name actual == core-data-name first then actual : rest else first : (replace-runtime-data actual rest)
--- Materialization may retain a constructor use while pruning the unused
--- source type-name declaration. Recover only complete PUBLIC defining
--- tables for carriers already checked above. Source names remain governed
--- by the resolver; partial/private tables remain abstract.
-complete-runtime-data-rows: Json -> List (String, Kind) -> TypeContext -> List CoreData -> Store -> (List CoreData, Store)
-complete-runtime-data-rows rows classes kinds datas st = case rows of
-  JArr row rest -> (case (field "identity" row, field "kind" row) of
-    (JStr identity, JStr variety) -> let name = interface-global identity in
-      if (variety == "data" || variety == "record") && runtime-data-present name datas && (case field "ctors" row of JArr first rest -> True; other -> False) && runtime-constructors-complete name (field "ctors" row) then
-        (case checked-data-declaration classes kinds [] [] (DExternal zero name "type" None row) st of
-          (Some actual, checked) -> (case constructor-carrier-data (field "ctors" row) kinds (replace-runtime-data actual datas) checked of
-            (more, seeded) -> complete-runtime-data-rows rest classes kinds more seeded)
-          (None, checked) -> complete-runtime-data-rows rest classes kinds datas checked)
-      else complete-runtime-data-rows rest classes kinds datas st
-    other -> complete-runtime-data-rows rest classes kinds datas st)
-  other -> (datas, st)
 -- A completed table names the carriers of its constructors' fields, and a
 -- program can reach one of those only through the constructor: it builds
 -- `ILabel`, and the family's description then covers `ITok`, whose field
@@ -741,25 +735,58 @@ complete-runtime-data-rows rows classes kinds datas st = case rows of
 -- resolved contract already proves those carriers are objects, exactly as
 -- a value's does (`nominal-runtime-data`), so they are registered the same
 -- way, and the next pass completes the public ones.
-constructor-carrier-data: Json -> TypeContext -> List CoreData -> Store -> (List CoreData, Store)
+constructor-carrier-data: Json -> TypeContext -> RuntimeCarriers -> Store -> (RuntimeCarriers, Store)
 constructor-carrier-data rows kinds datas st = case rows of
   JArr row rest -> (case nominal-runtime-data (resolved-nominals row) kinds datas st of
     (more, checked) -> constructor-carrier-data rest kinds more checked)
   other -> (datas, st)
--- Completing a table can register carriers whose own tables then need
--- completing, in an interface already passed, so the walk repeats until it
--- registers nothing. A program whose tables name no new carrier pays the
--- one walk it always did.
+-- Materialization can retain a constructor use without the source type
+-- declaration. Keep candidate tables in interface order, but check a table
+-- only once, when its carrier is reachable. Partial tables stay abstract.
+runtime-tables: Json -> ArrayList (String, Json) -> ArrayList (String, Json)
+runtime-tables rows tables = case rows of
+  JArr row rest -> (case (field "identity" row, field "kind" row, field "ctors" row) of
+    (JStr identity, JStr variety, JArr first tail) -> if variety == "data" || variety == "record" then
+      runtime-tables rest (arraylist-push tables (interface-global identity, row))
+      else runtime-tables rest tables
+    other -> runtime-tables rest tables)
+  other -> tables
+interface-tables: ArrayList (String, Json) -> Decl -> ArrayList (String, Json)
+interface-tables tables decl = case decl of
+  DInterface sp name hash metadata -> runtime-tables (field "types" (field "exports" metadata)) tables
+  other -> tables
+data CarrierPass = CarrierPass RuntimeCarriers (ArrayList (String, Json)) Store
+complete-table: List (String, Kind) -> TypeContext -> CarrierPass -> (String, Json) -> CarrierPass
+complete-table classes kinds pass table = case (pass, table) of
+  (CarrierPass carriers pending st, (name, row)) -> (case carrier-slot name carriers of
+    None -> CarrierPass carriers (arraylist-push pending table) st
+    Some slot -> if runtime-constructors-complete name (field "ctors" row) then
+      (case checked-data-declaration classes kinds [] [] (DExternal zero name "type" None row) st of
+        (Some actual, checked) -> (case carriers of
+          RuntimeCarriers slots entries -> (case arraylist-set entries slot actual of
+            Some updated -> (case constructor-carrier-data (field "ctors" row) kinds (RuntimeCarriers slots updated) checked of
+              (more, seeded) -> CarrierPass more pending seeded)
+            None -> CarrierPass carriers pending (add-error zero "invalid runtime carrier slot" checked)))
+        (None, checked) -> CarrierPass carriers pending checked)
+      else pass)
+-- A later table can reveal a field carrier from an earlier interface.
+-- Retry only deferred rows, and only while the reachable set grows.
 #[diverges]
+complete-tables: List (String, Kind) -> TypeContext -> RuntimeCarriers -> ArrayList (String, Json) -> Store -> (RuntimeCarriers, Store)
+complete-tables classes kinds carriers tables st =
+  let before = carrier-count carriers in
+  case arraylist-foldl (complete-table classes kinds) (CarrierPass carriers arraylist-empty st) tables of
+    CarrierPass more pending checked -> if carrier-count more == before || arraylist-length pending == 0 then (more, checked)
+      else complete-tables classes kinds more pending checked
 complete-runtime-data: List Decl -> List (String, Kind) -> TypeContext -> List CoreData -> Store -> (List CoreData, Store)
-complete-runtime-data ds classes kinds datas st = case complete-runtime-data-once ds classes kinds datas st of
-  (more, checked) -> if list-length more == list-length datas then (more, checked) else complete-runtime-data ds classes kinds more checked
-complete-runtime-data-once: List Decl -> List (String, Kind) -> TypeContext -> List CoreData -> Store -> (List CoreData, Store)
-complete-runtime-data-once ds classes kinds datas st = case ds of
-  [] -> (datas, st)
-  (DInterface sp name hash metadata) : rest -> (case complete-runtime-data-rows (field "types" (field "exports" metadata)) classes kinds datas st of
-    (more, checked) -> complete-runtime-data-once rest classes kinds more checked)
-  other : rest -> complete-runtime-data-once rest classes kinds datas st
+complete-runtime-data ds classes kinds datas st =
+  let initial = foldl register-carrier (RuntimeCarriers hash-map-empty arraylist-empty) (reverse datas) in
+  let (seeded, checked) = checked-nominal-data ds kinds initial st in
+  let (completed, final) = case store-errors checked of
+        [] -> complete-tables classes kinds seeded (foldl interface-tables arraylist-empty ds) checked
+        other -> (seeded, checked) in
+  case completed of
+    RuntimeCarriers slots entries -> (arraylist-foldl (\acc entry -> entry : acc) [] entries, final)
 conditional-declarations: List Decl -> List Decl
 conditional-declarations ds = case ds of
   [] -> []
