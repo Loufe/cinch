@@ -48,6 +48,7 @@ PROBES = [
 # base interface package and the corresponding library object at link time.
 LIBRARY_PROBES = [
     ("cinch_stage4/wide_words", 42),
+    ("cinch_stage4/wide_divisor", 42),
     ("cinch_stage4/descriptor_mask", 42),
     ("csr/specialized_niche", 42),
     ("opt_elision_and_niche/niche_disjoint_multi_payload_and_gap_nullary", 42),
@@ -197,7 +198,13 @@ def main():
             print(f"worker diagnostics match for {expected.decode()}")
         # Exercise distinct compilations in the same process, including
         # recovery from invalid input and cleanup between phase arenas.
-        requests = ["invalid"]
+        # Check both sides of NonZero. The wide divisor in LIBRARY_PROBES
+        # has the same low word as the invalid literal here.
+        zero = ROOT / "seed/tests/cinch/safe_division/a_zero_literal_divisor_is_refused.cinch"
+        shutil.copyfile(zero, work / "zero.cinch")
+        zero_diagnostics = work / "zero.ll.diagnostics"
+        requests = ["invalid", json.dumps(dict(client="ir", name="Main", source="zero.cinch",
+                                               ir="zero.ll", layers=[]))]
         outputs = []
         for i, (source, _) in enumerate(PROBES + LIBRARY_PROBES):
             path = f"input{i}.cinch"
@@ -252,6 +259,7 @@ def main():
         data = ("\n".join(requests) + "\nquit\n").encode()
         reference = None
         for compiler in (stage / "cinch", image):
+            zero_diagnostics.unlink(missing_ok=True)
             for ir in [*outputs, *entry_files, *layers]:
                 ir.unlink(missing_ok=True)
                 ir.with_suffix(".ll.diagnostics").unlink(missing_ok=True)
@@ -260,9 +268,11 @@ def main():
                  "--objects", stage / "serve-base-objects.json"],
                 input=data, cwd=work, capture_output=True, timeout=20, check=False,
             )
-            expected = b'ready\n{"status":1}\n' + b'{"status":0}\n' * (len(requests) - 1)
+            expected = b'ready\n{"status":1}\n{"status":4}\n' + b'{"status":0}\n' * (len(requests) - 2)
             if worker.returncode or worker.stdout != expected or worker.stderr:
                 raise RuntimeError(f"{compiler} failed the worker protocol probe: {worker!r}")
+            if "integer literal 0 is not a NonZero Nat" not in zero_diagnostics.read_text():
+                raise RuntimeError(f"{compiler} failed to diagnose the zero divisor")
             if any((work / "build" / ("entry" + suffix)).exists()
                    for suffix in (".cpk", ".manifest.json")):
                 raise RuntimeError(f"{compiler} wrote an unrequested standalone package")
