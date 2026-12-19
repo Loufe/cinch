@@ -536,7 +536,20 @@ fn delta_of_from_layers(
     Ok(delta)
 }
 
+// Score only workers already idle. Ties keep the previous most-recently
+// idle policy. These hints never replace layers in the request or bypass
+// the worker's own admission and content-key checks.
+fn warmest_worker<'a>(
+    idle: impl Iterator<Item = &'a BTreeSet<String>>,
+    keys: &[&str],
+) -> Option<usize> {
+    idle.enumerate()
+        .max_by_key(|(_, loaded)| keys.iter().filter(|&&key| loaded.contains(key)).count())
+        .map(|(index, _)| index)
+}
+
 struct ServeWorker {
+    loaded: BTreeSet<String>,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -586,6 +599,7 @@ impl ServeWorker {
         let mut line = String::new();
         match stdout.read_line(&mut line) {
             Ok(n) if n > 0 && line.trim() == "ready" => Ok(Some(Self {
+                loaded: BTreeSet::new(),
                 child,
                 stdin,
                 stdout,
@@ -709,10 +723,10 @@ impl ServeObjectPool {
         Ok(())
     }
 
-    fn checkout(&self) -> Result<Option<ServeWorker>, String> {
+    fn checkout(&self, keys: &[&str]) -> Result<Option<ServeWorker>, String> {
         let mut st = self.state.lock().map_err(|e| e.to_string())?;
-        if let Some(worker) = st.idle.pop() {
-            return Ok(Some(worker));
+        if let Some(index) = warmest_worker(st.idle.iter().map(|w| &w.loaded), keys) {
+            return Ok(Some(st.idle.remove(index)));
         }
         // A cache-only graph may reach the entry without a worker.
         if st.disabled {
@@ -732,7 +746,8 @@ impl ServeObjectPool {
         dependencies: &[String],
         built: &BTreeMap<String, Arc<Built>>,
     ) -> Result<Option<i32>, String> {
-        let Some(mut worker) = self.checkout()? else {
+        let keys: Vec<_> = dependencies.iter().map(|dep| built[dep].layer_sha256.as_str()).collect();
+        let Some(mut worker) = self.checkout(&keys)? else {
             return Ok(None);
         };
         let layers = array(dependencies.iter().map(|dep| {
@@ -769,6 +784,13 @@ impl ServeObjectPool {
         let request = pack_interfaces::canonical(&json::obj(fields));
         match worker.run_request(&request) {
             Ok(code) => {
+                if code == 0 || code == ROOTS_REQUESTED {
+                    for key in keys {
+                        if !worker.loaded.contains(key) {
+                            worker.loaded.insert(key.to_owned());
+                        }
+                    }
+                }
                 self.checkin(worker);
                 // A worker rejecting the protocol returns bad-args before
                 // parsing the source. Never retry a compilation refusal.
@@ -3499,6 +3521,20 @@ mod tests {
         drop(release);
         drop(pool);
         assert_eq!(results.into_iter().collect::<Vec<_>>(), ["frontend", "object"]);
+    }
+
+    #[test]
+    fn prefer_cached_layer_versions_without_waiting_for_a_busy_worker() {
+        let idle = [
+            BTreeSet::from(["old".to_owned(), "common".to_owned()]),
+            BTreeSet::from(["new".to_owned(), "common".to_owned()]),
+            BTreeSet::new(),
+        ];
+        assert_eq!(warmest_worker(idle.iter(), &["old", "common"]), Some(0));
+        assert_eq!(warmest_worker(idle.iter(), &["new", "common"]), Some(1));
+        assert_eq!(warmest_worker(idle.iter(), &["common"]), Some(1));
+        assert_eq!(warmest_worker(idle.iter(), &[]), Some(2));
+        assert_eq!(warmest_worker(idle[..0].iter(), &["common"]), None);
     }
 
     #[test]
