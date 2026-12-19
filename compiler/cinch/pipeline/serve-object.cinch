@@ -11,7 +11,7 @@ import cinch/ast (Module, module-name-index)
 import cinch/contracts (interface-fixity-header, interface-fixity-headers)
 import cinch/document (Json, JObj, JArr, JArrEnd, JStr, JNull, JBool, parse-json)
 import cinch/inputs (read-validated-interfaces)
-import cinch/infer/body (ContractCache, empty-contract-cache, cache-interface-contracts)
+import cinch/infer/body (ContractCache, NominalProjection, NominalIndex, add-projection, empty-nominal-index, project-interface, empty-contract-cache, cache-interface-contracts, with-nominal-index)
 import cinch/load (LoadedInterface, BaseInterfaceContext, prepare-base-interface-context, extend-validated-interfaces, validate-interfaces, load-packed-contract)
 import cinch/object (RuntimeObject, extend-runtime-object, read-object-unit-roots)
 import cinch/object/admission (read-runtime-object-client-mode)
@@ -44,6 +44,7 @@ data CachedLayer = {
   layer-iface: LoadedInterface,
   layer-fixity: Module,
   layer-delta: Json,
+  layer-projection: NominalProjection,
 }
 
 data LayerRef = {
@@ -68,6 +69,7 @@ data ServeObjectRequest = {
 data ServeObjectBase = {
   base-ctx: BaseInterfaceContext,
   base-provider: RuntimeObject,
+  base-nominals: NominalIndex,
   base-fixities: HashMap String Module,
   base-tuning: CompileTuning,
   base-inlining: Bool,
@@ -117,7 +119,7 @@ load-single-layer ref = case read-package-documents (ref.ref-cpk) of
       Ok iface -> case fs-read (path-from-string (ref.ref-delta)) of
         Err _ -> Err ("cannot read layer delta: " <> ref.ref-delta)
         Ok delta-bytes -> case parse-json (ref.ref-delta) delta-bytes of
-          Parsed delta-doc [] -> Ok (CachedLayer iface (interface-fixity-header iface) delta-doc)
+          Parsed delta-doc [] -> Ok (CachedLayer iface (interface-fixity-header iface) delta-doc (project-interface iface))
           _ -> Err ("invalid JSON in layer delta: " <> ref.ref-delta)
   Ok _ -> Err ("layer package must contain a single module: " <> ref.ref-cpk)
 
@@ -137,7 +139,7 @@ load-request-layers refs cache = case refs of
     None -> case load-single-layer ref of
       Err msg -> Err msg
       Ok loaded ->
-        let cache1 = WorkerCache (hash-map-insert (ref.ref-key) loaded (cache.layers)) (cache-interface-contracts (cache.contracts) (loaded.layer-iface)) in
+        let cache1 = WorkerCache (hash-map-insert (ref.ref-key) loaded (cache.layers)) (cache-interface-contracts (cache.contracts) (loaded.layer-projection)) in
         case load-request-layers rest cache1 of
           Err msg -> Err msg
           Ok (more, cache2) -> Ok (loaded : more, cache2)
@@ -196,12 +198,17 @@ run-served-module base contracts req layers =
                       Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
                       Parsed program [] -> case target-and-meta-view-io name profile bytes program of
                         Err msg -> write-failure ir msg pipeline-check-refused
-                        Ok view -> let check = prepare-object-client-cached contracts tuning profile admitted bytes in case check view of
-                          Err msg -> write-failure ir msg pipeline-check-refused
-                          Ok checked ->
-                            emit-served-library-object-tuned tuning profile inlining requested view
-                              check
-                              checked admitted bytes provider ir abi
+                        Ok view ->
+                          -- Assemble only this request's admitted layers. Other requests may
+                          -- have loaded different versions of the same module.
+                          let index = foldl (\acc l -> add-projection acc ((l: CachedLayer).layer-projection)) (base.base-nominals) layers
+                              check = prepare-object-client-cached (with-nominal-index contracts index) tuning profile admitted bytes
+                          in case check view of
+                            Err msg -> write-failure ir msg pipeline-check-refused
+                            Ok checked ->
+                              emit-served-library-object-tuned tuning profile inlining requested view
+                                check
+                                checked admitted bytes provider ir abi
                       Parsed program errors -> write-failure ir (render-bundle (Bundle name bytes errors)) pipeline-parse-failed
 
 #[diverges]
@@ -239,7 +246,9 @@ serve-object-worker-tuned tuning inlining profile manifest configuration =
           else
             let
               fixities = module-name-index (interface-fixity-headers ((base-ctx.base-validated).interfaces-members))
-              contracts = foldl cache-interface-contracts empty-contract-cache ((base-ctx.base-validated).interfaces-members)
-              base = ServeObjectBase base-ctx provider fixities tuning (effective-inlining tuning inlining) profile
+              projections = map project-interface ((base-ctx.base-validated).interfaces-members)
+              contracts = foldl cache-interface-contracts empty-contract-cache projections
+              nominals = foldl add-projection empty-nominal-index projections
+              base = ServeObjectBase base-ctx provider nominals fixities tuning (effective-inlining tuning inlining) profile
             in case ioWrite (string-to-bytes "ready\n") of
               _ -> serve-object-loop (string-to-bytes "\n") (string-to-bytes "\r") base (WorkerCache hash-map-empty contracts)

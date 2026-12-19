@@ -55,8 +55,9 @@ import cinch/infer/promoted (convert, convert-index, convert-promoted, imported-
 import cinch/infer/imports (context-add-alias, context-add-data-param-kinds, context-add-kind, context-add-promoted-ctor, context-add-promoted-fn, context-add-promoted-rejection, context-data-families, context-promoted-fns, context-set-data-families, context-set-type-families, contract-text, indexed)
 import cinch/infer/proof (array-or-ad-canonical, bind-family-pat-vars, closed-imported-kind, collect-pat-var-names-list, find-data-param-kinds, foreign-defining-owner, has-any-pdk, imported-kinds, imported-refinement, infer-nat-vars-in-arg, infer-nat-vars-in-pats, infer-pat-var-kinds, kernel-canonical-type, kind-arrow, kind-domains, param-data-kinds-of, register-nominal-kind, rewrite-wildcards-list, source-effect-kind, upsert-data-family, upsert-type-family)
 
-export ContractCache (..), empty-contract-cache, cache-interface-contracts
-export NominalStep, add-binding, applied-family, byte-length-body, check-defining-foreign-scheme, check-imported-constructor, check-imported-contract, check-imported-foreign-scheme, check-imported-refinements, check-imported-value, checked-imported-classes, class-kinds, clause-index, collect-body-contracts, collect-family-metadata, collect-nominal-kinds, collect-nominal-rows, context-add-total, context-native-transitions, context-with-import-indexes, context-with-native-transitions, core-value-scheme, decl-has-hint, decl-trust-contract, erase-intrinsic-param-guards, foreign-opaque-names, imported-foreign-row, imported-foreign-value, imported-runtime-class-kinds, indexed-clauses, json-length, json-rows, method-slot-valid, native-transition-instance, prepare-import-syntax, prepare-instance-syntax, prepare-interface-nominal-plan, qualify-foreign-type, register-foreign, register-imported-core-value, register-total-value, reverse-prepend, source-instance-nominals, source-native-transition-contracts, split-body-context, stage-generated-context, typed-class
+export ContractCache (..), empty-contract-cache, cache-interface-contracts, with-nominal-index
+export NominalProjection, NominalIndex (..), project-interface, empty-nominal-index, add-projection, project-interfaces
+export NominalStep, add-binding, applied-family, byte-length-body, check-defining-foreign-scheme, check-imported-constructor, check-imported-contract, check-imported-foreign-scheme, check-imported-refinements, check-imported-value, checked-imported-classes, class-kinds, clause-index, collect-body-contracts, collect-family-metadata, collect-nominal-kinds, collect-nominal-rows, context-add-total, context-native-transitions, context-with-import-indexes, context-with-native-transitions, core-value-scheme, decl-has-hint, decl-trust-contract, erase-intrinsic-param-guards, foreign-opaque-names, imported-foreign-row, imported-foreign-value, imported-runtime-class-kinds, indexed-clauses, json-length, json-rows, method-slot-valid, native-transition-instance, prepare-import-syntax, prepare-instance-syntax, qualify-foreign-type, register-foreign, register-imported-core-value, register-total-value, reverse-prepend, source-instance-nominals, source-native-transition-contracts, split-body-context, stage-generated-context, typed-class
 
 ctor-field-pdks: TypeContext -> TypeExpr -> PromotedDataKind
 ctor-field-pdks kinds ty = case ty of
@@ -796,19 +797,52 @@ method-slot-in owner name slot rows = case rows of
 -- kinds, constructor tags and field contracts in the current module.
 -- imported-scheme verifies the resolved document before using a qualified
 -- entry, or the exact scheme text before using a parse alone.
+-- Keep the rows and their plan together with the exact loaded interface.
+-- Only the plan is shared. Applying it still checks the current kind context.
+data NominalProjection = {
+  projected-interface: LoadedInterface,
+  projected-rows: List Json,
+  projected-plan: Option (List NominalStep),
+}
+data NominalIndex = {
+  nominal-rows: HashMap String (List Json),
+  nominal-plans: HashMap String (List NominalStep),
+}
+empty-nominal-index: NominalIndex
+empty-nominal-index = NominalIndex hash-map-empty hash-map-empty
+project-interface: LoadedInterface -> NominalProjection
+project-interface iface =
+  let rows = contract-usage-nominals (iface.doc)
+  in NominalProjection iface rows (prepare-interface-nominal-plan rows (iface.doc))
+
+-- ValidatedInterfaces guarantees unique module names. A failed projection
+-- leaves the plan absent so the original diagnostic walk runs unchanged.
+add-projection: NominalIndex -> NominalProjection -> NominalIndex
+add-projection (NominalIndex rows plans) (NominalProjection iface usage plan) =
+  let updated = case plan of
+        None -> plans
+        Some steps -> hash-map-insert (iface.name) steps plans
+  in NominalIndex (hash-map-insert (iface.name) usage rows) updated
+project-interfaces: List LoadedInterface -> NominalIndex
+project-interfaces interfaces =
+  foldl (\index iface -> add-projection index (project-interface iface)) empty-nominal-index interfaces
+
 data ContractCache = {
   ownership-rows: UsageCache,
   imported-syntax: HashMap String ImportedSyntax,
+  request-nominals: Option NominalIndex,
 }
 empty-contract-cache: ContractCache
-empty-contract-cache = ContractCache empty-usage-cache hash-map-empty
+empty-contract-cache = ContractCache empty-usage-cache hash-map-empty None
+with-nominal-index: ContractCache -> NominalIndex -> ContractCache
+with-nominal-index (ContractCache usage parsed _) index = ContractCache usage parsed (Some index)
 
-cache-interface-contracts: ContractCache -> LoadedInterface -> ContractCache
-cache-interface-contracts (ContractCache usage parsed) iface =
+cache-interface-contracts: ContractCache -> NominalProjection -> ContractCache
+cache-interface-contracts (ContractCache usage parsed _) (NominalProjection iface rows _) =
   let exports = field "exports" (iface.doc)
-      ownership = foldl cache-usage-row usage (contract-usage-nominals (iface.doc))
+      ownership = foldl cache-usage-row usage rows
       constructors = prepare-constructor-syntax (field "types" exports) parsed
-  in ContractCache ownership (prepare-instance-syntax (field "instances" exports) constructors)
+  in ContractCache ownership (prepare-instance-syntax (field "instances" exports) constructors) None
 
 prepare-constructor-syntax: Json -> HashMap String ImportedSyntax -> HashMap String ImportedSyntax
 prepare-constructor-syntax types parsed = case types of
