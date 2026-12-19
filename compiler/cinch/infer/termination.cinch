@@ -16,12 +16,12 @@ import text/lex/token (Span)
 import text/scan (string-contains, string-drop, string-ends-with, string-index-of, string-split-on, string-starts-with, string-strip)
 import text/show (nat-to-string)
 import cinch/ast (Decl, DCorec, DForeign, DInlineHint, DModuleProfile, DPrim, DProof, DSpec, decl-name)
-import cinch/index (fold-graph-components, graph-neighbors, reverse-graph-edges)
+import cinch/index (fold-graph-components, graph-walk, graph-neighbors, reverse-graph-edges)
 import cinch/proof (AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast, AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth, Proposition)
 import cinch/type/syntax (Store, UError, UType, add-error)
 import cinch/type (Scheme, mono, scheme-body)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CErasedApply, CGuard, CIf, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CUse, CoreData, CorePattern, CoreTerm, core-type, term-children)
-import cinch/core/ops (CoreClause, CoreDefinition, scheme-concludes-prop, total-core-has)
+import cinch/core/ops (CoreClause, CoreDefinition, core-def-index, scheme-concludes-prop, total-core-has)
 import cinch/logical (check-runtime-sct-reason, check-runtime-sct-scc-reason)
 import cinch/parallel (CompileTuning)
 import cinch/infer/termination/arith (MeasureExpr, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MVar, TermEnv, empty-term-env, with-hyp, prove-omega, prove-unsat, arith-var, decode-global-name, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id, parse-decreases-measures, eval-measure-at, type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, guard-measures-in-term, cond-branch-facts, has-diverge-effect)
@@ -60,14 +60,14 @@ has-inline-hint: String -> String -> List Decl -> Bool
 has-inline-hint wanted hint-name decls = case decls of
   [] -> False
   (DInlineHint _ name (Ok h)) : rest ->
-    (decl-matches-name name wanted && h == hint-name) || has-inline-hint wanted hint-name rest
+    (h == hint-name && decl-matches-name name wanted) || has-inline-hint wanted hint-name rest
   other : rest -> has-inline-hint wanted hint-name rest
 
 find-decreases-hint: String -> List Decl -> Option String
 find-decreases-hint wanted decls = case decls of
   [] -> None
   (DInlineHint _ name (Ok h)) : rest ->
-    if decl-matches-name name wanted && string-starts-with "decreases:" h then Some (string-drop 10 h)
+    if string-starts-with "decreases:" h && decl-matches-name name wanted then Some (string-drop 10 h)
     else find-decreases-hint wanted rest
   other : rest -> find-decreases-hint wanted rest
 
@@ -112,7 +112,7 @@ has-decl-lint: String -> String -> String -> List Decl -> Bool
 has-decl-lint wanted prefix code decls = case decls of
   [] -> False
   (DInlineHint _ name (Ok h)) : rest ->
-    if decl-matches-name name wanted && string-starts-with prefix h then
+    if string-starts-with prefix h && decl-matches-name name wanted then
       lint-code-in-raw code (string-drop-nat (string-length prefix) h) || has-decl-lint wanted prefix code rest
     else has-decl-lint wanted prefix code rest
   other : rest -> has-decl-lint wanted prefix code rest
@@ -714,57 +714,56 @@ any-def-has-decreases ds defs = case defs of
 -- ---------------------------------------------------------------------------
 -- SCC decomposition & redundant-diverges propagation
 
-build-call-graph: List CoreDefinition -> List String -> HashMap String (List String) -> HashMap String (List String) -> (HashMap String (List String), HashMap String (List String))
+build-call-graph: List CoreDefinition -> HashMap String CoreDefinition -> HashMap String (List String) -> HashMap String (List String) -> (HashMap String (List String), HashMap String (List String))
 build-call-graph defs all-names fwd bwd = case defs of
   [] -> (fwd, bwd)
   d : rest ->
     let refs = filter-in-set all-names (collect-def-refs d) in
     build-call-graph rest all-names (hash-map-insert (d.name) refs fwd) (reverse-graph-edges (d.name) refs bwd)
 
-filter-in-set: List String -> List String -> List String
+filter-in-set: HashMap String CoreDefinition -> List String -> List String
 filter-in-set allowed xs = case xs of
   [] -> []
-  x : rest -> if total-core-has x allowed then x : filter-in-set allowed rest else filter-in-set allowed rest
+  x : rest -> case hash-map-lookup x allowed of
+    Some _ -> x : filter-in-set allowed rest
+    None -> filter-in-set allowed rest
 
-map-scc-defs: List String -> List CoreDefinition -> List CoreDefinition
+map-scc-defs: List String -> HashMap String CoreDefinition -> List CoreDefinition
 map-scc-defs members all-defs = case members of
   [] -> []
-  n : rest -> case find-def-by-name n all-defs of
+  n : rest -> case hash-map-lookup n all-defs of
     Some d -> d : map-scc-defs rest all-defs
     None -> map-scc-defs rest all-defs
 
--- Propagate reaches-div backwards: if any def calls an initial div or div-effect fn, mark it
-propagate-div-step: List CoreDefinition -> List String -> (List String, Bool)
-propagate-div-step defs div-set = case defs of
-  [] -> (div-set, False)
-  d : rest ->
-    let (next-set, changed) = propagate-div-step rest div-set in
-    if total-core-has (d.name) next-set then (next-set, changed)
-    else if calls-any (collect-def-refs d) next-set || def-calls-diverge-effect d then
-      ((d.name) : next-set, True)
-    else (next-set, changed)
+-- Every caller reachable in the transpose from a residual divergence or
+-- a direct use of the effect can diverge. Reuse the call graph built for
+-- termination instead of collecting references again on every iteration.
+divergence-roots: List CoreDefinition -> List String -> List String
+divergence-roots defs roots = case defs of
+  [] -> roots
+  d : rest -> divergence-roots rest (if def-calls-diverge-effect d then (d.name) : roots else roots)
 
-calls-any: List String -> List String -> Bool
-calls-any refs targets = case refs of
-  [] -> False
-  r : rest -> total-core-has r targets || calls-any rest targets
-
-propagate-div-closure: Nat -> List CoreDefinition -> List String -> List String
-propagate-div-closure fuel defs div-set =
-  if fuel == 0 then div-set else
-  let (next, changed) = propagate-div-step defs div-set in
-  if changed then propagate-div-closure (fuel - 1) defs next else next
+-- Only these attributes affect the SCC checks. Preserve source order for
+-- the first matching decreases clause, including unqualified names.
+termination-attributes: List Decl -> List Decl
+termination-attributes ds = case ds of
+  [] -> []
+  (DInlineHint sp name (Ok h)) : rest ->
+    if h == "diverges" || string-starts-with "decreases:" h then
+      (DInlineHint sp name (Ok h)) : termination-attributes rest
+    else termination-attributes rest
+  (DModuleProfile sp tag) : rest -> (DModuleProfile sp tag) : termination-attributes rest
+  other : rest -> termination-attributes rest
 
 -- Probe each definition & check non-diverges ones
-process-sccs: CompileTuning -> String -> List Decl -> Store -> HashMap String (List String) -> List CoreDefinition -> List (List String) -> (List CandidateInfo, List String, Store)
+process-sccs: CompileTuning -> String -> List Decl -> Store -> HashMap String (List String) -> HashMap String CoreDefinition -> List (List String) -> (List CandidateInfo, List String, Store)
 process-sccs tuning home ds st fwd all-defs sccs = case sccs of
   [] -> ([], [], st)
   members : rest ->
     let (more-cands, more-proved, st1) = process-sccs tuning home ds st fwd all-defs rest in
     let scc-defs = map-scc-defs members all-defs in
     let any-div = any-def-diverges ds scc-defs in
-    let any-jpl = any-def-jpl tuning home ds scc-defs in
-    let st2 = if any-div && any-jpl then report-jpl-diverges ds scc-defs st1 else st1 in
+    let st2 = if any-div && any-def-jpl tuning home ds scc-defs then report-jpl-diverges ds scc-defs st1 else st1 in
     if not any-div then
       let hd = head-def scc-defs in
       case verify-scc-terminates st2 ds empty-term-env fwd scc-defs of
@@ -823,16 +822,16 @@ make-candidates home ds defs self-ok = case defs of
       CandidateInfo (d.name) (short-global-name (d.name)) (def-owner-mod home (d.name)) (d.s) self-ok : make-candidates home ds rest self-ok
     else make-candidates home ds rest self-ok
 
-emit-candidate-warnings: List Decl -> List String -> List CoreDefinition -> List CandidateInfo -> Store -> (List (String, String), Store)
-emit-candidate-warnings ds div-set defs cands st = case cands of
+emit-candidate-warnings: List Decl -> HashMap String (List String) -> HashMap String CoreDefinition -> HashMap String (List String) -> List CandidateInfo -> Store -> (List (String, String), Store)
+emit-candidate-warnings ds div-set defs fwd cands st = case cands of
   [] -> ([], st)
   c : rest ->
-    let (more-warns, st1) = emit-candidate-warnings ds div-set defs rest st in
+    let (more-warns, st1) = emit-candidate-warnings ds div-set defs fwd rest st in
     if not (c.ci-self-ok) then (more-warns, st1)
     else
-      let out-div = case find-def-by-name (c.ci-key) defs of
+      let out-div = case hash-map-lookup (c.ci-key) defs of
             Some def ->
-              def-calls-diverge-effect def || out-edge-reaches-div (c.ci-key) (collect-def-refs def) defs div-set
+              def-calls-diverge-effect def || out-edge-reaches-div (c.ci-key) (graph-neighbors fwd (c.ci-key)) div-set
             None -> True in
       if out-div then (more-warns, st1)
       else
@@ -849,25 +848,28 @@ emit-candidate-warnings ds div-set defs cands st = case cands of
             (more-warns, add-error (c.ci-span) (msg <> " (denied by `#[deny-warnings]`/`warn # error`: a warning in scope is a compile error)") st1)
           else ((c.ci-mod, msg) : more-warns, st1)
 
-out-edge-reaches-div: String -> List String -> List CoreDefinition -> List String -> Bool
-out-edge-reaches-div self-name refs defs div-set = case refs of
+out-edge-reaches-div: String -> List String -> HashMap String (List String) -> Bool
+out-edge-reaches-div self-name refs div-set = case refs of
   [] -> False
-  r : rest -> (r /= self-name && total-core-has r div-set) || out-edge-reaches-div self-name rest defs div-set
+  r : rest -> case hash-map-lookup r div-set of
+    Some _ | r /= self-name -> True
+    other -> out-edge-reaches-div self-name rest div-set
 
--- Note: For mutual SCCs, exclude calls within the same SCC or check reaches-div from the post-probe residual div set!
--- Filter initial div-set to exclude defs that are proved-terminating AND have no outgoing div deps iteratively (not needed: exclude `proved-names` when all defs in SCC proved!).
 check-termination-and-redundant-diverges: CompileTuning -> String -> List Decl -> List CoreData -> List Decl -> List CoreDefinition -> Store -> (List (String, String), Store)
 check-termination-and-redundant-diverges tuning home ds _ specs all-defs st =
   let skipped = skipped-decl-names ds specs in
   let defs = filter-runtime-defs skipped all-defs in
   let names = map (\d -> (d: CoreDefinition).name) defs in
-  let (fwd, bwd) = build-call-graph defs names hash-map-empty hash-map-empty in
+  let indexed = core-def-index defs in
+  let (fwd, bwd) = build-call-graph defs indexed hash-map-empty hash-map-empty in
   let sccs = reverse (fold-graph-components fwd bwd names (\_ _ members acc -> members : acc) []) in
-  let (cands, proved, st1) = process-sccs tuning home ds st fwd defs sccs in
-  let init-div = collect-initial-div ds defs in
-  let residual-div = subtract-proved proved init-div in
-  let div-closure = propagate-div-closure (list-length defs + 2) defs residual-div in
-  emit-candidate-warnings ds div-closure defs cands st1
+  let attrs = termination-attributes ds in
+  case process-sccs tuning home attrs st fwd indexed sccs of
+    ([], _, checked) -> ([], checked)
+    (cands, proved, checked) ->
+      let residual = subtract-proved proved (collect-initial-div attrs defs) in
+      case graph-walk bwd (divergence-roots defs residual) of
+        (reaches, _) -> emit-candidate-warnings ds reaches indexed fwd cands checked
 
 filter-runtime-defs: List String -> List CoreDefinition -> List CoreDefinition
 filter-runtime-defs skipped defs = case defs of
