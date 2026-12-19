@@ -289,6 +289,10 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
                 if ast.tag.get(arg) == Some(&AST_TY_VAR)
                     && constrained(ast, tokens, sig.sig_node as usize, tokens.hash[ast.tok[arg] as usize]) {
                     let receiver = batch.params.len() - start;
+                    // A wrapper can forward the constraint without calling
+                    // a method itself. Keep its direct receiver available
+                    // when specializing calls in the wrapper's body.
+                    batch.applied_receivers.push((id, receiver));
                     sources(scope, ast, tokens, signature, arg, |source| {
                         if source.slot != receiver { batch.receivers.push(((id, receiver), source)); }
                     });

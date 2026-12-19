@@ -38,6 +38,7 @@ PROBES = [
     ("arrays/array_test_interfaces", 0),
     ("cinch_stage4/tuple_rows", 70),
     ("cinch_stage4/tuple_borrow", 42),
+    ("cinch_stage4/family_lengths", 42),
 ]
 
 
