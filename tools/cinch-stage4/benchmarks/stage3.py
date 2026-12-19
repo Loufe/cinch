@@ -87,6 +87,29 @@ def worker_refusal(work, compiler, package, config, expected):
     return result.stdout, result.stderr
 
 
+def proof_smoke(work, builder, corpus):
+    # Exercise the same checker and adversarial certificates as bootstrap_proof
+    # under the fast integer representation, outside the timed interval.
+    root = work / "proof"
+    (root / "cinch").mkdir(parents=True)
+    shutil.copyfile(corpus / "cinch/proof.cinch", root / "cinch/proof.cinch")
+    shutil.copyfile(ROOT / "compiler/programs/Run.Proof.cinch", root / "Main.cinch")
+    (root / "package.toml").write_text(
+        '[[module]]\npath = "cinch/proof.cinch"\n[[module]]\npath = "Main.cinch"\n')
+    runner = work / "check-proof"
+    subprocess.run([builder, "build", ROOT / "packages/stdlib", root, "-o", runner],
+                   cwd=work, check=True, timeout=30)
+    for value in (0, 1, 7, 24):
+        (work / "case.txt").write_text(json.dumps(dict(mode="selftest", input=value)))
+        report = work / "proof-report.txt"
+        report.unlink(missing_ok=True)
+        result = subprocess.run([runner], cwd=work, timeout=10)
+        if result.returncode or not report.exists() or report.stat().st_size:
+            failures = report.read_text() if report.exists() else "missing report"
+            raise RuntimeError(f"fast proof selftest failed for {value} (exit {result.returncode}) {failures}")
+    print("fast arithmetic certificate checks passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage3", type=Path)
@@ -117,6 +140,7 @@ def main():
             raise RuntimeError("fresh builds produced different images")
         print(f"{count} compiler sources plus stdlib, median wall {statistics.median(times):.2f} ms",
               flush=True)
+        proof_smoke(work, args.builder.resolve(), corpus)
         for compiler in (stage / "cinch", image):
             smoke(work, compiler, archive)
             print(f"{compiler.name} passed {len(PROBES)} executable probes")
