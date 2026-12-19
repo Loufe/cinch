@@ -680,30 +680,25 @@ merge-json-objects newer older = case newer of
   JObj key value rest -> JObj key value (merge-json-objects rest older)
   other -> older
 
--- Incrementally extend a pre-loaded `RuntimeObject` (e.g. the pinned base
--- library) with topologically ordered module `(LoadedInterface, delta)` layers
--- in O(|delta|) time, avoiding re-decoding all ~20k base units per module.
-extend-runtime-object: RuntimeObject -> List (LoadedInterface, Json) -> Result String RuntimeObject
-extend-runtime-object base layers = case layers of
-  [] -> Ok base
-  (iface, delta) : rest ->
-    let
-      exports1 = exported-symbols [iface] (base.exports)
-      instances1 = exported-instances [iface] (base.instances)
-      units-doc = field "units" delta
-      dicts-doc = field "dictionaries" delta
-      families1 = merge-families (field "method_families" delta) (base.families)
-      dicts1 = merge-dictionaries dicts-doc (base.dictionaries)
-      ctors1 = merge-json-objects (field "constructors" delta) (base.constructors)
-    in case units units-doc exports1 (base.units) ([], hash-map-empty) ([], hash-map-empty)
-              (Ok (base.lss-summaries)) (base.exported-unit-list) of
-      Err message -> Err message
-      Ok inventory ->
-        let updated = RuntimeObject { ..base, exports = exports1, instances = instances1,
-              dictionaries = dicts1, families = families1, constructors = ctors1 } in
-        case finish-inventory inventory dicts-doc updated of
-          Err message -> Err message
-          Ok provider -> extend-runtime-object provider rest
+-- Apply one delta in dependency order. The worker retains the resulting
+-- persistent indexes for the next request sharing this exact prefix.
+extend-runtime-object: RuntimeObject -> LoadedInterface -> Json -> Result String RuntimeObject
+extend-runtime-object base iface delta =
+  let
+    exports1 = exported-symbols [iface] (base.exports)
+    instances1 = exported-instances [iface] (base.instances)
+    units-doc = field "units" delta
+    dicts-doc = field "dictionaries" delta
+    families1 = merge-families (field "method_families" delta) (base.families)
+    dicts1 = merge-dictionaries dicts-doc (base.dictionaries)
+    ctors1 = merge-json-objects (field "constructors" delta) (base.constructors)
+  in case units units-doc exports1 (base.units) ([], hash-map-empty) ([], hash-map-empty)
+            (Ok (base.lss-summaries)) (base.exported-unit-list) of
+    Err message -> Err message
+    Ok inventory ->
+      let updated = RuntimeObject { ..base, exports = exports1, instances = instances1,
+            dictionaries = dicts1, families = families1, constructors = ctors1 } in
+      finish-inventory inventory dicts-doc updated
 
 exported-symbols: List LoadedInterface -> HashMap String () -> HashMap String ()
 exported-symbols interfaces symbols = foldl (\acc first -> type-ctor-symbols (field "types" (field "exports" ((first: LoadedInterface).doc))) (value-symbols (first.values) acc)) symbols interfaces

@@ -128,7 +128,7 @@ fn worker(suite: &Suite) -> std::process::Child {
 fn same_symbol_in_replaced_layer_uses_current_constructor_contract() {
     use cinch_bootstrap::{module_build::delta_of, pack_interfaces::PackedInterfaces, sha256};
     let suite = Suite::new();
-    let fixture = |name| suite.fixture("private_constructor_interfaces", name);
+    let fixture = |name: &str| suite.fixture("private_constructor_interfaces", name);
     let base = fs::read(suite.path("provider.cpk")).unwrap();
     let manifest = PackedInterfaces::parse(&base)
         .unwrap()
@@ -150,37 +150,44 @@ fn same_symbol_in_replaced_layer_uses_current_constructor_contract() {
         reply.get_i64("status").unwrap()
     };
     suite.source("branch.cinch", &fixture("runtime_branch"));
-    let mut first = None;
-    for (id, variant, status) in [
-        ("initial", "runtime_leaf", 0),
-        ("changed", "runtime_leaf_bool", 4),
-        ("restored", "runtime_leaf", 0),
-    ] {
-        suite.source("leaf.cinch", &fixture(variant));
-        assert_eq!(compile("leaf", id, vec![]), 0);
+    let mut make_layer = |name: &str, id: &str, variant: &str| {
+        suite.source(&format!("{name}.cinch"), &fixture(variant));
+        assert_eq!(compile(name, id, vec![]), 0);
         let bytes = fs::read(suite.path(&format!("{id}.cpk"))).unwrap();
         let mut package = PackedInterfaces::parse(&bytes).unwrap();
         let identity = &package.documents().unwrap()[0].1;
-        let delta = delta_of("leaf", identity, &package.metadata().unwrap(), &manifest).unwrap();
+        let delta = delta_of(name, identity, &package.metadata().unwrap(), &manifest).unwrap();
         suite.source(&format!("{id}.json"), &delta.to_canonical());
-        let layer = json::obj([
+        json::obj([
             ("key", Json::Str(sha256::digest(&bytes))),
             ("cpk", Json::Str(format!("{id}.cpk"))),
             ("delta", Json::Str(format!("{id}.json"))),
-        ]);
+        ])
+    };
+    let side = make_layer("side", "side", "runtime_leaf");
+    let int = make_layer("leaf", "int", "runtime_leaf");
+    let boolean = make_layer("leaf", "boolean", "runtime_leaf_bool");
+
+    // Reuse a prefix, replace its suffix, then keep the suffix while changing
+    // the prefix. A key after a mismatch cannot restore an older environment.
+    let mut first = None;
+    for (id, layers, status) in [
+        ("initial", vec![&side, &int], 0),
+        ("repeat", vec![&side, &int], 0),
+        ("changed", vec![&side, &boolean], 4),
+        ("restored", vec![&side, &int], 0),
+        ("reordered", vec![&int, &side], 0),
+        ("changed-first", vec![&boolean, &side], 4),
+        ("int-only", vec![&int], 0),
+    ] {
         let out = format!("branch-{id}");
-        let actual = compile("branch", &out, vec![layer]);
+        let actual = compile("branch", &out, layers.into_iter().cloned().collect());
         let diagnostics =
             fs::read_to_string(suite.path(&format!("{out}.ll.diagnostics"))).unwrap_or_default();
         assert_eq!(actual, status, "{id}: {diagnostics}");
         if status == 0 {
             let ir = fs::read(suite.path(&format!("{out}.ll"))).unwrap();
             assert!(first.get_or_insert_with(|| ir.clone()) == &ir);
-            // A warm layer is not an implicit import in the next request.
-            let missing = format!("branch-without-{id}");
-            assert_eq!(compile("branch", &missing, vec![]), 4);
-            let error = fs::read_to_string(suite.path(&format!("{missing}.ll.diagnostics"))).unwrap();
-            assert!(error.contains("leaf"), "{error}");
         } else {
             assert!(
                 diagnostics.contains("Bool") && diagnostics.contains("Int"),
@@ -188,6 +195,10 @@ fn same_symbol_in_replaced_layer_uses_current_constructor_contract() {
             );
         }
     }
+    // A warm layer is not an implicit import in the next request.
+    assert_eq!(compile("branch", "missing", vec![]), 4);
+    let error = fs::read_to_string(suite.path("missing.ll.diagnostics")).unwrap();
+    assert!(error.contains("leaf"), "{error}");
     child.stdin.take();
     assert!(child.wait().unwrap().success());
 }
