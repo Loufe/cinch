@@ -2,10 +2,10 @@
 import cinch/ast
 import cinch/ast/codec (portable-law-syntax)
 import cinch/kinds (KindIndex, kind-well-formed-in, empty-type-scope)
-import cinch/type/syntax (KFun, KProp, KType, KValue, Kind, Store, UApp, UArg, UBound, UCon, UEnd, UForall, UFun, UFunEff, UPi, UProofFun, UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, USigma, UTuple, UType, UUsageArrow, UsageOne, add-error, index-of-type, store-error-count, value-carrier)
+import cinch/type/syntax (UError, KFun, KProp, KType, KValue, Kind, Store, UApp, UArg, UBound, UCon, UEnd, UForall, UFun, UFunEff, UPi, UProofFun, UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, USigma, UTuple, UType, UUsageArrow, UsageOne, add-error, index-of-type, store-error-count, value-carrier)
 import cinch/type/pretty (display-type-text, empty-store, enter-level, restore-level)
 import cinch/type/subst (include-effects, kind-equal, normalize, refinement-view, same-shape, store-errors, type-kind, unify)
-import cinch/type (Requirement, add-diagnostics, finish-numbers, instantiate, later-parts, map-requirements, open-qualified, qualified, scheme-body, scheme-params, scheme-requirements, substitute-bound, thunk-parts, with-active-reprs, with-goal-collection, with-law-scope)
+import cinch/type (mono, Requirement, add-diagnostics, finish-numbers, instantiate, later-parts, map-requirements, open-qualified, qualified, scheme-body, scheme-params, scheme-requirements, substitute-bound, thunk-parts, with-active-reprs, with-goal-collection, with-law-scope)
 import cinch/promote
 import cinch/prim-verify/types (SpecDef, MkSpecDef, OutcomeVerified, OutcomeAssumed, OutcomeDisproved, OutcomeRejected, OutcomeOpen, is-verify-justification-word)
 import cinch/prim-verify (verify-rewrite-rule-with-defs-and-records)
@@ -14,12 +14,12 @@ import cinch/total
 import cinch/body-contract
 import cinch/guarded
 import text/show (nat-to-string)
-import text/scan (string-starts-with, string-drop)
+import text/scan (string-split-on, string-starts-with, string-drop)
 import data/nat (checked-nat-to-i64)
 import data/machine (wrapping-i64-to-u64, max-bound-u64)
 import data/string (string-slice)
-import cinch/core/syntax (CApply, CApplyEff, CArgument, CErasedApply, CMethod, CPVar, CPWild, CPolyElim, CPrimitive, CQualElim, CQualifiedUse, CUse, CoreConstructor, CoreData, CoreGiven, CorePattern, CoreTerm, OrdinarySlot, ProductSlot, RecordSlot, UniformData, UnpackedRecord, core-data-closed, core-data-constructors, core-data-layout, core-data-name, core-effects, core-type)
-import cinch/core/ops (normalize-term-types, rewrite-term-equal)
+import cinch/core/syntax (CArgumentsEnd, CTuple, CApply, CApplyEff, CArgument, CErasedApply, CMethod, CPVar, CPWild, CPolyElim, CPrimitive, CQualElim, CQualifiedUse, CUse, CoreConstructor, CoreData, CoreGiven, CorePattern, CoreTerm, OrdinarySlot, ProductSlot, RecordSlot, UniformData, UnpackedRecord, core-data-closed, core-data-constructors, core-data-layout, core-data-name, core-effects, core-type)
+import cinch/core/ops (CoreClause, CoreDefinition, normalize-term-types, rewrite-term-equal)
 import cinch/core/total (make-proof-scope, with-checked-body-bindings)
 import cinch/logical (specification-names, split-specifications)
 import cinch/instance
@@ -27,7 +27,7 @@ import cinch/global
 import cinch/contracts (declaration-references, expr-references, ImportedClasses, imported-class-row, reference-index, referenced, materialize-native-proof-extension)
 import cinch/load (contract-usage-nominals)
 import cinch/usage (UsageShape, read-usage-shape, UsageCache, usage-decoder)
-import cinch/export-type (export-global, diagnostic-member-name)
+import cinch/export-type (defining-identity, export-global, diagnostic-member-name)
 import cinch/typing/context (task-free)
 import cinch/dictionary (resolve-inventory-term, check-law-term-evidence, law-context-resolves)
 import cinch/nominal (interface-global)
@@ -39,6 +39,7 @@ import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import cinch/temporal-mc/types (MkMcContext)
 import cinch/represent (ReprSpec, prepare-represent-decls, repr-spec-implicit-pairs)
 import cinch/mutation-core (concrete-law-givens, finite-domain)
+import cinch/elaboration (CheckedMutationLaw)
 import cinch/mutation-samples (run-sampled-law)
 import cinch/native-mutation (native-referenced-roots)
 import cinch/elaboration (CheckedBinding, CheckedRewrite, ConstructorFamilies)
@@ -52,20 +53,21 @@ import cinch/elaboration (portable-default-global)
 import cinch/elaboration (predicate-syntax, primitive-type)
 import cinch/elaboration (source-method-symbol)
 import cinch/elaboration (zero)
-import cinch/infer/context (ImportedSyntax, RecordShape, TypeContext, byte-length-binding, context-kind, context-records, field, find-refinement, kind-result, root-name, string-length-binding)
+import cinch/infer/context (canonical-identity, ImportedSyntax, RecordShape, TypeContext, byte-length-binding, context-kind, context-records, field, find-refinement, kind-result, root-name, string-length-binding)
 import cinch/infer/type-conv (domains, lookup-typed-field, primitive-kinds, record-storage-name, record-typed-fields, result-type)
 import cinch/infer/promoted (make-scheme, parameters)
-import cinch/infer/imports (context-add-kind, context-with-corec-flags, contract-text, declared-cited-law, env-inventory, imported-cited-law, indexed, law-input-type, opened-locals, source-equation-method)
+import cinch/infer/imports (bind-arrow-pattern, mutation-law-member, mutation-law-syntax, context-add-kind, context-with-corec-flags, contract-text, declared-cited-law, env-inventory, imported-cited-law, indexed, law-input-type, opened-locals, source-equation-method)
 import cinch/infer/singleton (law-domain-text)
 import cinch/infer/pattern (lookup-expression-value)
 import cinch/infer/bisim (first-guard-error)
 import cinch/infer/expr (check-required, infer)
-import cinch/infer/proof (bind-requirements, constructor-result-arguments, imported-carrier-kinds, law-class-arguments, law-local-quantifiers, law-operands, law-type-locals, normalize-patterns, type-names)
+import cinch/infer/proof (bind-requirements, constructor-result-arguments, imported-carrier-kinds, law-class-arguments, law-local-quantifiers, law-type-locals, normalize-patterns, type-names)
 import cinch/infer/body (NominalStep, applied-family, check-imported-refinements, clause-index, context-with-import-indexes, context-with-native-transitions, prepare-interface-nominal-plan, source-native-transition-contracts, typed-class)
 import cinch/infer/alloc (bind-value-parameters, index-foreign-declarations, law-assumption-identity)
 import cinch/infer/laws (ElaborationImports, InstanceBodyPlans, codata-cycle-member, collect-clauses-proof-todos, first-recursive-reference, proof-signatures, source-native-proof-type-children)
 import cinch/infer/temporal (add-record-shape, attach-proof-equations, codata-present, collect-spec-record-defs, env-instances, index-codata-cycles, prepare-source-declarations-with, proof-declarations, record-declarations, record-definitions-present, record-shapes, unwrap-corec, unwrap-corec-declarations)
 
+export retain-mutation-laws
 export LawSampling (..), PreparedContracts (..), PreparedModule (..), PreparedUsageRow (..), check-data-closed, check-imported-instance-laws, check-law-instances, check-source-laws, check-source-rewrites, check-upgrade-declarations, codata-cycle-index, collect-instances-proof-todos, core-args-list, core-max-nat, ctor-list-has, decl-callee-alloc-bound, ends-with-text, index-contract-nominals, index-nominal-plans, parse-alloc-bounded-hint, prepare-contract-usage, prepare-module-with-goals, prepared-usage-read, projected-nominals, source-native-proof-bounds, source-native-proof-type, unwrap-core-app
 
 check-data-closed: List CoreData -> Store -> Store
@@ -1380,3 +1382,96 @@ check-one-upgrade kinds env sp syn st = case syn of
               [] -> st1)
       other -> add-error sp (string-concat-all ["upgrade requires record types: `", old-short, "` and `", new-short, "`"]) st
 
+-- Law checking needs expression inference. Keep that dependency out of
+-- the declaration and imported proof machinery.
+#[diverges]
+law-operands: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> UType -> LawSyntax -> Store -> (List CorePattern, Option (CoreTerm, CoreTerm), Store)
+law-operands classes kinds families env locals inputs syntax st = case syntax of
+  LawForall parameters body -> law-operands classes kinds families env locals inputs body st
+  -- Requirements were opened and their actual named dictionaries bound
+  -- by the caller before the value telescope is elaborated.
+  LawUsing bounds body -> law-operands classes kinds families env locals inputs body st
+  LawArrow domain body ->
+    let pattern = case domain of TBound sp name ty tail -> PVar sp name; other -> PWild (type-expr-span domain) in
+    (case bind-arrow-pattern classes kinds families env locals pattern inputs st of
+      (bound, checked, effects, result, ready) -> case law-operands classes kinds families bound locals result body ready of
+        (patterns, operands, final) -> (checked : patterns, operands, final))
+  LawEquation left right -> case infer classes kinds families env locals left st of
+    (first, checked) -> case check-required classes kinds families env locals right (normalize checked (core-type first)) checked of
+      (second, done) -> ([], Some (first, second), include-effects (expr-span right) (core-effects second) (URow UEnd)
+        (include-effects (expr-span left) (core-effects first) (URow UEnd) done))
+  LawProposition ty -> ([], None, add-error (type-expr-span ty) "class law proposition form needs checked elaboration" st)
+
+retain-mutation-laws: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> ImportedClasses -> List Decl -> List CoreClass -> List CoreInstance -> Store -> (List CheckedMutationLaw, Store)
+retain-mutation-laws classes kinds families env rows declarations descriptions instances st =
+  retain-mutation-laws-with-proof-status (mutation-proof-todo-owners declarations) classes kinds families env rows declarations descriptions instances st
+retain-mutation-laws-with-proof-status: Result String (List String) -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> ImportedClasses -> List Decl -> List CoreClass -> List CoreInstance -> Store -> (List CheckedMutationLaw, Store)
+retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions instances st = case instances of
+  [] -> ([], st)
+  dictionary : rest -> case (scheme-params (dictionary.scheme), scheme-requirements (dictionary.scheme), root-name (scheme-body (dictionary.scheme))) of
+    ([], [], Some owner) -> case find-class owner descriptions of
+      Some description -> case mutation-law-member (defining-identity owner) of
+        Some member -> (case mutation-law-syntax description member declarations rows of
+          Some syntax -> case retain-one-mutation-law proof-status classes kinds families env description dictionary (defining-identity owner <> "." <> member) syntax st of
+            (mine, checked) -> case retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest checked of
+              (more, done) -> (mine <> more, done)
+          None -> retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest st)
+        None -> retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest st
+      None -> retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest st
+    other -> retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest st
+-- These are the official declared assumptions of the admitted interfaces,
+-- not proof-reference display names. An empty set supplies no body authority.
+mutation-proof-todo-owners: List Decl -> Result String (List String)
+mutation-proof-todo-owners declarations = case declarations of
+  [] -> Ok []
+  (DInterface sp home hash metadata) : rest -> case mutation-proof-todo-rows (field "declared" (field "assumptions" metadata)) of
+    Err message -> Err ("mutation proof provenance for " <> home <> ": " <> message)
+    Ok mine -> case mutation-proof-todo-owners rest of Err message -> Err message; Ok more -> Ok (mine <> more)
+  other : rest -> mutation-proof-todo-owners rest
+mutation-proof-todo-rows: Json -> Result String (List String)
+mutation-proof-todo-rows rows = case rows of
+  JArrEnd -> Ok []
+  JNull -> Ok []
+  JArr (JStr entry) rest -> case mutation-proof-todo-rows rest of
+    Err message -> Err message
+    Ok more -> if string-starts-with "proof-todo " entry then
+      (case string-split-on ": " (string-drop 11 entry) of
+        owner : predicate : tail -> if owner /= "" && predicate /= "" && canonical-identity owner == owner then Ok (owner : more) else Err "malformed canonical proof-todo assumption"
+        other -> Err "malformed official proof-todo assumption")
+      else Ok more
+  other -> Err "declared proof assumptions are not a string array"
+retain-one-mutation-law: Result String (List String) -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> CoreClass -> CoreInstance -> String -> LawSyntax -> Store -> (List CheckedMutationLaw, Store)
+retain-one-mutation-law proof-status classes kinds families env description dictionary identity syntax st =
+  let level = st.level in
+  let (subject, requirements, actuals, factory-store) = open-qualified True (dictionary.scheme) (enter-level st) in
+  let parameters = description.params in
+  let types = constructor-result-arguments subject [] in
+  let (header, declared) = make-scheme False classes kinds parameters (law-input-type (dictionary.s) syntax) factory-store in
+  let law-parameters = law-local-quantifiers parameters (scheme-params header) in
+  let substitutions = law-class-arguments parameters types in
+  let specialized = qualified law-parameters (map-requirements (substitute-bound substitutions) (scheme-requirements header)) (substitute-bound substitutions (scheme-body header)) in
+  let (inputs, law-requirements, law-actuals, opened) = open-qualified True specialized declared in
+  let locals = opened-locals law-parameters law-actuals <> law-type-locals parameters types in
+  case bind-requirements (dictionary.s) [Requirement "#self" subject] env opened of
+    (self-env, givens, self-ready) -> case bind-requirements (dictionary.s) law-requirements self-env self-ready of
+      (bound, law-givens, ready) -> case law-operands classes kinds families bound locals inputs syntax ready of
+        (patterns, Some (first, second), checked) ->
+          case resolve-inventory-term False classes (env-inventory env) givens (concrete-law-givens givens first) checked of
+            (left, checked-left) -> case resolve-inventory-term False classes (env-inventory env) givens (concrete-law-givens givens second) checked-left of
+              (right, checked-right) ->
+                let final = finish-numbers checked-right in
+                let done = restore-level level final in
+                let typed = normalize-term-types final in
+                let a = typed left in let b = typed right in
+                let pair = UTuple (UArg (core-type a) (UArg (core-type b) UEnd)) in
+                let ps = normalize-patterns final patterns in
+                let body = CTuple (dictionary.s) pair (CArgument (dictionary.s) a (CArgument (dictionary.s) b (CArgumentsEnd (dictionary.s)))) in
+                let equation = CoreDefinition (dictionary.s) ("#mutation-law." <> dictionary.name <> "." <> identity)
+                      (mono (mutation-law-arrow ps pair)) [] givens [] [CoreClause (dictionary.s) ps body] in
+                if store-error-count done == store-error-count st then ([CheckedMutationLaw identity dictionary equation proof-status], done) else ([], done)
+        (patterns, None, checked) -> ([], restore-level level checked)
+mutation-law-arrow: List CorePattern -> UType -> UType
+mutation-law-arrow patterns result = case patterns of
+  [] -> result
+  (CPVar sp ty id name) : rest -> UFun ty (mutation-law-arrow rest result)
+  other -> UError
