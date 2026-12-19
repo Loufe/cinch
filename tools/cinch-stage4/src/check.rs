@@ -2990,28 +2990,48 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
             let done = chunk.push(CORE_LET, CT_PTR, argc as u16 + 1, call, out);
             (fits, chunk.push(CORE_LET, CT_PTR, argc as u16, storage, done))
         }
-        CopyRange => {
+        CopyRange | SlotsCopy => {
             use crate::runtime_abi::RT_BUF_DATA;
             let size = chunk.extra[base as usize + 4];
             let mut args = [0, 0, size];
             let mut checks = [0; 2];
+            // slotsCopy interleaves handles and offsets. Check in words before
+            // scaling so oversized indices and counts cannot wrap into range.
+            let slots = matches!(import.body, SlotsCopy);
+            let shift = slots.then(|| chunk.push(CORE_LIT_INT, CT_I64, 0, 3, 0));
             for i in 0..2 {
-                let index = chunk.extra[base as usize + 2 + i];
-                let len = chunk.push(CORE_INTRINSIC, CT_I64, RT_BUF_LEN, base + i as u32, 1);
+                let (buffer, pos) = if slots { (2 * i, 2 * i + 1) } else { (i, i + 2) };
+                let handle = base + buffer as u32;
+                let index = chunk.extra[base as usize + pos];
+                let bytes = chunk.push(CORE_INTRINSIC, CT_I64, RT_BUF_LEN, handle, 1);
+                let (len, offset) = if let Some(shift) = shift {
+                    (chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHR, bytes, shift),
+                     chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHL, index, shift))
+                } else {
+                    (bytes, index)
+                };
                 checks[i] = range_fits(chunk, index, size, len);
-                let ptr = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_DATA, base + i as u32, 1);
-                args[i] = chunk.push(CORE_PRIMOP, CT_PTR, PRIM_ADD, ptr, index);
+                let ptr = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_DATA, handle, 1);
+                args[i] = chunk.push(CORE_PRIMOP, CT_PTR, PRIM_ADD, ptr, offset);
+            }
+            if let Some(shift) = shift {
+                args[2] = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHL, size, shift);
             }
             let valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, checks[0], checks[1]);
             let copy = copy_bytes(chunk, args);
             let unit = chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
             let value = chunk.push(CORE_LET, CT_UNIT, argc as u16, copy, unit);
-            // The runtime treats a zero-length copy as a no-op, even with no backing storage.
-            let trap = chunk.push(CORE_INTRINSIC, CT_UNIT, RT_TRAP, 0, 0);
-            let (start, count) = chunk.push_extra(&[valid, value, trap]);
-            let checked = chunk.push(CORE_IF, CT_UNIT, 0, start, count);
-            let (start, count) = chunk.push_extra(&[size, checked, unit]);
-            return chunk.push(CORE_IF, CT_UNIT, 0, start, count);
+            // Only slotsCopy checks both endpoints even for an empty copy.
+            if slots {
+                let (start, count) = chunk.push_extra(&[size, value, unit]);
+                (valid, chunk.push(CORE_IF, CT_UNIT, 0, start, count))
+            } else {
+                let trap = chunk.push(CORE_INTRINSIC, CT_UNIT, RT_TRAP, 0, 0);
+                let (start, count) = chunk.push_extra(&[valid, value, trap]);
+                let checked = chunk.push(CORE_IF, CT_UNIT, 0, start, count);
+                let (start, count) = chunk.push_extra(&[size, checked, unit]);
+                return chunk.push(CORE_IF, CT_UNIT, 0, start, count);
+            }
         }
         Load { op, width } | Store { op, width } => {
             let index = chunk.extra[base as usize + 1];

@@ -2081,12 +2081,35 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn build_stdlib_fixture(case: &str) -> std::path::PathBuf {
+        build_stdlib_client(case, stage4_fixture(case))
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn build_stdlib_client(case: &str, source: String) -> std::path::PathBuf {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/stdlib");
         let mut sources: Vec<_> = slab::discover_stdlib_modules(&root).unwrap().into_iter()
             .map(|(name, path)| (name, std::fs::read_to_string(path).unwrap())).collect();
-        sources.push(("Main".to_owned(), stage4_fixture(case)));
+        sources.push(("Main".to_owned(), source));
         let modules: Vec<_> = sources.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
         build_modules(case, &modules)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn json_tape_clients_run_with_the_shared_stdlib() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seed/tests/cinch");
+        for (suite, case) in [
+            ("lib_json_value", "project_keys"),
+            ("lib_json_value", "on_demand_folds"),
+            ("lib_json_value", "wide_tape"),
+            ("lib_json_codec", "stream_members"),
+        ] {
+            let source = std::fs::read_to_string(corpus.join(suite).join(format!("{case}.cinch"))).unwrap();
+            let exe = build_stdlib_client(case, source);
+            let status = std::process::Command::new(&exe).status().unwrap();
+            std::fs::remove_file(exe).unwrap();
+            assert_eq!(status.code(), Some(0), "{case}");
+        }
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2746,6 +2769,19 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         assert_eq!(valid.code(), Some(42));
         assert_eq!(write_overrun.signal(), Some(5));
         assert_eq!(read_overrun.signal(), Some(5));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn slot_copy_checks_word_ranges_and_preserves_overlap() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("slot_copy");
+        let run = |arg| std::process::Command::new(&exe).arg(arg).status().unwrap();
+        assert_eq!(run("a").code(), Some(42));
+        for arg in ["ab", "abc", "abcd", "abcde", "abcdef"] {
+            assert_eq!(run(arg).signal(), Some(5), "{arg}");
+        }
+        std::fs::remove_file(exe).unwrap();
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
