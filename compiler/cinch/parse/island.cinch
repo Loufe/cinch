@@ -15,6 +15,7 @@ import algebra/bits ((&), (|), (^), (<<), (>>))
 import algebra/semigroup
 import cinch/ast
 import cinch/ast/codec (source-expression-children)
+import cinch/parse/boundary (scan-quoted, skip-block-comment, skip-line-comment)
 import cinch/parse/token (Fix)
 import cinch/parse/type (PBad, POk, Ps, is-punct-t, sp-of)
 import data/bool
@@ -145,15 +146,10 @@ is-bang-island-at src idx =
       b-at src (idx + 1 + k) == 123
     else False
 
-#[diverges]
-bytes-may-have-island: Bytes -> Nat -> Bool
-bytes-may-have-island src idx =
-  if idx >= bytes-len src then False
-  else
-    let b = b-at src idx in
-    if b == 96 then True
-    else if b == 33 && (b-at src (idx + 1) == 123 || b-at src (idx + 1) == 35) then True
-    else bytes-may-have-island src (idx + 1)
+bytes-may-have-island: Bytes -> Bool
+bytes-may-have-island src =
+  let end = bytes-len-i64 src in
+  bytes-find-byte-from src 0 end 96 >= 0 || bytes-find-byte-from src 0 end 33 >= 0
 
 #[diverges]
 skip-dashes: Bytes -> Nat -> Nat
@@ -575,48 +571,35 @@ mask-island dst start last =
     bytes-set-u8 dst last 125
   else ()
 
+-- Only byte offsets survive masking. Reuse the lexer's byte cursors for
+-- comments and quotes, and track source coordinates only when parsing
+-- the original island for its syntax and hole spans.
 #[diverges]
-mask-walk: Bytes -> Nat -> U64 -> U64 -> Bool -> Option Bytes -> Bytes
-mask-walk src idx line col prev-ident output =
-  if idx >= bytes-len src then (case output of None -> src; Some dst -> dst)
-  else if is-cinch-line-comment-at src idx then
-    let (i1, l1, c1) = skip-to-eol src idx line col in
-    mask-walk src i1 l1 c1 False output
-  else if b-at src idx == 123 && b-at src (idx + 1) == 45 then
-    let (i2, l2, c2) = step-n-bytes src idx line col 2 in
-    case skip-cinch-block-comment src i2 l2 c2 1 of
-      None -> (case output of None -> src; Some dst -> dst)
-      Some (i3, l3, c3) -> mask-walk src i3 l3 c3 False output
-  else if b-at src idx == 34 then
-    let (i1, l1, c1) = step-byte src idx line col in
-    case skip-cinch-string src i1 l1 c1 of
-      None -> (case output of None -> src; Some dst -> dst)
-      Some (i2, l2, c2) -> mask-walk src i2 l2 c2 False output
-  else if is-cinch-char-lit-at src idx then
-    let (i1, l1, c1) = step-byte src idx line col in
-    case skip-cinch-char src i1 l1 c1 of
-      None -> (case output of None -> src; Some dst -> dst)
-      Some (i2, l2, c2) -> mask-walk src i2 l2 c2 False output
-  else if prev-ident && (is-bang-island-at src idx || b-at src idx == 96) then
-    case scan-raw-island-at src idx line col of
-      Some scan | scan.end-byte >= idx + 3 ->
-        let (_, l2, c2) = step-n-bytes src idx line col (saturating-sub scan.end-byte idx) in
-        let dst = case output of None -> copy-source-range src 0 (bytes-len src); Some previous -> previous in
-        let masked = mask-island dst idx (saturating-sub scan.end-byte 1) in
-        mask-walk src scan.end-byte l2 c2 False (Some dst)
-      _ ->
-        let b = b-at src idx in
-        let (i1, l1, c1) = step-byte src idx line col in
-        mask-walk src i1 l1 c1 (is-ident-byte b) output
+mask-walk: Bytes -> Nat -> Bool -> Option Bytes -> Bytes
+mask-walk src idx prev-ident output =
+  let end = bytes-len src in
+  if idx >= end then (case output of None -> src; Some dst -> dst)
   else
-    let b = b-at src idx in
-    let (i1, l1, c1) = step-byte src idx line col in
-    mask-walk src i1 l1 c1 (is-ident-byte b) output
+    let b = bytes-get-u8 src idx in
+    if b == 45 && is-cinch-line-comment-at src idx then
+      mask-walk src (skip-line-comment src (idx + 2) end) False output
+    else if b == 123 && b-at src (idx + 1) == 45 then
+      mask-walk src (skip-block-comment src (idx + 2) end 1) False output
+    else if b == 34 || (b == 39 && is-cinch-char-lit-at src idx) then
+      mask-walk src (scan-quoted src (idx + 1) end b) False output
+    else if prev-ident && (b == 96 || (b == 33 && is-bang-island-at src idx)) then
+      -- Coordinates here are relative to the opener. Only end-byte is used.
+      case scan-raw-island-at src idx 1 1 of
+        Some scan | scan.end-byte >= idx + 3 ->
+          let dst = case output of None -> copy-source-range src 0 end; Some previous -> previous in
+          let masked = mask-island dst idx (saturating-sub scan.end-byte 1) in
+          mask-walk src scan.end-byte False (Some dst)
+        _ -> mask-walk src (idx + 1) False output
+    else mask-walk src (idx + 1) (is-ident-byte b) output
 
 mask-island-source: Bytes -> Bytes
 mask-island-source src =
-  if not (bytes-may-have-island src 0) then src
-  else mask-walk src 0 1 1 False None
+  if bytes-may-have-island src then mask-walk src 0 False None else src
 
 -- ------------------------------------------------------------------
 -- Deterministic 128-bit FNV-1a / `meta-hash64` site hash & hex formatting

@@ -12,7 +12,7 @@ import data/bool
 import data/bytes
 import data/char
 import data/list hiding (foldr)
-import data/machine (checked-u64-to-i64, wrapping-add-u64)
+import data/machine (bit-and-u64, bit-or-u64, checked-u64-to-i64, eq-u64, wrapping-add-u64)
 import data/nat
 import data/option (Option, None, Some)
 import data/string
@@ -145,8 +145,20 @@ normalize-runs src start i acc =
         None -> normalize-runs src start (i + width) acc
         Some ascii -> normalize-runs src (i + width) (i + width) (ascii : source-run src start i : acc)
 
+-- An ASCII file cannot contain a math alias. Check four words at once
+-- before paying for the quote- and comment-aware normalization pass.
+#[decreases(bytes-len src - pos)]
+ascii-source: Bytes -> Nat -> Bool
+ascii-source src pos =
+  if pos + 32 <= bytes-len src then
+    let a = bit-or-u64 (bytes-load-le64 src pos) (bytes-load-le64 src (pos + 8))
+        b = bit-or-u64 (bytes-load-le64 src (pos + 16)) (bytes-load-le64 src (pos + 24))
+    in eq-u64 (bit-and-u64 (bit-or-u64 a b) 0x8080808080808080) 0 && ascii-source src (pos + 32)
+  else if pos < bytes-len src then bytes-get-u8 src pos < 128 && ascii-source src (pos + 1)
+  else True
+
 normalize-unicode-source: Bytes -> Bytes
-normalize-unicode-source src = normalize-runs src 0 0 []
+normalize-unicode-source src = if ascii-source src 0 then src else normalize-runs src 0 0 []
 
 default-module-name: String -> String
 default-module-name name =
@@ -258,20 +270,13 @@ source-section-module-name entry-base raw =
     if base == "" || string-starts-with "<" base || string-starts-with "/" base then "Main"
     else base
 
+source-header: Bytes
+source-header = string-to-bytes "-- source: "
+
 has-source-header-at: Bytes -> Nat -> Bool
 has-source-header-at bs pos =
-  pos + 11 <= bytes-len bs
-    && bytes-get bs pos == 45
-    && bytes-get bs (pos + 1) == 45
-    && bytes-get bs (pos + 2) == 32
-    && bytes-get bs (pos + 3) == 115
-    && bytes-get bs (pos + 4) == 111
-    && bytes-get bs (pos + 5) == 117
-    && bytes-get bs (pos + 6) == 114
-    && bytes-get bs (pos + 7) == 99
-    && bytes-get bs (pos + 8) == 101
-    && bytes-get bs (pos + 9) == 58
-    && bytes-get bs (pos + 10) == 32
+  if pos <= 9223372036854775807 then bytes-match-range bs (nat-to-i64 pos) source-header 0 (bytes-len-i64 source-header)
+  else False
 
 #[decreases(bytes-len bs - pos)]
 scan-source-sections: String -> Bytes -> Nat -> Nat -> Option (String, Nat, Nat) -> List (String, Nat, Nat, Nat) -> List (String, Nat, Nat, Nat)
@@ -296,14 +301,16 @@ scan-source-sections entry-base bs pos line cur acc =
         let acc1 = case cur of
               None -> acc
               Some (mname, start-b, start-l) -> (mname, start-b, pos, start-l) : acc in
-        let raw = slice-src bs (Span (nat-to-u64-clamped (pos + 11)) (nat-to-u64-clamped eol) 1 1)
+        let raw = slice-src bs (Span (nat-to-u64-clamped (pos + bytes-len source-header)) (nat-to-u64-clamped eol) 1 1)
             mname = source-section-module-name entry-base raw
         in scan-source-sections entry-base bs next-pos next-line (Some (mname, next-pos, next-line)) acc1
       else
         scan-source-sections entry-base bs next-pos next-line cur acc
 
 split-source-sections: String -> Bytes -> List (String, Nat, Nat, Nat)
-split-source-sections entry-name src = scan-source-sections (path-basename entry-name) src 0 1 None []
+split-source-sections entry-name src =
+  if bytes-find-substring-from src 0 source-header < 0 then []
+  else scan-source-sections (path-basename entry-name) src 0 1 None []
 
 lex-and-header-sections:
   String ->

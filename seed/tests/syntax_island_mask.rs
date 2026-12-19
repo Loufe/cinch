@@ -15,3 +15,8 @@ fn raw_text_survives_multiple_delimiters_and_false_openers() {
 fn nested_holes_keep_their_source_offsets() {
     run("nested");
 }
+
+#[test]
+fn comment_and_quote_cursors_keep_real_openers_at_their_byte_offsets() {
+    run("offsets");
+}
