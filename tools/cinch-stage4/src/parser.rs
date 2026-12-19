@@ -1845,6 +1845,18 @@ impl<'a> DeclParser<'a> {
         if head == NO_NODE {
             return NO_NODE;
         }
+        // [E] F a is a suspended (F a), never ([E] F) a. Keep the
+        // bracket node for effect checks and group the entire application
+        // so constructor projections see the original type arguments.
+        if self.chunk.tag[head as usize] == AST_TY_LIST && !self.at_end()
+            && (matches!(self.peek_kind(), TOK_CON | TOK_VAR | TOK_INT | TOK_STR)
+                || self.is_punct(H_LPAREN) || self.is_punct(H_LBRACE) || self.is_punct(H_LBRACK))
+            && !self.is_word(H_USING) && !self.is_word(H_WHERE)
+        {
+            let atok = self.pos as u32;
+            let result = self.parse_type_app();
+            return self.chunk.push_node(AST_TY_APP, AST_FLAG_EFFECTFUL, head, result, atok);
+        }
         while !self.at_end() {
             if self.is_op(H_ARROW)
                 || self.is_op(H_FAT_ARROW)
@@ -1927,7 +1939,11 @@ impl<'a> DeclParser<'a> {
                 if h == H_LBRACK {
                     let lb = self.bump();
                     let elem = self.parse_type_arrow();
-                    let _ = self.eat_punct(H_RBRACK);
+                    if !self.eat_punct(H_RBRACK) {
+                        // Consume additional labels and open row tails.
+                        self.pos = lb as usize;
+                        self.skip_balanced();
+                    }
                     return self.chunk.push_node(AST_TY_LIST, 0, elem, NO_NODE, lb);
                 }
                 if h == H_LBRACE {

@@ -276,6 +276,7 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
             while ast.tag.get(output) == Some(&AST_TY_ARROW) {
                 output = ast.data_b[output] as usize;
             }
+            let output = ast.computation_result(output);
             let mut result_head = output;
             while ast.tag.get(result_head) == Some(&AST_TY_APP) {
                 result_head = ast.data_a[result_head] as usize;
@@ -357,6 +358,7 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
                 batch.params.push(key.unwrap_or(0));
                 node = ast.data_b[node] as usize;
             }
+            let mut node = output;
             let result = slab.signature_type(scope, ast, tokens, node, &mut batch.facts);
             // A constructor can pick out a single type parameter even
             // when the complete application is open or has nested arguments.

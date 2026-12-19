@@ -181,6 +181,14 @@ impl LocalAstChunk {
 }
 
 impl AstSlab {
+    pub(crate) fn computation_result(&self, node: usize) -> usize {
+        if self.tag.get(node) == Some(&AST_TY_APP) && self.flags[node] & AST_FLAG_EFFECTFUL != 0 {
+            self.data_b[node] as usize
+        } else {
+            node
+        }
+    }
+
     /// Quantifiers and constraints do not occupy value argument slots.
     pub(crate) fn value_type(&self, mut node: usize) -> usize {
         loop {

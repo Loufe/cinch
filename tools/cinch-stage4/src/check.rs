@@ -530,11 +530,7 @@ fn system_word_arity(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: u32) -> Opt
         node = ast.data_b[node as usize];
         arity += 1;
     }
-    // Effect annotations are represented as a bracket prefix on the result.
-    if ast.tag.get(node as usize) == Some(&AST_TY_APP)
-        && ast.tag.get(ast.data_a[node as usize] as usize) == Some(&AST_TY_LIST) {
-        node = ast.data_b[node as usize];
-    }
+    node = ast.computation_result(node as usize) as u32;
     word(node).then_some(arity)
 }
 
