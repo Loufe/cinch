@@ -5800,6 +5800,38 @@ fn arg_shape(
     Some(ArgShape { kind, key, template, free, classes })
 }
 
+/// A formal embedded strictly beneath constructors on a tail edge
+/// remains embedded after substitution, even for callback-bearing data.
+#[crate::grows_stack]
+fn grows_on_tail(term: &Core, unit: &str, position: usize) -> bool {
+    fn wraps(term: &Core, formal: LocalId) -> bool {
+        let mut pending = vec![term];
+        while let Some(Core::App(head, fields)) = pending.pop() {
+            if matches!(&**head, Core::Ctor(..)) {
+                for field in fields {
+                    if matches!(field, Core::Var(id) if *id == formal) {
+                        return true;
+                    }
+                    if matches!(field, Core::App(..)) {
+                        pending.push(field);
+                    }
+                }
+            }
+        }
+        false
+    }
+    let go = |body: &Core| grows_on_tail(body, unit, position);
+    match term {
+        Core::Let(_, _, _, body) => go(body),
+        Core::If(_, yes, no) => go(&yes.body) || go(&no.body),
+        Core::Case { alts, .. } => alts.iter().any(|alt| go(&alt.body)),
+        Core::App(head, args) if matches!(&**head, Core::Global(g, _) if g.as_str() == unit) => {
+            args.get(position).is_some_and(|arg| wraps(arg, LocalId(position)))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a parameter is used in a way a known static shape helps:
 /// - `Func`: applied, decided on, projected, or passed on unchanged by a self-call.
 /// - `Ctor`: scrutinized by `Case` or projected by `Proj`.
@@ -6034,6 +6066,9 @@ fn collect_spec_sites(
                                 }
                                 let memoized = specs.copies.contains_key(&(g.to_string(), i, shape.key.clone()));
                                 if !memoized && caller_base == callee_base && matches!(shape.kind, ShapeKind::Int | ShapeKind::Ctor) {
+                                    continue;
+                                }
+                                if !memoized && shape.kind == ShapeKind::Func && grows_on_tail(&def.body, g.as_str(), i) {
                                     continue;
                                 }
                                 if !memoized && !interesting_param(&def.body, LocalId(i), &g.symbol(), i, shape.kind, tables) {
