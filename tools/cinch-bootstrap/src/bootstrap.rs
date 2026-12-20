@@ -1235,6 +1235,28 @@ impl BootstrapContext {
             .unwrap_or(false)
     }
 
+    // The pinned seed reads its prelude from disk. Checkout modules can use
+    // intrinsics introduced after that seed was built.
+    fn stage1_prelude(&self, vars: &BTreeMap<String, String>) -> Result<PathBuf, String> {
+        for key in ["CINCH_BASE", "CINCH_STDLIB"] {
+            if let Some(dir) = vars.get(key).map(PathBuf::from) {
+                if dir.join("package.toml").is_file() {
+                    return Ok(sys::resolve_path(&dir));
+                }
+            }
+        }
+        if self.override_build_seed.is_some() {
+            return Ok(self.root.join(BASE_LIBRARY_TREE));
+        }
+        let lock = self.seed_inputs()?;
+        let snapshot_id = sha256::digest(lock.to_python_default().as_bytes());
+        let dir = base_library_root(&self.build.join("seed-sources").join(snapshot_id));
+        if !dir.join("package.toml").is_file() {
+            return Err(format!("missing pinned seed prelude in {}", dir.display()));
+        }
+        Ok(dir)
+    }
+
     fn seed_env(&self, extra: Option<&BTreeMap<String, String>>) -> BTreeMap<String, String> {
         let mut map = extra.cloned().unwrap_or_else(|| environment().unwrap_or_default());
         let prelude_dir = self.root.join("packages/stdlib");
@@ -1600,7 +1622,8 @@ impl BootstrapContext {
             "seed_runtime_sha256".into(),
             Json::Str(sha256::file_hash(&runtime).map_err(|e| format!("hash runtime: {e}"))?),
         );
-        if let Some(prelude_sha) = base_prelude_hash_for_stage1(&self.root)? {
+        let prelude = self.stage1_prelude(&environment()?)?;
+        if let Some(prelude_sha) = base_prelude_hash_dir(&prelude)? {
             input_map.insert("base_prelude_sha256".into(), Json::Str(prelude_sha));
         }
         let directory = self.build.join(format!("stage{stage}"));
@@ -1634,6 +1657,7 @@ impl BootstrapContext {
         }
 
         let mut link_env = BTreeMap::new();
+        link_env.insert("CINCH_BASE".into(), prelude.to_string_lossy().into_owned());
         let existing_profile = if guided {
             self.pgo_profile("seed", &src_sha, None)?
         } else {
@@ -3041,18 +3065,6 @@ pub fn base_prelude_hash_dir(prelude_dir: &Path) -> Result<Option<String>, Strin
 
 pub fn base_prelude_hash(root: &Path) -> Result<Option<String>, String> {
     base_prelude_hash_dir(&root.join("packages/stdlib"))
-}
-
-fn base_prelude_hash_for_stage1(root: &Path) -> Result<Option<String>, String> {
-    for var in ["CINCH_BASE", "CINCH_STDLIB"] {
-        if let Some(val) = env::var_os(var) {
-            let dir = PathBuf::from(val);
-            if dir.join("package.toml").is_file() {
-                return base_prelude_hash_dir(&dir);
-            }
-        }
-    }
-    base_prelude_hash(root)
 }
 
 /// Every `.cinch` source under `compiler/`, keyed by its path relative to
@@ -4599,6 +4611,33 @@ mod telemetry_tests {
         assert_eq!(arts1.get("modules_ir_total").and_then(Json::as_u64), Some(ir_a.len() as u64));
         assert_eq!(arts1.get("modules_o_total").and_then(Json::as_u64), Some(111));
         assert_eq!(collect_stage_ir_files(&stage1), vec![ir_mods.join("A.ll")]);
+    }
+
+    #[test]
+    fn stage1_uses_the_seed_snapshot_unless_overridden() {
+        let temp = sys::TempDir::new("stage1-prelude-").unwrap();
+        let mut ctx = BootstrapContext::from_env();
+        ctx.build = temp.path().join("build");
+        ctx.root = temp.path().join("checkout");
+        ctx.override_build_seed = None;
+        let lock = json::obj([("revision", Json::Str("test".into()))]);
+        let id = sha256::digest(lock.to_python_default().as_bytes());
+        ctx.override_seed_inputs = Some(lock);
+        let pinned = ctx.build.join("seed-sources").join(id).join(BASE_LIBRARY_TREE);
+        let current = ctx.root.join(BASE_LIBRARY_TREE);
+        let mut vars = BTreeMap::new();
+        fs::create_dir_all(&current).unwrap();
+        fs::write(current.join("package.toml"), "schema = 2").unwrap();
+        assert!(ctx.stage1_prelude(&vars).is_err());
+        fs::create_dir_all(&pinned).unwrap();
+        fs::write(pinned.join("package.toml"), "schema = 2").unwrap();
+        assert_eq!(ctx.stage1_prelude(&vars).unwrap(), pinned);
+        vars.insert("CINCH_STDLIB".into(), current.to_string_lossy().into_owned());
+        assert_eq!(ctx.stage1_prelude(&vars).unwrap(), sys::resolve_path(&current));
+        vars.insert("CINCH_BASE".into(), pinned.to_string_lossy().into_owned());
+        assert_eq!(ctx.stage1_prelude(&vars).unwrap(), sys::resolve_path(&pinned));
+        ctx.override_build_seed = Some(temp.path().join("custom-seed"));
+        assert_eq!(ctx.stage1_prelude(&BTreeMap::new()).unwrap(), current);
     }
 
     #[test]

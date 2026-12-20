@@ -1,0 +1,46 @@
+-- expect: run 42
+
+import data/bytes
+import data/list
+import data/machine
+import data/string
+import foreign/managed (keep-alive, with-alive)
+
+foreign import ccall "strlen" c-strlen: I64 -> [IO] I64
+
+#[noinline]
+mk-cstr: String -> Bytes
+mk-cstr s =
+  let src = string-to-bytes s in
+  let n = bytes-len src in
+  let out = bytes-new (n + 1) in
+  let _ = bytes-copy-range out src 0 0 n in
+  let _ = bytes-set out n 0 in
+  out
+
+#[noinline]
+measure-cstr: String -> [IO] I64
+measure-cstr s = do
+  let b = mk-cstr s
+  -- Unused dominated `bytes-len b` must be DCE/GVN-eliminated now that
+  -- `with-alive` uses the dedicated zero-instruction `cinch.runtime.keepAlive`.
+  let _unused_len = bytes-len b
+  with-alive b (c-strlen (bytes-data b))
+
+#[noinline]
+touch-all: List String -> Int
+touch-all xs = length (map keep-alive xs)
+
+loop-cstr: Int -> I64 -> [IO] I64
+loop-cstr n acc =
+  if n <= 0 then pure acc
+  else do
+    k <- measure-cstr "perceus-keep-alive"
+    loop-cstr (n - 1) (wrapping-add-i64 acc k)
+
+main: [IO r] Int
+main = do
+  total <- loop-cstr 200 0
+  let touched = touch-all (Cons "alpha" (Cons "beta" (Cons "gamma" Nil)))
+  let held-list = with-alive (Cons 1 (Cons 2 Nil)) 7
+  if eq-i64 total 3600 && touched == 3 && held-list == 7 then pure 42 else pure 1

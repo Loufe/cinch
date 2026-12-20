@@ -23,8 +23,8 @@ export pe-alias-prefix, pe-canon-gvn-global, pe-discardable, pe-discardable-with
 export pe-dom-for-scalar, pe-dom-from-const, pe-dom-is-top, pe-dom-join, pe-dom-meet, pe-dom-nonneg-i64
 export pe-dom-normalize, pe-dom-top, pe-dom-truncate-kb, pe-dom-width-bounds, pe-extract-divrem-app
 export pe-format-word, pe-has-usage-arrow, pe-i64-in-range, pe-i64-max, pe-i64-min, pe-int-abs
-export pe-int-to-u64-word, pe-is-callable-pure-role, pe-is-closed-method, pe-is-empty-str, pe-is-false
-export pe-is-fixed-word-ty, pe-is-keepalive-op, pe-is-nil-term, pe-is-not-op, pe-is-one-lit
+export pe-int-to-u64-word, pe-is-callable-pure-role, pe-is-closed-method, pe-is-discardable-local-type, pe-is-empty-str, pe-is-false
+export pe-is-fixed-word-ty, pe-is-nil-term, pe-is-not-op, pe-is-one-lit
 export pe-is-pure-gvn-global, pe-is-pure-prim-op, pe-is-pure-row, pe-is-pure-value-with, pe-is-scalar-const
 export pe-is-scalar-gvn-ty, pe-is-true, pe-is-word-int-ty, pe-is-zero-lit, pe-kb-add, pe-kb-mul
 export pe-kb-rot-const, pe-kb-shl-const, pe-kb-shl-loop, pe-kb-shr-const, pe-kb-shr-loop, pe-kb-sub
@@ -245,7 +245,7 @@ pe-discardable-with ctors arities term =
     CSymbol _ _ _ -> True
     CString _ _ _ -> True
     CUnit _ _ -> True
-    CLocal _ ty _ _ [] -> pe-is-discardable-local-type ty
+    CLocal _ ty _ _ [] -> not (pe-has-usage-arrow ty)
     CUse _ _ _ role _ -> role == "constructor" || role == "value"
     CMethod _ _ _ _ _ _ [CEInstance _ _ _ [] (CEArgumentsEnd _)] -> True
     CLambda _ _ _ _ -> True
@@ -253,7 +253,7 @@ pe-discardable-with ctors arities term =
       Some fs -> pe-all-discardable-with ctors arities fs
       None -> False
     CPrimitive _ ty op args ->
-      if (op == "#closure-is" || op == "#closure-is-fn" || op == "#closure-env" || (pe-is-pure-prim-op False op && not (op == "-" && pe-named ty "Nat") && not (pe-is-keepalive-op op))) then
+      if (op == "#closure-is" || op == "#closure-is-fn" || op == "#closure-env" || (pe-is-pure-prim-op False op && not (op == "-" && pe-named ty "Nat"))) then
         (case pe-arg-list args of
           Some fs -> pe-all-discardable-with ctors arities fs
           None -> False)
@@ -265,7 +265,7 @@ pe-discardable-with ctors arities term =
           None -> False)
       (CUse _ _ (GlobalSymbol gname) "value" _, args) | (case hash-map-lookup gname arities of Some arity -> list-length args > 0 && list-length args < arity; None -> False) ->
         pe-all-discardable-with ctors arities args
-      (CUse _ _ (GlobalSymbol gname) role [], args) | pe-is-callable-pure-role role gname && pe-is-pure-gvn-global False gname && not (pe-is-keepalive-op (pe-canon-gvn-global gname)) ->
+      (CUse _ _ (GlobalSymbol gname) role [], args) | pe-is-callable-pure-role role gname && pe-is-pure-gvn-global False gname ->
         pe-all-discardable-with ctors arities args
       (head, args) ->
         (case pe-method-op head of
@@ -1187,17 +1187,6 @@ pe-canon-gvn-global gname = case gname of
   other ->
     let dec = pe-raw-global-name gname in
     if string-starts-with "prim/machine." dec then dec else gname
-
--- Heap-buffer length queries are used as Perceus FFI keep-alive barriers
--- (`sys-held b x = case bytes-len b of _ -> x` in `Prim.Sys.Darwin`), so
--- never drop or GVN-replace an unused binding of one.
-pe-is-keepalive-op: String -> Bool
-pe-is-keepalive-op op = case op of
-  "cinch.runtime.bytesLen" -> True
-  "cinch.runtime.bytesLenI64" -> True
-  "cinch.runtime.arrayLen" -> True
-  "i.data$2fstring$2estring$2dlength" -> True
-  other -> False
 
 pe-is-pure-prim-op: Bool -> String -> Bool
 pe-is-pure-prim-op allow-let-only op = case op of

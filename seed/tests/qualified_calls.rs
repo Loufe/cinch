@@ -62,7 +62,9 @@ fn qualified_calls_preserve_saturation_partial_and_excess_arguments() {
             "{body}"
         );
         assert!(
-            !body.contains("@__apply") && !body.contains("@cinch_alloc_shaped"),
+            !body.contains("@__apply")
+                && !body.contains("@cinch_alloc_shaped")
+                && !body.contains("@cinch.typed.alloc.closure"),
             "saturated evidence call still allocates an application chain: {body}"
         );
     }

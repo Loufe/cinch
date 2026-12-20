@@ -2846,6 +2846,8 @@ fn speculatable(e: &Core, tables: &Tables) -> bool {
 fn is_droppable_scalar_prim(op: PrimOp) -> bool {
     match op {
         PrimOp::NotBool | PrimOp::AndBool | PrimOp::OrBool | PrimOp::EqBool | PrimOp::NeBool => true,
+        PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64)
+        | PrimOp::Array { op: crate::arrays::ArrayOp::Len, .. } => true,
         PrimOp::Arith { ty, mode: ArithMode::Wrapping, .. }
         | PrimOp::Neg { ty, mode: ArithMode::Wrapping }
         | PrimOp::Bit { ty, .. }
@@ -2859,17 +2861,6 @@ fn is_droppable_scalar_prim(op: PrimOp) -> bool {
             fixed_scalar_bits(from).is_some() && fixed_scalar_bits(to).is_some()
         }
         PrimOp::CharToU32 => true,
-        _ => false,
-    }
-}
-
-fn is_keepalive_len_gvn_op(op: &GvnOp) -> bool {
-    match op {
-        GvnOp::Prim(PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64)) => true,
-        GvnOp::PureGlobal(name) => matches!(
-            name.as_str(),
-            "cinch.runtime.bytesLen" | "cinch.runtime.bytesLenI64" | "cinch.runtime.arrayLen"
-        ),
         _ => false,
     }
 }
@@ -3059,16 +3050,7 @@ fn pass(
             let let_class = concrete(*l_class);
             let mut gvn_replaced = false;
             if let Some(key) = gvn_key_with(value, scope, tables, true) {
-                // Never GVN-replace an unused `bytes-len`/`array-len` binding:
-                // `sys-held b x = case bytes-len b of _ -> x` relies on that
-                // read to keep `b` alive across raw-pointer FFI calls.
-                let keepalive_unused = is_keepalive_len_gvn_op(&key.op)
-                    && occ.get(l).is_none_or(|c| c.uses == 0);
-                let gvn_hit = if keepalive_unused {
-                    None
-                } else {
-                    gvn_self_fold(&key).or_else(|| scope.gvn.get(&key).cloned())
-                };
+                let gvn_hit = gvn_self_fold(&key).or_else(|| scope.gvn.get(&key).cloned());
                 if let Some(existing) = gvn_hit {
                     let ok = match &existing {
                         Core::Bool(_) | Core::Int(_) | Core::Unit => matches!(let_class, Class::Raw),
@@ -3574,7 +3556,8 @@ fn resolve_prim_op(head: &Core, tables: &Tables) -> Option<PrimOp> {
             .prims
             .get(id.as_str())
             .copied()
-            .or_else(|| prim_machine_global_op(&id.symbol())),
+            .or_else(|| prim_machine_global_op(&id.symbol()))
+            .or_else(|| PrimOp::from_symbol(&id.symbol())),
         _ => None,
     }
 }
@@ -11258,30 +11241,46 @@ mod prim_fold_tests {
             &prim_app(ge_i64, vec![Core::Var(a), Core::Var(b)]),
         ));
 
-        // Keep-alive barrier (`sys-held b x = let _ = bytes-len b in x`):
-        // an unused `bytes-len b` must NEVER be dropped or GVN-replaced, even
-        // when dominated by an earlier `bytes-len b`.
+        // Dedicated Perceus FFI keep-alive barrier (`cinch.runtime.keepAlive`):
+        // an unused `keepAlive(buf)` must NEVER be dropped or GVN-replaced,
+        // whereas a dominated unused `bytes-len buf` IS now GVN-folded and
+        // eliminated by `DeadBinder`.
         let buf = LocalId(10);
         let l1 = LocalId(11);
-        let keepalive = LocalId(12);
+        let dead_len = LocalId(12);
+        let keepalive = LocalId(13);
         let blen = PrimOp::Bytes(BytesOp::Len);
+        let ka_op = PrimOp::Managed {
+            op: crate::managed::ManagedOp::KeepAlive,
+            classes: [Class::Obj, Class::Raw],
+        };
         let hold_expr = Core::Let(
             l1,
             Class::TObj,
             Box::new(prim_app(blen, vec![Core::Var(buf)])),
             Box::new(Core::Let(
-                keepalive,
+                dead_len,
                 Class::TObj,
                 Box::new(prim_app(blen, vec![Core::Var(buf)])),
-                Box::new(Core::Var(l1)),
+                Box::new(Core::Let(
+                    keepalive,
+                    Class::Raw,
+                    Box::new(prim_app(ka_op, vec![Core::Var(buf)])),
+                    Box::new(Core::Var(l1)),
+                )),
             )),
         );
         let after_hold = run_pass(hold_expr);
         let hold_text = format!("{after_hold:?}");
         assert_eq!(
             hold_text.matches("Bytes(Len)").count(),
-            2,
-            "unused bytes-len keep-alive barrier must not be dropped or GVN-replaced: {hold_text}"
+            1,
+            "unused dominated bytes-len should be eliminated now that keepAlive is dedicated: {hold_text}"
+        );
+        assert_eq!(
+            hold_text.matches("KeepAlive").count(),
+            1,
+            "unused cinch.runtime.keepAlive barrier must not be dropped or GVN-replaced: {hold_text}"
         );
     }
 

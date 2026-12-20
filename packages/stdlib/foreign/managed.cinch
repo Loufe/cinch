@@ -12,7 +12,7 @@
 
 export ReclaimFn, managed-new, local-managed-new, owned-new
 export with-managed, with-local-managed, with-owned, with-owned-mut
-export owned-into-raw
+export owned-into-raw, keep-alive, with-alive
 
 -- | A pure reclaimer receives the payload, never the dying wrapper.
 type ReclaimFn a = a -> Unit
@@ -25,6 +25,10 @@ foreign import ccall "cinch.runtime.localManagedBorrow" prim-local-managed-borro
 foreign import ccall "cinch.runtime.ownedBorrow" prim-owned-borrow: forall (r: Region) a. Ref r (Owned a) -> Ref r a
 foreign import ccall "cinch.runtime.ownedWithMut" prim-owned-with-mut: forall (r: Region) (s: Region) (e: Row) a b. Mut r (Owned a) -> (Mut s a -> [..e] b) -> [..e] b
 foreign import ccall "cinch.runtime.ownedIntoRaw" prim-owned-into-raw: forall a. Owned a %1 -> a
+
+-- | Zero-instruction Perceus FFI keep-alive barrier: borrows `x` so its
+-- reference count cannot drop to zero before this point.
+foreign import ccall "cinch.runtime.keepAlive" keep-alive: forall a. a -> Unit
 
 -- | Construct a shared managed resource. Requires `Share a` so a task that
 -- receives the handle can also mark its payload subgraph atomic.
@@ -58,3 +62,10 @@ with-owned-mut m f = prim-owned-with-mut m f
 -- | Disarm an owned resource's reclaimer and return its payload.
 owned-into-raw: forall a. Owned a %1 -> a
 owned-into-raw o = prim-owned-into-raw o
+
+-- | Return `y` while holding a live Perceus reference to `x` until `y` has
+-- been evaluated (e.g. `with-alive buf (c-call (bytes-data buf))`).
+#[inline(always)]
+with-alive: forall a b. a -> b -> b
+with-alive x y = case keep-alive x of
+  _ -> y

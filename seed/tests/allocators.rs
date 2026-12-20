@@ -249,3 +249,56 @@ fn allocator_capability_cannot_escape_its_rank2_region() {
         &["escape", "region", "skolem", "cannot unify", "rigid"],
     );
 }
+
+#[test]
+fn inline_bump_ctor_alloc_fast_path_rolls_pages_and_reclaims_cleanly() {
+    let src = common::cinch_corpus::source("allocators", "inline_bump_ctor_alloc_fast_path");
+    let ir = common::source_frontend::emit_ir(src)
+        .unwrap_or_else(|e| panic!("emit IR for inline_bump_ctor_alloc_fast_path failed:\n{e}"));
+    assert!(
+        ir.contains("@CINCH_FAST_SOLE_HEAP_V2 = weak global ptr null"),
+        "expected @CINCH_FAST_SOLE_HEAP_V2 in emitted IR"
+    );
+    for (bytes, pg_off, total) in [(8, 8, 16), (16, 16, 24), (24, 24, 32)] {
+        let header = format!(
+            "define internal noalias nonnull align 8 dereferenceable({bytes}) ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline nounwind"
+        );
+        let start = ir.find(&header).unwrap_or_else(|| panic!("missing {header}"));
+        let body = &ir[start..start + ir[start..].find("\n}\n").unwrap()];
+        assert!(body.contains(&format!("i64 {pg_off}")), "wrong page offset in ctor.{bytes}:\n{body}");
+        assert!(body.contains(&format!("icmp uge i64 %cr, {total}")), "wrong credit check in ctor.{bytes}:\n{body}");
+        assert!(body.contains("try_bump:"), "missing bump fast path in ctor.{bytes}:\n{body}");
+        assert!(body.contains("icmp ult ptr %b, %e"), "missing bump bound check in ctor.{bytes}:\n{body}");
+        assert!(body.contains("commit:"), "missing shared commit block in ctor.{bytes}:\n{body}");
+        assert!(body.contains("%blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]"), "missing phi in ctor.{bytes}:\n{body}");
+        assert!(
+            body.contains("br i1 %bok, label %pop, label %try_bump\n"),
+            "freelist vs bump branch must not mark bump cold in ctor.{bytes}:\n{body}"
+        );
+    }
+    for suffix in ["ctor", "closure", "dict"] {
+        let header = format!(
+            "define internal noalias nonnull align 8 ptr @cinch.typed.alloc.{suffix}(i64 %bytes, i64 %shape) noinline nounwind"
+        );
+        let start = ir.find(&header).unwrap_or_else(|| panic!("missing {header}"));
+        let body = &ir[start..start + ir[start..].find("\n}\n").unwrap()];
+        assert!(body.contains("icmp ult i64 %b_sub, 504"), "missing size guard in {suffix}:\n{body}");
+        assert!(body.contains("try_bump:") && body.contains("commit:"), "missing bump/commit in {suffix}:\n{body}");
+    }
+    assert!(
+        ir.contains("call ptr @cinch.typed.alloc.ctor(i64 40,"),
+        "5-field constructor must route through @cinch.typed.alloc.ctor:\n{ir}"
+    );
+    assert!(
+        ir.contains("call ptr @cinch.typed.alloc.closure("),
+        "method closure must route through @cinch.typed.alloc.closure:\n{ir}"
+    );
+    assert!(
+        ir.contains("call ptr @cinch.typed.alloc.dict("),
+        "polymorphic dictionary must route through @cinch.typed.alloc.dict:\n{ir}"
+    );
+    // Exercise fast path (non-debug, CINCH_FAST_SOLE_HEAP_V2 active) across 64 KiB page rollovers.
+    run_expect("inline-bump-fast", src, 42, &[], false);
+    // Also exercise fallback + exact leak check under RC_DEBUG + LEAK_CHECK.
+    run_expect("inline-bump-leak-check", src, 42, &[], true);
+}
