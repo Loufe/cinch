@@ -8563,11 +8563,15 @@ impl Checker {
                             // every array operation answers a block.
                             let repr_result = matches!(op, PrimOp::Ad { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Alloc { .. })
                                 .then(|| crate::repr::repr_of(&result, &expected.params, self, &mut |_| {}));
+                            let mut hints = crate::core::FnHints::default();
+                            if matches!(op, PrimOp::Managed { op: crate::managed::ManagedOp::KeepAlive, .. }) {
+                                hints.inline = Some(crate::core::InlineHint::Always);
+                            }
                             self.fns.push(FnDef {
                                 id: fn_id(&module, &f.name.text),
                                 params: (0..args.len()).map(|i| format!("p{i}")).collect(),
                                 body: crate::core::Core::Unit, prim: Some(op), ctor: None,
-                                hints: Default::default(), meta: Default::default(),
+                                hints, meta: Default::default(),
                                 repr: crate::core::UnitRepr { tparams: expected.params.len(), params: repr_params, result: repr_result, ..Default::default() },
                             });
                             ValueKind::TopFn

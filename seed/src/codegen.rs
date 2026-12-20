@@ -4866,6 +4866,7 @@ fn classify_callee(sym: &str, units: &HashSet<String>, extra: Option<&str>) -> C
         | "cinch_alloc_ctor_24"
         | "cinch_alloc_shaped"
         | "cinch.typed.alloc.ctor"
+        | "cinch.typed.alloc.closure"
         | "cinch.typed.alloc.dict"
         | "cinch.typed.alloc.ctor.8"
         | "cinch.typed.alloc.ctor.16"
@@ -10032,6 +10033,7 @@ slow:\n\
     }
     for &(suffix, hdr_base, fallback) in &[
         ("ctor", 34359738369u64, "@cinch_alloc_ctor(i64 %bytes, i64 %shape)"),
+        ("closure", 68719476737u64, "@cinch_alloc_shaped(i64 %bytes, i64 2, i64 %shape)"),
         ("dict", 103079215105u64, "@cinch_alloc_shaped(i64 %bytes, i64 3, i64 %shape)"),
     ] {
         let _ = write!(
@@ -10528,7 +10530,7 @@ fn rc_helpers(frame: bool, concurrent: bool, has_view_proxies: bool, units: &str
             b.reclaim = true;
             rc_inline(&mut b, drop, "%w", class, frame, concurrent);
             b.line("ret void");
-            out.push_str(&format!("define internal void @{}(i64 %w) inlinehint {{\n{}}}\n", name, b.code));
+            out.push_str(&format!("define internal void @{}(i64 %w) inlinehint nounwind {{\n{}}}\n", name, b.code));
         }
     }
     // A drop specialisation's test (`Core::Release`): a nonzero word whose
@@ -10558,7 +10560,7 @@ fn rc_helpers(frame: bool, concurrent: bool, has_view_proxies: bool, units: &str
     }
     b.start(&lno);
     b.line("ret i1 false");
-    out.push_str(&format!("define internal i1 @{RC_UNIQUE}(i64 %w) alwaysinline {{\n{}}}\n", b.code));
+    out.push_str(&format!("define internal i1 @{RC_UNIQUE}(i64 %w) alwaysinline nounwind {{\n{}}}\n", b.code));
     out
 }
 
@@ -10805,6 +10807,8 @@ fn shaped_alloc_call(reg: &Registry, dst: &str, size: impl std::fmt::Display, ki
     if desc_escaped(desc) {
         let sym = desc_symbol_for(&reg.descs.borrow(), desc);
         format!("{dst} = call ptr @cinch_alloc_shaped_desc(i64 {size}, i64 {kind}, ptr {sym})")
+    } else if reg.native_typed_alloc && kind == block::KIND_CLOSURE {
+        format!("{dst} = call ptr @cinch.typed.alloc.closure(i64 {size}, i64 {})", desc_field(desc))
     } else if reg.native_typed_alloc && kind == block::KIND_DICT {
         format!("{dst} = call ptr @cinch.typed.alloc.dict(i64 {size}, i64 {})", desc_field(desc))
     } else {
@@ -24165,6 +24169,7 @@ mod counted_primitive_occurrence_tests {
             assert!(body.contains(&format!("tail call ptr @cinch_alloc_ctor_{bytes}(i64 %shape)")));
         }
         assert!(ir.contains("define internal noalias nonnull align 8 ptr @cinch.typed.alloc.ctor(i64 %bytes, i64 %shape) noinline nounwind"));
+        assert!(ir.contains("define internal noalias nonnull align 8 ptr @cinch.typed.alloc.closure(i64 %bytes, i64 %shape) noinline nounwind"));
         assert!(ir.contains("define internal noalias nonnull align 8 ptr @cinch.typed.alloc.dict(i64 %bytes, i64 %shape) noinline nounwind"));
         assert!(ir.contains("call ptr @cinch.typed.alloc.ctor.24("));
 

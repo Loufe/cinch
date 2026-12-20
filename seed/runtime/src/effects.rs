@@ -372,7 +372,9 @@ static EVER_CAPTURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub extern "C" fn cinch_ev_capture(marker: i64, slot: i64, arg: i64) -> i64 {
-    EVER_CAPTURED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if !EVER_CAPTURED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        crate::heap::inc_slow_alloc_hooks();
+    }
     EFFECTS.with(|c| {
         let mut s = c.get();
         s.yielding = YIELD_CAPTURE;

@@ -276,7 +276,7 @@ fn inline_bump_ctor_alloc_fast_path_rolls_pages_and_reclaims_cleanly() {
             "freelist vs bump branch must not mark bump cold in ctor.{bytes}:\n{body}"
         );
     }
-    for suffix in ["ctor", "dict"] {
+    for suffix in ["ctor", "closure", "dict"] {
         let header = format!(
             "define internal noalias nonnull align 8 ptr @cinch.typed.alloc.{suffix}(i64 %bytes, i64 %shape) noinline nounwind"
         );
@@ -288,6 +288,10 @@ fn inline_bump_ctor_alloc_fast_path_rolls_pages_and_reclaims_cleanly() {
     assert!(
         ir.contains("call ptr @cinch.typed.alloc.ctor(i64 40,"),
         "5-field constructor must route through @cinch.typed.alloc.ctor:\n{ir}"
+    );
+    assert!(
+        ir.contains("call ptr @cinch.typed.alloc.closure("),
+        "method closure must route through @cinch.typed.alloc.closure:\n{ir}"
     );
     assert!(
         ir.contains("call ptr @cinch.typed.alloc.dict("),

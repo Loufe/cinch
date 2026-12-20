@@ -48,5 +48,9 @@ pub(super) fn emit(b: &mut Builder, reg: &Registry, op: ManagedOp, classes: [Cla
             let out = rt_call(b, "cinch_finalized_into_raw", &["i64 %p0".to_string()]);
             ret(b, &out);
         }
+        ManagedOp::KeepAlive => {
+            let _ = (reg, flag);
+            ret(b, "0");
+        }
     }
 }
