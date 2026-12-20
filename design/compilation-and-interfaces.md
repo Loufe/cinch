@@ -69,6 +69,38 @@ a renamed client and a rebuild that swaps the parameter indices.
 The seed runs the client checks. The selected self-hosted compiler
 also emits the package whose metadata the tests inspect.
 
+### Calling an imported callback after a join
+
+An imported monomorphic factory call contributes a finite set of pairs
+`(worker, captured prefix length)`. The analysis unions whole pairs at a
+join. The worker's exported word ABI determines the layout of its prefix.
+A nonempty prefix requires a complete capture projection. A missing row
+widens the result to unknown. The projection is evidence about the closure
+already returned by the factory. The caller still evaluates the factory.
+
+For a closed set, evaluate the closure and arguments once in source order.
+Select the worker by code pointer, also testing the prefix length if a
+worker occurs with multiple lengths. Within the selected arm only, pass
+the captured prefix followed by the new arguments. This is the ordinary
+saturated application rule for that closure. Exhaustiveness justifies
+using the last arm without another test. A worker need not occur in the
+client source, so the generated call requests its base runtime unit and
+checks arity and word classes using the existing external call lowering.
+
+The ordinary closed dispatch limit is four targets. Existing closed webs
+can admit twelve. Joining more than sixteen pairs discards the entire set.
+Open sets containing captured imports, unsupported layouts and unsaturated
+captured imports keep generic dispatch. These checks assume the producer
+describes its returned closures truthfully and the runtime object matches
+its checked interface. The argument leaves verification of the abstract interpreter
+and ownership lowering open.
+
+The `imported_layout_join` regression builds two factories separately.
+It checks each branch's direct callee and slot indices for one versus two
+captures and zero versus two captures, including renamed variants. The
+seventeen-target fixture must still use generic application. None of these
+rules permits removing the factory allocation itself.
+
 ## 3. Incremental, parallel, and modular compilation
 
 ### Query-based incremental checking (`seed/src/query.rs`, `seed/src/incremental.rs`)

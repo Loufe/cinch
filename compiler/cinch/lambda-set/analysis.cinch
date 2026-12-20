@@ -758,7 +758,9 @@ lss-escape-uncalled-args ctx avals called-mask st = case avals of
 lss-summary-targets-to-lams: List LssTarget -> LssLamSet
 lss-summary-targets-to-lams ts = foldr (\t acc ->
   let tt = (t: LssTarget) in
-  lss-join-lams (LssLamKnown [LssLam (interface-global (tt.fn-symbol)) (tt.env-len)]) acc) (LssLamKnown []) ts
+  -- A legacy triple alone cannot certify the layout of a captured callback.
+  if list-length tt.capture-params /= tt.env-len then LssLamTop
+  else lss-join-lams (LssLamKnown [LssLam (interface-global (tt.fn-symbol)) (tt.env-len)]) acc) (LssLamKnown []) ts
 
 
 lss-summary-params-lams: List Nat -> List LssVal -> LssLamSet -> LssLamSet
@@ -1106,7 +1108,7 @@ lss-eval-app ctx env gdicts st sid term = case pe-spine term [] of
                 let st2 = lss-record-ctor sid1 cname avals st1 in
                 (st2, sid1 + 1, LssVal (LssLamKnown []) (LssCtorKnown [sid1]) (LssDictKnown []))
           other -> (lss-escape-list ctx avals st1, sid1, lss-top))
-  (CUse _ _ (GlobalSymbol gname) "value" gactuals, args) ->
+  (CUse _ _ (GlobalSymbol gname) role gactuals, args) | role == "value" || (role == "external" && is-empty gactuals) ->
     case lss-eval-list ctx env gdicts st sid args of
       (st1, sid1, avals) ->
         if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then
@@ -1259,7 +1261,11 @@ lss-targets-valid ctx targets nargs ntargets exhaustive = all (\lam -> case lam 
       Some info ->
         info.eligible-target
           && env-len < info.arity
-          && (if info.is-external then env-len == 0 && (env-len + nargs >= info.arity) else True)
+          -- Read only this arm's prefix from the evaluated closure. Captured
+          -- imports require a closed join and a saturated single-word ABI.
+          && (if not info.is-external then True
+              else if env-len == 0 then nargs >= info.arity
+              else exhaustive && env-len + nargs == info.arity)
           && (let total = env-len + nargs in
               total == info.arity
                 || (exhaustive && ntargets == 1 && total < info.arity)
@@ -1298,7 +1304,8 @@ lss-build-target-call ctx known-envs sp clo-var arg-vars lam =
       (case env-opt of
         None -> None
         Some env-args ->
-          let head-use = CUse sp (info.def-ty) (GlobalSymbol (lam.fn-name)) "value" [] in
+          let role = if info.is-external && lam.env-len + list-length arg-vars == info.arity then "object-target" else "value"
+              head-use = CUse sp (info.def-ty) (GlobalSymbol (lam.fn-name)) role [] in
           lss-rebuild-curried-call sp head-use (info.arity) (env-args <> arg-vars))
 
 lss-targets-distinct-names: List LssLam -> List String -> Bool
