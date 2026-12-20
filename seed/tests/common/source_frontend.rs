@@ -289,7 +289,7 @@ pub fn run_project_ir_at_scope(files: &[(&str, &str)], whole: bool) -> Result<(i
     })
 }
 
-fn run_project_build<T>(
+pub(crate) fn run_project_build<T>(
     files: &[(&str, &str)],
     input: &[u8],
     environment: &[(&str, &str)],
