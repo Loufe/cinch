@@ -107,3 +107,31 @@ fn an_undetermined_field_access_is_reported_by_its_field() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn construction_suggests_only_a_unique_unwritten_field_one_edit_away() {
+    let source = |case| common::cinch_corpus::source("record_fields", case);
+    for (case, expected) in [
+        ("field_typo_transpose", Some("first-name")),
+        ("field_typo_insert", Some("first-name")),
+        ("field_typo_delete", Some("first-name")),
+        ("field_typo_substitute", Some("first-name")),
+        ("field_typo_suffix", Some("first-name")),
+        ("field_typo_ambiguous", None),
+        ("field_typo_already_written", Some("cone")),
+        ("field_typo_no_match", None),
+        ("field_typo_short", None),
+    ] {
+        let diagnostic =
+            common::source_frontend::check_sources(source(case), "Main.cinch").unwrap_err();
+        assert!(diagnostic.contains("unknown record field"), "{case}: {diagnostic}");
+        match expected {
+            Some(name) => assert!(
+                diagnostic.contains(&format!("did you mean `{name}`?")),
+                "{case}: {diagnostic}"
+            ),
+            None => assert!(!diagnostic.contains("did you mean"), "{case}: {diagnostic}"),
+        }
+    }
+    assert_eq!(common::source_frontend::run_source(source("field_typo_corrected")), Ok(0));
+}

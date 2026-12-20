@@ -125,6 +125,30 @@ enum CtorMatch {
     Unknown(String),
 }
 
+// Like GHC's fuzzyLookup, count adjacent transposition as one edit.
+// A radius of one only needs the first mismatch and an exact suffix test.
+// https://downloads.haskell.org/~ghc/9.2.1-alpha1/docs/html/libraries/ghc-9.2.0.20210331/src/GHC-Utils-Misc.html
+fn one_field_edit(mut left: &[char], mut right: &[char]) -> bool {
+    while let ([a, rest_left @ ..], [b, rest_right @ ..]) = (left, right) {
+        if a != b {
+            break;
+        }
+        left = rest_left;
+        right = rest_right;
+    }
+    match (left, right) {
+        ([], [_]) | ([_], []) => true,
+        ([a, xs @ ..], [b, ys @ ..]) => {
+            xs == ys
+                || xs == right
+                || left == ys
+                || matches!((xs, ys), ([x, tail_x @ ..], [y, tail_y @ ..])
+                    if a == y && b == x && tail_x == tail_y)
+        }
+        _ => false,
+    }
+}
+
 /// Is this type argument fully ground: a numeral after normalization?
 #[crate::grows_stack]
 fn idx_ground(t: &Ty) -> bool {
@@ -3864,10 +3888,22 @@ impl Checker {
                 }
                 for (n, _) in &simple_fields {
                     if !names.iter().any(|f| f == &n.text) {
-                        return Err(Error::at(
-                            n.span,
-                            format!("unknown record field {} on {}", n.text, names.join(", ")),
-                        ));
+                        let mut message =
+                            format!("unknown record field {} on {}", n.text, names.join(", "));
+                        let written: Vec<_> = n.text.chars().collect();
+                        if written.len() >= 2 {
+                            let mut nearby = names.iter().filter(|name| {
+                                if assigned.contains_key(name.as_str()) {
+                                    return false;
+                                }
+                                let candidate: Vec<_> = name.chars().collect();
+                                candidate.len() >= 2 && one_field_edit(&written, &candidate)
+                            });
+                            if let (Some(name), None) = (nearby.next(), nearby.next()) {
+                                message.push_str(&format!(" (did you mean `{name}`?)"));
+                            }
+                        }
+                        return Err(Error::at(n.span, message));
                     }
                 }
                 let mut missing = names
