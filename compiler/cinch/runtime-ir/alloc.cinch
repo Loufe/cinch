@@ -33,7 +33,7 @@ import data/array-list (arraylist-push)
 import cinch/ownership (field-needs-storage, frame-let-mode)
 import cinch/document
 import data/hash-map (hash-map-insert, hash-map-lookup)
-import cinch/runtime-ir/plan (GlobalOutput, RuntimeContext, WorkerQueue, Writer, active-niche-layout, arg-word-classes, arguments, arity, base, call, cat, char-word, constructor, continue-if, data-declaration, decision-word-type, definition-all-parameters, definition-parameters, demand-key, entry, erased-decision-fields, field-owner, fresh, fresh-serial, global-parts, head, immediate-literal, insn-parts, insn2, insn3, insn5, insn6, is-value-type, line, line-label, list-null, named, number, pattern-type, program-wasm32, raw-integer, refuse, runtime-source-set-trace, runtime-source-slots, scheme-supported, source-scheme-classes, symbol, term-can-yield, term-uses-ev, type-arg-list, type-value-size-align, value-llvm, wide-scalar, wide-type, word-class, word-type, worker-definition, worker-linkage, writer-program)
+import cinch/runtime-ir/plan (GlobalOutput, RuntimeContext, WorkerQueue, Writer, active-niche-layout, arg-word-classes, arguments, arity, base, call, cat, char-word, constructor, continue-if, data-declaration, decision-word-type, definition-all-parameters, definition-parameters, demand-key, entry, erased-decision-fields, field-owner, fresh, fresh-serial, global-parts, head, immediate-literal, insn-parts, insn2, insn3, insn5, insn6, is-value-type, line, line-label, list-null, named, number, pattern-type, program-wasm, program-wasm32, raw-integer, refuse, runtime-source-set-trace, runtime-source-slots, scheme-supported, source-scheme-classes, symbol, term-can-yield, term-uses-ev, type-arg-list, type-value-size-align, value-llvm, wide-scalar, wide-type, word-class, word-type, worker-definition, worker-linkage, writer-program)
 import cinch/runtime-ir/llvm (static-pointer-operand, static-operand, static-aggregate, StaticAddress, StaticBits, actual-pairs, check-niche-range, check-not-sentinels, class-vector, closure-word-classes, combine-scoped-count, constructor-tag-for, constructor-tag-inline, continue-if-cmp, count-op, description-escaped, descriptor-symbol, description-field, emit-gep-offset, emit-niche-unpack-field, erased-region-parameters, external-binding, field-slot-words, fields-are-dead, gep-i64-slot, is-single-ctor-data, load-word, local-function-value, local-in-recursive-functions, niche-ctor-lookup, niche-nullary-sentinels, niche-word-literal, ordinary-call-type, pattern-binds, pattern-is-dead, payload-words, program-foreign-binding, program-ptr-bytes, request-shape-for, rewrap-scoped-let-chain, runtime-number, runtime-source-bindings, runtime-source-closure, runtime-source-constant, scoped-argument-uses, scoped-call-saturated, scoped-callable-arity, scoped-function-alias, scoped-let-chain-tail, scoped-next-local, scoped-partial-alias-step, scoped-partial-name, scoped-prefix-lets, scoped-prefix-values, shape-description, static-block, static-constructor, static-header, static-prefix-words, store-fields, store-typed, string-bytes, term-uses, type-param-count, typed-payload, typed-words, unsupported, val-size-words, wide-literal, with-descriptor, word-codes)
 import cinch/runtime-ir/ownership (borrowed-local-word, deferred-let, foreign-marshal-one, foreign-null-message, inline-immediates-width-cond, inline-runtime, is-immortal-borrow-arg, program-imported-borrows)
 import cinch/runtime-ir/array (program-consumed-params, runtime-source-enter, runtime-source-reset)
@@ -106,12 +106,18 @@ shaped-allocation: Writer -> String -> String -> Nat -> BlockShape -> Writer
 shaped-allocation w pointer bytes kind description =
   let entry = if kind == 1 then "@cinch_alloc_ctor" else "@cinch_alloc_shaped"
       kind-word = if kind == 1 then "" else cat [", i64 ", nat-to-string kind]
+      wasm = program-wasm (writer-program w)
+      shape = nat-to-string (description-field description)
   in if description-escaped description then
     insn-parts (runtime-source-allocation pointer bytes kind description entry 1 (with-descriptor w description)) ["  ", pointer, " = call ptr ", entry, "_desc(i64 ", bytes, kind-word, ", ptr ", descriptor-symbol description, ")"]
   else if kind == 1 && (bytes == "8" || bytes == "16" || bytes == "24") then
-    let alloc-prefix = if program-wasm32 (writer-program w) then "@cinch_alloc_ctor_" else "@cinch.typed.alloc.ctor." in
-    insn-parts (runtime-source-allocation pointer bytes kind description entry 2 w) ["  ", pointer, " = call ptr ", alloc-prefix, bytes, "(i64 ", nat-to-string (description-field description), ")"]
-  else insn-parts (runtime-source-allocation pointer bytes kind description entry 0 w) ["  ", pointer, " = call ptr ", entry, "(i64 ", bytes, kind-word, ", i64 ", nat-to-string (description-field description), ")"]
+    let alloc-prefix = if wasm then "@cinch_alloc_ctor_" else "@cinch.typed.alloc.ctor." in
+    insn-parts (runtime-source-allocation pointer bytes kind description entry 2 w) ["  ", pointer, " = call ptr ", alloc-prefix, bytes, "(i64 ", shape, ")"]
+  else if not wasm && kind == 1 then
+    insn-parts (runtime-source-allocation pointer bytes kind description entry 0 w) ["  ", pointer, " = call ptr @cinch.typed.alloc.ctor(i64 ", bytes, ", i64 ", shape, ")"]
+  else if not wasm && kind == 3 then
+    insn-parts (runtime-source-allocation pointer bytes kind description entry 0 w) ["  ", pointer, " = call ptr @cinch.typed.alloc.dict(i64 ", bytes, ", i64 ", shape, ")"]
+  else insn-parts (runtime-source-allocation pointer bytes kind description entry 0 w) ["  ", pointer, " = call ptr ", entry, "(i64 ", bytes, kind-word, ", i64 ", shape, ")"]
 decimal: Writer -> UType -> String -> (Writer, String)
 decimal w ty text = case immediate-literal (named ty "Nat") text of
   Some word -> (w, word)

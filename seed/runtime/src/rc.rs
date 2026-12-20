@@ -862,7 +862,7 @@ pub(crate) unsafe fn take_field(word: i64, slot: usize) -> i64 {
 unsafe fn release(root: *mut u8, h: u64, debug: bool) {
     let local = crate::small::local();
     if block::kind(h) == block::KIND_FINALIZED || unsafe { is_leaf_block(root, h) } {
-        unsafe { dispose(root, h, debug, local) };
+        unsafe { dispose_fast(root, h, debug, local) };
         return;
     }
     unsafe { release_graph(root, h, debug, local) };
@@ -936,14 +936,14 @@ unsafe fn release_graph(
                 };
                 if let Some(ch) = dying {
                     if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
-                        unsafe { dispose(c, ch, debug, local) };
+                        unsafe { dispose_fast(c, ch, debug, local) };
                         continue;
                     }
                     if !live_kind(block::kind(ch)) {
                         corrupt();
                     }
                     if !debug && !recording_disposal_order() && mask == 0 {
-                        unsafe { dispose(cur, h, debug, local) };
+                        unsafe { dispose_fast(cur, h, debug, local) };
                         cur = c;
                         h = ch;
                         continue 'outer;
@@ -1048,7 +1048,7 @@ unsafe fn release_graph(
             h = ch;
             continue;
         }
-        unsafe { dispose(cur, h, debug, local) };
+        unsafe { dispose_fast(cur, h, debug, local) };
         if parent.is_null() {
             return;
         }
@@ -1072,6 +1072,20 @@ unsafe fn release_graph(
 ///
 /// `p` is a dead heap block whose children have been released; `debug`
 /// and `local` are as [`block::free_in`] takes them.
+#[inline(always)]
+unsafe fn dispose_fast(p: *mut u8, h: u64, debug: bool, local: Option<&crate::small::Heap>) {
+    let k = block::kind(h);
+    if !debug
+        && !recording_disposal_order()
+        && block::kind_has_shape(k)
+        && !block::shape_escaped(block::layout(h))
+        && unsafe { crate::heap::try_free_small_fast(local, p.sub(block::HEADER_BYTES)) }
+    {
+        return;
+    }
+    unsafe { dispose(p, h, debug, local) };
+}
+
 #[inline(never)]
 unsafe fn dispose(p: *mut u8, h: u64, debug: bool, local: Option<&crate::small::Heap>) {
     #[cfg(test)]

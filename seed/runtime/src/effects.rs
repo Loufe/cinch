@@ -362,11 +362,17 @@ pub extern "C" fn cinch_ev_abort(marker: i64, slot: i64, arg: i64) -> i64 {
     0
 }
 
+/// Sticky latch set on the first [`cinch_ev_capture`] in the process so
+/// ordinary heap closure allocations (`cinch_alloc_shaped`) never touch
+/// `EFFECTS` TLS when no non-tail continuation capture has ever occurred.
+static EVER_CAPTURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Begin cooperative continuation capture toward `marker` with operation `slot`
 /// and owned payload word `arg`. Returns `0`.
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub extern "C" fn cinch_ev_capture(marker: i64, slot: i64, arg: i64) -> i64 {
+    EVER_CAPTURED.store(true, std::sync::atomic::Ordering::Relaxed);
     EFFECTS.with(|c| {
         let mut s = c.get();
         s.yielding = YIELD_CAPTURE;
@@ -871,6 +877,9 @@ unsafe fn apply_frame(clo: i64, arg: i64) -> i64 {
 // Transfer that ownership once, for an identical inline closure layout.
 #[inline]
 pub(crate) fn take_replay_storage(size: usize, field: u32) -> Option<*mut u8> {
+    if !EVER_CAPTURED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     EFFECTS.with(|c| {
         let mut s = c.get();
         if s.replay == 0 || s.yielding != YIELD_CAPTURE || !ordinary_heap() {

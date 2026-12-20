@@ -960,7 +960,7 @@ typed-alloc-ctor-helper bytes pg-off total =
       off = nat-to-string pg-off
       tot = nat-to-string total
   in cat [
-  "define internal ptr @cinch.typed.alloc.ctor.", b, "(i64 %shape) noinline {\n",
+  "define internal noalias nonnull align 8 dereferenceable(", b, ") ptr @cinch.typed.alloc.ctor.", b, "(i64 %shape) noinline nounwind {\n",
   "entry:\n",
   "  %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align 8\n",
   "  %hok = icmp ne ptr %h, null\n",
@@ -1008,6 +1008,69 @@ typed-alloc-ctor-helper bytes pg-off total =
   "  %fb = tail call ptr @cinch_alloc_ctor_", b, "(i64 %shape)\n",
   "  ret ptr %fb\n}\n"]
 
+-- Variable-size inline freelist + bump-pointer helper for all word-aligned
+-- small constructors (`32..=504` payload bytes -> `40..=512` total bytes) and
+-- typeclass dictionaries (`KIND_DICT = 3`, `8..=504` payload bytes).
+-- Because `class = ((%bytes + 8) >> 3) - 1 = %bytes >> 3` and each entry of
+-- `Heap.pages` is an 8-byte pointer at offset 0, `offset_of!(Heap, pages[class])`
+-- equals `%bytes` identically for every 8-byte-aligned `%bytes` in `8..=504`.
+typed-alloc-shaped-var-helper: String -> String -> String -> String
+typed-alloc-shaped-var-helper suffix hdr-base fallback-call = cat [
+  "define internal noalias nonnull align 8 ptr @cinch.typed.alloc.", suffix, "(i64 %bytes, i64 %shape) noinline nounwind {\n",
+  "entry:\n",
+  "  %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align 8\n",
+  "  %hok = icmp ne ptr %h, null\n",
+  "  %b_sub = add i64 %bytes, -8\n",
+  "  %in_range = icmp ult i64 %b_sub, 504\n",
+  "  %rem = and i64 %bytes, 7\n",
+  "  %aligned = icmp eq i64 %rem, 0\n",
+  "  %ok0 = and i1 %hok, %in_range\n",
+  "  %ok1 = and i1 %ok0, %aligned\n",
+  "  br i1 %ok1, label %has_heap, label %slow, !prof !6\n",
+  "has_heap:\n",
+  "  %tot = add nuw nsw i64 %bytes, 8\n",
+  "  %cp = getelementptr inbounds i8, ptr %h, i64 544\n",
+  "  %cr = load i64, ptr %cp, align 8\n",
+  "  %cok = icmp uge i64 %cr, %tot\n",
+  "  br i1 %cok, label %has_credit, label %slow, !prof !6\n",
+  "has_credit:\n",
+  "  %pgp = getelementptr inbounds i8, ptr %h, i64 %bytes\n",
+  "  %pg = load ptr, ptr %pgp, align 8\n",
+  "  %blk = load ptr, ptr %pg, align 8\n",
+  "  %bok = icmp ne ptr %blk, null\n",
+  "  br i1 %bok, label %pop, label %try_bump\n",
+  "pop:\n",
+  "  %nxt = load ptr, ptr %blk, align 8\n",
+  "  store ptr %nxt, ptr %pg, align 8\n",
+  "  br label %commit\n",
+  "try_bump:\n",
+  "  %bp = getelementptr inbounds i8, ptr %pg, i64 8\n",
+  "  %b = load ptr, ptr %bp, align 8\n",
+  "  %ep = getelementptr inbounds i8, ptr %pg, i64 16\n",
+  "  %e = load ptr, ptr %ep, align 8\n",
+  "  %can_bump = icmp ult ptr %b, %e\n",
+  "  br i1 %can_bump, label %bump, label %slow, !prof !6\n",
+  "bump:\n",
+  "  %bnxt = getelementptr inbounds i8, ptr %b, i64 %tot\n",
+  "  store ptr %bnxt, ptr %bp, align 8\n",
+  "  br label %commit\n",
+  "commit:\n",
+  "  %blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]\n",
+  "  %cr1 = sub i64 %cr, %tot\n",
+  "  store i64 %cr1, ptr %cp, align 8\n",
+  "  %up = getelementptr inbounds i8, ptr %pg, i64 24\n",
+  "  %u = load i32, ptr %up, align 4\n",
+  "  %u1 = add i32 %u, 1\n",
+  "  store i32 %u1, ptr %up, align 4\n",
+  "  %sh = shl i64 %shape, 40\n",
+  "  %hdr = or i64 %sh, ", hdr-base, "\n",
+  "  store i64 %hdr, ptr %blk_out, align 8, !tbaa !10\n",
+  "  %res = getelementptr inbounds i8, ptr %blk_out, i64 8\n",
+  "  ret ptr %res\n",
+  "slow:\n",
+  "  %fb = tail call ptr ", fallback-call, "\n",
+  "  ret ptr %fb\n}\n"]
+
 -- Keep the branching allocator and general reference-count paths once
 -- per module. Inlining their slow paths into every constructor and field
 -- access multiplies the control flow LLVM has to optimize. The short
@@ -1030,7 +1093,9 @@ declarations-counting-vp-arch arch debug reclaim concurrent has-vp =
     "declare i64 @cinch_cpu_features() nounwind readonly willreturn\n@CINCH_FAST_SOLE_HEAP_V2 = weak global ptr null\ndefine internal noundef range(i64 0, 9223372036854775807) i64 @cinch.typed.bytes.len(i64 %w) alwaysinline nounwind willreturn memory(read) {\n  %p = inttoptr i64 %w to ptr\n  %l = load i64, ptr %p, align 8, !range !8\n  ret i64 %l\n}\ndefine internal i64 @cinch.typed.bytes.data(i64 %w) alwaysinline nounwind willreturn memory(read) {\n  %p = inttoptr i64 %w to ptr\n  %dp = getelementptr inbounds i8, ptr %p, i64 8\n  %d = load i64, ptr %dp, align 8\n  ret i64 %d\n}\n",
     typed-alloc-ctor-helper 8 8 16,
     typed-alloc-ctor-helper 16 16 24,
-    typed-alloc-ctor-helper 24 24 32],
+    typed-alloc-ctor-helper 24 24 32,
+    typed-alloc-shaped-var-helper "ctor" "34359738369" "@cinch_alloc_ctor(i64 %bytes, i64 %shape)",
+    typed-alloc-shaped-var-helper "dict" "103079215105" "@cinch_alloc_shaped(i64 %bytes, i64 3, i64 %shape)"],
   if not reclaim then "" else if debug then debug-count-helpers wasm else count-helpers-mt-vp wasm concurrent has-vp,
   if has-vp then view-force-helper wasm reclaim debug else "",
   "declare i64 @cinch_int_from_nat(i64) nounwind\ndeclare i64 @cinch_bytes_copy(i64, i64, i64, i64, i64) nounwind\ndeclare i64 @cinch_bytes_data(i64) nounwind willreturn memory(read)\ndeclare i64 @cinch_sym_intern(i64, i64) nounwind\ndeclare noundef range(i64 -1, 2) i64 @cinch_bytes_compare(i64, i64) nounwind willreturn memory(read)\ndeclare noundef range(i64 0, 2) i64 @cinch_bytes_eq(i64, i64) nounwind willreturn memory(read)\ndeclare i64 @cinch_io_write(i64)\ndeclare i64 @cinch_io_sleep(i64)\ndeclare i64 @cinch_task_poll_cancel()\ndeclare i64 @cinch_scope_open()\ndeclare i64 @cinch_scope_close(i64)\ndeclare i64 @cinch_task_spawn(i64, i64)\ndeclare i64 @cinch_task_spawn_unique(i64, i64)\ndeclare i64 @cinch_task_join_all_or_cancel(i64, i64, i64, i64)\n",

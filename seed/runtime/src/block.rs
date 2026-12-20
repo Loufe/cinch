@@ -217,7 +217,16 @@ pub unsafe fn allocate_shaped(size: usize, kind: u8, field: u32, zeroed: bool) -
     if shape_escaped(field) {
         crate::abi::panic_exit(b"compiler bug: an escaped shaped block allocated without its descriptor");
     }
-    let p = unsafe { allocate_block(payload, header(RC_FRESH, kind, field), None, false, zeroed) };
+    let hdr = header(RC_FRESH, kind, field);
+    let total = payload + HEADER_BYTES;
+    if !zeroed && total <= crate::small::MAX_SMALL && crate::heap::fast_alloc_enabled() {
+        if let Some(base) = unsafe { crate::heap::alloc_block_fast_small(total) } {
+            let p = unsafe { base.add(HEADER_BYTES) };
+            unsafe { write_header(p, hdr) };
+            return p;
+        }
+    }
+    let p = unsafe { allocate_block(payload, hdr, None, false, zeroed) };
     // A closure's size is its prefix and filled count; a constructor's or a
     // dictionary's is the small heap's, pool's, or inline-sized global
     // allocator's to know, and only a fallback OS system block needs the record.

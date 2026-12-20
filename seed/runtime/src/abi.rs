@@ -726,11 +726,19 @@ pub unsafe extern "C" fn cinch_free(word: i64) {
     ) {
         return;
     }
-    if crate::block::kind(h) == crate::block::KIND_FINALIZED {
+    let k = crate::block::kind(h);
+    if !crate::heap::rc_debug()
+        && crate::block::kind_has_shape(k)
+        && !crate::block::shape_escaped(crate::block::layout(h))
+        && unsafe { crate::heap::try_free_small_fast(crate::small::local(), p.sub(crate::block::HEADER_BYTES)) }
+    {
+        return;
+    }
+    if k == crate::block::KIND_FINALIZED {
         unsafe { crate::finalized::finalize_block(p, h) };
     }
     unsafe {
-        drop_box_payload(p, crate::block::kind(h));
+        drop_box_payload(p, k);
         crate::block::free(p);
     }
 }

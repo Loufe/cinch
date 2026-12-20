@@ -4253,6 +4253,8 @@ fn ctor_alloc_call(reg: &Registry, dst: &str, bytes: impl std::fmt::Display, des
         format!("{dst} = call ptr @cinch_alloc_ctor_desc(i64 {b}, ptr {sym})")
     } else if reg.native_typed_alloc && matches!(b.as_str(), "8" | "16" | "24") {
         format!("{dst} = call ptr @cinch.typed.alloc.ctor.{b}(i64 {})", desc_field(desc))
+    } else if reg.native_typed_alloc {
+        format!("{dst} = call ptr @cinch.typed.alloc.ctor(i64 {b}, i64 {})", desc_field(desc))
     } else if b == "8" {
         format!("{dst} = call ptr @cinch_alloc_ctor_8(i64 {})", desc_field(desc))
     } else if b == "16" {
@@ -4863,6 +4865,8 @@ fn classify_callee(sym: &str, units: &HashSet<String>, extra: Option<&str>) -> C
         | "cinch_alloc_ctor_16"
         | "cinch_alloc_ctor_24"
         | "cinch_alloc_shaped"
+        | "cinch.typed.alloc.ctor"
+        | "cinch.typed.alloc.dict"
         | "cinch.typed.alloc.ctor.8"
         | "cinch.typed.alloc.ctor.16"
         | "cinch.typed.alloc.ctor.24" => Callee::Alloc,
@@ -9963,13 +9967,11 @@ ret_false:\n\
     )
 }
 
-/// Emit `@CINCH_FAST_SOLE_HEAP_V2` and `@cinch.typed.alloc.ctor.{8,16,24}`:
-/// once-per-module (`noinline`) freelist pop (`Page.free`) + inline bump-pointer
-/// (`Page.bump < Page.end`) fast path before falling back to `@cinch_alloc_ctor_*`.
-/// Grounds: Chris Wellons's bump-pointer arena idiom and Travis Downs /
-/// Paul Khuong's single-cache-line `Page` metadata layout (`free` +0, `bump` +8,
-/// `end` +16, `used` +24). `EMPTY` has `free = bump = end = null` so `null < null`
-/// evaluates false and enters `%slow` safely.
+/// Emit `@CINCH_FAST_SOLE_HEAP_V2`, `@cinch.typed.alloc.ctor.{8,16,24}`, and
+/// variable-size `@cinch.typed.alloc.{ctor,dict}`: once-per-module (`noinline`)
+/// freelist pop (`Page.free`) + inline bump-pointer (`Page.bump < Page.end`)
+/// fast path with full `noalias nonnull align 8` / `dereferenceable` / `nounwind`
+/// return contracts before falling back to `@cinch_alloc_ctor*` / `@cinch_alloc_shaped`.
 fn typed_alloc_ctor_helpers_ir(reg: &Registry) -> String {
     use std::fmt::Write;
     let prof_likely = reg.prof_likely();
@@ -9978,7 +9980,7 @@ fn typed_alloc_ctor_helpers_ir(reg: &Registry) -> String {
     for &(bytes, pg_off, total) in &[(8usize, 8usize, 16usize), (16, 16, 24), (24, 24, 32)] {
         let _ = write!(
             out,
-            "define internal ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline {{\n\
+            "define internal noalias nonnull align 8 dereferenceable({bytes}) ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline nounwind {{\n\
 entry:\n\
   %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align 8\n\
   %hok = icmp ne ptr %h, null\n\
@@ -10024,6 +10026,69 @@ commit:\n\
   ret ptr %res\n\
 slow:\n\
   %fb = tail call ptr @cinch_alloc_ctor_{bytes}(i64 %shape)\n\
+  ret ptr %fb\n\
+}}\n"
+        );
+    }
+    for &(suffix, hdr_base, fallback) in &[
+        ("ctor", 34359738369u64, "@cinch_alloc_ctor(i64 %bytes, i64 %shape)"),
+        ("dict", 103079215105u64, "@cinch_alloc_shaped(i64 %bytes, i64 3, i64 %shape)"),
+    ] {
+        let _ = write!(
+            out,
+            "define internal noalias nonnull align 8 ptr @cinch.typed.alloc.{suffix}(i64 %bytes, i64 %shape) noinline nounwind {{\n\
+entry:\n\
+  %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align 8\n\
+  %hok = icmp ne ptr %h, null\n\
+  %b_sub = add i64 %bytes, -8\n\
+  %in_range = icmp ult i64 %b_sub, 504\n\
+  %rem = and i64 %bytes, 7\n\
+  %aligned = icmp eq i64 %rem, 0\n\
+  %ok0 = and i1 %hok, %in_range\n\
+  %ok1 = and i1 %ok0, %aligned\n\
+  br i1 %ok1, label %has_heap, label %slow, !prof {prof_likely}\n\
+has_heap:\n\
+  %tot = add nuw nsw i64 %bytes, 8\n\
+  %cp = getelementptr inbounds i8, ptr %h, i64 544\n\
+  %cr = load i64, ptr %cp, align 8\n\
+  %cok = icmp uge i64 %cr, %tot\n\
+  br i1 %cok, label %has_credit, label %slow, !prof {prof_likely}\n\
+has_credit:\n\
+  %pgp = getelementptr inbounds i8, ptr %h, i64 %bytes\n\
+  %pg = load ptr, ptr %pgp, align 8\n\
+  %blk = load ptr, ptr %pg, align 8\n\
+  %bok = icmp ne ptr %blk, null\n\
+  br i1 %bok, label %pop, label %try_bump\n\
+pop:\n\
+  %nxt = load ptr, ptr %blk, align 8\n\
+  store ptr %nxt, ptr %pg, align 8\n\
+  br label %commit\n\
+try_bump:\n\
+  %bp = getelementptr inbounds i8, ptr %pg, i64 8\n\
+  %b = load ptr, ptr %bp, align 8\n\
+  %ep = getelementptr inbounds i8, ptr %pg, i64 16\n\
+  %e = load ptr, ptr %ep, align 8\n\
+  %can_bump = icmp ult ptr %b, %e\n\
+  br i1 %can_bump, label %bump, label %slow, !prof {prof_likely}\n\
+bump:\n\
+  %bnxt = getelementptr inbounds i8, ptr %b, i64 %tot\n\
+  store ptr %bnxt, ptr %bp, align 8\n\
+  br label %commit\n\
+commit:\n\
+  %blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]\n\
+  %cr1 = sub i64 %cr, %tot\n\
+  store i64 %cr1, ptr %cp, align 8\n\
+  %up = getelementptr inbounds i8, ptr %pg, i64 24\n\
+  %u = load i32, ptr %up, align 4\n\
+  %u1 = add i32 %u, 1\n\
+  store i32 %u1, ptr %up, align 4\n\
+  %sh = shl i64 %shape, 40\n\
+  %hdr = or i64 %sh, {hdr_base}\n\
+  store i64 %hdr, ptr %blk_out, align 8, !tbaa {tbaa_hdr}\n\
+  %res = getelementptr inbounds i8, ptr %blk_out, i64 8\n\
+  ret ptr %res\n\
+slow:\n\
+  %fb = tail call ptr {fallback}\n\
   ret ptr %fb\n\
 }}\n"
         );
@@ -10740,6 +10805,8 @@ fn shaped_alloc_call(reg: &Registry, dst: &str, size: impl std::fmt::Display, ki
     if desc_escaped(desc) {
         let sym = desc_symbol_for(&reg.descs.borrow(), desc);
         format!("{dst} = call ptr @cinch_alloc_shaped_desc(i64 {size}, i64 {kind}, ptr {sym})")
+    } else if reg.native_typed_alloc && kind == block::KIND_DICT {
+        format!("{dst} = call ptr @cinch.typed.alloc.dict(i64 {size}, i64 {})", desc_field(desc))
     } else {
         format!("{dst} = call ptr @cinch_alloc_shaped(i64 {size}, i64 {kind}, i64 {})", desc_field(desc))
     }
@@ -24086,7 +24153,7 @@ mod counted_primitive_occurrence_tests {
         let ir = std::fs::read_to_string(&ll_fast).unwrap();
         assert!(ir.contains("@CINCH_FAST_SOLE_HEAP_V2 = weak global ptr null"));
         for (bytes, pg_off, total) in [(8, 8, 16), (16, 16, 24), (24, 24, 32)] {
-            let name = format!("define internal ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline");
+            let name = format!("define internal noalias nonnull align 8 dereferenceable({bytes}) ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline nounwind");
             let start = ir.find(&name).unwrap_or_else(|| panic!("missing {name}"));
             let body = &ir[start..start + ir[start..].find("\n}\n").unwrap()];
             assert!(body.contains(&format!("i64 {pg_off}")));
@@ -24097,6 +24164,8 @@ mod counted_primitive_occurrence_tests {
             assert!(body.contains("%blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]"));
             assert!(body.contains(&format!("tail call ptr @cinch_alloc_ctor_{bytes}(i64 %shape)")));
         }
+        assert!(ir.contains("define internal noalias nonnull align 8 ptr @cinch.typed.alloc.ctor(i64 %bytes, i64 %shape) noinline nounwind"));
+        assert!(ir.contains("define internal noalias nonnull align 8 ptr @cinch.typed.alloc.dict(i64 %bytes, i64 %shape) noinline nounwind"));
         assert!(ir.contains("call ptr @cinch.typed.alloc.ctor.24("));
 
         let mut dbg_profile = crate::core::TargetProfile::native();

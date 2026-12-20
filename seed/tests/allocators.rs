@@ -260,7 +260,9 @@ fn inline_bump_ctor_alloc_fast_path_rolls_pages_and_reclaims_cleanly() {
         "expected @CINCH_FAST_SOLE_HEAP_V2 in emitted IR"
     );
     for (bytes, pg_off, total) in [(8, 8, 16), (16, 16, 24), (24, 24, 32)] {
-        let header = format!("define internal ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline");
+        let header = format!(
+            "define internal noalias nonnull align 8 dereferenceable({bytes}) ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline nounwind"
+        );
         let start = ir.find(&header).unwrap_or_else(|| panic!("missing {header}"));
         let body = &ir[start..start + ir[start..].find("\n}\n").unwrap()];
         assert!(body.contains(&format!("i64 {pg_off}")), "wrong page offset in ctor.{bytes}:\n{body}");
@@ -274,6 +276,23 @@ fn inline_bump_ctor_alloc_fast_path_rolls_pages_and_reclaims_cleanly() {
             "freelist vs bump branch must not mark bump cold in ctor.{bytes}:\n{body}"
         );
     }
+    for suffix in ["ctor", "dict"] {
+        let header = format!(
+            "define internal noalias nonnull align 8 ptr @cinch.typed.alloc.{suffix}(i64 %bytes, i64 %shape) noinline nounwind"
+        );
+        let start = ir.find(&header).unwrap_or_else(|| panic!("missing {header}"));
+        let body = &ir[start..start + ir[start..].find("\n}\n").unwrap()];
+        assert!(body.contains("icmp ult i64 %b_sub, 504"), "missing size guard in {suffix}:\n{body}");
+        assert!(body.contains("try_bump:") && body.contains("commit:"), "missing bump/commit in {suffix}:\n{body}");
+    }
+    assert!(
+        ir.contains("call ptr @cinch.typed.alloc.ctor(i64 40,"),
+        "5-field constructor must route through @cinch.typed.alloc.ctor:\n{ir}"
+    );
+    assert!(
+        ir.contains("call ptr @cinch.typed.alloc.dict("),
+        "polymorphic dictionary must route through @cinch.typed.alloc.dict:\n{ir}"
+    );
     // Exercise fast path (non-debug, CINCH_FAST_SOLE_HEAP_V2 active) across 64 KiB page rollovers.
     run_expect("inline-bump-fast", src, 42, &[], false);
     // Also exercise fallback + exact leak check under RC_DEBUG + LEAK_CHECK.
