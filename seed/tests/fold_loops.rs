@@ -1560,3 +1560,68 @@ fn recursive_callback_shape_rebuild() {
     }
     common::cleanup(&dir);
 }
+
+#[test]
+fn versioned_callback() {
+    use common::cinch_corpus::{project_files, source};
+    for (case, changing) in [("version_pair", false), ("version_transfer", true)] {
+        let files = project_files("fold_loops", source("fold_loops", case));
+        for renamed in [false, true] {
+            let inputs: Vec<_> = files
+                .iter()
+                .map(|(path, src)| {
+                    let code = if renamed {
+                        src.replace("consume", "walk")
+                            .replace("choose", "select-step")
+                            .replace("add-offset", "shift")
+                            .replace("scaled", "multiply")
+                    } else {
+                        src.to_string()
+                    };
+                    (*path, code)
+                })
+                .collect();
+            let refs: Vec<_> = inputs.iter().map(|(p, s)| (*p, s.as_str())).collect();
+            let (exit, output, ir) =
+                common::source_frontend::run_project_ir_at_scope(&refs, true).unwrap();
+            assert_eq!((exit, output.as_str()), (0, ""));
+            if common::external_frontend::configured().unwrap().is_none() {
+                continue;
+            }
+
+            let key = if renamed { ".walk" } else { ".consume" };
+            let defs = definitions(&ir);
+            let mut pending: Vec<_> = entry_calls(&defs).into_iter().collect();
+            let mut seen = BTreeSet::new();
+            let mut headers = 0;
+            let mut guards = 0;
+            while let Some(name) = pending.pop() {
+                if !seen.insert(name) {
+                    continue;
+                }
+                let Some(body) = defs.get(name) else { continue };
+                pending.extend(calls(body));
+                let comparison = |line: &str| line.contains("%cloeq") && line.contains("icmp eq");
+                guards += body.lines().filter(|line| comparison(line)).count();
+                if !name.contains(key) {
+                    continue;
+                }
+                if let Some(lines) = cycle_lines(body) {
+                    headers += 1;
+                    assert!(!cycle_calls(&lines).contains(&"__apply"), "{name}");
+                    assert_eq!(lines.iter().any(|line| comparison(line)), changing, "{name}");
+                    if !changing {
+                        assert!(!lines.iter().any(|line| line.contains("getelementptr i64") &&
+                            line.ends_with(", i64 3")), "{name}");
+                    }
+                }
+            }
+            // One or two caller contexts, each eligible for at most two versions.
+            assert!((1..=4).contains(&headers), "{case} {headers}");
+            if !changing {
+                assert!((1..=2).contains(&guards), "{case} {guards}");
+                assert_eq!(headers, 2 * guards);
+            }
+        }
+    }
+}
