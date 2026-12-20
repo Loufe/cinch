@@ -88,10 +88,11 @@ data LssStats = {
   st-flattened-slots: Nat,
   st-contified: Nat,
   st-remaining-apply: Nat,
+  st-loss: Option String,
 
 }
 lss-empty-stats: LssStats
-lss-empty-stats = LssStats 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+lss-empty-stats = LssStats 0 0 0 0 0 0 0 0 0 0 0 0 0 0 None
 
 lss-stats-add: LssStats -> LssStats -> LssStats
 lss-stats-add a b = LssStats
@@ -109,6 +110,7 @@ lss-stats-add a b = LssStats
   (a.st-flattened-slots + b.st-flattened-slots)
   (a.st-contified + b.st-contified)
   (a.st-remaining-apply + b.st-remaining-apply)
+  (case a.st-loss of None -> b.st-loss; Some loss -> Some loss)
 
 instance Semigroup_LssStats: Semigroup LssStats
   (<>) a b = lss-stats-add a b
@@ -132,6 +134,7 @@ lss-stats-summary st = string-concat-all
   , ",flat=", nat-to-string (st.st-flattened-slots)
   , ") contified=", nat-to-string (st.st-contified)
   , " remaining_apply=", nat-to-string (st.st-remaining-apply)
+  , (case st.st-loss of None -> ""; Some loss -> "\nlss first-loss: " <> loss)
   ]
 
 data LssSingleCtor = {
@@ -159,6 +162,8 @@ data LssState = {
   escaped-sites: HashMap Nat Nat,
   escaped-lams: HashMap String Bool,
   changed: Bool,
+  owner: String,
+  first-loss: Option String,
 
 }
 lss-bot: LssVal
@@ -578,7 +583,7 @@ lss-init-state opaque-set defs-info defs st = case defs of
               (st.ctor-fields)
               (st.escaped-sites)
               (st.escaped-lams)
-              (st.changed) in
+              (st.changed) (st.owner) (st.first-loss) in
     lss-init-state opaque-set defs-info rest next
 
 lss-join-fn-params: String -> Nat -> List LssVal -> LssState -> LssState
@@ -589,7 +594,7 @@ lss-join-fn-params fname offset incoming st =
     Some old ->
       let updated = lss-join-slice offset incoming old in
       if old == updated then st
-      else LssState (hash-map-insert fname updated (st.fn-params)) (st.fn-ret) (st.ctor-tag) (st.ctor-fields) (st.escaped-sites) (st.escaped-lams) True
+      else LssState (hash-map-insert fname updated (st.fn-params)) (st.fn-ret) (st.ctor-tag) (st.ctor-fields) (st.escaped-sites) (st.escaped-lams) True (st.owner) (st.first-loss)
 
 lss-join-fn-ret: String -> LssVal -> LssState -> LssState
 lss-join-fn-ret fname val st =
@@ -598,7 +603,7 @@ lss-join-fn-ret fname val st =
     let old = case hash-map-lookup fname (st.fn-ret) of Some v -> v; None -> lss-bot in
     let updated = lss-join old val in
     if lss-val-eq old updated then st
-    else LssState (st.fn-params) (hash-map-insert fname updated (st.fn-ret)) (st.ctor-tag) (st.ctor-fields) (st.escaped-sites) (st.escaped-lams) True
+    else LssState (st.fn-params) (hash-map-insert fname updated (st.fn-ret)) (st.ctor-tag) (st.ctor-fields) (st.escaped-sites) (st.escaped-lams) True (st.owner) (st.first-loss)
 
 lss-record-ctor: Nat -> String -> List LssVal -> LssState -> LssState
 lss-record-ctor sid tag fields st =
@@ -606,11 +611,11 @@ lss-record-ctor sid tag fields st =
         Some _ -> st.ctor-tag
         None -> hash-map-insert sid tag (st.ctor-tag) in
   case hash-map-lookup sid (st.ctor-fields) of
-    None -> LssState (st.fn-params) (st.fn-ret) tags2 (hash-map-insert sid fields (st.ctor-fields)) (st.escaped-sites) (st.escaped-lams) True
+    None -> LssState (st.fn-params) (st.fn-ret) tags2 (hash-map-insert sid fields (st.ctor-fields)) (st.escaped-sites) (st.escaped-lams) True (st.owner) (st.first-loss)
     Some old ->
       let updated = lss-join-lists old fields in
-      if old == updated then LssState (st.fn-params) (st.fn-ret) tags2 (st.ctor-fields) (st.escaped-sites) (st.escaped-lams) (st.changed)
-      else LssState (st.fn-params) (st.fn-ret) tags2 (hash-map-insert sid updated (st.ctor-fields)) (st.escaped-sites) (st.escaped-lams) True
+      if old == updated then LssState (st.fn-params) (st.fn-ret) tags2 (st.ctor-fields) (st.escaped-sites) (st.escaped-lams) (st.changed) (st.owner) (st.first-loss)
+      else LssState (st.fn-params) (st.fn-ret) tags2 (hash-map-insert sid updated (st.ctor-fields)) (st.escaped-sites) (st.escaped-lams) True (st.owner) (st.first-loss)
 
 -- Transitive escape with O(1) per-iteration memoization in LssState.
 lss-escape-dict-slots: LssCtx -> List (Nat, String) -> LssState -> LssState
@@ -650,7 +655,7 @@ lss-escape-lams ctx lams st = case lams of
     let lkey = fname <> "/" <> nat-to-string env-len in
     if pe-in-string-set lkey (st.escaped-lams) then lss-escape-lams ctx rest st
     else
-      let st-m = LssState (st.fn-params) (st.fn-ret) (st.ctor-tag) (st.ctor-fields) (st.escaped-sites) (hash-map-insert lkey True (st.escaped-lams)) (st.changed) in
+      let st-m = LssState (st.fn-params) (st.fn-ret) (st.ctor-tag) (st.ctor-fields) (st.escaped-sites) (hash-map-insert lkey True (st.escaped-lams)) (st.changed) (st.owner) (st.first-loss) in
       let st1 = case hash-map-lookup fname (ctx.defs-info) of
             None -> st-m
             Some info ->
@@ -668,7 +673,7 @@ lss-escape-sites ctx sites st = case sites of
     case hash-map-lookup sid (st.escaped-sites) of
       Some _ -> lss-escape-sites ctx rest st
       None ->
-        let st-m = LssState (st.fn-params) (st.fn-ret) (st.ctor-tag) (st.ctor-fields) (hash-map-insert sid 1 (st.escaped-sites)) (st.escaped-lams) (st.changed) in
+        let st-m = LssState (st.fn-params) (st.fn-ret) (st.ctor-tag) (st.ctor-fields) (hash-map-insert sid 1 (st.escaped-sites)) (st.escaped-lams) (st.changed) (st.owner) (st.first-loss) in
         let st1 = case hash-map-lookup sid (st-m.ctor-fields) of
               None -> st-m
               Some fvals -> lss-escape-list ctx fvals st-m in
@@ -785,14 +790,46 @@ lss-eval-imported-summary ctx sum avals st =
   let st1 = lss-escape-uncalled-args ctx avals (sum.called-params) st in
   (st1, lss-ro-imported-summary sum avals)
 
+-- Left-biased evidence from the first analysis, independent of changed.
+-- A later specialization may recover precision. Never infer budget loss
+-- merely from Top: both branch inputs must still be closed.
+with-trace: LssState -> String -> Option String -> LssState
+with-trace st owner loss = LssState (st.fn-params) (st.fn-ret) (st.ctor-tag) (st.ctor-fields)
+  (st.escaped-sites) (st.escaped-lams) (st.changed) owner loss
+
+record-loss: LssState -> String -> LssState
+record-loss st detail = with-trace st (st.owner) (Some (detail <> " in=" <> st.owner))
+
+escape-args: LssCtx -> LssState -> List LssVal -> String -> LssState
+escape-args ctx st args reason =
+  let next = case st.first-loss of
+        Some _ -> st
+        None -> first-callback st reason 0 args
+  in lss-escape-list ctx args next
+
+first-callback: LssState -> String -> Nat -> List LssVal -> LssState
+first-callback st reason i args = case args of
+  [] -> st
+  v : rest -> case v.lams of
+    LssLamKnown (target : _) -> record-loss st (reason <> " arg=" <> nat-to-string i <> " target=" <> target.fn-name)
+    _ -> first-callback st reason (i + 1) rest
+
+branch-result: LssState -> Nat -> LssVal -> LssVal -> (LssState, Nat, LssVal)
+branch-result st sid yes no =
+  let joined = lss-join yes no
+      next = case (st.first-loss, joined.lams, yes.lams, no.lams) of
+        (None, LssLamTop, LssLamKnown _, LssLamKnown _) -> record-loss st "budget at=if"
+        _ -> st
+  in (next, sid, joined)
+
 -- Abstract indirect call transfer
 lss-apply-indirect: LssCtx -> LssVal -> List LssVal -> LssState -> (LssState, LssVal)
 lss-apply-indirect ctx hval avals st =
   case hval.lams of
-    LssLamTop -> (lss-escape-list ctx avals st, lss-top)
+    LssLamTop -> (escape-args ctx st avals "escape at=indirect", lss-top)
     LssLamKnown [] -> (st, lss-bot)
     LssLamKnown lams -> lss-apply-lams ctx lams avals (list-length avals) st lss-bot
-    LssLamOpen lams -> case lss-apply-lams ctx lams avals (list-length avals) (lss-escape-list ctx avals st) lss-top of
+    LssLamOpen lams -> case lss-apply-lams ctx lams avals (list-length avals) (escape-args ctx st avals "escape at=indirect") lss-top of
       (st1, res) -> (st1, lss-join res lss-top)
 
 lss-apply-lams: LssCtx -> List LssLam -> List LssVal -> Nat -> LssState -> LssVal -> (LssState, LssVal)
@@ -998,11 +1035,11 @@ lss-eval ctx env gdicts st sid term = case term of
             (yes-env, no-env) ->
               case lss-eval ctx yes-env gdicts st1 sid1 y of
                 (st2, sid2, yv) -> case lss-eval ctx no-env gdicts st2 sid2 n of
-                  (st3, sid3, nv) -> (st3, sid3, lss-join yv nv)
+                  (st3, sid3, nv) -> branch-result st3 sid3 yv nv
         None ->
           case lss-eval ctx env gdicts st1 sid1 y of
             (st2, sid2, yv) -> case lss-eval ctx env gdicts st2 sid2 n of
-              (st3, sid3, nv) -> (st3, sid3, lss-join yv nv)
+              (st3, sid3, nv) -> branch-result st3 sid3 yv nv
   CCase _ _ s alts ->
     case lss-eval ctx env gdicts st sid s of
       (st1, sid1, sv) -> lss-eval-alts ctx env gdicts sv st1 sid1 alts lss-bot
@@ -1130,7 +1167,7 @@ lss-eval-app ctx env gdicts st sid term = case pe-spine term [] of
                         case lss-apply-indirect ctx rv (drop ar avals) st2 of
                           (st3, res) -> (st3, sid1, res)
                   else (lss-escape-list ctx avals st1, sid1, lss-top)
-                None -> (lss-escape-list ctx avals st1, sid1, lss-top))
+                None -> (escape-args ctx st1 avals ("missing-summary at=" <> gname), sid1, lss-top))
             else if n == ar then
               let st2 = lss-join-fn-params gname 0 avals st1 in
               let rv = case hash-map-lookup gname (st2.fn-ret) of Some v -> v; None -> lss-bot in
@@ -1220,7 +1257,7 @@ lss-eval-defs ctx defs st sid = case defs of
   [] -> (st, sid)
   d : rest ->
     let pvals = case hash-map-lookup (d.name) (st.fn-params) of Some vs -> vs; None -> [] in
-    case lss-eval-clauses ctx (d.name) pvals (d.clauses) st sid of
+    case lss-eval-clauses ctx (d.name) pvals (d.clauses) (with-trace st (d.name) (st.first-loss)) sid of
       (st1, sid1) -> lss-eval-defs ctx rest st1 sid1
 
 #[diverges]
@@ -1228,7 +1265,7 @@ lss-fixpoint: LssCtx -> List CoreDefinition -> LssState -> Nat -> LssState
 lss-fixpoint ctx defs st fuel =
   if fuel == 0 then st
   else
-    let reset = LssState (st.fn-params) (st.fn-ret) (st.ctor-tag) (st.ctor-fields) hash-map-empty hash-map-empty False in
+    let reset = LssState (st.fn-params) (st.fn-ret) (st.ctor-tag) (st.ctor-fields) hash-map-empty hash-map-empty False "" (st.first-loss) in
     case lss-eval-defs ctx defs reset 0 of
       (st1, _) ->
         if not (st1.changed) then st1
