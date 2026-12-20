@@ -562,6 +562,42 @@ ev-handle-emit-uncaught locals w sp out-ty hash-str vtable abort-mask capture-ma
       let w7 = insn3 w6 "  " id-clo " = call i64 @cinch_ev_id_closure()"
           w8 = insn-parts w7 ["  call i64 @cinch_ev_yield_rehandle(i64 ", hash-str, ", i64 ", vtable, ", i64 ", id-clo, ", i64 0, i64 0)"]
       in emit-bubble-walk locals (count-line False vtable (count-line False id-clo w8))
+-- Only after the marker matched do this handler's masks describe the yield.
+-- An abort dispatch supplies the runtime identity, a capture takes ownership
+-- of the pending suffix. Unknown outer markers still go through rehandle.
+abort-reply: Writer -> (Writer, String)
+abort-reply w =
+  let (next, id-clo) = fresh w "%evid"
+  in (insn3 next "  " id-clo " = call i64 @cinch_ev_id_closure()", id-clo)
+
+capture-reply: Span -> String -> Nat -> String -> String -> Nat -> Nat -> Writer -> (Writer, String)
+capture-reply sp dname out-class hash-str vtable abort-mask capture-mask w =
+  let vtable-ty = UFun (UCon "Unit" KType) (UCon "Unit" KType)
+      (w1, dclo) = closure-with sp dname [1, 0, 1] out-class [vtable-ty] [vtable] (count-line True vtable w)
+      (w2, k) = fresh w1 "%evkc"
+      w3 = insn-parts w2 ["  ", k, " = call i64 @cinch_ev_take_yield_cont(i64 ", hash-str, ", i64 ", vtable, ", i64 ", dclo,
+        ", i64 ", nat-to-string abort-mask, ", i64 ", nat-to-string capture-mask, ")"]
+  in (count-line False dclo w3, k)
+
+caught-reply: Span -> String -> Nat -> String -> String -> Nat -> Nat -> String -> Writer -> (Writer, String)
+caught-reply sp dname out-class hash-str vtable abort-mask capture-mask yflag w =
+  if capture-mask == 0 then abort-reply w
+  else if abort-mask == 0 then capture-reply sp dname out-class hash-str vtable abort-mask capture-mask w
+  else
+    let (w1, is-cap) = fresh w "%evcc"
+        (w2, cap) = fresh w1 "evhcap"
+        (w3, ab) = fresh w2 "evhab"
+        (w4, join) = fresh w3 "evhjn"
+        (w5, slot) = fresh w4 "%evks"
+        w6 = insn5 (insn3 w5 "  " slot " = alloca i64") "  " is-cap " = icmp eq i64 " yflag ", 2"
+        w7 = line-label (insn6 w6 "  br i1 " is-cap ", label %" cap ", label %" ab) ab
+        (w8, id-clo) = abort-reply w7
+        w9 = line-label (insn2 (insn4 w8 "  store i64 " id-clo ", ptr " slot) "  br label %" join) cap
+        (wa, k) = capture-reply sp dname out-class hash-str vtable abort-mask capture-mask w9
+        wb = line-label (insn2 (insn4 wa "  store i64 " k ", ptr " slot) "  br label %" join) join
+        (wc, result) = fresh wb "%evkv"
+    in (insn4 wc "  " result " = load i64, ptr " slot, result)
+
 ev-handle: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> UType -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 ev-handle hooks definitions locals w sp ty label residual body handled-by = case handled-by of
   CHandler hsp hty returned operations -> case handler-parts hty of
@@ -574,7 +610,6 @@ ev-handle hooks definitions locals w sp ty label residual body handled-by = case
       let body-llvm = value-llvm (w.context) (core-type body) in
       let out-llvm = value-llvm (w.context) ty in
       let out-class = (case word-class (w.context) ty of Some c -> c; None -> 0) in
-      let vtable-ty = UFun (UCon "Unit" KType) (UCon "Unit" KType) in
       case hooks.hook-expr definitions locals w stripped of
         (w1, vtable) ->
           let (w1d, dispatch-opt) = (if has-dispatch then
@@ -630,27 +665,14 @@ ev-handle hooks definitions locals w sp ty label residual body handled-by = case
                       let (wc, ct-l) = fresh wb "evhct" in
                       let (wd, prop-l) = fresh wc "evhpr" in
                       let (we, slw) = fresh wd "%evsl" in
-                      let (wf, is-cap) = fresh we "%evcc" in
-                      let (wg, ct-cap-l) = fresh wf "evhcap" in
-                      let (wh, ct-ab-l) = fresh wg "evhab" in
-                      let (wi, ct-join-l) = fresh wh "evhjn" in
-                      let (wj, k-slot) = fresh wi "%evks" in
-                      let wk = (line-label (insn6 (insn5 (insn5 wj "  " caught " = call i64 @cinch_ev_is_caught(i64 " marker ")") "  " is-ct " = icmp ne i64 " caught ", 0") "  br i1 " is-ct ", label %" ct-l ", label %" prop-l) prop-l) in
+                      let wk = (line-label (insn6 (insn5 (insn5 we "  " caught " = call i64 @cinch_ev_is_caught(i64 " marker ")") "  " is-ct " = icmp ne i64 " caught ", 0") "  br i1 " is-ct ", label %" ct-l ", label %" prop-l) prop-l) in
                       let wl = ev-handle-emit-uncaught locals wk sp ty hash-str vtable abort-mask capture-mask yflag out-llvm (Some dname) in
-                      let wm = (line-label (insn6 (insn5 (insn3 (insn3 (line-label wl ct-l) "  " k-slot " = alloca i64") "  " slw " = call i64 @cinch_ev_yield_slot()") "  " is-cap " = icmp eq i64 " yflag ", 2") "  br i1 " is-cap ", label %" ct-cap-l ", label %" ct-ab-l) ct-ab-l) in
-                      let (wn, id-clo) = fresh wm "%evid" in
-                      let wo = line-label (insn2 (insn4 (insn3 wn "  " id-clo " = call i64 @cinch_ev_id_closure()") "  store i64 " id-clo ", ptr " k-slot) "  br label %" ct-join-l) ct-cap-l
-                          wp = count-line True vtable wo
-                      in (case closure-with sp dname [1, 0, 1] out-class [vtable-ty] [vtable] wp of
-                        (wq, dclo) ->
-                          let (wr, k-clo) = fresh wq "%evkc" in
-                          let ws = insn-parts wr ["  ", k-clo, " = call i64 @cinch_ev_take_yield_cont(i64 ", hash-str, ", i64 ", vtable, ", i64 ", dclo, ", i64 ", nat-to-string abort-mask, ", i64 ", nat-to-string capture-mask, ")"] in
-                          let wt = line-label (insn2 (insn4 (count-line False dclo ws) "  store i64 " k-clo ", ptr " k-slot) "  br label %" ct-join-l) ct-join-l in
-                          let (wu, k-val) = fresh wt "%evkv" in
-                          let (wv, disp-res) = fresh wu "%evdr" in
-                          let ww = insn-parts (insn4 wv "  " k-val " = load i64, ptr " k-slot) ["  ", disp-res, " = call ", out-llvm, " ", symbol dname, "(i64 ", vtable, ", i64 ", slw, ", i64 ", k-val, ")"] in
-                          let (wx, checked-disp) = if ev-in-ev-function locals then emit-yield-guard locals ty disp-res ww else (ww, disp-res) in
-                          insn2 (insn6 wx "  store " out-llvm " " checked-disp ", ptr " out-slot) "  br label %" done-l)) in
+                      let wm = insn3 (line-label wl ct-l) "  " slw " = call i64 @cinch_ev_yield_slot()" in
+                      let (wu, k-val) = caught-reply sp dname out-class hash-str vtable abort-mask capture-mask yflag wm in
+                      let (wv, disp-res) = fresh wu "%evdr" in
+                      let ww = insn-parts wv ["  ", disp-res, " = call ", out-llvm, " ", symbol dname, "(i64 ", vtable, ", i64 ", slw, ", i64 ", k-val, ")"] in
+                      let (wx, checked-disp) = if ev-in-ev-function locals then emit-yield-guard locals ty disp-res ww else (ww, disp-res) in
+                      insn2 (insn6 wx "  store " out-llvm " " checked-disp ", ptr " out-slot) "  br label %" done-l) in
                   let (w25, final-val) = fresh (line-label w24 done-l) "%evfin" in
                   (insn6 w25 "  " final-val " = load " out-llvm ", ptr " out-slot, final-val)
     None -> unsupported w sp "evidence handler needs a checked handler type"

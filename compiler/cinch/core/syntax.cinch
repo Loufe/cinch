@@ -844,11 +844,29 @@ handler-resumption-count-for exact multishot operation closure = case closure of
       Some (row, b) -> resume-body-safe-for exact multishot closure
       None -> False
   other -> False
+-- Count direct invocations along a normal path through this clause.
+-- Consuming k once as a value does not bound how often its recipient calls it.
+data ResumeDemand
+  | DiscardedResume
+  | OptionalResume
+  | SingleResume
+  | RepeatedResume
+  | UnknownResume
+
+resume-demand: Nat -> CoreTerm -> ResumeDemand
+resume-demand id body =
+  let upper = resume-uses resume-max id body in
+  if upper == 0 then DiscardedResume
+  else if resume-escapes id body then UnknownResume
+  else if upper > 1 then RepeatedResume
+  else if resume-uses resume-min id body == 1 then SingleResume
+  else OptionalResume
+
 resume-body-safe-for: Bool -> Bool -> CoreTerm -> Bool
 resume-body-safe-for exact multishot term = case term of
   CLambda sp ty (CPVar at domain id name) body ->
     if exact then
-      resume-uses resume-max id body == 1 && resume-uses resume-min id body == 1 && not (resume-escapes id body)
+      (case resume-demand id body of SingleResume -> True; _ -> False)
     else
       multishot || resume-uses resume-max id body <= 1
   CLambda sp ty (CPWild at domain) body -> not exact
@@ -867,6 +885,8 @@ handler-clause-tail: Nat -> CoreTerm -> Bool
 handler-clause-tail k term = case term of
   CApply sp ty (CLocal at ft key name actuals) arg ->
     key == k && resume-uses resume-max k arg == 0
+  CLet _ _ key _ _ rhs (CLocal _ _ result _ []) | key == result && key /= k ->
+    handler-clause-tail k rhs
   CLet sp ty key name sc rhs body ->
     resume-uses resume-max k rhs == 0 && key /= k && handler-clause-tail k body
   CIf sp ty condition yes no ->
@@ -893,6 +913,8 @@ handler-strip-alts k res alts = case alts of
 handler-clause-strip: Nat -> UType -> CoreTerm -> CoreTerm
 handler-clause-strip k res term = case term of
   CApply sp ty (CLocal at ft key name actuals) arg | key == k -> arg
+  CLet _ _ key _ _ rhs (CLocal _ _ result _ []) | key == result && key /= k ->
+    handler-clause-strip k res rhs
   CLet sp ty key name sc rhs body -> CLet sp res key name sc rhs (handler-clause-strip k res body)
   CIf sp ty condition yes no -> CIf sp res condition (handler-clause-strip k res yes) (handler-clause-strip k res no)
   CCase sp ty value alts -> CCase sp res value (handler-strip-alts k res alts)
@@ -911,22 +933,25 @@ unwrap-usage-arrow ty = case ty of
   UUsageArrow usage arrow -> unwrap-usage-arrow arrow
   other -> ty
 
+-- Only exact normal-path demand with no pending work can erase k.
+resume-class: Nat -> CoreTerm -> Nat
+resume-class id body = case resume-demand id body of
+  DiscardedResume -> 2
+  SingleResume -> if handler-clause-tail id body then 1 else 0
+  OptionalResume -> 0
+  RepeatedResume -> 0
+  UnknownResume -> 0
+
 handler-closure-classify: CoreTerm -> Nat
 handler-closure-classify closure = case closure of
   CLambda sp ty pattern body -> case unwrap-usage-arrow ty of
     UFunEff (UFun res out) row out2 -> case pattern of
       CPWild at domain -> 2
-      CPVar at domain id name ->
-        if resume-uses resume-max id body == 0 then 2
-        else if handler-clause-tail id body then 1
-        else 0
+      CPVar at domain id name -> resume-class id body
       other -> 0
     UFun (UFun res out) out2 | (case body of CLambda _ _ _ _ -> False; other -> True) -> case pattern of
       CPWild at domain -> 2
-      CPVar at domain id name ->
-        if resume-uses resume-max id body == 0 then 2
-        else if handler-clause-tail id body then 1
-        else 0
+      CPVar at domain id name -> resume-class id body
       other -> 0
     UFun a b -> handler-closure-classify body
     UPi id name a row b -> handler-closure-classify body
@@ -940,13 +965,13 @@ handler-closure-strip-tail closure = case closure of
     case ty of
       UFunEff (UFun res out) row out2 -> case pattern of
         CPVar at domain id name ->
-          if resume-uses resume-max id body > 0 && handler-clause-tail id body then
+          if resume-class id body == 1 then
             CLambda sp (UFunEff (UFun res out) row res) pattern (handler-clause-strip id res body)
           else closure
         other -> closure
       UFun (UFun res out) out2 | (case body of CLambda _ _ _ _ -> False; other -> True) -> case pattern of
         CPVar at domain id name ->
-          if resume-uses resume-max id body > 0 && handler-clause-tail id body then
+          if resume-class id body == 1 then
             CLambda sp (UFun (UFun res out) res) pattern (handler-clause-strip id res body)
           else closure
         other -> closure
