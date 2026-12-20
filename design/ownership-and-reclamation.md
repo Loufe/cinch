@@ -81,6 +81,57 @@ After RC insertion, an escape pass (`seed/src/stack.rs`) identifies constructors
 - Non-tail continuations consumed once by a callee (including closures passed as arguments) qualify for frame allocation; the apply stub recognizes `RC_FRAME`, duplicates captured words for the call, and releases the frame payload once.
 - A tail call inside the allocating unit cannot reuse a frame block whose storage is about to be overwritten, so tail-escaping allocations stay on the heap.
 
+### A partial application returned on one branch
+
+A separately compiled helper can call one argument and return another.
+The self-hosted compiler has two independent facts about this helper.
+The lambda-set summary tracks calls and possible return sources. The
+`non_escape` mask tells frame placement which arguments the callee cannot
+keep. A callback can be called and retained, so a call fact alone never
+licenses a stack address. A forwarding module recomputes these facts
+against its imports and publishes its own contract.
+
+Consider `let f = worker x in if save then f else relay f g`.
+A single allocation before the branch must survive a possible return.
+The lambda-set rewrite moves the pure prefix to the selected arm,
+preserving the let on the arm that uses the callback. This also applies
+with the arms reversed. The return arm constructs a normal owned closure.
+The other arm now admits independent frame analysis against the relay's
+actual contract. If a rebuilt helper can return the first argument or
+the non-escape evidence is absent, that arm must support escape too.
+No new interface fields are required.
+
+The rule needs a monomorphic, unsaturated known worker and trivial
+arguments on a pure application spine. The condition must be pure and
+independent of the binding. Usage arrows are excluded. The condition
+runs once and exactly one arm evaluates the prefix. All captured
+values are already available, and no user code runs to build the
+prefix. No fresh binder is needed because only one arm retains the
+binding. The existing ownership pass still checks use counts, frame
+lifetime and release. This is a local equivalence argument assuming
+sound summary and ownership analysis.
+
+When an imported relay is inlined, its formals can reuse the numeric
+binder IDs of caller locals. A moved operand lookup must stop at a
+nearer binding of that ID. Otherwise the caller's transferred operand
+could replace a distinct borrowed argument in the inlined callee,
+changing the selected result and its release count.
+
+`seed/tests/escape_summary.rs` exercises the helper and relay in separate
+modules. It changes only the helper, rebuilds in place and restores it.
+The tests compare an explicit branch-local implementation, invoke a
+saved callback after return and check the order of effects. Both
+compilers run the programs. Stage 3 additionally checks allocation
+counts and the presence or absence of frame storage.
+
+In the 64-bit fixture, the explicit and transformed versions both
+reserve one five-word slot per invocation. It holds a header, an entry
+address, two size words and one captured value. Each of the 98 ordinary
+calls uses that storage. The optional 99th call returns a heap closure
+that remains callable after the frame is released. Allowing the helper
+to return either parameter instead requires heap storage even when the
+first parameter happens to stay local in a particular invocation.
+
 ---
 
 ## 5. Allocators, arenas, and proven budgets

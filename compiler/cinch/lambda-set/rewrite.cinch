@@ -8,11 +8,12 @@ import cinch/lambda-set/analysis (lss-top, lss-ty-has-arrow)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge, CErasedApply, CForget, CGuard)
 import cinch/core/syntax (CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPolyElim)
 import cinch/core/syntax (CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRequire, CScope)
-import cinch/core/syntax (CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CorePattern, CoreTerm, core-type, handler-abort-mask, handler-capture-mask)
+import cinch/core/syntax (CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CorePattern, CoreTerm, core-effects, core-type, handler-abort-mask, handler-capture-mask)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/type/syntax (UType)
 import cinch/type (scheme-params, scheme-requirements)
-import cinch/partial-eval/domain (pe-arg-list, pe-arg-spine, pe-method-op, pe-rebuild-spine, pe-span, pe-spine)
+import cinch/ownership (term-uses-id)
+import cinch/partial-eval/domain (pe-is-pure-row, pe-has-usage-arrow, pe-arg-list, pe-arg-spine, pe-method-op, pe-rebuild-spine, pe-span, pe-spine)
 import cinch/partial-eval/online (pe-wrap-lets)
 import cinch/partial-eval/spec (pe-freshen-pat, pe-freshen-term, pe-in-string-set, pe-is-word-type)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
@@ -108,6 +109,22 @@ lss-rw-list ctx st env gdicts excluded known-envs can-rw nid sid xs = case xs of
         case lss-rw-list ctx st env gdicts excluded known-envs can-rw nid1 sid1 rest of
           (ts, vs, nid2, sid2, rw2) -> (t1 : ts, v1 : vs, nid2, sid2, lss-join-rw rw1 rw2)
 
+-- An already evaluated prefix may escape on just the return arm.
+-- Keep its let on the other arm so frame placement can inspect that
+-- path's actual call contract. No binder or evaluation is duplicated.
+split-return: CoreTerm -> Option CoreTerm
+split-return term = case term of
+  CLet sp ty id name sc rhs (CIf at result cond yes no) ->
+    if term-uses-id id cond || not (pe-is-pure-row (core-effects cond))
+      || pe-has-usage-arrow (core-type rhs) || not (lss-is-pure-spine rhs) then None
+    else case (yes, no) of
+      (CLocal _ _ key _ [], other) | key == id && term-uses-id id other ->
+        Some (CIf at result cond rhs (CLet sp ty id name sc rhs other))
+      (other, CLocal _ _ key _ []) | key == id && term-uses-id id other ->
+        Some (CIf at result cond (CLet sp ty id name sc rhs other) rhs)
+      _ -> None
+  _ -> None
+
 #[diverges]
 lss-rw-term: LssCtx -> LssState -> HashMap Nat LssVal -> HashMap String LssDictSet -> HashMap Nat (List (String, Option String)) -> HashMap Nat (String, List CoreTerm) -> Bool -> Nat -> Nat -> CoreTerm -> (CoreTerm, LssVal, Nat, Nat, LssRwTally)
 lss-rw-term ctx st env gdicts excluded known-envs can-rw nid sid term = case term of
@@ -165,9 +182,20 @@ lss-rw-term ctx st env gdicts excluded known-envs can-rw nid sid term = case ter
         let excluded2 = case r1 of
               CLocal _ _ src _ [] -> (case hash-map-lookup src excluded of Some ex -> hash-map-insert id ex excluded; None -> excluded)
               other -> excluded in
-        let known2 = if is-mono then (case lss-extract-trivial-partial ctx r1 of Some entry -> hash-map-insert id entry known-envs; None -> known-envs) else known-envs in
-        case lss-rw-term ctx st env2 gdicts excluded2 known2 can-rw nid1 sid1 body of
-          (b1, bv, nid2, sid2, rw2) -> (CLet sp ty id name sc r1 b1, bv, nid2, sid2, lss-join-rw rw1 rw2)
+        let prefix = if is-mono then lss-extract-trivial-partial ctx r1 else None
+            known2 = case prefix of
+              Some entry -> hash-map-insert id entry known-envs
+              None -> known-envs
+        in case lss-rw-term ctx st env2 gdicts excluded2 known2 can-rw nid1 sid1 body of
+          (b1, bv, nid2, sid2, rw2) ->
+            let binding = CLet sp ty id name sc r1 b1
+                tally = lss-join-rw rw1 rw2
+                split = case prefix of
+                  Some _ | can-rw -> split-return binding
+                  _ -> None
+            in case split of
+              Some moved -> (moved, bv, nid2, sid2, lss-join-rw tally (LssRwTally True 0 0 0))
+              None -> (binding, bv, nid2, sid2, tally)
   CIf sp ty c y n ->
     case lss-rw-term ctx st env gdicts excluded known-envs can-rw nid sid c of
       (c1, _, nid1, sid1, rw1) ->
