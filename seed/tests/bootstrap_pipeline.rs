@@ -712,3 +712,17 @@ fn diagnostic_origins_retain_actual_bundle_labels_and_local_lines() {
     assert_eq!(output.status.code(), Some(0), "diagnostic origin bitmask; project {}\n{}", dir.display(), String::from_utf8_lossy(&output.stderr));
     common::cleanup(&dir);
 }
+
+#[test]
+fn meta_rows_preserve_order_and_distinguish_bucket_collisions() {
+    let dir = common::project("meta_rows", &[
+        ("cinch/ast.cinch", AST),
+        ("cinch/report.cinch", REPORT),
+        ("cinch/meta/types.cinch", include_str!("../../compiler/cinch/meta/types.cinch")),
+        ("Main.cinch", include_str!("../../compiler/programs/Run.MetaRows.cinch")),
+    ]);
+    let exe = common::build(&dir, "Main.cinch", "meta-rows").expect("build meta table probe");
+    let output = std::process::Command::new(exe).current_dir(&dir).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "meta rows at {}\n{}", dir.display(), String::from_utf8_lossy(&output.stderr));
+    common::cleanup(&dir);
+}

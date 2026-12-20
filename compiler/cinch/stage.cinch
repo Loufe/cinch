@@ -2,7 +2,7 @@
 -- syntax as ordinary source. Checked scalar values and authenticated quoted
 -- declaration groups retain their original carriers, sites and lexical scope.
 import cinch/ast
-import cinch/check (CheckedProgram, check-and-retain)
+import cinch/elaboration (CheckedProgram)
 import cinch/expand (decl-has-macro-call, clauses-have-macro-call, hygienic-term, hygienic-term-with, walk-children, walk-one, walk-two, closed-code-template, fill-splices as macro-fill-splices, fill-splices-with, macro-name-argument, name-macro, value-macro, take-group, DeclarationProducer, QuotedDeclarations, ConstructDeclarations, declaration-spelling, declaration-macro, macro-parameters, macro-argument-roles, pattern-names-of, rename-type-references, syntax-template-of, expand-error)
 import cinch/parse/token (Fix, indexed-module-scope-fixes)
 import cinch/parse/pattern (macro-argument-groups)
@@ -29,7 +29,7 @@ import text/lex (span-start, span-end, LToken)
 import text/lex/token (Span)
 import text/show (int-to-string, nat-to-string)
 
-export expand-stages, expand-stages-with, expand-stages-with-report, explain-expansion-errors
+export expand-stages-with-report, explain-expansion-errors
 
 -- The generated group leaves the surface during lexical resolution. Keep
 -- its template range and call site until ordinary checking has diagnosed
@@ -1165,8 +1165,8 @@ staged-cycle graph = case graph of
       (None, seen) -> staged-cycle (StageDependencies nodes rest))
     None -> staged-cycle (StageDependencies nodes rest))
 
-expand-module: (Program -> (Program, List Diagnostic)) -> Program -> HashMap String Module -> MacroNamespaces -> Module -> Nat -> Result (List Diagnostic) (Module, List String, Nat)
-expand-module resolve program headers names current fuel =
+expand-module: (Program -> Result (List Diagnostic) CheckedProgram) -> (Program -> (Program, List Diagnostic)) -> Program -> HashMap String Module -> MacroNamespaces -> Module -> Nat -> Result (List Diagnostic) (Module, List String, Nat)
+expand-module check-and-retain resolve program headers names current fuel =
   let declarations = module-decls current in
   if not (stage-work declarations) then Ok (current, [], fuel) else
     let owner = current.name in
@@ -1185,20 +1185,17 @@ expand-module resolve program headers names current fuel =
           [] -> Err errors
           cycle -> Err cycle)
 
-expand-modules: (Program -> (Program, List Diagnostic)) -> Program -> HashMap String Module -> MacroNamespaces -> List Module -> Nat -> Result (List Diagnostic) (List Module, List (String, List String), Nat)
-expand-modules resolve program headers names modules fuel = case modules of
+expand-modules: (Program -> Result (List Diagnostic) CheckedProgram) -> (Program -> (Program, List Diagnostic)) -> Program -> HashMap String Module -> MacroNamespaces -> List Module -> Nat -> Result (List Diagnostic) (List Module, List (String, List String), Nat)
+expand-modules check-and-retain resolve program headers names modules fuel = case modules of
   [] -> Ok ([], [], fuel)
-  first : rest -> case expand-module resolve program headers names first fuel of
+  first : rest -> case expand-module check-and-retain resolve program headers names first fuel of
     Err errors -> Err errors
-    Ok (expanded, names-here, remaining) -> case expand-modules resolve program headers names rest remaining of
+    Ok (expanded, names-here, remaining) -> case expand-modules check-and-retain resolve program headers names rest remaining of
       Err errors -> Err errors
       Ok (tail, reports, done) -> Ok (expanded : tail, (case names-here of [] -> reports; other -> (first.name, names-here) : reports), done)
 
 modules-have-stage-work: List Module -> Bool
 modules-have-stage-work modules = any (\m -> stage-work (module-decls m)) modules
-
-expand-stages: (Program -> (Program, List Diagnostic)) -> Program -> Result (List Diagnostic) Program
-expand-stages resolve program = expand-stages-with resolve (\unit -> []) program
 
 stage-code-carrier: String -> List Decl -> Option TypeExpr
 stage-code-carrier name declarations = case stage-signature name declarations of
@@ -1315,15 +1312,13 @@ prepare-stage-module names m = let declarations = module-decls m in
     let site = m.span in Module site home (decl-spine site (map (\declaration ->
       lower-stage-declaration available declarations (prepare-stage-code home available declarations declaration)) declarations))
 
-expand-stages-with: (Program -> (Program, List Diagnostic)) -> (Unit -> List Module) -> Program -> Result (List Diagnostic) Program
-expand-stages-with resolve import-headers program = case expand-stages-with-report resolve import-headers program of
-  Err errors -> Err errors
-  Ok (expanded, generated) -> Ok expanded
-expand-stages-with-report: (Program -> (Program, List Diagnostic)) -> (Unit -> List Module) -> Program -> Result (List Diagnostic) (Program, List (String, List String))
-expand-stages-with-report resolve import-headers program = let modules = program.modules in
+-- The caller supplies the same checker used for ordinary programs.
+-- Only modules with executable stage work need to invoke it.
+expand-stages-with-report: (Program -> Result (List Diagnostic) CheckedProgram) -> (Program -> (Program, List Diagnostic)) -> (Unit -> List Module) -> Program -> Result (List Diagnostic) (Program, List (String, List String))
+expand-stages-with-report check-and-retain resolve import-headers program = let modules = program.modules in
   if not (modules-have-stage-work modules) then Ok (program, []) else
     let imports = import-headers () in let names = macro-namespaces modules imports in
     let prepared = map (prepare-stage-module names) modules in
-    case expand-modules resolve (Program (program.span) prepared) (module-name-index (prepared <> imports)) names prepared macro-budget of
+    case expand-modules check-and-retain resolve (Program (program.span) prepared) (module-name-index (prepared <> imports)) names prepared macro-budget of
       Err errors -> Err errors
       Ok (expanded, reports, fuel) -> Ok (Program (program.span) expanded, reports)

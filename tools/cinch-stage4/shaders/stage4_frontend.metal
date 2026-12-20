@@ -1,33 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Exact 1-byte token tags aligned with `compiler/cinch/parse/token-soa.cinch`.
-constant uchar TOK_VAR        = 0;
-constant uchar TOK_CON        = 1;
-constant uchar TOK_OP         = 2;
-constant uchar TOK_INT        = 3;
-constant uchar TOK_FLOAT      = 4;
-constant uchar TOK_STR        = 5;
-constant uchar TOK_CHAR       = 6;
-constant uchar TOK_WORD       = 7;
-constant uchar TOK_PUNCT      = 8;
-constant uchar TOK_ATTR       = 9;
-constant uchar TOK_INNER_ATTR = 10;
-constant uchar TOK_COLON      = 11;
-constant uchar TOK_QUAL_SLASH = 12;
-constant uchar TOK_PROJ_DOT   = 13;
-constant uchar TOK_OPTIC_DOT  = 14;
-constant uchar TOK_LARROW_OPT = 15;
-constant uchar TOK_PRIM_FRAG  = 16;
-constant uchar TOK_TICK_NAME  = 17;
-constant uchar TOK_TICK_TYPE  = 18;
-constant uchar TOK_EOF        = 19;
-
-// Token flags
-constant uchar FLAG_LINE_START  = 1;
-constant uchar FLAG_COL0        = 2;
-constant uchar FLAG_OPEN_DELIM  = 4;
-constant uchar FLAG_CLOSE_DELIM = 8;
+// TOKEN_TAGS_FROM_CINCH
 
 struct SliceDesc {
     uint start_off;
@@ -76,84 +50,7 @@ inline bool is_punct_char(uchar c) {
         || c == ',' || c == ';' || c == '\\';
 }
 
-inline bool is_keyword_bytes(device const uchar* src, uint start, uint len) {
-    if (len < 2 || len > 9) return false;
-    uchar c0 = src[start];
-    uchar c1 = src[start + 1];
-    if (len == 2) {
-        return (c0 == 'i' && (c1 == 'f' || c1 == 'n'))
-            || (c0 == 'o' && c1 == 'f')
-            || (c0 == 'd' && c1 == 'o')
-            || (c0 == 'a' && c1 == 's');
-    }
-    if (len == 3) {
-        uchar c2 = src[start + 2];
-        return (c0 == 'l' && c1 == 'e' && c2 == 't')
-            || (c0 == 'l' && c1 == 'a' && c2 == 'w')
-            || (c0 == 'v' && c1 == 'i' && c2 == 'a');
-    }
-    if (len == 4) {
-        uchar c2 = src[start + 2], c3 = src[start + 3];
-        return (c0 == 'd' && c1 == 'a' && c2 == 't' && c3 == 'a')
-            || (c0 == 'c' && c1 == 'a' && c2 == 's' && c3 == 'e')
-            || (c0 == 't' && c1 == 'h' && c2 == 'e' && c3 == 'n')
-            || (c0 == 'e' && c1 == 'l' && c2 == 's' && c3 == 'e')
-            || (c0 == 'w' && c1 == 'i' && c2 == 't' && c3 == 'h')
-            || (c0 == 't' && c1 == 'y' && c2 == 'p' && c3 == 'e')
-            || (c0 == 's' && c1 == 'p' && c2 == 'e' && c3 == 'c')
-            || (c0 == 'p' && c1 == 'r' && c2 == 'i' && c3 == 'm')
-            || (c0 == 'p' && c1 == 'r' && c2 == 'o' && c3 == 'p')
-            || (c0 == 'm' && c1 == 'e' && c2 == 't' && c3 == 'a')
-            || (c0 == 'r' && c1 == 'u' && c2 == 'l' && c3 == 'e')
-            || (c0 == 'e' && c1 == 'm' && c2 == 'i' && c3 == 't');
-    }
-    if (len == 5) {
-        uchar c2 = src[start + 2], c3 = src[start + 3], c4 = src[start + 4];
-        return (c0 == 'w' && c1 == 'h' && c2 == 'e' && c3 == 'r' && c4 == 'e')
-            || (c0 == 'p' && c1 == 'r' && c2 == 'o' && c3 == 'o' && c4 == 'f')
-            || (c0 == 'c' && c1 == 'o' && c2 == 'r' && c3 == 'e' && c4 == 'c')
-            || (c0 == 's' && c1 == 't' && c2 == 'a' && c3 == 'g' && c4 == 'e')
-            || (c0 == 'm' && c1 == 'a' && c2 == 'c' && c3 == 'r' && c4 == 'o')
-            || (c0 == 'i' && c1 == 'n' && c2 == 'f' && c3 == 'i' && c4 == 'x')
-            || (c0 == 'u' && c1 == 's' && c2 == 'i' && c3 == 'n' && c4 == 'g');
-    }
-    if (len == 6) {
-        uchar c2 = src[start + 2], c3 = src[start + 3], c4 = src[start + 4], c5 = src[start + 5];
-        return (c0 == 'i' && c1 == 'm' && c2 == 'p' && c3 == 'o' && c4 == 'r' && c5 == 't')
-            || (c0 == 'e' && c1 == 'x' && c2 == 'p' && c3 == 'o' && c4 == 'r' && c5 == 't')
-            || (c0 == 'f' && c1 == 'o' && c2 == 'r' && c3 == 'a' && c4 == 'l' && c5 == 'l')
-            || (c0 == 'e' && c1 == 'x' && c2 == 'i' && c3 == 's' && c4 == 't' && c5 == 's')
-            || (c0 == 'e' && c1 == 'f' && c2 == 'f' && c3 == 'e' && c4 == 'c' && c5 == 't')
-            || (c0 == 'h' && c1 == 'a' && c2 == 'n' && c3 == 'd' && c4 == 'l' && c5 == 'e')
-            || (c0 == 'r' && c1 == 'e' && c2 == 'c' && c3 == 'o' && c4 == 'r' && c5 == 'd')
-            || (c0 == 'c' && c1 == 'o' && c2 == 'd' && c3 == 'a' && c4 == 't' && c5 == 'a')
-            || (c0 == 'f' && c1 == 'a' && c2 == 'm' && c3 == 'i' && c4 == 'l' && c5 == 'y')
-            || (c0 == 'r' && c1 == 'e' && c2 == 'f' && c3 == 'i' && c4 == 'n' && c5 == 'e')
-            || (c0 == 'o' && c1 == 'p' && c2 == 'a' && c3 == 'q' && c4 == 'u' && c5 == 'e')
-            || (c0 == 's' && c1 == 't' && c2 == 'a' && c3 == 't' && c4 == 'i' && c5 == 'c')
-            || (c0 == 'm' && c1 == 'o' && c2 == 'd' && c3 == 'u' && c4 == 'l' && c5 == 'e')
-            || (c0 == 'h' && c1 == 'i' && c2 == 'd' && c3 == 'i' && c4 == 'n' && c5 == 'g')
-            || (c0 == 'i' && c1 == 'n' && c2 == 'f' && c3 == 'i' && c4 == 'x' && (c5 == 'l' || c5 == 'r'));
-    }
-    if (len == 7) {
-        uchar c2 = src[start + 2], c3 = src[start + 3], c4 = src[start + 4], c5 = src[start + 5], c6 = src[start + 6];
-        return (c0 == 'f' && c1 == 'o' && c2 == 'r' && c3 == 'e' && c4 == 'i' && c5 == 'g' && c6 == 'n')
-            || (c0 == 'r' && c1 == 'e' && c2 == 'w' && c3 == 'r' && c4 == 'i' && c5 == 't' && c6 == 'e')
-            || (c0 == 'm' && c1 == 'a' && c2 == 'c' && c3 == 'h' && c4 == 'i' && c5 == 'n' && c6 == 'e')
-            || (c0 == 'r' && c1 == 'e' && c2 == 'f' && c3 == 'i' && c4 == 'n' && c5 == 'e' && c6 == 's');
-    }
-    if (len == 8) {
-        uchar c2 = src[start + 2], c3 = src[start + 3], c4 = src[start + 4], c5 = src[start + 5], c6 = src[start + 6], c7 = src[start + 7];
-        return (c0 == 'i' && c1 == 'n' && c2 == 's' && c3 == 't' && c4 == 'a' && c5 == 'n' && c6 == 'c' && c7 == 'e')
-            || (c0 == 'c' && c1 == 'o' && c2 == 'n' && c3 == 't' && c4 == 'r' && c5 == 'a' && c6 == 'c' && c7 == 't')
-            || (c0 == 'g' && c1 == 'e' && c2 == 'n' && c3 == 'e' && c4 == 'r' && c5 == 'a' && c6 == 't' && c7 == 'e');
-    }
-    if (len == 9) {
-        uchar c2 = src[start + 2], c3 = src[start + 3], c4 = src[start + 4], c5 = src[start + 5], c6 = src[start + 6], c7 = src[start + 7], c8 = src[start + 8];
-        return (c0 == 's' && c1 == 'i' && c2 == 'g' && c3 == 'n' && c4 == 'a' && c5 == 't' && c6 == 'u' && c7 == 'r' && c8 == 'e');
-    }
-    return false;
-}
+// KEYWORDS_FROM_CINCH
 
 constant uint SLICE_FLAG_MIDLINE     = 0x80000000u;
 constant uint SLICE_FLAG_CPU_OUTLIER = 0x40000000u;
@@ -188,7 +85,7 @@ inline uint scan_slice_impl(
     device ushort* out_len,
     device uint* out_off,
     device ulong* out_hash,
-    thread int& net_delim_delta
+    thread int& net_delim_delta, thread uint& first_col
 ) {
     uint pos = start;
     bool midline = (slice_flags & SLICE_FLAG_MIDLINE) != 0;
@@ -246,6 +143,7 @@ inline uint scan_slice_impl(
 
         uint tok_start = pos;
         uint tok_col = col;
+        if (count == 0) first_col = min(col, 65535u);
         uchar flags = 0;
         if (line_start) {
             flags |= FLAG_LINE_START;
@@ -256,35 +154,20 @@ inline uint scan_slice_impl(
         uchar kind = TOK_PUNCT;
         ulong h = FNV_OFFSET;
 
-        if (is_alpha_lower(c)) {
-            kind = TOK_VAR;
+        if (is_alpha_lower(c) || is_alpha_upper(c)) {
+            kind = is_alpha_lower(c) ? TOK_VAR : TOK_CON;
             while (pos < end) {
                 uchar ch = src[pos];
-                if (is_ident_cont(ch)) {
-                    if (EMIT) h = (h ^ (ulong)ch) * FNV_PRIME;
-                    pos++;
-                } else if (ch == '-' && pos + 1 < end && (is_alpha_lower(src[pos + 1]) || is_digit(src[pos + 1]))) {
-                    if (EMIT) h = (h ^ (ulong)ch) * FNV_PRIME;
-                    pos++;
-                } else {
-                    break;
+                if (!is_ident_cont(ch)) {
+                    uchar next = pos + 1 < end ? src[pos + 1] : 0;
+                    bool bang = ch == '!' && next != '(' && next != '[' && next != '{';
+                    bool glue = ch == '-' && ((is_ident_cont(next) && !is_digit(next)) || next == '!' || next == '?');
+                    if (ch != '?' && !bang && !glue) break;
                 }
+                if (EMIT) h = (h ^ (ulong)ch) * FNV_PRIME;
+                pos++;
             }
-            if (EMIT) {
-                uint tlen = pos - tok_start;
-                if (is_keyword_bytes(src, tok_start, tlen)) kind = TOK_WORD;
-            }
-        } else if (is_alpha_upper(c)) {
-            kind = TOK_CON;
-            while (pos < end) {
-                uchar ch = src[pos];
-                if (is_ident_cont(ch)) {
-                    if (EMIT) h = (h ^ (ulong)ch) * FNV_PRIME;
-                    pos++;
-                } else {
-                    break;
-                }
-            }
+            if (EMIT && is_keyword_bytes(src, tok_start, pos - tok_start)) kind = TOK_WORD;
         } else if (is_digit(c)) {
             kind = TOK_INT;
             if (c == '0' && pos + 1 < end && (src[pos + 1] == 'x' || src[pos + 1] == 'X' || src[pos + 1] == 'b' || src[pos + 1] == 'B')) {
@@ -347,18 +230,19 @@ inline uint scan_slice_impl(
                 }
             }
         } else if (c == '\'') {
-            if (pos + 2 < end && src[pos + 1] == '\\') {
+            uint close = pos + 2;
+            if (close < end && src[pos + 1] == '\\') {
+                close++;
+                while (close < end && src[close] != '\'' && src[close] != '\n') close++;
+            } else {
+                while (close < end && close < pos + 5 && (src[close] & 0xc0) == 0x80) close++;
+            }
+            if (close < end && src[close] == '\'') {
                 kind = TOK_CHAR;
-                pos += 2;
-                while (pos < end && src[pos] != '\'' && src[pos] != '\n') {
-                    if (EMIT) h = (h ^ (ulong)src[pos]) * FNV_PRIME;
-                    pos++;
+                if (EMIT) {
+                    for (uint i = pos + 1; i < close; i++) h = (h ^ (ulong)src[i]) * FNV_PRIME;
                 }
-                if (pos < end && src[pos] == '\'') pos++;
-            } else if (pos + 2 < end && src[pos + 2] == '\'') {
-                kind = TOK_CHAR;
-                if (EMIT) h = (h ^ (ulong)src[pos + 1]) * FNV_PRIME;
-                pos += 3;
+                pos = close + 1;
             } else {
                 kind = TOK_TICK_NAME;
                 pos++;
@@ -469,6 +353,8 @@ kernel void lex_count_slices(
     device int* slice_deltas                [[buffer(3)]],
     device const OutlierSliceInfo* outliers [[buffer(4)]],
     constant uint& num_slices               [[buffer(5)]],
+    device const OutlierToken* out_toks     [[buffer(6)]],
+    device uint* first_cols                 [[buffer(7)]],
     uint gid                                [[thread_position_in_grid]]
 ) {
     if (gid >= num_slices) return;
@@ -476,15 +362,18 @@ kernel void lex_count_slices(
     if ((s.flags & SLICE_FLAG_CPU_OUTLIER) != 0) {
         uint oi = s.flags & 0x3fffffffu;
         slice_counts[gid] = outliers[oi].tok_count;
+        first_cols[gid] = outliers[oi].tok_count ? out_toks[outliers[oi].tok_offset].col : 0;
         slice_deltas[gid] = outliers[oi].net_delta;
         return;
     }
     int delta = 0;
+    uint first_col = 0;
     slice_counts[gid] = scan_slice_impl<false>(
         src, s.start_off, s.end_off, s.flags, 0,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        delta
+        delta, first_col
     );
+    first_cols[gid] = first_col;
     slice_deltas[gid] = delta;
 }
 
@@ -557,12 +446,13 @@ kernel void prefix_sum_add(
 // Pass 3A: Compute per-slice initial paren depth + per-module token end (524 threads, max ~400 ints/thread = <0.01ms!).
 kernel void compute_slice_depths(
     device const ModuleSpan* mods       [[buffer(0)]],
-    device const int* slice_deltas      [[buffer(1)]],
+    device int* slice_deltas      [[buffer(1)]],
     device const uint* slice_offsets    [[buffer(2)]],
     device const uint* slice_counts     [[buffer(3)]],
     device int* slice_init_depth        [[buffer(4)]],
     device uint* mod_tok_end            [[buffer(5)]],
     constant uint& num_mods             [[buffer(6)]],
+    device const uint* first_cols      [[buffer(7)]],
     uint gid                            [[thread_position_in_grid]]
 ) {
     if (gid >= num_mods) return;
@@ -571,11 +461,20 @@ kernel void compute_slice_depths(
         mod_tok_end[gid] = 0;
         return;
     }
+    // A module's first token determines its declaration column. Leading
+    // comment-only slices do not participate. Reuse deltas after the scan.
+    int layout = 0;
+    bool started = false;
     int d = 0;
     for (uint k = 0; k < m.slice_count; k++) {
         uint s = m.slice_start + k;
         slice_init_depth[s] = d;
         d += slice_deltas[s];
+        if (!started && slice_counts[s]) {
+            layout = int(first_cols[s]);
+            started = true;
+        }
+        slice_deltas[s] = layout;
         if (d < 0) d = 0;
     }
     uint last = m.slice_start + m.slice_count - 1;
@@ -598,6 +497,7 @@ kernel void lex_emit_and_count_decls(
     device const OutlierSliceInfo* outliers [[buffer(11)]],
     device const OutlierToken* out_toks     [[buffer(12)]],
     constant uint& num_slices               [[buffer(13)]],
+    device const int* layout_cols           [[buffer(14)]],
     uint gid                                [[thread_position_in_grid]]
 ) {
     if (gid >= num_slices) return;
@@ -619,17 +519,18 @@ kernel void lex_emit_and_count_decls(
         }
     } else {
         int dummy_delta = 0;
+        uint dummy_col = 0;
         n = scan_slice_impl<true>(
             src, s.start_off, s.end_off, s.flags, base,
             out_kind, out_flags, out_col, out_len, out_off, out_hash,
-            dummy_delta
+            dummy_delta, dummy_col
         );
     }
     int depth = slice_init_depth[gid];
     uint dcount = 0;
     for (uint i = 0; i < n; i++) {
         uchar fl = out_flags[base + i];
-        if ((fl & FLAG_COL0) != 0 && depth == 0) dcount++;
+        if ((fl & FLAG_LINE_START) != 0 && depth == 0 && out_col[base + i] == layout_cols[gid]) dcount++;
         if ((fl & FLAG_OPEN_DELIM) != 0) depth++;
         if ((fl & FLAG_CLOSE_DELIM) != 0 && depth > 0) depth--;
     }
@@ -647,6 +548,8 @@ kernel void decl_emit_starts(
     device uint* decl_tok_start         [[buffer(6)]],
     device uint* decl_mod_id            [[buffer(7)]],
     constant uint& num_slices           [[buffer(8)]],
+    device const int* layout_cols      [[buffer(9)]],
+    device const ushort* tok_col       [[buffer(10)]],
     uint gid                            [[thread_position_in_grid]]
 ) {
     if (gid >= num_slices) return;
@@ -658,7 +561,7 @@ kernel void decl_emit_starts(
 
     for (uint i = 0; i < n; i++) {
         uchar fl = tok_flags[base + i];
-        if ((fl & FLAG_COL0) != 0 && depth == 0) {
+        if ((fl & FLAG_LINE_START) != 0 && depth == 0 && tok_col[base + i] == layout_cols[gid]) {
             decl_tok_start[out_idx] = base + i;
             decl_mod_id[out_idx] = mid;
             out_idx++;

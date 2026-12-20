@@ -1162,6 +1162,17 @@ impl<'a> PackedInterfaces<'a> {
         }
     }
 
+    /// Materialize contracts for tools that edit individual interfaces.
+    /// A module such as data/core needs its own parent directory.
+    pub fn write_documents(&mut self, root: &Path) -> Result<(), String> {
+        for (name, _, doc) in self.documents()? {
+            let path = contract_path(root, &name)?;
+            fs::write(&path, canonical(&doc))
+                .map_err(|e| format!("write {}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
     pub fn documents(&mut self) -> Result<Vec<(String, String, Json)>, String> {
         let manifest = packed_manifest(self.data)?;
         if self.modules.len() % 36 != 0 {
@@ -1259,6 +1270,17 @@ impl<'a> PackedInterfaces<'a> {
         meta.insert("interfaces".into(), Json::Array(interfaces));
         Ok(meta_val)
     }
+}
+
+pub(crate) fn contract_path(root: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.split('/').any(|part| matches!(part, "" | "." | "..") || part.contains(['\\', ':'])) {
+        return Err(format!("invalid interface module path: {name}"));
+    }
+    let path = root.join(format!("{name}.cinchif"));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    Ok(path)
 }
 
 pub fn read_manifest(path: &Path) -> Result<Vec<(String, String, Json)>, String> {

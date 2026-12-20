@@ -246,8 +246,8 @@ fn target_rewrite_applies_in_capability_scope_only() {
     );
     // The specialized unit keeps its contract identity: the same units
     // with the same arities come out.
-    assert!(program.fns.iter().any(|f| f.id.0.ends_with("fast")));
-    assert!(program.fns.iter().any(|f| f.id.0.ends_with("slow")));
+    assert!(program.fns.iter().any(|f| f.id.as_str().ends_with("fast")));
+    assert!(program.fns.iter().any(|f| f.id.as_str().ends_with("slow")));
 }
 
 // ------------------------------------- weights under optimization (attr 2.4)

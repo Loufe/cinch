@@ -540,12 +540,12 @@ impl OpIndex {
         let mut fn_bodies = HashMap::new();
         for f in &program.fns {
             if let Some(p) = f.prim {
-                unit_prim.insert(f.id.0.to_string(), p);
+                unit_prim.insert(f.id.to_string(), p);
                 if let PrimOp::ArrayCompute { op, .. } = p {
-                    unit_op.insert(f.id.0.to_string(), op);
+                    unit_op.insert(f.id.to_string(), op);
                 }
             } else if f.ctor.is_none() {
-                fn_bodies.insert(f.id.0.to_string(), (f.params.len(), f.body.clone()));
+                fn_bodies.insert(f.id.to_string(), (f.params.len(), f.body.clone()));
             }
         }
         let mut helper_alias = HashMap::new();
@@ -555,7 +555,7 @@ impl OpIndex {
             }
             let (head, _) = flatten_app(&f.body);
             if let Some(op) = Self::resolve_head_op(&unit_op, head) {
-                helper_alias.insert(f.id.0.to_string(), (op, f.params.len(), f.body.clone()));
+                helper_alias.insert(f.id.to_string(), (op, f.params.len(), f.body.clone()));
             }
         }
         Self {
@@ -569,7 +569,7 @@ impl OpIndex {
     fn resolve_head_op(unit_op: &HashMap<String, ArrayComputeOp>, head: &Core) -> Option<ArrayComputeOp> {
         match head {
             Core::Prim(PrimOp::ArrayCompute { op, .. }) => Some(*op),
-            Core::Global(g, _) => unit_op.get(g.0.as_str()).copied(),
+            Core::Global(g, _) => unit_op.get(g.as_str()).copied(),
             _ => None,
         }
     }
@@ -577,7 +577,7 @@ impl OpIndex {
     fn resolve_any_prim(&self, head: &Core) -> Option<PrimOp> {
         match head {
             Core::Prim(p) => Some(*p),
-            Core::Global(g, _) => self.unit_prim.get(g.0.as_str()).copied(),
+            Core::Global(g, _) => self.unit_prim.get(g.as_str()).copied(),
             _ => None,
         }
     }
@@ -586,14 +586,14 @@ impl OpIndex {
         let (head, args) = flatten_app(expr);
         if let Some(op) = Self::resolve_head_op(&self.unit_op, head) {
             let label = match head {
-                Core::Global(g, _) => g.0.to_string(),
+                Core::Global(g, _) => g.to_string(),
                 _ => op.name().to_string(),
             };
             return Some((op, label, args.into_iter().cloned().collect()));
         }
         // Resolve through an imported or local wrapper helper!
         if let Core::Global(g, _) = head {
-            if let Some((op, arity, body)) = self.helper_alias.get(g.0.as_str()) {
+            if let Some((op, arity, body)) = self.helper_alias.get(g.as_str()) {
                 if *arity == args.len() {
                     let subst_map: HashMap<LocalId, &Core> = args
                         .iter()
@@ -605,7 +605,7 @@ impl OpIndex {
                         .into_iter()
                         .map(|ba| subst_locals(ba, &subst_map))
                         .collect();
-                    return Some((*op, format!("{} ({})", g.0, op.name()), resolved));
+                    return Some((*op, format!("{} ({})", g.symbol(), op.name()), resolved));
                 }
             }
         }
@@ -619,7 +619,7 @@ impl OpIndex {
             Core::Global(g, _) => (g, &[][..]),
             _ => return None,
         };
-        let (arity, body) = self.fn_bodies.get(fn_id.0.as_str())?;
+        let (arity, body) = self.fn_bodies.get(fn_id.as_str())?;
         if *arity != env.len() + 1 {
             return None;
         }
@@ -671,7 +671,7 @@ impl OpIndex {
             Core::Global(g, _) => (g, &[][..]),
             _ => return false,
         };
-        let Some((arity, body)) = self.fn_bodies.get(fn_id.0.as_str()) else {
+        let Some((arity, body)) = self.fn_bodies.get(fn_id.as_str()) else {
             return false;
         };
         if *arity != env.len() + 2 {
@@ -730,7 +730,7 @@ fn is_none_alt(alt: &CAlt<Core>) -> bool {
 fn ensure_prim_unit(program: &mut Program, op: ArrayComputeOp) -> GlobalId {
     let sym = format!("cinch.runtime.{}", op.name());
     if let Some(existing) = program.fns.iter().find(|f| {
-        matches!(f.prim, Some(PrimOp::ArrayCompute { op: o, .. }) if o == op) || f.id.0 == sym
+        matches!(f.prim, Some(PrimOp::ArrayCompute { op: o, .. }) if o == op) || f.id.symbol() == sym
     }) {
         return existing.id.clone();
     }
@@ -748,7 +748,7 @@ fn ensure_prim_unit(program: &mut Program, op: ArrayComputeOp) -> GlobalId {
         crate::types::Ty::Adt(_, _) | crate::types::Ty::Bytes => Class::Obj,
         _ => Class::Raw,
     };
-    let id = GlobalId(sym.into());
+    let id = GlobalId::from_interned(sym.into());
     program.fns.push(FnDef {
         id: id.clone(),
         params: (0..args.len()).map(|i| format!("p{i}")).collect(),
@@ -1392,26 +1392,26 @@ fn check_closure_for_gpu(
                 for ev in env {
                     walk(unit, op_name, ev, idx, visited, report);
                 }
-                if visited.insert(fn_id.0.to_string()) {
-                    if let Some((_, body)) = idx.fn_bodies.get(fn_id.0.as_str()) {
+                if visited.insert(fn_id.to_string()) {
+                    if let Some((_, body)) = idx.fn_bodies.get(fn_id.as_str()) {
                         walk(unit, op_name, body, idx, visited, report);
                     }
                 }
             }
             Core::Global(g, _) => {
-                if let Some(p) = idx.unit_prim.get(g.0.as_str()) {
+                if let Some(p) = idx.unit_prim.get(g.as_str()) {
                     walk(unit, op_name, &Core::Prim(*p), idx, visited, report);
-                } else if !visited.insert(g.0.to_string()) {
+                } else if !visited.insert(g.to_string()) {
                     // Recursive call inside a GPU kernel!
                     report.gpu_diagnostics.push(GpuDiagnostic {
                         unit: unit.to_string(),
                         category: "recursion".to_string(),
                         reason: format!(
                             "callback passed to `{op_name}` reaches recursive function `{}`, which is rejected on Metal GPU",
-                            g.0
+                            g.symbol()
                         ),
                     });
-                } else if let Some((_, body)) = idx.fn_bodies.get(g.0.as_str()) {
+                } else if let Some((_, body)) = idx.fn_bodies.get(g.as_str()) {
                     walk(unit, op_name, body, idx, visited, report);
                 }
             }
@@ -1706,7 +1706,7 @@ pub fn optimize_program(program: &mut Program, target: ArrayTarget) -> Result<Ar
             }
             let mut rewriter = FusionRewriter {
                 idx: &idx,
-                unit_name: f.id.0.to_string(),
+                unit_name: f.id.to_string(),
                 fusions: Vec::new(),
                 needed_prims: BTreeSet::new(),
                 let_producers: HashMap::new(),
@@ -1731,7 +1731,7 @@ pub fn optimize_program(program: &mut Program, target: ArrayTarget) -> Result<Ar
         if f.prim.is_some() || f.ctor.is_some() {
             continue;
         }
-        analyze_expr(&f.id.0, &f.body, &idx, target, &mut report);
+        analyze_expr(&f.id.symbol(), &f.body, &idx, target, &mut report);
     }
 
     if target.is_gpu_required() && !report.gpu_diagnostics.is_empty() {

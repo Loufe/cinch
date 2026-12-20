@@ -107,13 +107,15 @@ fn consumer(checks: &[String]) -> String {
 fn run(checks: &[String], optimization: u8, overrides: bool, repetitions: usize) {
     let directory = tempfile::tempdir().unwrap();
     for (name, text) in [
-        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
-            "Data.Bytes.Word",
+            "data/bytes/word",
             include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
-        std::fs::write(directory.path().join(format!("{name}.cinch")), text).unwrap();
+        let path = directory.path().join(format!("{name}.cinch"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
     }
     let selected = if overrides {
         format!("-- Explicit sealed String scalar source-override receipt v1.\n{STRING}")
@@ -121,6 +123,7 @@ fn run(checks: &[String], optimization: u8, overrides: bool, repetitions: usize)
         STRING.to_owned()
     };
     if overrides {
+        std::fs::create_dir_all(directory.path().join("data")).unwrap();
         std::fs::write(directory.path().join("data/string.cinch"), &selected).unwrap();
     }
     let input = directory.path().join("Main.cinch");
@@ -151,7 +154,7 @@ fn run(checks: &[String], optimization: u8, overrides: bool, repetitions: usize)
         .unwrap()
         .unwrap();
     let interface = cinch::interface::read_package(&directory.path().join("build/Main.cpk")).unwrap()
-        .into_iter().map(|(iface, _)| iface).find(|iface| iface.module == "Data.String").unwrap();
+        .into_iter().map(|(iface, _)| iface).find(|iface| iface.module == "data/string").unwrap();
     assert_eq!(
         interface.source_hash,
         cinch::interface::content_hash(&selected)
@@ -223,7 +226,7 @@ fn rust_sealed_string_fresh_embedded_all_scalar_epoch() {
 #[test]
 fn sealed_string_scalar_declarations_have_canonical_documentation() {
     let parsed =
-        cinch::cinchdoc::parse_source(STRING, Some("Data.String"), "Data.String", None, false)
+        cinch::cinchdoc::parse_source(STRING, Some("data/string"), "data/string", None, false)
             .unwrap();
     let mut ds = Vec::new();
     cinch::cinchdoc::flatten(&parsed.declarations, &mut ds);
@@ -241,8 +244,14 @@ fn sealed_string_scalar_declarations_have_canonical_documentation() {
         "string-count-from",
         "string-count-tail",
     ] {
-        let d = ds.iter().find(|d| d.name == name).unwrap();
-        let doc = d.doc.as_ref().unwrap();
+        let d = ds
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("{name} is not a declaration of data/string"));
+        let doc = d
+            .doc
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} has no documentation"));
         assert!(!doc.legacy);
         let text = doc.markdown.to_lowercase();
         assert!(!text.contains("golang") && !text.contains("go's") && !text.contains("go "));
@@ -253,9 +262,17 @@ fn sealed_string_scalar_declarations_have_canonical_documentation() {
 #[test]
 fn sealed_string_count_kernels_compile_for_wasm_arm_and_big_endian() {
     let start = STRING
-        .find("  -- | Add bounded private machine counters")
+        .find("-- | Add bounded private machine counters")
         .unwrap();
-    let source=common::cinch_corpus::fill(&common::cinch_corpus::source("lib_string_scalars", "sealed_string_count_kernels_compile_for_wasm_arm_and_big_endian"), &[("_p0", &(&STRING[start..]).to_string())]);
+    // The kernels end where the `StringBuilder` section, which needs other
+    // modules, begins.
+    let end = start
+        + STRING[start..]
+            .find("\ndata StringBuilder")
+            .expect("the StringBuilder section follows the count kernels");
+    let end = STRING[..end].rfind("\n-- ----").expect("the section rule above StringBuilder");
+    let end = STRING[..end].rfind("\n-- ----").expect("the opening section rule above StringBuilder");
+    let source=common::cinch_corpus::fill(&common::cinch_corpus::source("lib_string_scalars", "sealed_string_count_kernels_compile_for_wasm_arm_and_big_endian"), &[("_p0", &(&STRING[start..end]).to_string())]);
     let directory = tempfile::tempdir().unwrap();
     for (triple, arch, endian) in [
         ("wasm32-unknown-unknown", "wasm32", "little"),

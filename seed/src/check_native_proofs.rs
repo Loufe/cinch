@@ -175,7 +175,7 @@ impl Checker {
         if self.checking_definitions.is_empty() { return NativeByteObservation::Observes; }
         let callee = match &value.kind {
             ValueKind::TopFn => fn_id(&value.module, &value.name),
-            ValueKind::PrimDecl { unit, .. } => GlobalId(unit.clone().into()),
+            ValueKind::PrimDecl { unit, .. } => GlobalId::from_interned(unit.clone().into()),
             _ => return NativeByteObservation::Observes,
         };
         let mut missing = false;
@@ -188,7 +188,7 @@ impl Checker {
 
     fn record_native_no_byte_debt(&mut self, local: LocalId, location: &str, span: ast::Span) -> Result<()> {
         let Some(name) = location.strip_prefix(NATIVE_PENDING_BYTE_PREFIX) else { return Ok(()) };
-        let callee = GlobalId(name.to_owned().into());
+        let callee = GlobalId::from_interned(name.to_owned().into());
         let has_top_fn = self.qualified_by_head.get(name).is_some_and(|keys| {
             keys.iter()
                 .any(|k| self.qualified.get(k).is_some_and(|v| matches!(v.kind, ValueKind::TopFn)))
@@ -216,13 +216,13 @@ impl Checker {
     fn may_read_erasure_body(id: &GlobalId, visiting: Option<&NativeEffectPath<'_>>) -> bool {
         visiting
             .and_then(|p| p.only_module_bodies)
-            .is_none_or(|m| id.0.strip_prefix(m).is_some_and(|r| r.starts_with('.')))
+            .is_none_or(|m| id.as_str().strip_prefix(m).is_some_and(|r| r.starts_with('.')))
     }
 
     #[crate::grows_stack]
     fn native_callable_effect(&self, id: &GlobalId,
         visiting: Option<&NativeEffectPath<'_>>, missing: &mut bool, defer_missing: bool) -> bool {
-        if let Some(observes) = self.native_known_leaf_observes_bytes(&id.0) { return observes; }
+        if let Some(observes) = self.native_known_leaf_observes_bytes(&id.symbol()) { return observes; }
         let mut ancestor = visiting;
         while let Some(entry) = ancestor {
             if entry.unit == id { return false; }
@@ -242,10 +242,10 @@ impl Checker {
                     .is_some_and(|m| m.contains_key(id));
             if known { return false; }
             let ordinary_forward = !self.fns.iter().any(|unit| unit.id == *id)
-                && self.qualified_by_head.get(id.0.as_str()).is_some_and(|keys| {
+                && self.qualified_by_head.get(id.as_str()).is_some_and(|keys| {
                     keys.iter().any(|k| self.qualified.get(k).is_some_and(|v| matches!(v.kind, ValueKind::TopFn)))
                 });
-            let primitive_forward = self.lookup_qualified_by_prim_unit(&id.0).is_some();
+            let primitive_forward = self.lookup_qualified_by_prim_unit(&id.symbol()).is_some();
             if defer_missing && (ordinary_forward || primitive_forward) {
                 *missing = true;
                 return false;
@@ -347,7 +347,7 @@ impl Checker {
             _ => {}
         }
         let ECore::Global(global_id, _) = head else { return false };
-        if let Some(observes) = self.native_known_leaf_observes_bytes(&global_id.0) {
+        if let Some(observes) = self.native_known_leaf_observes_bytes(&global_id.symbol()) {
             return !observes;
         }
         if self.native_unit_arity(global_id).is_some_and(|arity| supplied > 0 && supplied < arity) {
@@ -396,7 +396,7 @@ impl Checker {
         if def.subdict_count != 0 || def.own.get(slot) != Some(&0) { return true; }
         let Some(method) = def.methods.get(slot) else { return true };
         if let Some(supplied) = supplied {
-            if let Some(observes) = self.native_known_leaf_observes_bytes(&method.0) {
+            if let Some(observes) = self.native_known_leaf_observes_bytes(&method.symbol()) {
                 return observes;
             }
             if let Some(arity) = self.native_unit_arity_in(method, visiting) {
@@ -415,7 +415,7 @@ impl Checker {
     /// -> Nat` with `ap2 f = f` takes two runtime parameters and one
     /// visible one. `None` for a unit that is no checked global definition.
     fn native_visible_arity(&self, id: &GlobalId, runtime: usize) -> Option<usize> {
-        let value = self.lookup_qualified_by_head(&id.0)?;
+        let value = self.lookup_qualified_by_head(&id.symbol())?;
         if !matches!(value.kind, ValueKind::TopFn) { return None; }
         let implicit = self.module_params.get(&value.module).map_or(0, Vec::len)
             + value.scheme.ctx.len() + value.scheme.val_params.len();
@@ -442,12 +442,12 @@ impl Checker {
         only_module_bodies: Option<&str>,
         extra_byte_free: Option<&HashMap<GlobalId, usize>>,
     ) -> bool {
-        let (visible, scheme_ty) = match (self.native_visible_arity(id, arity), self.lookup_qualified_by_head(&id.0)) {
+        let (visible, scheme_ty) = match (self.native_visible_arity(id, arity), self.lookup_qualified_by_head(&id.symbol())) {
             (Some(visible), Some(value)) => (visible, &value.scheme.ty),
             _ => {
                 let Some(scheme) = self.interface_method_schemes.get(id) else { return false };
                 if !scheme.ctx.is_empty() { return false; }
-                let module_params = id.0.split('.').next().and_then(|m| self.module_params.get(m)).map_or(0, Vec::len);
+                let module_params = id.as_str().split('.').next().and_then(|m| self.module_params.get(m)).map_or(0, Vec::len);
                 let implicit = module_params + scheme.ctx.len() + scheme.val_params.len();
                 let Some(visible) = arity.checked_sub(implicit) else { return false };
                 (visible, &scheme.ty)
@@ -498,7 +498,7 @@ impl Checker {
                 // or computed function, and an over-application all run
                 // code no scan saw.
                 ECore::Global(id, _) => {
-                    let over_applied = match self.native_known_leaf_observes_bytes(&id.0) {
+                    let over_applied = match self.native_known_leaf_observes_bytes(&id.symbol()) {
                         Some(_) => false,
                         None => match self.native_unit_arity_in(id, visiting).or_else(|| {
                             let mut ancestor = visiting;
@@ -560,7 +560,7 @@ impl Checker {
             if self.native_callable_effect(&debt.callee, None, &mut false, false) {
                 return Err(Error::at(debt.span, format!(
                     "deferred byte footprint for `{}` in `{}` did not discharge: the actual retained all-branch body is missing, unsupported or observes memory",
-                    debt.callee.0, debt.owner.0)));
+                    debt.callee.symbol(), debt.owner.symbol())));
             }
         }
         Ok(())
@@ -797,7 +797,7 @@ impl Checker {
         }
         while let Some(id) = work.pop() {
             if !self.native_source_cohort.insert(id) { continue; }
-            let Some((module, name)) = id.0.rsplit_once('.') else { continue };
+            let Some((module, name)) = id.parts() else { continue };
             if self.imported_modules.contains(module) {
                 if self.top_equation_indices(module, name).is_empty() {
                     let iface = self.fold_scx.as_ref().and_then(|cx| cx.imported.get(module))

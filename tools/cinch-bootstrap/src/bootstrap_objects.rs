@@ -953,16 +953,19 @@ pub fn current_library_roots(root: &Path) -> Result<Vec<u8>, String> {
     Ok(format!("{}\n", merged.to_pretty()).into_bytes())
 }
 
+pub(crate) fn provider_snapshot(ctx: &BootstrapContext, lock: &Json) -> Result<PathBuf, String> {
+    match &ctx.override_library_snapshot {
+        Some(custom) => Ok(custom.clone()),
+        None => source_snapshot(ctx, lock),
+    }
+}
+
 pub fn provider(ctx: &BootstrapContext) -> Result<ProviderInfo, String> {
     let lock = ctx.library_provider_lock()?;
     let roots_path = ctx.root.join("compiler/pins/library-object-roots.json");
     let roots = fs::read(&roots_path)
         .map_err(|e| format!("read {}: {e}", roots_path.display()))?;
-    let snapshot = if let Some(ref custom) = ctx.override_library_snapshot {
-        custom.clone()
-    } else {
-        source_snapshot(ctx, &lock)?
-    };
+    let snapshot = provider_snapshot(ctx, &lock)?;
     let prelude_pkg = crate::bootstrap::base_library_root(&snapshot).join("package.toml");
     let entry_bytes = provider_entry_for_roots(&ctx.root, &prelude_pkg, &roots)?;
     let inputs = json::obj([

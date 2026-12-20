@@ -220,3 +220,18 @@ fn rust_json_kernels_compile_for_wasm_arm_and_big_endian_targets() {
         );
     }
 }
+
+#[test]
+fn json_on_demand_folds() {
+    run(common::cinch_corpus::source("lib_json_value", "on_demand_folds"));
+}
+
+#[test]
+fn json_wide_tape() {
+    run(common::cinch_corpus::source("lib_json_value", "wide_tape"));
+}
+
+#[test]
+fn json_projects_exact_keys_across_nested_values() {
+    run(common::cinch_corpus::source("lib_json_value", "project_keys"));
+}

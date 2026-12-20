@@ -129,25 +129,25 @@ impl Checker {
             if !candidate(body) {
                 return None;
             }
-            let target = GlobalId(format!("{}$handled", id.0).into());
+            let target = GlobalId::new(format!("{}$handled", id.symbol()));
             return self.specialize_handler_call(&target, body, units);
         };
         if !candidate(&yes.body) || !candidate(&no.body) || ecore_has_ev(test) {
             return None;
         }
-        let target = GlobalId(format!("{}$handled", id.0).into());
+        let target = GlobalId::new(format!("{}$handled", id.symbol()));
         // Commit both clones together. Keep the original selector and
         // branch weights, and never speculate either handled computation.
         let mut copies = units.clone();
         let mut a = yes.body.clone();
         let mut b = no.body.clone();
         self.specialize_handler_call(
-            &GlobalId(format!("{}$yes", target.0).into()),
+            &GlobalId::new(format!("{}$yes", target.symbol())),
             &mut a,
             &mut copies,
         )?;
         self.specialize_handler_call(
-            &GlobalId(format!("{}$no", target.0).into()),
+            &GlobalId::new(format!("{}$no", target.symbol())),
             &mut b,
             &mut copies,
         )?;
@@ -267,7 +267,7 @@ impl Checker {
             inputs.insert(0, empty);
             units.push(replay);
         }
-        self.record_body_dependency(&source.0, None);
+        self.record_body_dependency(&source.symbol(), None);
         self.local_tys.extend(original.types.clone());
         self.local_cls.extend(original.classes.clone());
         units.push(HoistedFn {
@@ -343,7 +343,7 @@ impl Checker {
         self.local_tys.extend(def.types.clone());
         self.local_cls.extend(def.classes.clone());
         self.specialize_handler_loop(id, &mut candidate, &mut lifted)?;
-        self.record_body_dependency(&wrapper.0, None);
+        self.record_body_dependency(&wrapper.symbol(), None);
         units.extend(lifted.into_iter().skip(def.clauses.len()));
         *body = candidate;
         Some(())
@@ -483,7 +483,7 @@ fn count_returns(
     if !matches!(f.as_ref(), ECore::Global(id, _) if id == target) {
         return None;
     }
-    let replay = GlobalId(format!("{}$replay", target.0).into());
+    let replay = GlobalId::new(format!("{}$replay", target.symbol()));
     let depth = cx.fresh_local();
     let remaining = cx.fresh_local();
     cx.note_local_ty(depth, &Ty::Nat);
@@ -600,7 +600,7 @@ fn save_returns(
         next = ECore::Let(id, arg, Box::new(next));
     }
     *step.body = next;
-    let replay = GlobalId(format!("{}$replay", target.0).into());
+    let replay = GlobalId::new(format!("{}$replay", target.symbol()));
     let invoke = |xs, x| {
         ECore::App(
             Box::new(ECore::Global(replay.clone(), vec![])),

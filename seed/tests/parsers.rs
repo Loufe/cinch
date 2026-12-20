@@ -138,6 +138,8 @@ fn canon(tok: &cinch::lexer::Token) -> String {
         Tok::Else => ("kw", "else".into()),
         Tok::Case => ("kw", "case".into()),
         Tok::Of => ("kw", "of".into()),
+        Tok::Try => ("kw", "try".into()),
+        Tok::Catch => ("kw", "catch".into()),
         Tok::Do => ("kw", "do".into()),
         Tok::Handle => ("kw", "handle".into()),
         Tok::With => ("kw", "with".into()),

@@ -408,7 +408,7 @@ impl Checker {
         let kind = self.known_type(identity?)?;
         let (name, _) = kind.ctors.iter().find(|(name, _)| name == ctor)?;
         let info = self.qualified.get(&(kind.module.clone(), name.clone()))?;
-        Some((fn_id(&kind.module, name).0.to_string(), info.clone()))
+        Some((fn_id(&kind.module, name).to_string(), info.clone()))
     }
 
     /// The constructor without fields of the type `identity` that the
@@ -426,7 +426,7 @@ impl Checker {
                 Some((_, crate::check::NicheCtorPlan::Nullary { sentinel })) => *sentinel,
                 _ => *tag as i64,
             };
-            (word == w).then(|| (unit.0.to_string(), *tag))
+            (word == w).then(|| (unit.to_string(), *tag))
         })
     }
 
@@ -496,7 +496,7 @@ impl Checker {
                 .ok_or_else(|| format!("a row passed as {} has no field `{name}`", kind.name))?;
             out.push(self.meta_to_value(value, Some(field_ty))?);
         }
-        Ok(Value::Adt { ctor: fn_id(&kind.module, &ctor).0.to_string(), tag: 0, fields: out })
+        Ok(Value::Adt { ctor: fn_id(&kind.module, &ctor).to_string(), tag: 0, fields: out })
     }
 
     /// A `List` value of the relational elements.

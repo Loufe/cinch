@@ -17,6 +17,7 @@
 -- written value substituted into the formula's own reading.
 
 
+import cinch/nominal (GlobalSymbol)
 import text/lex (span-line, span-col)
 import text/lex/token (Span)
 import text/show (int-to-string, nat-to-string)
@@ -27,14 +28,13 @@ import data/char (digit-value, eq-char)
 import data/list (any, concat-map, elem, find, is-empty, list-length)
 import algebra/semigroup
 import cinch/type/syntax (UType, UApp, index-of-type, type-text)
-import cinch/type/pretty (empty-store)
-import cinch/type/subst (borrow-type-parts, store-errors, unify)
-import cinch/type (without-index-levels)
+import cinch/type/subst (borrow-type-parts)
+import cinch/type (unify-without-index-levels)
 import cinch/index (IndexTerm, IRigid, index-equal)
 import cinch/proof (Arithmetic, AInteger, AVariable, APlus, AMinus, ATimes, ACall, AArgument, AArgumentsEnd, Proposition, PTruth, PFalsehood, PCompare, PBoth, PEither, PNegate, Comparison, Less, AtMost, Equal, Unequal, AtLeast, Greater, prove, disproved, proposition-equal)
-import cinch/core/syntax (CPolyIntro, CPolyElim, CQualIntro, CQualElim, mutable-borrow, term-children, core-type, CoreTerm, CUse, CLocal, CProofRef, CProofRefl, CProofSearch, CQualifiedUse, CMethod, CInt, CString, CChar, CUnit, CApply, CApplyEff, CErasedApply, CDecision, CScope, CMemoScope, CSpawn, CJoin, CWith, CHandler, CHandle, CHandlerOperation, CHandlerEnd, CLambda, CLet, CRecursiveFunctions, CRecursiveValues, CRecursiveBinding, CRecursiveBindingsEnd, CIf, CCase, CTuple, CPrimitive, CProved, CRefine, CRefineProof, CForget, CCast, CRequire, CDischarge, CGuard, CArgument, CArgumentsEnd, CAlternative, CAlternativesEnd, CError, CorePattern, CPWild, CPVar, CPProof, CPErasedValue, CPAs, CPConstructor, CPInt, CPString, CPChar, CPTuple, CPField, CPDone)
+import cinch/core/syntax (CPolyIntro, CPolyElim, CQualIntro, CQualElim, mutable-borrow, any-term-child, term-children, core-type, CoreTerm, CUse, CLocal, CProofRef, CProofRefl, CProofSearch, CQualifiedUse, CMethod, CInt, CString, CChar, CUnit, CApply, CApplyEff, CErasedApply, CDecision, CScope, CMemoScope, CSpawn, CJoin, CWith, CHandler, CHandle, CHandlerOperation, CHandlerEnd, CLambda, CLet, CRecursiveFunctions, CRecursiveValues, CRecursiveBinding, CRecursiveBindingsEnd, CIf, CCase, CTuple, CPrimitive, CProved, CRefine, CRefineProof, CForget, CCast, CRequire, CDischarge, CGuard, CArgument, CArgumentsEnd, CAlternative, CAlternativesEnd, CError, CorePattern, CPWild, CPVar, CPProof, CPErasedValue, CPAs, CPConstructor, CPInt, CPString, CPChar, CPTuple, CPField, CPDone)
 import cinch/core/ops (CoreClause)
-import cinch/core/total (borrow-read-variable, proof-variable)
+import cinch/core/obligations (borrow-read-variable, proof-variable)
 
 export Parameter (..)
 export TemporalStep, TemporalWrite, TemporalOpaque, TemporalDischarge, TemporalCall
@@ -111,17 +111,10 @@ temporal-recursive: String -> List CoreClause -> Bool
 temporal-recursive owner clauses = any (\c -> case c of CoreClause sp patterns body -> calls-name owner body) clauses
 
 #[diverges]
-calls-name-list: String -> List CoreTerm -> Bool
-calls-name-list owner children = any (calls-name owner) children
-
-#[diverges]
 calls-name: String -> CoreTerm -> Bool
 calls-name owner term = case callee-name term of
   Some callee -> callee == owner
-  None -> calls-name-list owner (term-children term)
-
-any-child: (CoreTerm -> Bool) -> CoreTerm -> Bool
-any-child predicate term = any predicate (term-children term)
+  None -> any-term-child (calls-name owner) term
 
 -- Whether some argument of some self-call is a strict sub-pattern of the
 -- parameter at its own position: the structural descent a recurrence
@@ -132,15 +125,11 @@ temporal-descent: String -> List CoreClause -> Bool
 temporal-descent owner clauses = any (\c -> case c of CoreClause sp patterns body -> descends-in owner patterns body) clauses
 
 #[diverges]
-descends-in-list: String -> List CorePattern -> List CoreTerm -> Bool
-descends-in-list owner patterns children = any (descends-in owner patterns) children
-
-#[diverges]
 descends-in: String -> List CorePattern -> CoreTerm -> Bool
 descends-in owner patterns term = case term of
   CApply sp ty f x -> self-descent owner patterns f x || descends-in owner patterns f || descends-in owner patterns x
   CApplyEff sp ty row f x -> self-descent owner patterns f x || descends-in owner patterns f || descends-in owner patterns x
-  other -> descends-in-list owner patterns (term-children other)
+  other -> any-term-child (descends-in owner patterns) other
 
 -- A self-call whose argument is a variable the clause bound under a
 -- constructor pattern of the same position: that argument is smaller than
@@ -236,8 +225,8 @@ application-arguments f x = case f of
 
 callee-name: CoreTerm -> Option String
 callee-name term = case term of
-  CUse sp ty name role actuals -> if role == "constructor" then None else Some name
-  CQualifiedUse sp ty name role actuals evidence -> if role == "constructor" then None else Some name
+  CUse sp ty (GlobalSymbol name) role actuals -> if role == "constructor" then None else Some name
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> if role == "constructor" then None else Some name
   CPrimitive sp ty op args -> Some op
   CApply sp ty f x -> callee-name f
   CApplyEff sp ty row f x -> callee-name f
@@ -378,8 +367,8 @@ method-comparison term = case term of
   -- elaborates it to `CMethod` (the class, the slot and the dictionary
   -- it projects from), not to a bare use of the encoded global.
   CMethod sp ty name owner slot actuals evidence -> method-comparison-name name
-  CQualifiedUse sp ty name role actuals evidence -> method-comparison-name name
-  CUse sp ty name role actuals -> method-comparison-name name
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> method-comparison-name name
+  CUse sp ty (GlobalSymbol name) role actuals -> method-comparison-name name
   CApply sp ty f x -> method-comparison f
   other -> None
 
@@ -409,8 +398,8 @@ arithmetic-of term = case term of
 method-operation: CoreTerm -> String
 method-operation term = case term of
   CMethod sp ty name owner slot actuals evidence -> method-operation-name name
-  CQualifiedUse sp ty name role actuals evidence -> method-operation-name name
-  CUse sp ty name role actuals -> method-operation-name name
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> method-operation-name name
+  CUse sp ty (GlobalSymbol name) role actuals -> method-operation-name name
   CApply sp ty f x -> method-operation f
   other -> ""
 
@@ -617,7 +606,7 @@ step-region-id written params = case written of
   None -> None
 
 same-type: UType -> UType -> Bool
-same-type a b = case store-errors (unify (Span 0 0 1 1) (without-index-levels a) (without-index-levels b) (empty-store "temporal step")) of [] -> True; other -> False
+same-type a b = unify-without-index-levels a b
 
 -- One step's post-state obligation: the written value substituted for the
 -- parameter's borrow read must still satisfy the formula. A closed
@@ -730,7 +719,7 @@ row-concurrency-sites row =
 
 temporal-scope-sites: CoreTerm -> List String
 temporal-scope-sites term = case term of
-  CUse sp ty name role actuals -> name-concurrency-sites name
+  CUse sp ty (GlobalSymbol name) role actuals -> name-concurrency-sites name
   CScope sp ty region evidence callback -> "scope" : (temporal-scope-sites callback)
   CSpawn sp ty token spawn-body -> "spawn" : (temporal-scope-sites token <> temporal-scope-sites spawn-body)
   CJoin sp ty token handles -> "join" : (temporal-scope-sites token <> temporal-scope-sites handles)

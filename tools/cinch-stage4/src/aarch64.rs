@@ -124,6 +124,11 @@ pub const fn enc_lslv(rd: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline(always)]
+pub const fn enc_asrv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9ac0_2800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
 pub const fn enc_lsrv(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9ac0_2400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
@@ -377,6 +382,7 @@ pub fn emit_imm64(out: &mut Vec<u32>, rd: u32, val: i64) {
 // ── Relocation & CodeSlab structures ────────────────────────────────────────
 
 pub const RELOC_BL26_DEF: u8 = 1;       // target_id = def_id -> `bl` to user function
+pub const RELOC_B26_DEF: u8 = 8;        // target_id = def_id -> tail branch to user function
 pub const RELOC_RUNTIME_ALLOC: u8 = 2;  // legacy alias
 pub const RELOC_BL26_RT: u8 = 3;        // target_id = RT_* runtime helper id -> `bl`
 pub const RELOC_RODATA_ADRP_ADD: u8 = 4;// target_id = byte offset in IrSlab.rodata -> `adrp + add`
@@ -475,6 +481,15 @@ fn emit_fn_aarch64(
     let locs = &ra_scratch.locs;
     let save_pairs = ra_scratch.used_callee_pair_count;
     let spill_slots = ra_scratch.num_spill_slots as usize;
+    // AAPCS64 passes integer words after x7 at the caller's SP. Reserve
+    // the largest outgoing area once, below the frame record and spills.
+    let outgoing = if is_leaf { 0 } else {
+        let words = (inst_start..inst_end)
+            .filter(|&i| matches!(ir.op[i], IR_CALL_DIRECT_N | IR_CALL_INDIRECT_N | IR_CALL_RT))
+            .map(|i| ir.src_b[i].saturating_sub(8) as u64)
+            .max().unwrap_or(0);
+        (words * 8 + 15) & !15
+    };
     let need_frame = !is_leaf || save_pairs > 0 || spill_slots > 0;
     let spill_base_off: u64 = 16 + (save_pairs as u64) * 16;
     let frame_bytes: i64 = if need_frame {
@@ -506,6 +521,14 @@ fn emit_fn_aarch64(
             out.push(enc_str_uoff(r2, SP, off + 8));
         }
     }
+
+    if outgoing > 4080 {
+        emit_imm64(out, X16, outgoing as i64);
+        out.push(enc_sub_sp_reg(X16));
+    } else if outgoing != 0 {
+        out.push(enc_sub_imm(SP, SP, outgoing as u32));
+    }
+    let spill_base_off = spill_base_off + outgoing;
 
     // Arbitrary-offset stack load/store (zero 32 KiB cutoff!).
     #[inline(always)]
@@ -586,10 +609,41 @@ fn emit_fn_aarch64(
         }
     }
 
+    let restore_frame = |out: &mut Vec<u32>| {
+        if outgoing > 4080 {
+            emit_imm64(out, X16, outgoing as i64);
+            out.push(enc_add_sp_reg(X16));
+        } else if outgoing != 0 {
+            out.push(enc_add_imm(SP, SP, outgoing as u32));
+        }
+        if need_frame {
+            for p in 0..save_pairs {
+                let r1 = 19 + (p as u32) * 2;
+                let r2 = r1 + 1;
+                let off = 16 + (p as u32) * 16;
+                out.push(enc_ldr_uoff(r1, SP, off));
+                out.push(enc_ldr_uoff(r2, SP, off + 8));
+            }
+            if frame_bytes <= 504 {
+                out.push(enc_ldp_post(X29, X30, SP, frame_bytes as i32));
+            } else if frame_bytes <= 4080 {
+                out.push(enc_ldr_uoff(X29, SP, 0));
+                out.push(enc_ldr_uoff(X30, SP, 8));
+                out.push(enc_add_imm(SP, SP, frame_bytes as u32));
+            } else {
+                out.push(enc_ldr_uoff(X29, SP, 0));
+                out.push(enc_ldr_uoff(X30, SP, 8));
+                emit_imm64(out, X16, frame_bytes);
+                out.push(enc_add_sp_reg(X16));
+            }
+        }
+    };
+
     label_pos.clear();
     fixups.clear();
 
-    for i in inst_start..inst_end {
+    let mut instructions = inst_start..inst_end;
+    while let Some(i) = instructions.next() {
         let op = unsafe { *ir.op.get_unchecked(i) };
         if op == IR_NOP {
             continue;
@@ -627,18 +681,20 @@ fn emit_fn_aarch64(
             IR_PARAM => {
                 if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
                     let rd = dst_reg(dst, locs);
-                    let preg = sa.min(7); // ARM64 AAPCS64 integer args in x0..x7
-                    if rd != preg {
-                        out.push(enc_mov_reg(rd, preg));
+                    if sa >= 8 {
+                        emit_ldr_sp(rd, outgoing + frame_bytes as u64 + (sa - 8) as u64 * 8, out);
+                    } else if rd != sa {
+                        out.push(enc_mov_reg(rd, sa));
                     }
                     store_dst(dst, rd, locs, spill_base_off, out);
                 }
             }
             IR_ARG => {
-                let arg_reg = dst.min(7);
-                let rs = load_vreg(sa, arg_reg, locs, spill_base_off, out);
-                if rs != arg_reg {
-                    out.push(enc_mov_reg(arg_reg, rs));
+                let rs = load_vreg(sa, if dst < 8 { dst } else { X16 }, locs, spill_base_off, out);
+                if dst >= 8 {
+                    emit_str_sp(rs, (dst - 8) as u64 * 8, out);
+                } else if rs != dst {
+                    out.push(enc_mov_reg(dst, rs));
                 }
             }
             IR_MOV => {
@@ -651,8 +707,8 @@ fn emit_fn_aarch64(
                     store_dst(dst, rd, locs, spill_base_off, out);
                 }
             }
-            IR_ADD | IR_SUB | IR_MUL | IR_DIV | IR_MOD | IR_UDIV | IR_UMOD | IR_AND | IR_OR
-            | IR_BIT_AND | IR_BIT_OR | IR_BIT_XOR | IR_SHL | IR_SHR => {
+            IR_ADD | IR_SUB | IR_MUL | IR_UMULH | IR_DIV | IR_MOD | IR_UDIV | IR_UMOD | IR_AND | IR_OR
+            | IR_BIT_AND | IR_BIT_OR | IR_BIT_XOR | IR_SHL | IR_SHR | IR_ASHR => {
                 let ra = load_vreg(sa, X16, locs, spill_base_off, out);
                 let rb = load_vreg(sb, X12, locs, spill_base_off, out);
                 let rd = dst_reg(dst, locs);
@@ -660,6 +716,7 @@ fn emit_fn_aarch64(
                     IR_ADD => out.push(enc_add_reg(rd, ra, rb)),
                     IR_SUB => out.push(enc_sub_reg(rd, ra, rb)),
                     IR_MUL => out.push(enc_mul(rd, ra, rb)),
+                    IR_UMULH => out.push(0x9bc0_7c00 | (rb << 16) | (ra << 5) | rd),
                     IR_DIV => out.push(enc_sdiv(rd, ra, rb)),
                     IR_MOD => {
                         out.push(enc_sdiv(X11, ra, rb));
@@ -675,6 +732,7 @@ fn emit_fn_aarch64(
                     IR_BIT_XOR => out.push(enc_eor_reg(rd, ra, rb)),
                     IR_SHL => out.push(enc_lslv(rd, ra, rb)),
                     IR_SHR => out.push(enc_lsrv(rd, ra, rb)),
+                    IR_ASHR => out.push(enc_asrv(rd, ra, rb)),
                     _ => {}
                 }
                 store_dst(dst, rd, locs, spill_base_off, out);
@@ -719,40 +777,32 @@ fn emit_fn_aarch64(
                 out.push(enc_cset(rd, cond));
                 store_dst(dst, rd, locs, spill_base_off, out);
             }
-            IR_CALL_DIRECT => {
-                if sb != NO_VREG {
+            IR_CALL_DIRECT | IR_CALL_DIRECT_N => {
+                if op == IR_CALL_DIRECT && sb != NO_VREG {
                     let ra = load_vreg(sb, X0, locs, spill_base_off, out);
                     if ra != X0 {
                         out.push(enc_mov_reg(X0, ra));
                     }
                 }
+                // Restoring SP discards outgoing stack arguments. Only
+                // register arguments survive the jump to a sibling entry.
+                let tail = sa != u32::MAX && (op == IR_CALL_DIRECT || sb <= 8)
+                    && i + 1 < inst_end && ir.op[i + 1] == IR_RET
+                    && dst != NO_VREG && ir.src_a[i + 1] == dst;
+                if tail {
+                    restore_frame(out);
+                    instructions.next(); // consume the return
+                }
                 let widx = out.len() as u32;
-                out.push(enc_bl(0));
+                out.push(if tail { enc_b(0) } else { enc_bl(0) });
                 if sa != u32::MAX {
                     relocs.push(CodeReloc {
                         word_idx: widx,
                         target_id: sa,
-                        kind: RELOC_BL26_DEF,
+                        kind: if tail { RELOC_B26_DEF } else { RELOC_BL26_DEF },
                     });
                 }
-                if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
-                    let rd = dst_reg(dst, locs);
-                    if rd != X0 {
-                        out.push(enc_mov_reg(rd, X0));
-                    }
-                    store_dst(dst, rd, locs, spill_base_off, out);
-                }
-            }
-            IR_CALL_DIRECT_N => {
-                let widx = out.len() as u32;
-                out.push(enc_bl(0));
-                if sa != u32::MAX {
-                    relocs.push(CodeReloc {
-                        word_idx: widx,
-                        target_id: sa,
-                        kind: RELOC_BL26_DEF,
-                    });
-                }
+                if tail { continue; }
                 if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
                     let rd = dst_reg(dst, locs);
                     if rd != X0 {
@@ -794,6 +844,7 @@ fn emit_fn_aarch64(
                 let dst_dead = matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead));
                 let rd = dst_reg(dst, locs);
                 match rt_id {
+                    crate::runtime_abi::RT_TRAP => out.push(0xd420_0000), // brk #0
                     RT_BUF_LEN => {
                         if !dst_dead {
                             out.push(enc_ldr_uoff(rd, X0, 8));
@@ -851,7 +902,9 @@ fn emit_fn_aarch64(
                             target_id: sa,
                             kind: RELOC_BL26_RT,
                         });
-                        if !dst_dead && rd != X0 {
+                        if !dst_dead && crate::runtime_abi::system_call(sa as usize).is_some_and(|c| c.int_result) {
+                            out.push(0x9340_7c00 | rd); // sxtw rd, w0
+                        } else if !dst_dead && rd != X0 {
                             out.push(enc_mov_reg(rd, X0));
                         }
                     }
@@ -942,11 +995,21 @@ fn emit_fn_aarch64(
                     kind: RELOC_BL26_RT,
                 });
             }
-            IR_LOAD_FIELD => {
+            IR_LOAD_FIELD | IR_LOAD_RAW => {
                 if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
                     let ro = load_vreg(sa, X16, locs, spill_base_off, out);
                     let rd = dst_reg(dst, locs);
-                    emit_ldr_field(rd, ro, (sb as u64) * 8, out);
+                    if op == IR_LOAD_RAW {
+                        out.push(match sb {
+                            8 => enc_ldrb_uoff(rd, ro, 0),
+                            16 => 0x7940_0000 | (ro << 5) | rd, // ldrh
+                            32 => enc_ldr_w_uoff(rd, ro, 0),
+                            64 => enc_ldr_uoff(rd, ro, 0),
+                            _ => unreachable!("invalid load width"),
+                        });
+                    } else {
+                        emit_ldr_field(rd, ro, (sb as u64) * 8, out);
+                    }
                     store_dst(dst, rd, locs, spill_base_off, out);
                 }
             }
@@ -996,27 +1059,7 @@ fn emit_fn_aarch64(
                 } else {
                     out.push(enc_movz(X0, 0, 0));
                 }
-                if need_frame {
-                    for p in 0..save_pairs {
-                        let r1 = 19 + (p as u32) * 2;
-                        let r2 = r1 + 1;
-                        let off = 16 + (p as u32) * 16;
-                        out.push(enc_ldr_uoff(r1, SP, off));
-                        out.push(enc_ldr_uoff(r2, SP, off + 8));
-                    }
-                    if frame_bytes <= 504 {
-                        out.push(enc_ldp_post(X29, X30, SP, frame_bytes as i32));
-                    } else if frame_bytes <= 4080 {
-                        out.push(enc_ldr_uoff(X29, SP, 0));
-                        out.push(enc_ldr_uoff(X30, SP, 8));
-                        out.push(enc_add_imm(SP, SP, frame_bytes as u32));
-                    } else {
-                        out.push(enc_ldr_uoff(X29, SP, 0));
-                        out.push(enc_ldr_uoff(X30, SP, 8));
-                        emit_imm64(out, X16, frame_bytes);
-                        out.push(enc_add_sp_reg(X16));
-                    }
-                }
+                restore_frame(out);
                 out.push(enc_ret());
             }
             _ => {}
@@ -1175,13 +1218,13 @@ pub fn compile_aarch64_parallel(ir: &IrSlab, total_defs: usize) -> CodeSlab {
     let resolved_bl_count: usize = relocs
         .par_iter()
         .map(|r| {
-            if r.kind == RELOC_BL26_DEF && (r.target_id as usize) < def_to_word.len() {
+            if matches!(r.kind, RELOC_BL26_DEF | RELOC_B26_DEF) && (r.target_id as usize) < def_to_word.len() {
                 let target_w = def_to_word[r.target_id as usize];
                 if target_w != u32::MAX {
                     let delta = (target_w as i64 - r.word_idx as i64) as i32;
                     if delta >= -(1 << 25) && delta < (1 << 25) {
                         unsafe {
-                            *((words_addr as *mut u32).add(r.word_idx as usize)) = enc_bl(delta);
+                            *((words_addr as *mut u32).add(r.word_idx as usize)) = if r.kind == RELOC_B26_DEF { enc_b(delta) } else { enc_bl(delta) };
                         }
                         return 1usize;
                     }

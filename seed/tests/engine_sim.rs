@@ -23,35 +23,14 @@ use cinch::core::TargetProfile;
 use cinch::driver::{Mode, Package};
 use std::process::Command;
 
-const ENGINE_TYPES: &str = include_str!("../../packages/stdlib/engine/types.cinch");
 const ENGINE_SIM_FAULTS: &str = include_str!("../../packages/stdlib/engine/sim/faults.cinch");
 const ENGINE_SIM: &str = include_str!("../../packages/stdlib/engine/sim.cinch");
 const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
-/// Non-base stdlib source closure needed by `Engine.Sim` & `Engine.Sim.Faults`.
-const SIM_MODULES: &[(&str, &str)] = &[
-    ("data/hash.cinch", include_str!("../../packages/stdlib/data/hash.cinch")),
-    ("data/wide.cinch", include_str!("../../packages/stdlib/data/wide.cinch")),
-    ("data/float.cinch", include_str!("../../packages/stdlib/data/float.cinch")),
-    ("data/array.cinch", include_str!("../../packages/stdlib/data/array.cinch")),
-    ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
-    ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
-    ("data/chacha8.cinch", include_str!("../../packages/stdlib/data/chacha8.cinch")),
-    ("data/rand.cinch", include_str!("../../packages/stdlib/data/rand.cinch")),
-    ("data/mutable/deque.cinch", include_str!("../../packages/stdlib/data/mutable/deque.cinch")),
-    ("data/mutable/hash-table.cinch", include_str!("../../packages/stdlib/data/mutable/hash-table.cinch")),
-    ("data/mutable/heap.cinch", include_str!("../../packages/stdlib/data/mutable/heap.cinch")),
-    ("data/mutable/var.cinch", include_str!("../../packages/stdlib/data/mutable/var.cinch")),
-    ("data/mutable/vec.cinch", include_str!("../../packages/stdlib/data/mutable/vec.cinch")),
-    ("engine/types.cinch", ENGINE_TYPES),
-    ("engine/sim/faults.cinch", ENGINE_SIM_FAULTS),
-    ("engine/sim.cinch", ENGINE_SIM),
-];
-
+/// `engine/sim` and its closure are base library modules: the program
+/// imports them, and the project holds only the program.
 fn project_with_engine_sim(tag: &str, main_src: &str) -> std::path::PathBuf {
-    let mut files: Vec<(&str, &str)> = SIM_MODULES.to_vec();
-    files.push(("Main.cinch", main_src));
-    common::project(tag, &files)
+    common::project(tag, &[("Main.cinch", main_src)])
 }
 
 fn run_leak_checked(tag: &str, src: &str, expected: i32) {
@@ -86,22 +65,22 @@ fn engine_sim_registered_in_stdlib_package_manifest_and_documented() {
     let faults = pkg
         .modules
         .iter()
-        .find(|m| m.name == "Engine.Sim.Faults")
+        .find(|m| m.name == "engine/sim/faults")
         .expect("Engine.Sim.Faults listed in packages/stdlib/package.toml modules");
-    assert_eq!(faults.path, "Engine/Sim/Faults.cinch");
+    assert_eq!(faults.path, "engine/sim/faults.cinch");
 
     let sim = pkg
         .modules
         .iter()
-        .find(|m| m.name == "Engine.Sim")
+        .find(|m| m.name == "engine/sim")
         .expect("Engine.Sim listed in packages/stdlib/package.toml modules");
-    assert_eq!(sim.path, "Engine/Sim.cinch");
+    assert_eq!(sim.path, "engine/sim.cinch");
 
-    common::assert_documented("Engine.Sim.Faults", ENGINE_SIM_FAULTS);
+    common::assert_documented("engine/sim/faults", ENGINE_SIM_FAULTS);
     // Verify Engine.Sim module & declaration docs (`sim-disk-crash-power-loss!`
     // carries a trailing `!` which cinchdoc's regex scanner does not include in
     // signature names, so allow that single known declaration quirk).
-    let parsed = cinch::cinchdoc::parse_source(ENGINE_SIM, Some("Engine.Sim"), "Engine.Sim", None, false).unwrap();
+    let parsed = cinch::cinchdoc::parse_source(ENGINE_SIM, Some("engine/sim"), "engine/sim", None, false).unwrap();
     assert!(parsed.doc.is_some(), "Engine.Sim: missing module documentation");
     assert!(parsed.diagnostics.is_empty(), "Engine.Sim: {:?}", parsed.diagnostics);
     let mut decls = Vec::new();
@@ -148,11 +127,11 @@ fn engine_sim_faults_and_capability_dispatch() {
     let dir = project_with_engine_sim("engine-sim-ifaces", src);
     let ifaces = common::check_interfaces(&dir, "Main.cinch").expect("check_interfaces");
     assert!(
-        ifaces.iter().any(|i| i.module == "Engine.Sim.Faults"),
+        ifaces.iter().any(|i| i.module == "engine/sim/faults"),
         "Engine.Sim.Faults interface emitted"
     );
     assert!(
-        ifaces.iter().any(|i| i.module == "Engine.Sim"),
+        ifaces.iter().any(|i| i.module == "engine/sim"),
         "Engine.Sim interface emitted"
     );
     common::cleanup(&dir);

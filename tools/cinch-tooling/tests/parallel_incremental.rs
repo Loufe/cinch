@@ -284,6 +284,57 @@ fn at_least(event: &Json, key: &str, expected: i64) {
 }
 
 #[test]
+fn object_worker_authenticates_shared_package_and_matches_separate_inputs() {
+    let stage = Stage::admitted();
+    let temp = sys::TempDir::new("cinch-worker-package-").unwrap();
+    let root = temp.path();
+    let source = root.join("Main.cinch");
+    fs::write(&source, original()).unwrap();
+    let mut config = json::parse(&fs::read_to_string(&stage.objects).unwrap()).unwrap();
+    let package = PathBuf::from(config.get_str("metadata").unwrap());
+    let separate = root.join("separate.cpk");
+    fs::copy(&package, &separate).unwrap();
+
+    let args = |interfaces: &Path, objects: &Path| {
+        vec![
+            "--serve-object".into(),
+            "--interfaces".into(),
+            display(interfaces),
+            "--objects".into(),
+            display(objects),
+        ]
+    };
+    let compile = |interfaces: &Path, name: &str| {
+        let ir = root.join(name);
+        let mut worker = Process::spawn(stage.command(&args(interfaces, &stage.objects), root));
+        assert_eq!(worker.line().trim(), "ready");
+        let request = json::obj([
+            ("name", Json::Str("Main".into())),
+            ("source", Json::Str(display(&source))),
+            ("ir", Json::Str(display(&ir))),
+            ("client", Json::Str("ir".into())),
+            ("layers", Json::Array(vec![])),
+        ]);
+        integer(&worker.request(&(request.to_canonical() + "\n")), "status", 0);
+        worker.send("quit\n");
+        worker.wait(COMPILE_TIMEOUT).expect_code(0, "object worker");
+        sha256::file_hash(&ir).unwrap()
+    };
+    assert_eq!(compile(&package, "shared.ll"), compile(&separate, "split.ll"));
+
+    let invalid = root.join("invalid.json");
+    cinch_tooling::set(&mut config, "metadata_sha256", Json::Str("0".repeat(64)));
+    cinch_tooling::write(&invalid, &config).unwrap();
+    let refused = stage.run(&args(&package, &invalid), root);
+    refused.expect_code(7, "incorrect package digest");
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stdout).trim(),
+        "error: bootstrap.object: runtime object artifact digest mismatch"
+    );
+    stage.unchanged();
+}
+
+#[test]
 fn parallel_worker_counts_produce_byte_identical_ir() {
     let stage = Stage::admitted();
     let temp = sys::TempDir::new("cinch-worker-ir-").unwrap();

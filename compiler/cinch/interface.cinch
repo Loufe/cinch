@@ -300,7 +300,25 @@ u64-decimal h = string-from-u64 h
 -- The FNV-1a 64 spelling the interface's `source_hash` must carry for these
 -- source bytes (`interface::content_hash`).
 fnv-source-hash: Bytes -> String
-fnv-source-hash src = u64-decimal (fnv64a src)
+fnv-source-hash src = u64-decimal (hash-source-blocks src 0 0xCBF29CE484222325)
+
+-- Object files and source slabs can be tens of MiB. Load eight bytes at
+-- once, in wire order, keeping the FNV dependency chain in registers.
+#[decreases(bytes-len src - i)]
+hash-source-blocks: Bytes -> Nat -> U64 -> U64
+hash-source-blocks src i h =
+  if i + 8 <= bytes-len src then
+    let word = bytes-load-le64 src i
+        a = fnv-byte h (bit-and-u64 word 255)
+        b = fnv-byte a (bit-and-u64 (wrapping-shr-u64 word 8) 255)
+        c = fnv-byte b (bit-and-u64 (wrapping-shr-u64 word 16) 255)
+        d = fnv-byte c (bit-and-u64 (wrapping-shr-u64 word 24) 255)
+        e = fnv-byte d (bit-and-u64 (wrapping-shr-u64 word 32) 255)
+        f = fnv-byte e (bit-and-u64 (wrapping-shr-u64 word 40) 255)
+        g = fnv-byte f (bit-and-u64 (wrapping-shr-u64 word 48) 255)
+    in hash-source-blocks src (i + 8) (fnv-byte g (wrapping-shr-u64 word 56))
+  else if i < bytes-len src then hash-source-blocks src (i + 1) (fnv-byte h (u8-to-u64 (bytes-get-u8 src i)))
+  else h
 
 -- Hash the same byte stream as ordered-json-bytes without assembling the
 -- complete document. The package decoder checks object key order.

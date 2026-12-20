@@ -818,11 +818,11 @@ impl<'a> QueryState<'a> {
     ) -> QueryState<'a> {
         let mut instances: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         for inst in &program.instances {
-            let head = crate::driver::incremental::instance_head(&inst.id.0, &modules);
+            let head = crate::driver::incremental::instance_head(&inst.id.symbol(), &modules);
             instances
                 .entry(inst.class.clone())
                 .or_default()
-                .push((format!("i:{}", inst.id.0), head));
+                .push((format!("i:{}", inst.id.symbol()), head));
         }
         for rows in instances.values_mut() {
             rows.sort();
@@ -912,8 +912,8 @@ impl<'a> QueryState<'a> {
         let prefix = format!("{name}.");
         let mut out: Vec<String> = Vec::new();
         for f in fns {
-            if f.id.0 == name || f.id.0.starts_with(&prefix) {
-                out.push(f.id.0.to_string());
+            if f.id.symbol() == name || f.id.as_str().starts_with(&prefix) {
+                out.push(f.id.to_string());
             }
         }
         // An instance's dictionary factory and methods are spelled

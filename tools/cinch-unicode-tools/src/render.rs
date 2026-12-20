@@ -37,19 +37,22 @@ pub fn local_words(source: &str, class_only: bool) -> Result<String> {
     let mut result=String::new();
     // A documentation line starts each generator definition group, as in the original transform.
     let mut starts=vec![0];
-    if class_only { for (at,_) in source.match_indices("-- |") { if at>0 && source.as_bytes()[at-1]==b'\n' {starts.push(at);} } }
+    for (at,_) in source.match_indices("-- |") { if at>0 && source.as_bytes()[at-1]==b'\n' {starts.push(at);} }
     starts.push(source.len());
     for pair in starts.windows(2) {
         let mut chunk=source[pair[0]..pair[1]].to_owned();
         let name=chunk.lines().find_map(|line| {let (name,_)=line.split_once(":")?;Some(name)});
-        if !class_only || name.is_some_and(|n|n=="class-search" || n.starts_with("unicode-data-class")) {
+        // `class-search` keeps the machine-word primitives of its bounds and
+        // midpoint: the termination checker reads those, not the private
+        // `table-*` wrappers, and the search is proved total from them.
+        if name==Some("class-search") {
+            chunk=chunk.replace("bit-and-u32","table-and");
+        } else if !class_only || name.is_some_and(|n|n.starts_with("unicode-data-class")) {
             for (old,new) in [("wrapping-add-u32","table-add"),("wrapping-sub-u32","table-sub"),("wrapping-shr-u32","table-shr"),("bit-and-u32","table-and"),("lt-u32","table-lt"),("le-u32","table-le")] {chunk=chunk.replace(old,new);}
         }
         result.push_str(&chunk);
     }
-    result=result.replace("let middle = table-shr (table-add low high) 1 in","let total = table-add low high in let middle = table-shr total 1 in")
-        .replace("else class-search (table-add middle 1) high byte","else let next = table-add middle 1 in class-search next high byte")
-        .replace("let index = class-search start (table-add start count) low in","let limit = table-add start count in let index = class-search start limit low in");
+    result=result.replace("let index = class-search start (table-add start count) low in","let limit = table-add start count in let index = class-search start limit low in");
     let at=result.find("-- | Number of complete preserved simple-case").ok_or("missing generated case-count insertion point")?;
     result.insert_str(at,&definitions); Ok(result)
 }
@@ -146,7 +149,7 @@ pub fn rendered_utf8_text(root:&Path) -> Result<String> {
     source.push_str("\n-- | Select one poisoned-memory fixture group, preserving the same public pipeline.\nselected: String -> Bool\nselected name =\n");
     for (i,name) in groups.iter().enumerate() {writeln!(source,"  {} name == \"{name}\" then {name} ()",if i==0 {"if"} else {"else if"}).unwrap();}source.push_str("  else False\n");
     let mut calls=Vec::new();for (i,batch) in groups.chunks(8).enumerate() {let name=format!("block-{}",suffix(i));write!(source,"\n-- | Check a shallow bounded batch of independent fixture groups.\n{name}: Unit -> Bool\n{name} unit = all-checks [{}]\n",batch.iter().map(|g|format!("{g} ()")).collect::<Vec<_>>().join(", ")).unwrap();calls.push(format!("{name} ()"));}
-    write!(source,"\n-- | Check all rows normally or one exact group with poisoned frees.\nmain: [IO] Int\nmain unit = with (io = newIO ()) in case process-args () of\n  Err error -> 2\n  Ok args -> case args of\n    Nil -> if all-checks [{}] then 0 else 1\n    Cons name Nil -> if selected name then 0 else 1\n    other -> 2\n",calls.join(", ")).unwrap();Ok(source)
+    write!(source,"\n-- | Check all rows normally or one exact group with poisoned frees.\nmain: [IO] Int\nmain = case process-args of\n  Err error -> 2\n  Ok args -> case args of\n    Nil -> if all-checks [{}] then 0 else 1\n    Cons name Nil -> if selected name then 0 else 1\n    other -> 2\n",calls.join(", ")).unwrap();Ok(source)
 }
 pub fn rendered_utf8_span(root:&Path) -> Result<String> {
     let data=fixture(root,"utf8-span-vectors.json")?;let rows=array(field(&data,"rows")?)?;let mut fields=String::new();let mut offsets=Vec::new();

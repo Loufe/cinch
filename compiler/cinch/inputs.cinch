@@ -1,7 +1,7 @@
 -- Read a closed interface set before lexing the source's operator chains.
 
 import cinch/load (LoadedInterface, ValidatedInterfaces, load-validated-interfaces, load-validated-package-contracts)
-import cinch/package (PackageSnapshot, read-package-documents, read-package-snapshot)
+import cinch/package (PackageSnapshot, read-package-snapshot, read-ir-snapshot)
 import cinch/document
 import data/list (elem, map)
 import data/path (path-from-string)
@@ -11,9 +11,9 @@ import text/scan (string-ends-with)
 import text/parse (ParseOutcome, Parsed, Failed)
 
 export read-interfaces, embedded-library-home
-export InterfaceInputs, read-interface-inputs, interface-input-files, load-interface-inputs
+export InterfaceInputs, read-interface-inputs, interface-input-files
 export load-client-interface-inputs, interface-package-file
-export read-validated-interfaces
+export read-client-interfaces, read-validated-interfaces
 
 data InterfaceInputs
   | InterfaceFiles: List (String, String, String) -> InterfaceInputs
@@ -97,29 +97,29 @@ interface-package-file inputs = case inputs of
   other -> None
 
 
-load-interface-inputs: forall r. (seq: ResultSequencing String) => InterfaceInputs -> [IO r] Result String ValidatedInterfaces
-load-interface-inputs inputs = case inputs of
-  InterfaceFiles rows -> load-interface-references rows
+load-client-interface-inputs: forall r. (seq: ResultSequencing String) => Bool -> InterfaceInputs -> Option String -> [IO r] Result String (ValidatedInterfaces, Option PackageSnapshot)
+load-client-interface-inputs ir-only inputs metadata = case inputs of
   InterfacePackage path -> do
-    documents <- read-package-documents path
-    load-validated-package-contracts documents
-
-load-client-interface-inputs: forall r. (seq: ResultSequencing String) => InterfaceInputs -> Option String -> [IO r] Result String (ValidatedInterfaces, Option PackageSnapshot)
-load-client-interface-inputs inputs metadata = case (inputs, metadata) of
-  (InterfacePackage path, Some file) | (path == file) -> do
-    pair <- read-package-snapshot path
+    pair <- if ir-only then read-ir-snapshot path else read-package-snapshot path
     case pair of
       (documents, package-snapshot) -> do
         checked <- load-validated-package-contracts documents
-        Ok (checked, Some package-snapshot)
-  other -> do
-    checked <- load-interface-inputs inputs
+        case metadata of
+          Some file | path == file -> Ok (checked, Some package-snapshot)
+          _ -> Ok (checked, None)
+  InterfaceFiles rows -> do
+    checked <- load-interface-references rows
     Ok (checked, None)
 
 read-validated-interfaces: forall r. (seq: ResultSequencing String) => String -> [IO r] Result String ValidatedInterfaces
-read-validated-interfaces path = do
+read-validated-interfaces path = read-client-interfaces False path
+
+read-client-interfaces: forall r. (seq: ResultSequencing String) => Bool -> String -> [IO r] Result String ValidatedInterfaces
+read-client-interfaces ir-only path = do
   inputs <- read-interface-inputs path
-  load-interface-inputs inputs
+  pair <- load-client-interface-inputs ir-only inputs None
+  case pair of
+    (checked, _) -> Ok checked
 
 read-interfaces: forall r. (seq: ResultSequencing String) => String -> [IO r] Result String (List LoadedInterface)
 read-interfaces path = do

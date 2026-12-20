@@ -1111,9 +1111,7 @@ fn lower_tokens_to_bv(
         if let Some((_, val)) = param_bindings.iter().find(|(ph, _)| *ph == h) {
             return Some(val.clone());
         }
-        let did = hdr.mod_tables[mod_id as usize]
-            .get(h)
-            .or_else(|| hdr.global_syms.get(h))?;
+        let did = hdr.resolve_global(mod_id as usize, h)?;
         let fi = *def_to_fn.get(did as usize)?;
         if fi != u32::MAX {
             return inline_core_to_bv(
@@ -1165,9 +1163,7 @@ fn lower_tokens_to_bv(
             }
         }
     }
-    let did = hdr.mod_tables[mod_id as usize]
-        .get(head_h)
-        .or_else(|| hdr.global_syms.get(head_h))?;
+    let did = hdr.resolve_global(mod_id as usize, head_h)?;
     let fi = *def_to_fn.get(did as usize)?;
     if fi != u32::MAX {
         return inline_core_to_bv(

@@ -1467,7 +1467,7 @@ fn selected_primitive_source_with_policy<'a>(program: &'a crate::core::Program, 
     let mut plans = program.prims.iter().filter(|p| p.unit == exact_unit);
     let primitive = plans.next().ok_or("exact selected primitive unit is absent")?;
     if plans.next().is_some() { return Err("ambiguous checked primitive unit".into()); }
-    let mut definitions = program.fns.iter().filter(|f| f.id.0 == exact_unit);
+    let mut definitions = program.fns.iter().filter(|f| f.id.symbol() == exact_unit);
     let definition = definitions.next().ok_or("primitive has no matching actual FnDef")?;
     if definitions.next().is_some() || definition.arity() != 3 || primitive.arity != 3 ||
         primitive.pure || primitive.res_bool || primitive.identity.is_empty() {

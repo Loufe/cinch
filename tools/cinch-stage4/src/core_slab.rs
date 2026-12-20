@@ -23,7 +23,7 @@ pub const CORE_ALT: u8 = 14;      // data_a = pat_tag, data_b = rhs_node
 pub const CORE_TUPLE: u8 = 15;    // data_a = extra_start, data_b = len
 pub const CORE_LIST: u8 = 16;     // data_a = extra_start, data_b = len
 pub const CORE_RECORD: u8 = 17;   // data_a = extra_start, data_b = len
-pub const CORE_PROJ: u8 = 18;     // data_a = base_node, data_b = field_idx
+pub const CORE_PROJ: u8 = 18;     // data_a = base_node, data_b = field_idx, aux = known result type parameter + 1 (0 if unknown)
 pub const CORE_NEG: u8 = 19;      // data_a = inner_node, data_b = 0
 pub const CORE_UNIT: u8 = 20;     // unit literal `()`
 pub const CORE_DICT_ALLOC: u8 = 21; // data_a = inst_id, data_b = extra_start (dict slots), aux = method_count
@@ -34,6 +34,10 @@ pub const CORE_HANDLE: u8 = 25;     // data_a = extra_start, data_b = extra_len 
 pub const CORE_CLOSURE: u8 = 26;    // data_a = fn_def_id, data_b = extra_start (captures), aux = cap_count
 pub const CORE_EXTERN_CALL: u8 = 27;// data_a = extern_sym_id, data_b = extra_start (args), aux = arg_count
 pub const CORE_INTRINSIC: u8 = 28;  // data_a = extra_start (args), data_b = arg_count, aux = rt_intrinsic_id
+
+pub const CORE_GUARDED_ALT: u8 = 29; // data_a = Boolean condition, data_b = rhs_node
+
+pub const CORE_CTOR_TAG: u8 = 30; // data_a = scrutinee
 
 // ── Pattern alternative kinds (stored in `CoreSlab.aux` for `CORE_ALT`) ─────
 pub const ALT_KIND_CTOR: u16 = 0;     // compare heap/unboxed constructor tag == pat_tag
@@ -54,6 +58,9 @@ pub const PRIM_GT: u16 = 10;
 pub const PRIM_GE: u16 = 11;
 pub const PRIM_AND: u16 = 12;
 pub const PRIM_OR: u16 = 13;
+// Shared by case discrimination, list literals and infix list construction.
+pub const LIST_NIL_TAG: u32 = 0;
+pub const LIST_CONS_TAG: u32 = 1;
 pub const PRIM_CONS: u16 = 14;
 pub const PRIM_APPEND: u16 = 15;
 pub const PRIM_CALL_OP: u16 = 16; // generic operator call
@@ -70,6 +77,12 @@ pub const PRIM_UDIV: u16 = 26;
 pub const PRIM_UMOD: u16 = 27;
 pub const PRIM_NOT: u16 = 28;
 pub const PRIM_BNOT: u16 = 29;
+pub const PRIM_UMULH: u16 = 30;
+pub const PRIM_ASHR: u16 = 31;
+pub const PRIM_LOAD_U8: u16 = 32;
+pub const PRIM_LOAD_U16: u16 = 33;
+pub const PRIM_LOAD_U32: u16 = 34;
+pub const PRIM_LOAD_U64: u16 = 35;
 
 // ── Core node layout for parallel chunk rebasing ────────────────────────────
 pub const CLAY_NONE: u8 = 0;
@@ -87,6 +100,8 @@ pub const CORE_LAYOUT: [u8; 32] = {
     t[CORE_LET as usize] = CLAY_AB;
     t[CORE_IF as usize] = CLAY_EXTRA;
     t[CORE_CASE as usize] = CLAY_EXTRA;
+    t[CORE_CTOR_TAG as usize] = CLAY_A;
+    t[CORE_GUARDED_ALT as usize] = CLAY_AB;
     t[CORE_ALT as usize] = CLAY_B;
     t[CORE_TUPLE as usize] = CLAY_EXTRA;
     t[CORE_LIST as usize] = CLAY_EXTRA;
@@ -130,6 +145,10 @@ pub struct CoreSlab {
     pub data_b: Vec<u32>,
     pub extra: Vec<u32>,
     pub fns: Vec<CoreFnMeta>,
+    // Sparse type evidence for annotations and projections. A machine
+    // word alone cannot identify the instance required by a caller.
+    pub(crate) pending_fields: Vec<(u32, u64)>,
+    pub(crate) nominals: Vec<(u32, crate::projections::TypeName)>,
     pub total_resolved_refs: usize,
     pub total_unifications: usize,
     pub type_warnings: usize,
@@ -147,6 +166,10 @@ pub struct LocalCoreChunk {
     pub data_b: Vec<u32>,
     pub extra: Vec<u32>,
     pub fns: Vec<CoreFnMeta>,
+    // Sparse type evidence for annotations and projections. A machine
+    // word alone cannot identify the instance required by a caller.
+    pub(crate) pending_fields: Vec<(u32, u64)>,
+    pub(crate) nominals: Vec<(u32, crate::projections::TypeName)>,
     pub resolved_refs: usize,
     pub unifications: usize,
     pub type_warnings: usize,
@@ -163,6 +186,8 @@ impl LocalCoreChunk {
             data_b: Vec::with_capacity(nodes),
             extra: Vec::with_capacity(nodes / 4),
             fns: Vec::with_capacity(fns),
+            pending_fields: Vec::new(),
+            nominals: Vec::new(),
             resolved_refs: 0,
             unifications: 0,
             type_warnings: 0,

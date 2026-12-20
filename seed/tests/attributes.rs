@@ -689,7 +689,7 @@ fn repr_unboxed_round_trip() {
     let source = common::cinch_corpus::source("attributes", "repr_unboxed_round_trip");
     let (program, _, _) = check_with_diags(source).unwrap();
     for name in ["Main.Wrap", "Main.Flag"] {
-        let unit = program.fns.iter().find(|unit| unit.id.0 == name).unwrap();
+        let unit = program.fns.iter().find(|unit| unit.id.symbol() == name).unwrap();
         assert!(unit.ctor.is_none());
         assert!(matches!(unit.body, cinch::core::Core::Var(_)));
     }

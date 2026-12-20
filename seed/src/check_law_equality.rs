@@ -17,15 +17,15 @@ impl Checker {
             let Some(equality) = self.native_law_equality_source(carrier, span, &mut definitions, &mut identities)? else { return Ok(None) };
             for (id, scheme, equations) in &definitions {
                 self.set_scope(&module);
-                let name = id.0.rsplit_once('.').unwrap().1;
+                let name = id.parts().unwrap().1;
                 self.check_equations(name, id, scheme, &equations.iter().collect::<Vec<_>>(), Vec::new())?;
             }
-            for function in &self.fns[before..] { cx.fns.insert(function.id.0.to_string(), function.clone()); }
+            for function in &self.fns[before..] { cx.fns.insert(function.id.to_string(), function.clone()); }
             Ok(Some(equality.core))
         })();
         self.fns.truncate(before);
         for (_, id) in identities {
-            let (owner, name) = id.0.rsplit_once('.').unwrap();
+            let (owner, name) = id.parts().unwrap();
             self.remove_qualified(&(owner.into(), name.into()));
             if let Some(values) = self.values.get_mut(name) { values.retain(|value| value.module != owner); }
         }
@@ -126,7 +126,7 @@ impl Checker {
 }
 
 fn native_law_reference(identity: &GlobalId, span: ast::Span) -> ast::Term {
-    let (module, symbol) = identity.0.rsplit_once('.').unwrap();
+    let (module, symbol) = identity.parts().unwrap();
     let name = ast::Name::new(symbol, span);
     name.record_binding(ast::RefKind::Value, module, symbol);
     ast::Term::Var(ast::VarPath { quals: Vec::new(), name })
@@ -135,7 +135,7 @@ fn native_law_boolean(value: bool, span: ast::Span) -> ast::Term {
     ast::Term::Con(ast::ConPath { segments: vec![ast::Name::new(if value { "True" } else { "False" }, span)] })
 }
 fn native_law_constructor_pattern(identity: &GlobalId, arity: usize, erased: &[bool], prefix: &str, span: ast::Span) -> ast::Pat {
-    let (module, constructor) = identity.0.rsplit_once('.').unwrap();
+    let (module, constructor) = identity.parts().unwrap();
     let name = ast::Name::new(constructor, span);
     name.record_binding(ast::RefKind::Value, module, constructor);
     ast::Pat::Con(ast::ConPath { segments: vec![name] }, (0..arity).map(|index| {

@@ -666,3 +666,8 @@ fn json_partial_checkpoint_modes_owners_and_array_identities_are_bounded() {
         "fixtures/json-syntax-grounded-controls-v1.cinch"
     ));
 }
+
+#[test]
+fn json_stream_members() {
+    run(common::cinch_corpus::source("lib_json_codec", "stream_members"));
+}

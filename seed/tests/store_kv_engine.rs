@@ -127,9 +127,9 @@ fn build_and_run_leak_checked(
 fn store_kv_engine_manifest_docs_and_no_alloc_check() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, path) in [
-        ("Store.Kv.Engine", "Store/Kv/Engine.cinch"),
-        ("Store.Kv.Server", "Store/Kv/Server.cinch"),
-        ("Store.Kv.Spec", "Store/Kv/Spec.cinch"),
+        ("store/kv/engine", "store/kv/engine.cinch"),
+        ("store/kv/server", "store/kv/server.cinch"),
+        ("store/kv/spec", "store/kv/spec.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -139,9 +139,9 @@ fn store_kv_engine_manifest_docs_and_no_alloc_check() {
         assert_eq!(entry.path, path);
     }
 
-    common::assert_documented("Store.Kv.Engine", STORE_KV_ENGINE);
-    common::assert_documented("Store.Kv.Server", STORE_KV_SERVER);
-    common::assert_documented("Store.Kv.Spec", STORE_KV_SPEC);
+    common::assert_documented("store/kv/engine", STORE_KV_ENGINE);
+    common::assert_documented("store/kv/server", STORE_KV_SERVER);
+    common::assert_documented("store/kv/spec", STORE_KV_SPEC);
 
     // Compile-time #[no-alloc] audit across Store.Kv.Engine & Store.Kv.Server hot paths
     let src = common::cinch_corpus::source("store_kv_engine", "store_kv_engine_manifest_docs_and_no_alloc_check");

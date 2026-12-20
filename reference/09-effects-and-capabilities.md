@@ -145,7 +145,35 @@ loop-forever: a -> b
 loop-forever x = loop-forever x
 ```
 
-`#[diverges]` is non-viral on callers, stays opaque to the type and proof kernel, and records transitively in compiled `.cpk` interfaces. Its return type must be provably inhabited (`Nonempty`, a type with at least one value such as `Int`, never an empty type) so a diverging function cannot forge impossible evidence.
+The checker proves most loops terminating without an annotation. It accepts:
+
+- **Structural descent**, including through the base library's list and array combinators (`map`, `foldr`, `foldl`, `any`, `all`, `find`, `filter`, `filter-map`, `concat-map` and their relatives), whose callback only ever receives elements of the container. A module's own combinator is not trusted this way.
+- **A bound stated by a guard.** `if i < bytes-len b then go b (i + 1) else ...` states the measure `bytes-len b - i`; so do `i + 16 <= len`, a `case` on a comparison, and a guard inside a `do` block or under `with (add = WrappingAddI64) in`. The checker derives the measure and proves it decreases, with the overflow conditions a wrapping step needs.
+- **Mutual recursion over a shared measure.** When two or more functions hand an advancing cursor to each other, one measure read from any member's guards must not rise on any call, and the calls that strictly lower it must cut every cycle.
+
+- **A halving interval.** A quotient by a constant may sit anywhere in the step, so `let mid = lo + (hi - lo) / 2` proves both halves of a binary search smaller. On a machine word the same midpoint, `wrapping-add-u32 low (wrapping-shr-u32 (wrapping-sub-u32 high low) 1)`, is read as exact because neither step can wrap under `low < high`. The shorter `(low + high) / 2` can wrap, so it proves nothing.
+- **A checked step.** In the `Some next` arm of `case checked-add-i64 e 1 of`, `next` is the exact sum, and the room left below the top of the carrier is the measure. `checked-sub-*` falls towards the bottom the same way.
+- **A callee's refined result.** The checker does not look inside a helper, but it reads the helper's result type, which the helper's own body was checked against. `step: (i: Nat) -> { r: Nat | i < r }` lets `walk n (step i)` advance, and `Option (Char, { w: Nat | 1 <= w })` lets a decoder loop move by the width it was handed. When the type also says the width fits the buffer (`{ w: Nat | 1 <= w && i + w <= bytes-len b }`), the loop needs no bound check of its own: the room left in the buffer is the measure. The promise is read at the arguments the call passed, so it bounds the caller's cursor only when that cursor is the one handed over. The helper builds that pair with its second component checked against the refinement where it stands, so `Some (c, w)` needs `1 <= w` and `i + w <= bytes-len b` to hold on that branch.
+
+A derived measure is checked by the same proof as a written `#[decreases(expr)]`. When a loop's progress is a fact about a helper's result, state that fact as a refinement on the helper's result type; write `#[decreases(expr)]` when the measure itself is something the guards do not show.
+
+`#[diverges]` is non-viral on callers by default, stays opaque to the type and proof kernel, and records transitively in compiled `.cpk` interfaces. Its return type must be provably inhabited (`Nonempty`, a type with at least one value such as `Int`, never an empty type) so a diverging function cannot forge impossible evidence. Emptiness is structural: a data type with no constructors is empty, and so is one each of whose constructors needs a value of an empty type; a bare type variable needs a `Nonempty a =>` constraint. Both compilers refuse the same programs, with one narrowing: the self-hosted compiler reads a type that comes from a compiled interface as inhabited, because an abstract export shows it no constructors.
+
+A module or a definition can ask for the viral reading with `deny(undeclared-diverges)`. Where it is in force, a definition that reaches a `#[diverges]` one, directly or through unmarked callers, must carry the marker itself:
+
+```cinch
+#![deny(undeclared-diverges)]
+
+#[diverges]
+spin: Nat -> Nat
+spin n = spin n
+
+-- error: `twice` may diverge through `spin` but is not marked `#[diverges]`
+twice: Nat -> Nat
+twice n = spin (spin n)
+```
+
+`#[deny(undeclared-diverges)]` on one definition asks it of that definition alone, and `#[allow(undeclared-diverges)]` exempts one inside a module that denies. The check is off unless denied. It follows calls across modules: each interface records, as the assertion fact `diverges=uncancellable`, every exported definition that carries the marker or reaches one that does (`diverges=cancellable` where the seed finds every path checkpointed), so an importer answers for a call into a compiled module without seeing its body. The reading is on the marker, not on cancellation: a definition that calls a diverging one owes the marker whether or not a cancellation checkpoint sits on the way, because a checkpoint bounds how long a caller waits and says nothing about the loop ending on its own. Both compilers agree on this. The Rust seed, which also tracks cancellation, records a definition that reaches divergence only past a checkpoint as `diverges:reached`, a fact that carries no cancellation status and that only this check reads.
 
 Under `#![profile("jpl")]`, `#[diverges]` is rejected outside bounded run-loop patterns. Inside structured concurrency, diverging tasks must pass through explicit `Cancel r` checkpoints (see [Chapter 13](13-concurrency-and-runtime.md)).
 

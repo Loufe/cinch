@@ -16,7 +16,6 @@ import text/show (nat-to-string)
 import text/scan (string-contains, string-split-on, string-starts-with)
 import cinch/layout (fixed-array-parts)
 import cinch/instance
-import cinch/global
 import cinch/load (nominal-owner)
 import cinch/export-type (export-global, diagnostic-member-name)
 import cinch/builtin (cell-type-name, cell-effect-name)
@@ -126,11 +125,17 @@ refinement-arguments sp kinds params actuals locals seen st = case params of
 instantiate-refinement: Span -> TypeContext -> List (String, UType) -> TypeParam -> TypeExpr -> Store -> (UType, Store)
 instantiate-refinement sp kinds locals binder predicate st = case binder.kind of
   None -> bad sp "a named refinement needs its declared carrier" st
-  Some syntax -> if elem (binder.name) (local-value-names locals) then bad sp "duplicate refinement binder" st
-    else case convert False kinds locals syntax st of
-      (carrier, checked) -> case fresh-for-types (carrier : (local-types locals)) (expect-type sp carrier checked) of
-        (id, prepared) -> finish-refinement False kinds ((binder.name, UBound id (binder.name) (value-kind carrier)) : locals)
-          sp id (binder.name) carrier predicate prepared
+  Some syntax -> convert-bound-refinement False kinds locals sp (binder.name) syntax predicate st
+#[diverges]
+convert-bound-refinement: Bool -> TypeContext -> List (String, UType) -> Span -> String -> TypeExpr -> TypeExpr -> Store -> (UType, Store)
+convert-bound-refinement external kinds locals sp name syntax predicate st =
+  if elem name (local-value-names locals) then bad sp "duplicate refinement binder" st
+  else case convert external kinds locals syntax st of
+    (carrier, checked) -> case fresh-for-types (carrier : (local-types locals)) (expect-type sp carrier checked) of
+      (id, prepared) -> case finish-refinement external kinds ((name, UBound id name (value-kind carrier)) : locals) sp id name carrier predicate prepared of
+        (URefine key label base condition, done) | not (elem key (type-free-bound condition)) ->
+          bad sp "a refinement predicate must mention the refined binder" done
+        result -> result
 #[diverges]
 convert-promoted-list: Bool -> TypeContext -> List (String, UType) -> Span -> Option PromotedDataKind -> TypeExpr -> Store -> (UType, Store)
 convert-promoted-list external kinds locals sp elem-pdk elems st = case elems of
@@ -359,6 +364,7 @@ convert external kinds locals ty st = case ty of
   TFunEff s a row b -> convert-arrow external kinds locals s a (Some row) b st
   TUsageArrow s usage arrow -> check-usage-arrow s usage (convert external kinds locals arrow st)
   TRow s labels tail -> convert-row kinds locals ty st
+  TRefined s (TIndexLambda at name predicate) carrier -> convert-bound-refinement external kinds locals s name carrier predicate st
   TRefined s predicate carrier -> convert-refined external kinds locals s predicate carrier st
   TIndex s literal -> bad s "kind mismatch: a numeric index cannot be used as a proper type" st
   TBound s name kind rest -> bad s "dependent argument binders need index elaboration" st
@@ -1780,6 +1786,9 @@ convert-predicate external kinds locals syntax st = case syntax of
        if math-carrier carrier then (case convert-predicate-index external kinds locals carrier a st of
          (left, sa) -> case convert-predicate-index external kinds locals carrier b sa of
            (right, sb) -> let out = UCompare op left right in (out, if valid-type out then sb else add-error s "ill-sorted proof predicate" sb))
+       -- `==` over a carrier that is not a number (`flag == True`) states
+       -- the same equality `Eq` does; the orderings stay numeric.
+       else if op == "==" then convert-predicate external kinds locals (TInfix s "Eq" a b) st
        else bad s (string-concat-all ["type mismatch: proof predicate needs checked mathematical carriers: numeric index comparison received `", display-type-text carrier, "`"]) st)
     else bad s "unsupported proof predicate operator" st
   other -> bad (type-expr-span syntax) "proof predicate needs checked arithmetic" st

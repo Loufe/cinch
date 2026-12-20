@@ -32,8 +32,8 @@ ends-with-cinch p =
      && buf-get-u8 p (n - 1) == 104 -- 'h'
 
 -- Append a single `.cinch` source file into `src-buf` and record `(mod_start, mod_end)`!
-ingest-one-file : Int -> Int -> Int -> Int -> Int
-ingest-one-file path src-buf mod-starts mod-ends =
+ingest-one-file : Int -> Int -> Int -> SourceFiles -> Int
+ingest-one-file path rel src-buf files =
   let
     fdata = fs-read-file path
   in if fdata == 0 then
@@ -48,8 +48,10 @@ ingest-one-file path src-buf mod-starts mod-ends =
       _ = buf-push-buf src-buf fdata 0 (buf-len fdata)
       _ = buf-push-u8 src-buf 10
       s1 = buf-len src-buf
-      _ = u32v-push mod-starts s0
-      _ = u32v-push mod-ends s1
+      _ = u32v-push files.file-starts s0
+      _ = u32v-push files.file-ends s1
+      width = if ends-with-cinch rel then buf-len rel - 6 else buf-len rel
+      _ = u64v-push files.file-names (buf-fnv1a rel 0 width)
       _ = buf-free fdata
     in 0
 
@@ -60,8 +62,8 @@ find-quote buf pos end =
   else if buf-get-u8 buf pos == 34 then pos
   else find-quote buf (pos + 1) end
 
-ingest-manifest-loop : Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
-ingest-manifest-loop dir mbuf pos end src-buf mod-starts mod-ends =
+ingest-manifest-loop : Int -> Int -> Int -> Int -> Int -> SourceFiles -> Int
+ingest-manifest-loop dir mbuf pos end src-buf files =
   if pos + 7 >= end then 0
   else if buf-get-u8 mbuf pos == 112       -- 'p'
        && buf-get-u8 mbuf (pos + 1) == 97  -- 'a'
@@ -79,17 +81,17 @@ ingest-manifest-loop dir mbuf pos end src-buf mod-starts mod-ends =
           rel = buf-new (q1 - q0)
           _ = buf-push-buf rel mbuf (q0 + 1) (q1 - q0 - 1)
           full = join-path dir rel
-          _ = ingest-one-file full src-buf mod-starts mod-ends
+          _ = ingest-one-file full rel src-buf files
           _ = buf-free rel
           _ = buf-free full
-        in ingest-manifest-loop dir mbuf (q1 + 1) end src-buf mod-starts mod-ends
+        in ingest-manifest-loop dir mbuf (q1 + 1) end src-buf files
   else
-    ingest-manifest-loop dir mbuf (pos + 1) end src-buf mod-starts mod-ends
+    ingest-manifest-loop dir mbuf (pos + 1) end src-buf files
 
-ingest-input : Int -> Int -> Int -> Int -> Int
-ingest-input arg src-buf mod-starts mod-ends =
+ingest-input : Int -> Int -> SourceFiles -> Int
+ingest-input arg src-buf files =
   if ends-with-cinch arg then
-    ingest-one-file arg src-buf mod-starts mod-ends
+    ingest-one-file arg arg src-buf files
   else
     let
       mname = str-to-buf "package.toml"
@@ -98,17 +100,17 @@ ingest-input arg src-buf mod-starts mod-ends =
       _ = buf-free mname
       _ = buf-free mpath
     in if mbuf == 0 then
-      ingest-one-file arg src-buf mod-starts mod-ends
+      ingest-one-file arg arg src-buf files
     else
       let
-        _ = ingest-manifest-loop arg mbuf 0 (buf-len mbuf) src-buf mod-starts mod-ends
+        _ = ingest-manifest-loop arg mbuf 0 (buf-len mbuf) src-buf files
         _ = buf-free mbuf
       in 0
 
 -- ── CLI Argument Parser (`build <inputs...> -o <out>`) ──────────────────────
 
-parse-cli-loop : Int -> Int -> Int -> Int -> Int -> Int -> Int
-parse-cli-loop i argc src-buf mod-starts mod-ends out-slot =
+parse-cli-loop : Int -> Int -> Int -> SourceFiles -> Int -> Int
+parse-cli-loop i argc src-buf files out-slot =
   if i >= argc then 0
   else
     let
@@ -138,7 +140,7 @@ parse-cli-loop i argc src-buf mod-starts mod-ends out-slot =
         next-out = cli-argv (i + 1)
         _ = buf-set-u64 out-slot 0 next-out
         _ = buf-free arg
-      in parse-cli-loop (i + 2) argc src-buf mod-starts mod-ends out-slot
+      in parse-cli-loop (i + 2) argc src-buf files out-slot
     else if is-tgt && i + 1 < argc then
       let
         tval = cli-argv (i + 1)
@@ -150,37 +152,37 @@ parse-cli-loop i argc src-buf mod-starts mod-ends out-slot =
         _ = buf-free t-lx2
         _ = buf-free tval
         _ = buf-free arg
-      in parse-cli-loop (i + 2) argc src-buf mod-starts mod-ends out-slot
+      in parse-cli-loop (i + 2) argc src-buf files out-slot
     else if is-cpk && i + 1 < argc then
       let
         cpk-p = cli-argv (i + 1)
         _ = buf-set-u64 out-slot 16 cpk-p
         _ = buf-free arg
-      in parse-cli-loop (i + 2) argc src-buf mod-starts mod-ends out-slot
+      in parse-cli-loop (i + 2) argc src-buf files out-slot
     else if is-icpk && i + 1 < argc then
       let
         icpk-p = cli-argv (i + 1)
         icpk-list = buf-get-u64 out-slot 32
         _ = u64v-push icpk-list icpk-p
         _ = buf-free arg
-      in parse-cli-loop (i + 2) argc src-buf mod-starts mod-ends out-slot
+      in parse-cli-loop (i + 2) argc src-buf files out-slot
     else if is-dylib && i + 1 < argc then
       let
         dyl-p = cli-argv (i + 1)
         dyl-list = buf-get-u64 out-slot 40
         _ = u64v-push dyl-list dyl-p
         _ = buf-free arg
-      in parse-cli-loop (i + 2) argc src-buf mod-starts mod-ends out-slot
+      in parse-cli-loop (i + 2) argc src-buf files out-slot
     else if is-chk then
       let
         _ = buf-set-u64 out-slot 24 1
         _ = buf-free arg
-      in parse-cli-loop (i + 1) argc src-buf mod-starts mod-ends out-slot
+      in parse-cli-loop (i + 1) argc src-buf files out-slot
     else
       let
-        _ = ingest-input arg src-buf mod-starts mod-ends
+        _ = ingest-input arg src-buf files
         _ = buf-free arg
-      in parse-cli-loop (i + 1) argc src-buf mod-starts mod-ends out-slot
+      in parse-cli-loop (i + 1) argc src-buf files out-slot
 
 lex-all-mods : TokSlab -> Int -> Int -> Int -> Int -> Int
 lex-all-mods ts mod-starts mod-ends i n =
@@ -227,12 +229,13 @@ main =
       src-buf = buf-new 65536
       mod-starts = buf-new 256
       mod-ends = buf-new 256
+      files = SourceFiles mod-starts mod-ends (buf-new 512)
       icpk-list = buf-new 64
       dyl-list = buf-new 64
       out-slot = buf-resize-zero (buf-new 48) 48
       _ = buf-set-u64 out-slot 32 icpk-list
       _ = buf-set-u64 out-slot 40 dyl-list
-      _ = parse-cli-loop start-i argc src-buf mod-starts mod-ends out-slot
+      _ = parse-cli-loop start-i argc src-buf files out-slot
       out-ptr = buf-get-u64 out-slot 0
       target-isa = buf-get-u64 out-slot 8
       cpk-path = buf-get-u64 out-slot 16
@@ -260,13 +263,13 @@ main =
         -- Full language & formal verification passes (Imports/.cpk, HM/Pi/Refinement,
         -- Classes/Fundeps/Represent, Row Effects, Maranget Exhaustiveness, Rewrite/Simplify,
         -- #[fip]/#[alloc]/Totality/bv_decide/machine BFS)
-        ims = run-imports-pass ts aslab cpk-ld
-        tys = run-typecheck-pass ts aslab oh
-        cs = run-classes-pass ts aslab
+        ims = run-imports-pass ts aslab cpk-ld files
+        tys = run-typecheck-pass ts aslab oh ims
+        cs = run-classes-pass ts aslab ims
         es = run-effects-pass ts aslab
         ms = run-match-pass ts aslab cpk-ld.cpkl-adt-cstart cpk-ld.cpkl-adt-clen cpk-ld.cpkl-ctor-h
         rs = run-rewrite-pass ts aslab oh
-        vf = run-verify-pass ts aslab oh
+        vf = run-verify-pass ts aslab oh ims
         hard-errs = u64v-get cs.cl-stats 5
                   + u64v-get es.ef-stats 6
                   + u64v-get ms.mg-stats 5
@@ -299,10 +302,16 @@ main =
         in 0
       else
         let
-          cg = compile-ast-for-target ts aslab oh target-isa
+          cg = compile-ast-for-target ts aslab oh target-isa cpk-ld
           t-cg = time-now-ns
-          main-did = fm-get cg.cg-fn-map (sh-hash-str "main")
-        in if main-did < 0 then
+          main-did = fm-get cg.cg-fn-map (fm-get ims.im-values (sh-hash-str "main"))
+        in if u64v-get cg.cg-meta 0 /= 0 then
+          let _ = io-eprint-buf (str-to-buf "error: unresolved function target\n")
+          in 1
+        else if u64v-get cg.cg-meta 1 /= 0 then
+          let _ = io-eprint-buf (str-to-buf "error: ambiguous record field, specify the record type\n")
+          in 1
+        else if main-did < 0 then
           let _ = io-eprint-buf (str-to-buf "error: missing `main` entrypoint\n")
           in 1
         else

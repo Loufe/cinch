@@ -860,6 +860,7 @@ In Draft 0.3:
 - **Total by default:** Every function is termination/productivity-checked unless marked `#[diverges]`. Non-structural terminating functions can attach an explicit measure `#[decreases(expr)]` to stay total.
 - **`#[diverges]` (not `partial`):** Named specifically to avoid confusion with Haskell's `partial` (missing pattern matches)—pattern coverage remains 100% enforced everywhere.
   - A `#[diverges]` function is **opaque to the type/proof kernel** (cannot reduce in type indices, cannot be unfolded in `proof`/`Prop`/`justify`), requires a provably inhabited (`Nonempty`) return type so `#[diverges] loop: False` is rejected, and is **non-viral** on ordinary runtime callers.
+  - **Viral on request:** `deny(undeclared-diverges)`, on a module or a definition, asks for the viral reading there: a definition that reaches a `#[diverges]` one must carry the marker itself. It is the staged route to a viral marker; the default stays non-viral until the base library's unmarked callers are annotated or proved terminating.
   - Totality is recorded transitively in `.cinchif` so `proof`, `spec`, `#[total]`, `par-map`, and `#[profile "jpl"]` enforce it across module boundaries.
 
 #### JPL Power of 10 run loops

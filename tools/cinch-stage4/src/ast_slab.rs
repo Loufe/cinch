@@ -56,12 +56,13 @@ pub const AST_EXPR_LIST: u8 = 48;
 pub const AST_EXPR_RECORD: u8 = 49;
 pub const AST_EXPR_PROJ: u8 = 50;
 pub const AST_EXPR_ANN: u8 = 51;
-pub const AST_EXPR_WHERE: u8 = 52;
 pub const AST_EXPR_QUOTE: u8 = 53;
 pub const AST_EXPR_NEG: u8 = 54;
 pub const AST_EXPR_CASE_ALT: u8 = 55;
 pub const AST_EXPR_DO_BIND: u8 = 56;
 pub const AST_EXPR_FIELD_INIT: u8 = 57;
+pub const AST_EXPR_SPREAD: u8 = 59; // record update source
+pub const AST_EXPR_GUARDED: u8 = 58; // condition and arm body
 
 // ── Type tags (64..95) ──────────────────────────────────────────────────────
 pub const AST_TY_VAR: u8 = 64;
@@ -90,6 +91,8 @@ pub const AST_PAT_AS: u8 = 103;
 pub const AST_PAT_ANN: u8 = 104;
 pub const AST_DATA_CTOR: u8 = 105;
 pub const AST_FIELD_DECL: u8 = 106;
+pub const AST_PAT_FIELD: u8 = 107; // tok = label, b = bound pattern
+pub const AST_INACTIVE: u8 = 126; // excluded by a target condition
 pub const AST_ERROR: u8 = 127;
 
 // ── Node flags ──────────────────────────────────────────────────────────────
@@ -119,6 +122,7 @@ pub struct ParsedDeclMeta {
 }
 
 pub struct AstSlab {
+    pub target: crate::target::TargetKind,
     pub tag: Vec<u8>,
     pub flags: Vec<u8>,
     pub data_a: Vec<u32>,
@@ -174,5 +178,26 @@ impl LocalAstChunk {
         let start = self.extra.len() as u32;
         self.extra.extend_from_slice(items);
         (start, items.len() as u32)
+    }
+}
+
+impl AstSlab {
+    pub(crate) fn computation_result(&self, node: usize) -> usize {
+        if self.tag.get(node) == Some(&AST_TY_APP) && self.flags[node] & AST_FLAG_EFFECTFUL != 0 {
+            self.data_b[node] as usize
+        } else {
+            node
+        }
+    }
+
+    /// Quantifiers and constraints do not occupy value argument slots.
+    pub(crate) fn value_type(&self, mut node: usize) -> usize {
+        loop {
+            node = match self.tag.get(node) {
+                Some(&AST_TY_FORALL) => self.data_b[node] as usize,
+                Some(&AST_TY_USING) | Some(&AST_TY_REFINE) => self.data_a[node] as usize,
+                _ => return node,
+            };
+        }
     }
 }

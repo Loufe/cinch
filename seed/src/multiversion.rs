@@ -109,11 +109,11 @@ pub(crate) fn apply_with_projection(program: &mut Program, profile: &TargetProfi
         }
         let mut refs = Vec::new();
         collect_global_refs(&f.body, &mut refs);
-        if refs.iter().any(|r| r == &f.id.0) {
-            self_recursive.insert(f.id.0.to_string());
+        if refs.iter().any(|r| r == &f.id.symbol()) {
+            self_recursive.insert(f.id.to_string());
         }
-        fn_nodes.insert(f.id.0.to_string(), count_nodes(&f.body));
-        direct_calls.insert(f.id.0.to_string(), refs);
+        fn_nodes.insert(f.id.to_string(), count_nodes(&f.body));
+        direct_calls.insert(f.id.to_string(), refs);
     }
 
     let mut isa_deps: HashMap<String, u64> = HashMap::new();
@@ -181,7 +181,7 @@ pub(crate) fn apply_with_projection(program: &mut Program, profile: &TargetProfi
         .fns
         .iter()
         .enumerate()
-        .map(|(i, f)| (f.id.0.to_string(), i))
+        .map(|(i, f)| (f.id.to_string(), i))
         .collect();
 
     // First pass: explicit `#[multiversion]` roots.
@@ -189,9 +189,9 @@ pub(crate) fn apply_with_projection(program: &mut Program, profile: &TargetProfi
         if !is_cloneable_fn(f) {
             continue;
         }
-        let tiers = compute_tiers(&f.id.0);
+        let tiers = compute_tiers(&f.id.symbol());
         if !tiers.is_empty() && f.hints.multiversion {
-            to_clone.insert(f.id.0.to_string(), tiers);
+            to_clone.insert(f.id.to_string(), tiers);
             report.explicit_roots += 1;
         }
     }
@@ -199,27 +199,27 @@ pub(crate) fn apply_with_projection(program: &mut Program, profile: &TargetProfi
     // Second pass: automatic hoisting of hot/loop callers up to budget.
     let mut auto_candidates: Vec<(String, Vec<u64>)> = Vec::new();
     for f in &program.fns {
-        if !is_cloneable_fn(f) || to_clone.contains_key(f.id.0.as_str()) {
+        if !is_cloneable_fn(f) || to_clone.contains_key(f.id.as_str()) {
             continue;
         }
-        if is_entry_or_test_driver(&f.id.0) {
+        if is_entry_or_test_driver(&f.id.symbol()) {
             continue;
         }
-        let tiers = compute_tiers(&f.id.0);
+        let tiers = compute_tiers(&f.id.symbol());
         if tiers.is_empty() {
             continue;
         }
-        let is_loop = self_recursive.contains(f.id.0.as_str()) || f.id.0.contains("#tail");
-        let size = fn_nodes.get(f.id.0.as_str()).copied().unwrap_or(usize::MAX);
+        let is_loop = self_recursive.contains(f.id.as_str()) || f.id.as_str().contains("#tail");
+        let size = fn_nodes.get(f.id.as_str()).copied().unwrap_or(usize::MAX);
         // Directly uses a runtime-dispatched prim, OR is a loop/small helper wrapping one.
         let calls_prim_or_loop = direct_calls
-            .get(f.id.0.as_str())
+            .get(f.id.as_str())
             .map(|cs| cs.iter().any(|c| prim_variants.contains_key(c)))
             .unwrap_or(false)
             || is_loop
             || size <= AUTO_MV_NODE_BUDGET;
         if calls_prim_or_loop && (is_loop || size <= AUTO_MV_NODE_BUDGET) {
-            auto_candidates.push((f.id.0.to_string(), tiers));
+            auto_candidates.push((f.id.to_string(), tiers));
         }
     }
     // Deterministic ordering by name so Stage 2/3 output is stable.
@@ -283,7 +283,7 @@ pub(crate) fn apply_with_projection(program: &mut Program, profile: &TargetProfi
 
             if let Some(orig) = orig_fn {
                 let mut hw_fn = orig.clone();
-                hw_fn.id = GlobalId(hw_unit.clone().into());
+                hw_fn.id = GlobalId::from_interned(hw_unit.clone().into());
                 // Use `InlineHint::Inline` (NOT `Always`) so LLVM inlines freely into
                 // matching `target-features` callers (`$mv_hw`) while never forcing
                 // cross-feature inlining into baseline dispatchers.
@@ -306,7 +306,7 @@ pub(crate) fn apply_with_projection(program: &mut Program, profile: &TargetProfi
 
         if let Some(orig) = orig_fn {
             let mut base_fn = orig.clone();
-            base_fn.id = GlobalId(base_unit.clone().into());
+            base_fn.id = GlobalId::from_interned(base_unit.clone().into());
             base_fn.hints.inline = Some(InlineHint::Inline);
             base_fn.hints.required_isa = 0;
             if let Some(p) = projection.as_deref_mut() { p.copy_unit(&orig.id, &base_fn); }
@@ -359,7 +359,7 @@ pub(crate) fn apply_with_projection(program: &mut Program, profile: &TargetProfi
         for (tier_idx, &(mask, ref hw_name)) in tier_clones.iter().enumerate() {
             let prior_tiers = &tiers[..tier_idx];
             let mut hw_fn = orig_fn.clone();
-            hw_fn.id = GlobalId(hw_name.clone().into());
+            hw_fn.id = GlobalId::from_interned(hw_name.clone().into());
             hw_fn.hints.multiversion = false;
             hw_fn.hints.required_isa |= mask;
             rewrite_globals(&mut hw_fn.body, &|g| {
@@ -390,7 +390,7 @@ pub(crate) fn apply_with_projection(program: &mut Program, profile: &TargetProfi
         // Build baseline clone: rewrite calls to baseline prims/callees when all
         // their HW variants have already been refuted by this dispatcher's tiers.
         let mut base_fn = orig_fn.clone();
-        base_fn.id = GlobalId(base_name.clone().into());
+        base_fn.id = GlobalId::from_interned(base_name.clone().into());
         base_fn.hints.multiversion = false;
         base_fn.hints.required_isa = 0;
         rewrite_globals(&mut base_fn.body, &|g| {
@@ -417,18 +417,18 @@ pub(crate) fn apply_with_projection(program: &mut Program, profile: &TargetProfi
             .map(|i| Core::Var(LocalId(i)))
             .collect();
         let mut dispatch_body = Core::App(
-            Box::new(Core::Global(GlobalId(base_name.clone().into()), Vec::new())),
+            Box::new(Core::Global(GlobalId::from_interned(base_name.clone().into()), Vec::new())),
             param_vars.clone(),
         );
         for &(tier_mask, ref hw_name) in tier_clones.iter().rev() {
             let check_unit = check_unit_for_mask[&tier_mask].clone();
             dispatch_body = Core::If(
                 Box::new(Core::App(
-                    Box::new(Core::Global(GlobalId(check_unit.into()), Vec::new())),
+                    Box::new(Core::Global(GlobalId::from_interned(check_unit.into()), Vec::new())),
                     vec![Core::Unit],
                 )),
                 CBranch::new(Core::App(
-                    Box::new(Core::Global(GlobalId(hw_name.clone().into()), Vec::new())),
+                    Box::new(Core::Global(GlobalId::from_interned(hw_name.clone().into()), Vec::new())),
                     param_vars.clone(),
                 )),
                 CBranch::new(dispatch_body),
@@ -457,8 +457,8 @@ fn is_cloneable_fn(f: &FnDef) -> bool {
         && f.ctor.is_none()
         && f.hints.required_isa == 0
         && !f.params.is_empty()
-        && !f.id.0.contains("$mv_")
-        && !f.id.0.starts_with("__cinch.")
+        && !f.id.as_str().contains("$mv_")
+        && !f.id.as_str().starts_with("__cinch.")
 }
 
 fn is_entry_or_test_driver(name: &str) -> bool {
@@ -520,7 +520,7 @@ fn build_cpu_check_prim(unit: &str, mask: u64) -> (PrimPlan, FnDef) {
     repr.params = vec![Class::Raw];
     repr.result = Some(Class::Raw);
     let fndef = FnDef {
-        id: GlobalId(unit.to_string().into()),
+        id: GlobalId::from_interned(unit.to_string().into()),
         params: vec!["p0".to_string()],
         body: Core::Unit,
         prim: None,
@@ -535,7 +535,7 @@ fn build_cpu_check_prim(unit: &str, mask: u64) -> (PrimPlan, FnDef) {
 #[crate::grows_stack]
 fn collect_global_refs(e: &Core, out: &mut Vec<String>) {
     match e {
-        Core::Global(g, _) => out.push(g.0.to_string()),
+        Core::Global(g, _) => out.push(g.to_string()),
         Core::App(f, args) => {
             collect_global_refs(f, out);
             for a in args {
@@ -543,7 +543,7 @@ fn collect_global_refs(e: &Core, out: &mut Vec<String>) {
             }
         }
         Core::Lam { fn_id, env, .. } => {
-            out.push(fn_id.0.to_string());
+            out.push(fn_id.to_string());
             for a in env {
                 collect_global_refs(a, out);
             }
@@ -585,7 +585,7 @@ fn collect_global_refs(e: &Core, out: &mut Vec<String>) {
         | Core::Drop(_, _, x) => collect_global_refs(x, out),
         Core::Release(rel) => { let x = &rel.body; collect_global_refs(x, out) },
         Core::ClosureIs { closure, fn_id, .. } => {
-            out.push(fn_id.0.to_string());
+            out.push(fn_id.to_string());
             collect_global_refs(closure, out);
         }
         Core::Reuse { args, .. } => {
@@ -648,8 +648,8 @@ fn count_nodes(e: &Core) -> usize {
 fn rewrite_globals<F: Fn(&str) -> Option<String>>(e: &mut Core, f: &F) {
     match e {
         Core::Global(g, _) => {
-            if let Some(next) = f(&g.0) {
-                g.0 = next.into();
+            if let Some(next) = f(&g.symbol()) {
+                *g = crate::core::GlobalId::from_interned(next.into());
             }
         }
         Core::App(head, args) => {
@@ -659,8 +659,8 @@ fn rewrite_globals<F: Fn(&str) -> Option<String>>(e: &mut Core, f: &F) {
             }
         }
         Core::Lam { fn_id, env, .. } => {
-            if let Some(next) = f(&fn_id.0) {
-                fn_id.0 = next.into();
+            if let Some(next) = f(&fn_id.symbol()) {
+                *fn_id = crate::core::GlobalId::from_interned(next.into());
             }
             for a in env {
                 rewrite_globals(a, f);
@@ -703,8 +703,8 @@ fn rewrite_globals<F: Fn(&str) -> Option<String>>(e: &mut Core, f: &F) {
         | Core::Drop(_, _, x) => rewrite_globals(x, f),
         Core::Release(rel) => { let x = &mut rel.body; rewrite_globals(x, f) },
         Core::ClosureIs { closure, fn_id, .. } => {
-            if let Some(next) = f(&fn_id.0) {
-                fn_id.0 = next.into();
+            if let Some(next) = f(&fn_id.symbol()) {
+                *fn_id = crate::core::GlobalId::from_interned(next.into());
             }
             rewrite_globals(closure, f);
         }
@@ -743,7 +743,7 @@ mod production_source_projection_tests {
         plan.runtime_variants.push(crate::core::RuntimePrimVariant {
             body_index: 0, required_isa: 1, llvm_features: String::new(),
         });
-        let id = GlobalId("Input.versioned".into());
+        let id = GlobalId::new("Input.versioned");
         let caller = FnDef {
             id: id.clone(), params: vec!["value".into()],
             body: Core::Let(LocalId(40), Class::Raw, Box::new(Core::Var(LocalId(0))),
@@ -767,7 +767,7 @@ mod production_source_projection_tests {
         }
         assert_eq!(projection.source_parameter(&id, 0).unwrap(), (&id, LocalId(0)));
         assert!(projection.source_local(&id, LocalId(40)).is_err(), "dispatcher did not keep the old body");
-        let check = GlobalId("__cinch.cpu_has_isa_1".into());
+        let check = GlobalId::new("__cinch.cpu_has_isa_1");
         assert!(program.fns.iter().any(|f| f.id == check));
         assert!(projection.original_unit(&check).is_none());
         assert!(projection.source_parameter(&check, 0).is_err());

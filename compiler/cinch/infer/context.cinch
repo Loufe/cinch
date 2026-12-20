@@ -1,4 +1,5 @@
 
+import cinch/soa/index (nat-to-u64-clamped)
 import cinch/ast
 import cinch/kinds (symbolic-effect-spelling, KindDeclarations, kind-declarations, kind-at)
 import cinch/type/syntax (BufferLength, IndexMeasure, KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Quant, Store, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UFun, UFunEff, UIndex, UIndexCall, UIndexConstructor, UIndexForget, UIndexPromote, UMeta, UPi, UPropAnd, UPropForall, UPropNot, UPropOr, URefine, URefineFormer, URigid, URow, UTuple, UType, UUsageArrow, UVia, WordToNat, add-error, extract-promoted-list, parse-arrow-usage, promoted-cons-name, promoted-ctor-name, promoted-nil-name, promoted-str-name, store-error-count, type-free-bound, type-text, value-carrier, value-kind)
@@ -11,20 +12,18 @@ import cinch/body-contract
 import cinch/guarded
 import data/list (any, concat-map, elem, filter, filter-map, map, reverse)
 import data/option (is-some)
-import data/nat (nat-from-int, nat-to-int, saturating-sub, checked-nat-to-i64)
-import data/machine (wrapping-i64-to-u64, max-bound-u64)
+import data/nat (nat-from-int, nat-to-int, saturating-sub)
 import text/scan (string-starts-with, string-ends-with, string-strip, string-drop, string-take)
 import data/bytes (bytes-len, bytes-get)
 import data/string (string-compare)
 import prim/machine (ge-i64, lt-i64)
 import cinch/core/syntax (CoreEffect)
 import cinch/core/ops (ProofScope)
-import cinch/core/total (make-proof-scope, with-checked-body-bindings)
+import cinch/core/obligations (make-proof-scope, with-checked-body-bindings)
 import cinch/core/grind/simplex (with-guarded-bindings)
 import cinch/core/reduce (normalize-core-type, scope-erased)
 import cinch/core/bytes (inherit-proof-core-sources)
 import cinch/instance
-import cinch/global
 import cinch/load (nominal-owner)
 import cinch/export-type (export-global, diagnostic-member-name)
 import cinch/parse/type (parse-scheme)
@@ -498,18 +497,13 @@ is-promoted-value-utype ty = case ty of
 layout-min-nat: Nat -> Nat -> Nat
 layout-min-nat a b = if a < b then a else b
 
-infer-ctx-nat-to-u64: Nat -> U64
-infer-ctx-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
-
 layout-parse-paren-nat: String -> String -> Option Nat
 layout-parse-paren-nat prefix raw =
   let s = string-strip raw
       plen = string-length prefix
       slen = string-length s
   in if string-starts-with prefix s && string-ends-with ")" s && slen > plen + 1 then
-    (case index-number (string-take (infer-ctx-nat-to-u64 (slen - plen - 1)) (string-drop (infer-ctx-nat-to-u64 plen) s)) of
+    (case index-number (string-take (nat-to-u64-clamped (slen - plen - 1)) (string-drop (nat-to-u64-clamped plen) s)) of
       Some n | n >= 0 -> Some (nat-from-int n)
       other -> None)
   else None
@@ -1244,22 +1238,31 @@ bv-type-expr-carrier kinds ty = case ty of
           other2 -> None
   other -> None
 
+-- | The word a signature position carries: a named parameter `(x: U32)`
+-- carries its type, and a refined result `{ r: U64 | p }` carries the type
+-- it refines. The refinement is a fact about the result, not another word.
+bv-sig-carrier: TypeContext -> Bool -> TypeExpr -> Option UType
+bv-sig-carrier kinds result ty = case ty of
+  TBound _ _ inner (TBoundsEnd _) -> bv-type-expr-carrier kinds inner
+  TRefined _ _ inner | result -> bv-sig-carrier kinds False inner
+  other -> bv-type-expr-carrier kinds ty
+
 bv-sig-arrow-parts: TypeContext -> TypeExpr -> Option (List UType, UType)
 bv-sig-arrow-parts kinds ty = case ty of
   TFun _ dom cod ->
-    case bv-type-expr-carrier kinds dom of
+    case bv-sig-carrier kinds False dom of
       Some dt -> case bv-sig-arrow-parts kinds cod of
         Some (rest, ret) -> Some (dt : rest, ret)
         None -> None
       None -> None
   TFunEff _ dom row cod | list-length (row-effect-names row) == 0 ->
-    case bv-type-expr-carrier kinds dom of
+    case bv-sig-carrier kinds False dom of
       Some dt -> case bv-sig-arrow-parts kinds cod of
         Some (rest, ret) -> Some (dt : rest, ret)
         None -> None
       None -> None
   other ->
-    case bv-type-expr-carrier kinds ty of
+    case bv-sig-carrier kinds True ty of
       Some ret -> Some ([], ret)
       None -> None
 

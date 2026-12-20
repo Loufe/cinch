@@ -1,4 +1,6 @@
 
+import cinch/soa/index (u64-to-nat-clamped)
+import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/resolve/slots (lower-slots)
 import cinch/parse/shapes (carrier-name)
@@ -10,7 +12,7 @@ import cinch/report (Diagnostic)
 import cinch/load (LoadedInterface, loaded-entry, validate-interface-set, ValidatedInterfaces, canonical-interface-validation)
 import cinch/inputs (embedded-library-home)
 import cinch/contracts (public-global, interface-fixity-header, interface-declarations, overload-references, materialize-externals, reference-index, reference-index-from, referenced, declaration-references, imported-class-references, kernel-references)
-import cinch/contracts (prepare-externals, prepared-externals-all, select-externals, has-native-proof-roots)
+import cinch/contracts (prepare-externals, extend-externals, prepared-externals-all, select-externals, has-native-proof-roots)
 import cinch/parse/token (indexed-exported-fixities)
 import cinch/parse/resolve-order (Ladder, expand-ladders)
 import cinch/parse/island (try-resolve-syntax-island)
@@ -19,11 +21,9 @@ import text/lex/token (Span)
 import text/scan (string-drop, string-starts-with, string-strip)
 import cinch/document
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (any, find-map, foldl, reverse)
-import data/machine (checked-u64-to-i64)
-import data/nat (nat-from-i64)
+import data/list (any, filter, find-map, foldl, reverse)
 import algebra/semigroup
-import cinch/resolve/scope (Binding, BindingRows, CallerScope, LexicalScope, NoCaller, PreparedDeclarations, Scoped, Visible)
+import cinch/resolve/scope (QualifiedName, qualified-name, interface-id, GlobalId, binding-symbol, binding-owner, Binding, BindingRows, CallerScope, LexicalScope, NoCaller, PreparedDeclarations, Scoped, Visible)
 import cinch/resolve/scope (annotation-type-locals, binding-index, bound-names, branch-literal, branch-predicate-former)
 import cinch/resolve/scope (abstract-surface, abstract-symbols, build-exports, builtin-decision-use, c-scalar-name, cat, context-field, declares-macros, exported-full, imported-abstracts)
 import cinch/resolve/scope (defining-symbol, duplicate-group-sites, export-items, exports-identity, fail, find-home, global-name)
@@ -36,7 +36,8 @@ import cinch/resolve/scope (select-phase, short-name, source-effect-name, stage-
 import cinch/resolve/scope (vector-alternative, view-index, visible-lookup, visible-origin, visible-scopes, split-symbol-slash)
 
 export MacroNamespaces (..), lookup-macro, macro-namespaces, mutation-source-spelling
-export prepare-admitted-resolution, render-cycle, resolve-admitted-signature-overlays
+export ResolutionCache, empty-resolution-cache, prepare-resolution-cache, add-resolution-scope
+export PreparedScope (..), prepare-interface-scope, prepare-admitted-resolution-with, prepare-admitted-resolution, render-cycle, resolve-admitted-signature-overlays
 export resolve-checked-mutation-selector, resolve-overlay-with, resolve-program, resolve-program-with
 export resolve-signature-overlays, source-import-closure, stage-operation-available, unshadowed-interfaces
 
@@ -53,7 +54,7 @@ build-scope all-sources m done base earlier checked =
   let homes = (home, lexical) : earlier in
   let abstracts = imported-abstracts m visible done in
   let (body, body-errors) = rename-decls home (Visible lexical homes NoCaller done abstracts) (module-decls m) in
-  (Scoped home (hide-mutation-selectors body surface) body visible (abstract-surface home surface (export-exposure (module-decls m)) done), if has-macro then homes else earlier, visibility-errors <> export-errors <> body-errors)
+  (Scoped home (hide-mutation-selectors body surface) body visible (abstract-surface home (module-decls m) surface (export-exposure (module-decls m)) done), if has-macro then homes else earlier, visibility-errors <> export-errors <> body-errors)
 data MacroNamespaces = {
   field0: HashMap String (List Binding),
 }
@@ -73,7 +74,7 @@ external-macro-headers sources headers = case headers of
 external-names: String -> List Decl -> List Binding
 external-names home declarations = case declarations of
   [] -> []
-  (DExternal site name role declared-type metadata) : rest -> (Binding name home name) : (external-names home rest)
+  (DExternal site name role declared-type metadata) : rest -> (Binding name home (GlobalId home name (GlobalSymbol name))) : (external-names home rest)
   other : rest -> external-names home rest
 macro-header: Module -> Module
 macro-header m = Module (m.span) (m.name) (decl-spine (m.span) (map macro-declaration (module-decls m)))
@@ -96,7 +97,7 @@ macro-scope-order all-sources ordered done scopes = case ordered of
     macro-scope-order all-sources rest (hash-map-insert home (Scoped home surface [] visible hash-map-empty) done) (hash-map-insert home visible scopes)
 lookup-macro: MacroNamespaces -> String -> String -> Option (String, String)
 lookup-macro names owner spelling = case macro-site-binding names owner spelling of
-  Some binding | macro-binding binding -> Some (binding.owner, string-drop 7 (binding.symbol))
+  Some binding | macro-binding binding -> Some ((binding-owner binding), string-drop 7 (binding-symbol binding))
   other -> None
 stage-operation-available: MacroNamespaces -> String -> String -> Bool
 stage-operation-available names owner spelling = case macro-site-binding names owner spelling of
@@ -273,9 +274,9 @@ rename-branch-value visible locals syntax = case syntax of
   EApp sp (ECon at name (EArgsEnd end)) input | branch-predicate-former visible name ->
     rename-branch-value visible locals (ECon sp name (EArg at input (EArgsEnd end)))
   EApp sp (EVar at name) input -> (case visible-lookup name visible of
-    Some binding | not (has-name name locals) && binding.symbol == global-data-bool-not ->
+    Some binding | not (has-name name locals) && (binding-symbol binding) == global-data-bool-not ->
       (case rename-branch-value visible locals input of
-        (value, errors) -> (EApp sp (EVar at (binding.symbol)) value, errors))
+        (value, errors) -> (EApp sp (EVar at (binding-symbol binding)) value, errors))
     other -> rename-expr visible locals syntax)
   other -> rename-expr visible locals syntax
 -- Predicate operators denote logical operations here. Ordinary applications
@@ -361,7 +362,7 @@ rename-syntax-island visible locals sp fn-name tag-var parts-list holes =
     (renamed-holes, hole-errs) ->
       case visible-lookup fn-name visible of
         Some binding | not (macro-binding binding) ->
-          (resolve-app-fold (EVar sp (binding.symbol)) renamed-holes, hole-errs)
+          (resolve-app-fold (EVar sp (binding-symbol binding)) renamed-holes, hole-errs)
         _ ->
           case rename-expr visible locals tag-var of
             (renamed-tag, tag-errs) ->
@@ -380,19 +381,19 @@ resolve-quote-ref sp visible sym =
   in case split-symbol-slash sym of
     None -> case visible-lookup sym visible of
       Some b ->
-        if is-con-member-name sym then (ECon sp (b.symbol) (EArgsEnd sp), [])
-        else (EVar sp (b.symbol), [])
+        if is-con-member-name sym then (ECon sp (binding-symbol b) (EArgsEnd sp), [])
+        else (EVar sp (binding-symbol b), [])
       None ->
         (EVar sp sym, fail sp (cat ["generated code refers to `'", sym, "`, which is not in scope in `", origin, "`"]))
     Some (target-mod, member) ->
       let is-con = is-con-member-name member in
       if target-mod == origin then
         case visible-lookup member visible of
-          Some b -> (if is-con then ECon sp (b.symbol) (EArgsEnd sp) else EVar sp (b.symbol), [])
+          Some b -> (if is-con then ECon sp (binding-symbol b) (EArgsEnd sp) else EVar sp (binding-symbol b), [])
           None -> (EVar sp sym, fail sp (cat ["generated code refers to `'", sym, "`, which is not defined in `", target-mod, "`"]))
       else case hash-map-lookup target-mod scopes of
         Some (Scoped _ surface _ _ _) -> case lookup-binding member surface of
-          Some b -> (if is-con then ECon sp (b.symbol) (EArgsEnd sp) else EVar sp (b.symbol), [])
+          Some b -> (if is-con then ECon sp (binding-symbol b) (EArgsEnd sp) else EVar sp (binding-symbol b), [])
           None ->
             (EVar sp sym, fail sp (cat ["generated code refers to `'", sym, "`, which is not exported from `", target-mod, "` and so is not visible in `", origin, "`"]))
         None ->
@@ -474,7 +475,7 @@ rename-expr visible locals e = case e of
       (right, more) ->
         let rewritten = case visible-lookup op visible of
               None -> EBin s op left right
-              Some binding -> EApp s (EApp s (EVar s (binding.symbol)) left) right in
+              Some binding -> EApp s (EApp s (EVar s (binding-symbol binding)) left) right in
         (rewritten, errors <> more)
   ENeg s x -> case rename-expr visible locals x of
     (renamed, errors) -> (ENeg s renamed, errors)
@@ -547,7 +548,7 @@ rename-expr visible locals e = case e of
   ESyntaxNamed s home spelling fields -> (e, fail s "unexpanded syntax constructor")
   EDefinitionName s home spelling -> (case visible of
     Visible lexical homes (CallerScope previous names parent) scopes abstracts -> (case visible-lookup spelling visible of
-      Some binding | not (macro-binding binding) -> (EVar s (binding.symbol), [])
+      Some binding | not (macro-binding binding) -> (EVar s (binding-symbol binding), [])
       other -> (e, fail s (cat ["name `", spelling, "` is not bound in captured source scope ", home])))
     other -> (e, fail s "macro definition reference outside its expansion"))
   ETemplateScope s home body -> (case visible of
@@ -826,10 +827,10 @@ rename-decl home visible declarations methods d = case d of
       c-err <> a-err <> view-errs <> measure-errs)
   DUpgrade s (MkUpgradeSyntax old-name new-name mig-opt rb-opt rel-opt strat-opt) ->
     let (old-r, old-errs) = (case visible-lookup old-name visible of
-      Some b -> (b.symbol, Nil)
+      Some b -> ((binding-symbol b), Nil)
       None -> (old-name, fail s (cat ["unknown upgrade source type `", old-name, "`"]))) in
     let (new-r, new-errs) = (case visible-lookup new-name visible of
-      Some b -> (b.symbol, Nil)
+      Some b -> ((binding-symbol b), Nil)
       None -> (new-name, fail s (cat ["unknown upgrade target type `", new-name, "`"]))) in
     let (mig-r, mig-errs) = (case mig-opt of
       None -> (None, Nil)
@@ -938,7 +939,7 @@ rename-visible-names sp visible role names = case names of
   Nil -> (Nil, Nil)
   Cons name rest -> case rename-visible-names sp visible role rest of
     (more, errors) -> case visible-lookup name visible of
-      Some binding -> (Cons (binding.symbol) more, errors)
+      Some binding -> (Cons (binding-symbol binding) more, errors)
       None -> (Cons name more, fail sp (cat ["unknown ", role, " `", name, "`"]) <> errors)
 
 -- The scope a contract's formulas read: the target definition's
@@ -1021,7 +1022,7 @@ rewrite-citation visible expression = case rewrite-application expression [] of
     Some ordinary -> None
     None -> let qualifier = name-qualifier name in
       (case visible-lookup qualifier visible of
-        Some owner -> if string-length qualifier > 0 then Some (sp, owner.symbol, short-name name, args) else None
+        Some owner -> if string-length qualifier > 0 then Some (sp, (binding-symbol owner), short-name name, args) else None
         None -> None)
   None -> None
 rename-rewrite-evidence: Visible -> List String -> RewriteJustification -> (RewriteJustification, List Diagnostic)
@@ -1120,10 +1121,28 @@ interface-scope: LoadedInterface -> Bool -> (Scoped, Module)
 interface-scope i exposed =
   (Scoped (i.name) (if exposed then interface-bindings i else []) (interface-declarations i) [] (interface-abstracts i), interface-fixity-header i)
 
-interface-contexts: HashMap String Bool -> List LoadedInterface -> (List Scoped, List Module)
-interface-contexts targets interfaces = case interfaces of
+-- A single interface scope can be reused independently of admission order.
+data PreparedScope = {
+  scope-hash: String,
+  scope-member: Scoped,
+  scope-header: Module,
+}
+
+prepare-interface-scope: LoadedInterface -> PreparedScope
+prepare-interface-scope i = case interface-scope i True of
+  (member, header) -> PreparedScope (i.hash) member header
+
+client-interface-scope: HashMap String PreparedScope -> LoadedInterface -> Bool -> (Scoped, Module)
+client-interface-scope scopes i exposed =
+  if not exposed then interface-scope i False
+  else case hash-map-lookup (i.name) scopes of
+    Some cached | cached.scope-hash == i.hash -> (cached.scope-member, cached.scope-header)
+    _ -> interface-scope i True
+
+interface-contexts: HashMap String PreparedScope -> HashMap String Bool -> List LoadedInterface -> (List Scoped, List Module)
+interface-contexts scopes targets interfaces = case interfaces of
   [] -> ([], [])
-  i : rest -> case (interface-scope i (referenced (i.name) targets), interface-contexts targets rest) of
+  i : rest -> case (client-interface-scope scopes i (referenced (i.name) targets), interface-contexts scopes targets rest) of
     ((built, header), (more, headers)) -> (built : more, header : headers)
 
 -- The type symbols an interface's own module exports abstractly, each
@@ -1136,7 +1155,7 @@ interface-abstracts i = foldl abstract-row hash-map-empty (i.exports)
   where
     abstract-row acc entry = case entry of
       (name, kind, identity) ->
-        let owner = identity-owner (reverse (unpack identity))
+        let owner = (qualified-name identity).qualifier
         in if kind == "type" && owner == i.name && exports-abstractly i identity
           then hash-map-insert (interface-global identity) (owner, name) acc
           else acc
@@ -1154,7 +1173,7 @@ export-references scopes = case scopes of
 binding-references: List Binding -> List String
 binding-references bindings = case bindings of
   [] -> []
-  b : rest -> (b.symbol) : (binding-references rest)
+  b : rest -> (binding-symbol b) : (binding-references rest)
 
 resolve-program-with: Program -> List LoadedInterface -> (Program, List Diagnostic)
 resolve-program-with p interfaces = resolve-signature-overlays p interfaces []
@@ -1173,20 +1192,77 @@ resolve-admitted-signature-overlays p admitted checked = case admitted of
 -- for the session. The result records whether the resolved program kept
 -- the original package declarations in order.
 prepare-admitted-resolution: Result String ValidatedInterfaces -> (Program -> List LoadedInterface -> (Program, List Diagnostic, Bool))
-prepare-admitted-resolution admitted = case admitted of
+prepare-admitted-resolution admitted = prepare-admitted-resolution-with empty-resolution-cache admitted
+
+-- Keep only the worker's validated base outside the request arena. Layer
+-- scopes may be reused individually even when admission reorders interfaces.
+data ResolutionCache = {
+  cached-scopes: HashMap String PreparedScope,
+  cached-prefix: Option (List LoadedInterface, PreparedDeclarations),
+}
+
+empty-resolution-cache: ResolutionCache
+empty-resolution-cache = ResolutionCache hash-map-empty None
+
+prepare-resolution-cache: HashMap String PreparedScope -> ValidatedInterfaces -> ResolutionCache
+prepare-resolution-cache scopes ready =
+  let ordered = ready.interfaces-members in
+  ResolutionCache scopes (Some (ordered, extend-declarations scopes initial-declarations ordered))
+
+add-resolution-scope: PreparedScope -> ResolutionCache -> ResolutionCache
+add-resolution-scope entry (ResolutionCache scopes prefix) =
+  ResolutionCache (hash-map-insert (entry.scope-header.name) entry scopes) prefix
+
+-- Declaration positions determine precedence. Reuse requires the exact
+-- ordered prefix, even when every individual digest is already cached.
+resolution-suffix: List LoadedInterface -> List LoadedInterface -> Option (List LoadedInterface)
+resolution-suffix prefix ordered = case prefix of
+  [] -> Some ordered
+  expected : more -> case ordered of
+    current : rest | expected.name == current.name && expected.hash == current.hash -> resolution-suffix more rest
+    _ -> None
+
+initial-declarations: PreparedDeclarations
+initial-declarations =
+  let records = imported-record-symbols builtin-declarations in
+  PreparedDeclarations (prepare-externals builtin-declarations) records (reference-index records) hash-map-empty hash-map-empty hash-map-empty
+
+extend-declarations: HashMap String PreparedScope -> PreparedDeclarations -> List LoadedInterface -> PreparedDeclarations
+extend-declarations cached prior additions = case additions of
+  [] -> prior
+  _ -> case prior of
+    PreparedDeclarations externals records indexed headers imported scopes ->
+      let known = reference-index-from (map (\r -> (r: LoadedInterface).name) additions) imported in
+      case interface-contexts cached known additions of
+        (members, extra-headers) ->
+          let
+            extra = scoped-decls members
+            added = imported-record-symbols extra
+            -- The last occurrence of a record determines its position.
+            names = (case added of
+              [] -> records
+              _ -> let seen = reference-index added in filter (\name -> not (referenced name seen)) records <> added)
+          in PreparedDeclarations (extend-externals externals extra) names (reference-index-from added indexed)
+            (index-module-names (reverse extra-headers) headers) known (scope-index members scopes)
+
+admitted-declarations: ResolutionCache -> List LoadedInterface -> PreparedDeclarations
+admitted-declarations (ResolutionCache cached prefix) ordered = case prefix of
+  Some (base, prepared) -> case resolution-suffix base ordered of
+    Some rest -> extend-declarations cached prepared rest
+    None -> extend-declarations cached initial-declarations ordered
+  None -> extend-declarations cached initial-declarations ordered
+
+prepare-admitted-resolution-with: ResolutionCache -> Result String ValidatedInterfaces -> (Program -> List LoadedInterface -> (Program, List Diagnostic, Bool))
+prepare-admitted-resolution-with cached admitted = case admitted of
   Err message -> \p checked -> (p, fail (p.span) message, False)
-  Ok ready -> let ordered = ready.interfaces-members in
-    let imported = reference-index (map (\r -> (r: LoadedInterface).name) ordered) in
-    case interface-contexts imported ordered of
-      (members, headers) ->
-        let scopes = scope-index members hash-map-empty
-            base = builtin-declarations <> scoped-decls members
-            records = imported-record-symbols base
-            prepared = PreparedDeclarations (prepare-externals base) records (reference-index records) (module-name-index headers) imported scopes
-        in \p checked -> let modules = p.modules in
-          if shadows-admitted-interface imported modules
-            then resolve-context-with None p (unshadowed-interfaces modules ordered) [] checked
-            else resolve-context-with (Some prepared) p ordered [] checked
+  Ok ready ->
+    let ordered = ready.interfaces-members
+        prepared = admitted-declarations cached ordered
+    in case prepared of
+      PreparedDeclarations _ _ _ _ imported _ -> \p checked -> let modules = p.modules in
+        if shadows-admitted-interface imported modules
+          then resolve-context-with None p (unshadowed-interfaces modules ordered) [] checked
+          else resolve-context-with (Some prepared) p ordered [] checked
 
 shadows-admitted-interface: HashMap String Bool -> List Module -> Bool
 shadows-admitted-interface imported modules = case modules of
@@ -1232,15 +1308,10 @@ overlay-base-bindings facade exports dependencies found = case exports of
   [] -> reverse found
   (name, kind, identity) : rest ->
     let symbol = interface-global identity in
-    case overlay-defining-interface (identity-owner (reverse (unpack identity))) kind identity dependencies of
+    case overlay-defining-interface ((qualified-name identity).qualifier) kind identity dependencies of
       Some owner -> overlay-base-bindings facade rest dependencies
-        (if symbol == public-global facade name then (Binding name owner symbol) : found else found)
+        (if symbol == public-global facade name then (Binding name owner (interface-id owner name identity)) : found else found)
       None -> overlay-base-bindings facade rest dependencies found
-
-identity-owner: List Char -> String
-identity-owner reversed = case reversed of
-  [] -> ""
-  first : rest -> if first == '.' then pack (reverse rest) else identity-owner rest
 
 overlay-defining-interface: String -> String -> String -> List LoadedInterface -> Option String
 overlay-defining-interface owner kind identity dependencies = case dependencies of
@@ -1272,7 +1343,7 @@ resolve-context-with prepared p available base checked = case p of
             (resolve-ordered sources ordered blocked [] scopes base [] checked []) [] base
         ((ordered, blocked), None) ->
           let targets = import-target-index ordered (reference-index ["prelude", "prelude"]) in
-          case interface-contexts targets available of
+          case interface-contexts hash-map-empty targets available of
             (interfaces, headers) -> finish-resolution p sp ordered sources prepared
               (resolve-ordered sources ordered blocked (reverse interfaces) (scope-index interfaces hash-map-empty) base [] checked [])
               headers base
@@ -1298,15 +1369,12 @@ finish-resolution p sp modules sources prepared resolution headers base = case r
     let own-references = declaration-references builtin-declarations <> scoped-references source-surfaces in
     let surface-references = export-references source-surfaces <> record-context-references contexts in
     let reference-set = reference-index-from surface-references (reference-index own-references) in
-    let references = [own-references, surface-references] in
-    let candidates = select references in
+    let candidates = select reference-set in
     let base-additional = overload-references reference-set candidates <> kernel-references reference-set candidates <> imported-class-references candidates in
     let base-ref-set = reference-index-from base-additional reference-set in
-    let (all-reference-set, record-references) = (case imported-records of
-      [] -> (base-ref-set, [])
-      other -> close-record-references select base-ref-set imported-record-index [] (base-additional : references)) in
-    let additional = record-references <> base-additional in
-    let declarations = select (additional : references) in
+    let (all-reference-set, declarations) = (case imported-records of
+      [] -> (base-ref-set, select base-ref-set)
+      other -> close-record-references select base-ref-set imported-record-index) in
     -- The parallel interface is a kernel declaration: a program that
     -- names `Parallelism` or one of its methods keeps it, exactly as
     -- a source mention of a prelude family would.
@@ -1332,17 +1400,17 @@ finish-resolution p sp modules sources prepared resolution headers base = case r
             (Program sp [Module sp "Main" (decl-spine sp (contexts <> expanded))], errors <> slot-errors, retained)
   (done, indexed, errors) -> (p, errors, False)
 
-resolution-declarations: Option PreparedDeclarations -> List Scoped -> List Scoped -> (List (List String) -> List Decl, List String, HashMap String Bool)
+resolution-declarations: Option PreparedDeclarations -> List Scoped -> List Scoped -> (HashMap String Bool -> List Decl, List String, HashMap String Bool)
 resolution-declarations prepared done sources = case prepared of
   -- The only external declaration source resolution can synthesize is
   -- the staging primitive. Imported record declarations belong to the
   -- pinned package, while source record names come from the source AST.
   Some (PreparedDeclarations externals records indexed headers known scopes) -> let body = scoped-decls sources in
     let keep-all = has-native-proof-roots body in
-    (\used -> (if keep-all then prepared-externals-all externals else select-externals used externals) <> body, records, indexed)
+    (\refs -> (if keep-all then prepared-externals-all externals else select-externals refs externals) <> body, records, indexed)
   None -> let declarations = builtin-declarations <> scoped-decls done in
     let records = imported-record-symbols declarations in
-    (\used -> declarations, records, reference-index records)
+    (\refs -> declarations, records, reference-index records)
 
 -- A program that names the signature, one of its methods, or the host
 -- instance keeps the kernel declarations. The instance is named so a
@@ -1367,11 +1435,6 @@ scoped-references scopes = case scopes of
 
 -- The fragment backend uses one aggregate, but checked interface output
 -- must still know each source module's public aliases and declarations.
-resolve-u64-to-nat: U64 -> Nat
-resolve-u64-to-nat u = case checked-u64-to-i64 u of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
-  None -> 0
-
 source-contexts: HashMap String Module -> HashMap String Scoped -> List Scoped -> Option String -> (List String, HashMap String Bool) -> List Binding -> List Decl
 source-contexts available all-scopes scopes prelude records base = case scopes of
   [] -> []
@@ -1379,8 +1442,8 @@ source-contexts available all-scopes scopes prelude records base = case scopes o
     let source = hash-map-lookup name available in
     let at = (case source of Some m -> m.span; None -> Span 0 0 1 1) in
     let declarations = (case source of Some m -> module-decls m; None -> []) in
-    let begin = resolve-u64-to-nat (span-start at)
-        finish = resolve-u64-to-nat (span-end at)
+    let begin = u64-to-nat-clamped (span-start at)
+        finish = u64-to-nat-clamped (span-end at)
     in (DSource at name
       (record-source-context source all-scopes records base
       (JObj "module" (JStr name)
@@ -1397,12 +1460,33 @@ source-contexts available all-scopes scopes prelude records base = case scopes o
 -- export list is full: a module with no `export` declaration exports
 -- everything. Full wins over abstract, so repeating a name in two export
 -- lists cannot narrow it.
+-- Only a type has an abstract form: a constructor named on its own
+-- (`export MkFoo`) is exported as that constructor, so it is full.
 export-exposure: List Decl -> HashMap String Bool
-export-exposure declarations = case declarations of
+export-exposure declarations = foldl full-constructor (written-exposure declarations) (lone-constructors declarations)
+written-exposure: List Decl -> HashMap String Bool
+written-exposure declarations = case declarations of
   [] -> hash-map-empty
   declaration : rest -> case declaration of
-    DExport sp text items -> foldl record-exposure (export-exposure rest) items
-    other -> export-exposure rest
+    DExport sp text items -> foldl record-exposure (written-exposure rest) items
+    other -> written-exposure rest
+full-constructor: HashMap String Bool -> String -> HashMap String Bool
+full-constructor index name = case hash-map-lookup name index of
+  Some written -> hash-map-insert name True index
+  None -> index
+-- The constructors that do not share their type's name. One that does is
+-- named by the type's own export item and keeps that item's form.
+lone-constructors: List Decl -> List String
+lone-constructors declarations = case declarations of
+  [] -> []
+  declaration : rest -> case declaration of
+    DData sp name params constructors -> other-names name constructors <> lone-constructors rest
+    DDataInstance sp name head constructors -> other-names name constructors <> lone-constructors rest
+    other -> lone-constructors rest
+other-names: String -> List (String, TypeExpr) -> List String
+other-names owner constructors = case constructors of
+  [] -> []
+  (name, declared) : rest -> if name == owner then other-names owner rest else name : other-names owner rest
 record-exposure: HashMap String Bool -> ExportItem -> HashMap String Bool
 record-exposure index item = case item of
   ExportName s parts -> record-exposure-name False index parts
@@ -1509,20 +1593,16 @@ ctor-record-nominal-references records rows = case rows of
     record-nominal-references records (context-field "nominals" (context-field "resolved" ctor))
       <> ctor-record-nominal-references records rest
   other -> []
-filter-unreferenced: HashMap String Bool -> List String -> List String -> (HashMap String Bool, List String)
-filter-unreferenced seen names acc = case names of
-  [] -> (seen, acc)
-  name : rest ->
-    if referenced name seen then filter-unreferenced seen rest acc
-    else filter-unreferenced (hash-map-insert name True seen) rest (name : acc)
+-- Each iteration adds at least one previously unseen record. The final
+-- selection already corresponds to the closed reference set.
 #[diverges]
-close-record-references: (List (List String) -> List Decl) -> HashMap String Bool -> HashMap String Bool -> List String -> List (List String) -> (HashMap String Bool, List String)
-close-record-references select ref-set records acc groups =
-  let selected = select (acc : groups)
+close-record-references: (HashMap String Bool -> List Decl) -> HashMap String Bool -> HashMap String Bool -> (HashMap String Bool, List Decl)
+close-record-references select ref-set records =
+  let selected = select ref-set
       found = imported-record-references ref-set records selected
-  in case filter-unreferenced ref-set found [] of
-    (next-set, []) -> (next-set, acc)
-    (next-set, added) -> close-record-references select next-set records (added <> acc) groups
+  in if any (\name -> not (referenced name ref-set)) found then
+       close-record-references select (reference-index-from found ref-set) records
+     else (ref-set, selected)
 record-nominal-references: HashMap String Bool -> Json -> List String
 record-nominal-references records rows = case rows of
   JArr nominal rest -> let more = record-nominal-references records rest in
@@ -1538,7 +1618,7 @@ visible-record-symbols visible records = case records of
 visible-record-index: HashMap String Bool -> List Binding -> HashMap String Bool -> HashMap String Bool
 visible-record-index records bindings found = case bindings of
   [] -> found
-  binding : rest -> let symbol = binding.symbol in
+  binding : rest -> let symbol = (binding-symbol binding) in
     visible-record-index records rest
       (if referenced symbol records then hash-map-insert symbol True found else found)
 record-source-context: Option Module -> HashMap String Scoped -> (List String, HashMap String Bool) -> List Binding -> Json -> Json
@@ -1600,7 +1680,7 @@ module-imports name declarations prelude base surface body = declared-imports de
 consumed-base-imports: List Binding -> List String -> List String -> List String
 consumed-base-imports bindings references found = case bindings of
   [] -> found
-  (Binding name owner symbol) : rest -> consumed-base-imports rest references
+  (Binding name owner (GlobalId _ _ (GlobalSymbol symbol))) : rest -> consumed-base-imports rest references
     (if has-name symbol references && not (has-name owner found) then owner : found else found)
 strings-json: List String -> Json
 strings-json values = foldr (\value rest -> JArr (JStr value) rest) JArrEnd values
@@ -1615,7 +1695,7 @@ fixity-json facts = case facts of
 surface-json: List Binding -> Json
 surface-json bindings = case bindings of
   [] -> JArrEnd
-  (Binding name origin symbol) : rest -> JArr
+  (Binding name origin (GlobalId _ _ (GlobalSymbol symbol))) : rest -> JArr
     (JObj "name" (JStr name) (JObj "origin" (JStr origin) (JObj "symbol" (JStr symbol) JObjEnd))) (surface-json rest)
 -- The export rows add the form each name was exported with, which the
 -- interface writer records per type. A name the list does not narrow
@@ -1623,14 +1703,9 @@ surface-json bindings = case bindings of
 export-surface-json: HashMap String Bool -> List Binding -> Json
 export-surface-json exposure bindings = case bindings of
   [] -> JArrEnd
-  (Binding name origin symbol) : rest -> JArr
+  (Binding name origin (GlobalId _ _ (GlobalSymbol symbol))) : rest -> JArr
     (JObj "name" (JStr name) (JObj "origin" (JStr origin)
       (JObj "symbol" (JStr symbol) (JObj "exposure" (JStr (if exported-full name exposure then "full" else "abstract")) JObjEnd)))) (export-surface-json exposure rest)
-exported-full: String -> HashMap String Bool -> Bool
-exported-full name exposure = case hash-map-lookup name exposure of
-  Some full -> full
-  None -> True
-
 symbols-json: List Decl -> Json
 symbols-json ds = case ds of
   [] -> JArrEnd

@@ -1,6 +1,7 @@
 -- Specialize a recursive function with a static prefix of known functions.
 -- Compose their case trees, then pass the fields of a stable constructor
 -- directly across each back edge. No source-level protocol is assumed.
+import cinch/nominal (GlobalSymbol)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (CHandle, CLambda, CPrimitive, CArgument, CApply, CApplyEff, CInt, CUse, CLocal, CPVar, CCase, CIf, CLet, CoreTerm, CorePattern, core-type)
 import cinch/partial-eval/domain (pe-spine, pe-rebuild-spine, pe-term-nodes, pe-term-max-id, pe-types-closed, pe-has-usage-arrow)
@@ -34,7 +35,7 @@ lookup-step defs name = case hash-map-lookup name defs of
 #[diverges]
 static-step: HashMap String CoreDefinition -> CoreTerm -> Bool
 static-step defs term = case pe-spine term [] of
-  (CUse _ _ name "value" tys, args) -> case lookup-step defs name of
+  (CUse _ _ (GlobalSymbol name) "value" tys, args) -> case lookup-step defs name of
     Some d -> case d.clauses of
       [CoreClause _ pats _] -> list-length args < list-length pats && pe-types-closed tys && all (static-step defs) args
       _ -> False
@@ -52,7 +53,7 @@ strip-fixed: List CoreTerm -> List CoreTerm -> Option (List CoreTerm)
 strip-fixed fixed args = case (fixed, args) of
   ([], _) -> Some args
   (x : xs, y : ys) -> case (pe-spine x [], pe-spine y []) of
-    ((CUse _ _ a "value" ts, as1), (CUse _ _ b "value" us, as2)) | a == b && same-actuals ts us ->
+    ((CUse _ _ (GlobalSymbol a) "value" ts, as1), (CUse _ _ (GlobalSymbol b) "value" us, as2)) | a == b && same-actuals ts us ->
       (case strip-fixed as1 as2 of Some [] -> strip-fixed xs ys; _ -> None)
     _ -> None
   _ -> None
@@ -67,7 +68,7 @@ scalar defs nid term =
         CApplyEff sp t row f x -> CApplyEff sp t row (scalar defs nid f) (scalar defs nid x)
         _ -> term)
   in case pe-spine term [] of
-    (CUse sp _ name "value" tys, args) -> case lookup-step defs name of
+    (CUse sp _ (GlobalSymbol name) "value" tys, args) -> case lookup-step defs name of
       Some d -> case d.clauses of
         [CoreClause _ _ body] | pe-mentions-global name body -> descend True
         _ -> case pe-static-view sp nid d tys [] args of
@@ -102,8 +103,8 @@ factory-view keys args term = case term of
   CLet _ _ id _ _ value body ->
     if any (\k -> term-uses-id k value) keys then None else factory-view (id : keys) (value : args) body
   _ -> case pe-spine term [] of
-    (CUse sp ty name "constructor" ts, fields) -> case factory-fields (reverse keys) (reverse args) fields of
-      Some actual -> pe-rebuild-spine sp (CUse sp ty name "constructor" ts) actual
+    (CUse sp ty (GlobalSymbol name) "constructor" ts, fields) -> case factory-fields (reverse keys) (reverse args) fields of
+      Some actual -> pe-rebuild-spine sp (CUse sp ty (GlobalSymbol name) "constructor" ts) actual
       None -> None
     _ -> None
 
@@ -166,9 +167,9 @@ reference-args openings actuals = case (openings, actuals) of
 resolve-fields: HashMap String CoreDefinition -> CoreTerm -> CoreTerm
 resolve-fields defs term = case term of
   CApply sp t f x -> CApply sp t (resolve-fields defs f) (resolve-fields defs x)
-  CUse sp ty name "external" ts -> case lookup-step defs name of
+  CUse sp ty (GlobalSymbol name) "external" ts -> case lookup-step defs name of
     Some d -> case reference-args d.openings ts of
-      Some pairs | same-shape (substitute pairs (scheme-body d.scheme)) ty -> CUse sp ty name "value" ts
+      Some pairs | same-shape (substitute pairs (scheme-body d.scheme)) ty -> CUse sp ty (GlobalSymbol name) "value" ts
       _ -> term
     None -> term
   _ -> term
@@ -179,7 +180,7 @@ resolve-fields defs term = case term of
 #[diverges]
 packet-value: HashMap String CoreDefinition -> CoreTerm -> Bool
 packet-value defs value = case pe-spine value [] of
-  (CUse _ _ name "constructor" actuals, fields) ->
+  (CUse _ _ (GlobalSymbol name) "constructor" actuals, fields) ->
     pe-types-closed actuals && all (packet-value defs) fields
   _ -> literal value || static-step defs value
 
@@ -190,7 +191,7 @@ packet-body defs fuel term =
     CLet _ _ id _ _ rhs body | packet-value defs rhs ->
       packet-body defs (fuel - 1) (propagate-aliases (hash-map-insert id rhs hash-map-empty) body)
     CCase _ _ value arms -> case pe-spine value [] of
-      (CUse _ _ name "constructor" _, fields) | all (packet-value defs) fields ->
+      (CUse _ _ (GlobalSymbol name) "constructor" _, fields) | all (packet-value defs) fields ->
         (case select-arm name fields arms of
           Some selected -> packet-body defs (fuel - 1) selected
           None -> None)
@@ -225,12 +226,12 @@ packet-fields count body = if count == 0 then Some body else case body of
 
 open-packet: HashMap String CoreDefinition -> Nat -> CoreTerm -> CoreTerm -> Option CoreTerm
 open-packet defs nid value arms = case pe-spine value [] of
-  (CUse sp _ name "value" actuals, args) | any (static-step defs) args && all (packet-value defs) args ->
+  (CUse sp _ (GlobalSymbol name) "value" actuals, args) | any (static-step defs) args && all (packet-value defs) args ->
     (case lookup-step defs name of
       Some d | exit-view d -> case pe-static-view sp nid d actuals [] args of
         Some view -> case packet-body defs 32 view of
           Some packet -> case pe-spine packet [] of
-            (CUse _ _ tag "constructor" _, fields) -> case select-arm tag fields arms of
+            (CUse _ _ (GlobalSymbol tag) "constructor" _, fields) -> case select-arm tag fields arms of
               Some selected -> packet-fields (list-length fields) selected
               None -> None
             _ -> None
@@ -241,7 +242,7 @@ open-packet defs nid value arms = case pe-spine value [] of
 
 consumes-state: Option String -> CoreTerm -> Bool
 consumes-state split arg = case pe-spine arg [] of
-  (CUse _ _ name "constructor" _, _ : _) -> matches-state split name
+  (CUse _ _ (GlobalSymbol name) "constructor" _, _ : _) -> matches-state split name
   _ -> False
 
 -- The case stack lets a constructor return directly into its consumer.
@@ -261,9 +262,9 @@ drive defs plan unrolled fuel nid stack term =
     CLet sp _ id name sc value body ->
       let alias = (\v -> propagate-aliases (hash-map-insert id v hash-map-empty) body)
       in case pe-spine value [] of
-        (CUse loc t tag "constructor" ts, fields) | matches-state plan.split tag && not (all field-value fields) ->
+        (CUse loc t (GlobalSymbol tag) "constructor" ts, fields) | matches-state plan.split tag && not (all field-value fields) ->
           (case parameters loc nid fields of
-            (_, refs) -> case pe-rebuild-spine loc (CUse loc t tag "constructor" ts) refs of
+            (_, refs) -> case pe-rebuild-spine loc (CUse loc t (GlobalSymbol tag) "constructor" ts) refs of
               Some pair ->
                 let copy = alias pair in
                 if term-uses-id id copy then None else
@@ -272,7 +273,7 @@ drive defs plan unrolled fuel nid stack term =
         -- Normalize a closed transition in the strict binding that
         -- receives its result. Only continue if the same state constructor
         -- reappears. The field bindings above retain evaluation order.
-        (CUse loc _ update "value" tys, xs) | any (consumes-state plan.split) xs ->
+        (CUse loc _ (GlobalSymbol update) "value" tys, xs) | any (consumes-state plan.split) xs ->
           (case lookup-step defs update of
             Some d | exit-view d -> case pe-static-view loc nid d tys [] xs of
               Some view -> case drive defs plan unrolled (fuel - 1) (pe-term-max-id view + 1) [] view of
@@ -283,7 +284,7 @@ drive defs plan unrolled fuel nid stack term =
             _ -> None)
         _ ->
           let safe = case pe-spine value [] of
-                (CUse _ _ tag "constructor" _, fields) -> matches-state plan.split tag || list-length fields == 0
+                (CUse _ _ (GlobalSymbol tag) "constructor" _, fields) -> matches-state plan.split tag || list-length fields == 0
                 _ -> (case value of CLocal _ _ _ _ [] -> True; _ -> static-step defs value)
           in if safe then
             let copy = alias value in if term-uses-id id copy then None else go stack copy
@@ -291,15 +292,15 @@ drive defs plan unrolled fuel nid stack term =
             Some b -> Some (CLet sp (core-type b) id name sc (scalar defs nid value) b)
             None -> None
     _ -> case (pe-spine term [], stack) of
-      ((CUse sp _ name "value" _, args), []) | name == plan.source.name ->
+      ((CUse sp _ (GlobalSymbol name) "value" _, args), []) | name == plan.source.name ->
         if unrolled then None else
         (case strip-fixed plan.fixed args of
           Some dynamic ->
-            let head = CUse sp plan.ty plan.target "value" [] in
+            let head = CUse sp plan.ty (GlobalSymbol plan.target) "value" [] in
             (case (plan.split, reverse dynamic) of
               (None, _) -> pe-rebuild-spine sp head dynamic
               (Some tag, state : rest) -> case pe-spine state [] of
-                (CUse _ _ ctor "constructor" _, fields) | ctor == tag -> pe-rebuild-spine sp head (reverse rest <> fields)
+                (CUse _ _ (GlobalSymbol ctor) "constructor" _, fields) | ctor == tag -> pe-rebuild-spine sp head (reverse rest <> fields)
                 -- Try a single residual iteration on a different nullary
                 -- constructor. It must terminate without another back edge.
                 (CUse _ _ _ "constructor" _, []) -> case pe-static-view sp nid plan.source [] [] args of
@@ -308,11 +309,11 @@ drive defs plan unrolled fuel nid stack term =
                 _ -> None
               _ -> None)
           None -> None)
-      ((CUse _ _ name "constructor" _, args), arms : rest) ->
+      ((CUse _ _ (GlobalSymbol name) "constructor" _, args), arms : rest) ->
         (case select-arm name args arms of
           Some selected -> go rest selected
           None -> None)
-      ((CUse sp _ name "value" tys, args), _ : _) -> case lookup-step defs name of
+      ((CUse sp _ (GlobalSymbol name) "value" tys, args), _ : _) -> case lookup-step defs name of
         Some d -> case pe-static-view sp nid d tys [] args of
           Some view -> drive defs plan unrolled (fuel - 1) (pe-term-max-id view + 1) stack view
           None -> None
@@ -320,7 +321,7 @@ drive defs plan unrolled fuel nid stack term =
       -- A result projection can immediately destructure the state too.
       -- Expose its case before rebuilding a heap object at the exit.
       -- Keep the original application if the view cannot be reduced.
-      ((CUse sp _ name "value" tys, args), []) | any (consumes-state plan.split) args ->
+      ((CUse sp _ (GlobalSymbol name) "value" tys, args), []) | any (consumes-state plan.split) args ->
         (case lookup-step defs name of
           Some d | exit-view d ->
             (case pe-static-view sp nid d tys [] args of
@@ -337,8 +338,8 @@ specialize defs d target sp nid fixed dynamic = case (reverse dynamic, final-arr
   (state : rest, Some last) ->
     let initial = case factory-view [] [] (scalar defs nid state) of Some value -> value; None -> state
         (split, inputs, rebuild) = case pe-spine initial [] of
-          (CUse loc t tag "constructor" ts, fields) | list-length fields > 0 && list-length fields <= 8 ->
-            (Some tag, fields, pe-rebuild-spine loc (CUse loc t tag "constructor" ts))
+          (CUse loc t (GlobalSymbol tag) "constructor" ts, fields) | list-length fields > 0 && list-length fields <= 8 ->
+            (Some tag, fields, pe-rebuild-spine loc (CUse loc t (GlobalSymbol tag) "constructor" ts))
           _ -> (None, [state], (\xs -> case xs of [x] -> Some x; _ -> None))
         actual = reverse rest <> inputs
         offset = nid + list-length rest

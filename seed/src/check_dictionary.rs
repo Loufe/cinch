@@ -2498,7 +2498,7 @@ mod tabled_dict_tests {
         InstanceInfo {
             module: module.to_string(),
             name: name.to_string(),
-            base_id: GlobalId(format!("{module}.{name}").into()),
+            base_id: GlobalId::from_parts(module, name),
             base: false,
             implicit: true,
             resolve_ladder: None,
@@ -2797,7 +2797,7 @@ mod tabled_dict_tests {
         let Solved(DictExpr::Instance(_, args, _)) = result else { panic!("root did not resume") };
         assert_eq!(r.uni.zonk(&slot), Ty::Int);
         let ids: Vec<_> = args.iter().map(|arg| match arg {
-            DictExpr::Instance(id, _, _) => id.0.as_str(),
+            DictExpr::Instance(id, _, _) => id.as_str(),
             _ => panic!("missing evidence"),
         }).collect();
         assert_eq!(ids, ["M.ChooseInt", "M.ChooseInt", "M.DecideInt"]);

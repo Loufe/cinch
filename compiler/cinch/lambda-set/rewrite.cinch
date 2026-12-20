@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/lambda-set/analysis (LssCtorKnown, LssCtorTop, LssCtx, LssDefInfo, LssDictKnown, LssDictSet, LssDictTop, LssLam, LssLamKnown, LssLamOpen, LssLamSet, LssLamTop)
 import cinch/lambda-set/analysis (LssState, LssVal, lss-all-in-closed-web, lss-apply-lams, lss-bind-all-top, lss-bind-args-lr, lss-bind-pat, lss-bind-pat-list, lss-bot, lss-build-cascade, lss-classify-fields, lss-clauses-have-indirect)
 import cinch/lambda-set/analysis (lss-closure-env-info, lss-closure-is-info, lss-ctor-top-val, lss-env-set, lss-eval-closure-env, lss-eval-dict-use, lss-eval-method, lss-ext-overapply-ok, lss-extract-trivial-partial, lss-filter-excluded)
@@ -90,7 +91,7 @@ lss-add-excluded cid entry excluded =
 
 lss-if-excluded: CoreTerm -> Option (Nat, (String, Option String))
 lss-if-excluded cond = case cond of
-  CPrimitive _ _ op (CArgument _ (CLocal _ _ cid _ []) (CArgument _ (CUse _ _ fname "value" _) rest)) ->
+  CPrimitive _ _ op (CArgument _ (CLocal _ _ cid _ []) (CArgument _ (CUse _ _ (GlobalSymbol fname) "value" _) rest)) ->
     if op == "#closure-is-fn" then Some (cid, (fname, None))
     else if op == "#closure-is" then case rest of
       CArgument _ (CInt _ _ env-text) (CArgumentsEnd _) -> Some (cid, (fname, Some env-text))
@@ -119,7 +120,7 @@ lss-rw-term ctx st env gdicts excluded known-envs can-rw nid sid term = case ter
   CChar _ _ _ -> (term, lss-bot, nid, sid, lss-no-rw)
   CSymbol _ _ _ -> (term, lss-bot, nid, sid, lss-no-rw)
   CUnit _ _ -> (term, lss-bot, nid, sid, lss-no-rw)
-  CUse _ _ gname "value" [] ->
+  CUse _ _ (GlobalSymbol gname) "value" [] ->
     let v = case hash-map-lookup gname (ctx.defs-info) of
           Some info ->
             if info.is-external then
@@ -137,7 +138,7 @@ lss-rw-term ctx st env gdicts excluded known-envs can-rw nid sid term = case ter
             if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then lss-bot
             else lss-top in
     (term, v, nid, sid, lss-no-rw)
-  CUse _ ty cname "constructor" actuals ->
+  CUse _ ty (GlobalSymbol cname) "constructor" actuals ->
     case hash-map-lookup cname (ctx.ctors) of
       Some 0 ->
         if lss-ty-has-arrow ty || any lss-ty-has-arrow actuals then
@@ -147,7 +148,7 @@ lss-rw-term ctx st env gdicts excluded known-envs can-rw nid sid term = case ter
           (term, v, nid, sid + 1, lss-no-rw)
         else (term, lss-bot, nid, sid, lss-no-rw)
       other -> (term, lss-top, nid, sid, lss-no-rw)
-  CUse _ _ dname "dictionary" [] ->
+  CUse _ _ (GlobalSymbol dname) "dictionary" [] ->
     (term, lss-eval-dict-use ctx gdicts dname, nid, sid, lss-no-rw)
   CUse _ _ _ _ _ -> (term, lss-top, nid, sid, lss-no-rw)
   CMethod _ _ _ _ slot _ [ev] ->
@@ -283,7 +284,7 @@ lss-rebuild-app-fallback orig head args =
 lss-rw-app: LssCtx -> LssState -> HashMap Nat LssVal -> HashMap String LssDictSet -> HashMap Nat (List (String, Option String)) -> HashMap Nat (String, List CoreTerm) -> Bool -> Nat -> Nat -> CoreTerm -> (CoreTerm, LssVal, Nat, Nat, LssRwTally)
 lss-rw-app ctx st env gdicts excluded known-envs can-rw nid sid term = case pe-spine term [] of
   (head, args) -> case head of
-    CUse _ _ cname "constructor" _ ->
+    CUse _ _ (GlobalSymbol cname) "constructor" _ ->
       case lss-rw-list ctx st env gdicts excluded known-envs can-rw nid sid args of
         (args1, avals, nid1, sid1, rw1) ->
           let rebuilt = if rw1.rw-changed then lss-rebuild-app-fallback term head args1 else term in
@@ -296,7 +297,7 @@ lss-rw-app ctx st env gdicts excluded known-envs can-rw nid sid term = case pe-s
                       None -> if lss-classify-fields avals == 0 then lss-bot else lss-ctor-top-val in
                 (rebuilt, cv, nid1, sid1 + 1, rw1)
             other -> (rebuilt, lss-top, nid1, sid1, rw1))
-    CUse _ _ gname "value" gactuals ->
+    CUse _ _ (GlobalSymbol gname) "value" gactuals ->
       case lss-rw-list ctx st env gdicts excluded known-envs can-rw nid sid args of
         (args1, avals, nid1, sid1, rw1) ->
           let rebuilt = if rw1.rw-changed then lss-rebuild-app-fallback term head args1 else term in
@@ -360,7 +361,7 @@ lss-rw-app ctx st env gdicts excluded known-envs can-rw nid sid term = case pe-s
                         LssLamKnown [LssLam mfn 0] ->
                           (case hash-map-lookup mfn (ctx.defs-info) of
                             Some info | list-length args <= info.arity || (list-length args > info.arity && lss-is-fun-ty (info.ret-ty)) ->
-                              lss-rebuild-curried-call sp (CUse sp (info.def-ty) mfn "value" []) (info.arity) args1
+                              lss-rebuild-curried-call sp (CUse sp (info.def-ty) (GlobalSymbol mfn) "value" []) (info.arity) args1
                             other -> None)
                         other -> None)
                     else None in
@@ -597,8 +598,8 @@ lss-tie-self-term from dst arity term = case term of
       (head, args) ->
         let args1 = lss-tie-self-list from dst arity args in
         let head1 = case head of
-              CUse sp ty gname role [] | gname == from && role == "value" && list-length args == arity ->
-                CUse sp ty dst role []
+              CUse sp ty (GlobalSymbol gname) role [] | gname == from && role == "value" && list-length args == arity ->
+                CUse sp ty (GlobalSymbol dst) role []
               other -> lss-tie-self-term from dst arity head in
         lss-rebuild-app-fallback term head1 args1
   CApplyEff _ _ _ _ _ ->
@@ -606,8 +607,8 @@ lss-tie-self-term from dst arity term = case term of
       (head, args) ->
         let args1 = lss-tie-self-list from dst arity args in
         let head1 = case head of
-              CUse sp ty gname role [] | gname == from && role == "value" && list-length args == arity ->
-                CUse sp ty dst role []
+              CUse sp ty (GlobalSymbol gname) role [] | gname == from && role == "value" && list-length args == arity ->
+                CUse sp ty (GlobalSymbol dst) role []
               other -> lss-tie-self-term from dst arity head in
         lss-rebuild-app-fallback term head1 args1
   CLet sp ty id name sc rhs b -> CLet sp ty id name sc (lss-tie-self-term from dst arity rhs) (lss-tie-self-term from dst arity b)
@@ -752,7 +753,7 @@ lss-poly-ops ctx st caller env gdicts sid pst ops = case ops of
 lss-poly-app: LssCtx -> LssState -> String -> HashMap Nat LssVal -> HashMap String LssDictSet -> Nat -> LssPolyState -> CoreTerm -> (CoreTerm, LssVal, Nat, LssPolyState, Bool)
 lss-poly-app ctx st caller env gdicts sid pst term = case pe-spine term [] of
   (head, args) -> case head of
-    CUse _ _ cname "constructor" _ ->
+    CUse _ _ (GlobalSymbol cname) "constructor" _ ->
       case lss-poly-terms ctx st caller env gdicts sid pst args of
         (args1, avals, sid1, pst1, rw1) ->
           let rebuilt = if rw1 then lss-rebuild-app-fallback term head args1 else term in
@@ -765,7 +766,7 @@ lss-poly-app ctx st caller env gdicts sid pst term = case pe-spine term [] of
                       None -> if lss-classify-fields avals == 0 then lss-bot else lss-ctor-top-val in
                 (rebuilt, cv, sid1 + 1, pst1, rw1)
             other -> (rebuilt, lss-top, sid1, pst1, rw1))
-    CUse gsp gty gname "value" [] ->
+    CUse gsp gty (GlobalSymbol gname) "value" [] ->
       case lss-poly-terms ctx st caller env gdicts sid pst args of
         (args1, avals, sid1, pst1, rw1) ->
           let n = list-length args in
@@ -783,7 +784,7 @@ lss-poly-app ctx st caller env gdicts sid pst term = case pe-spine term [] of
                     let callee-sigs = lss-val-sigs st 2 callee-pvals in
                     if lss-sigs-sharpen site-sigs callee-sigs then
                       (case lss-poly-get-or-make ctx gname site-sigs eff-b pst1 of
-                        (Some cname, next-pst) -> (CUse gsp gty cname "value" [], next-pst, True)
+                        (Some cname, next-pst) -> (CUse gsp gty (GlobalSymbol cname) "value" [], next-pst, True)
                         (None, next-pst) -> (head, next-pst, False))
                     else (head, pst1, False)
                   other -> (head, pst1, False))
@@ -846,7 +847,7 @@ lss-poly-term ctx st caller env gdicts sid pst term = case term of
   CChar _ _ _ -> (term, lss-bot, sid, pst, False)
   CSymbol _ _ _ -> (term, lss-bot, sid, pst, False)
   CUnit _ _ -> (term, lss-bot, sid, pst, False)
-  CUse _ _ gname "value" [] ->
+  CUse _ _ (GlobalSymbol gname) "value" [] ->
     let v = case hash-map-lookup gname (ctx.defs-info) of
           Some info ->
             if info.arity == 0 then
@@ -857,10 +858,10 @@ lss-poly-term ctx st caller env gdicts sid pst term = case term of
             if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then lss-bot
             else lss-top in
     (term, v, sid, pst, False)
-  CUse _ _ cname "constructor" _ ->
+  CUse _ _ (GlobalSymbol cname) "constructor" _ ->
     let v = case hash-map-lookup cname (ctx.ctors) of Some 0 -> lss-bot; other -> lss-top in
     (term, v, sid, pst, False)
-  CUse _ _ dname "dictionary" [] ->
+  CUse _ _ (GlobalSymbol dname) "dictionary" [] ->
     (term, lss-eval-dict-use ctx gdicts dname, sid, pst, False)
   CUse _ _ _ _ _ -> (term, lss-top, sid, pst, False)
   CMethod _ _ _ _ slot _ [ev] ->

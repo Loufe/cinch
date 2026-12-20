@@ -121,6 +121,26 @@ fn a_plain_export_does_not_name_a_positional_constructor() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A constructor named on its own in the export list is exported as that
+/// constructor, beside a plain export of its type: the importer builds
+/// with it, and a sibling constructor the list leaves out stays home.
+#[test]
+fn a_constructor_named_on_its_own_is_exported() {
+    let shapes = common::cinch_corpus::source("export_forms", "a_constructor_named_on_its_own_is_exported");
+    let main = common::cinch_corpus::source("export_forms", "a_constructor_named_on_its_own_is_exported_2");
+    let dir = common::project("export_lone_ctor", &[("Shapes.cinch", shapes), ("Main.cinch", main)]);
+    let code = common::run_executable(&dir, "Main.cinch")
+        .unwrap_or_else(|error| panic!("a constructor exported by name is not usable by its importer: {error}"));
+    assert_eq!(code, 0, "the program's checks report {code}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let unlisted = common::cinch_corpus::source("export_forms", "a_constructor_named_on_its_own_is_exported_3");
+    let dir = common::project("export_lone_ctor_unlisted", &[("Shapes.cinch", shapes), ("Main.cinch", unlisted)]);
+    let error = common::check(&dir, "Main.cinch").expect_err("a constructor the export list leaves out stays home");
+    assert!(error.contains("Rect"), "the refusal names the constructor: {error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Each exported type records the form the source wrote, and the type
 /// name is exported in both forms: an importer of the abstract one still
 /// names it in a signature.

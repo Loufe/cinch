@@ -61,9 +61,16 @@ data MetaVal
   | MVClo: String -> String -> List MetaVal -> List (List Pat, Expr) -> MetaVal
   | MVBuiltin: String -> List MetaVal -> MetaVal
 
--- | Immutable store mapping normalized table names to deduplicated row lists.
+-- Insert at the head and restore declaration order only on reads. A
+-- bucket narrows the candidates, never decides equality or table order.
+data MetaRows = {
+  newest: List (List (String, MetaVal)),
+  buckets: HashMap String (List (List (String, MetaVal))),
+  row-count: Nat,
+}
+
 data MetaTableStore = {
-  store-map: HashMap String (List (List (String, MetaVal))),
+  store-map: HashMap String MetaRows,
 }
 
 -- | Rule execution site matching `data/reflect.RuleSite`.
@@ -101,7 +108,7 @@ normalize-table-name raw =
 
 table-rows: String -> MetaTableStore -> List (List (String, MetaVal))
 table-rows name (MetaTableStore tbl) = case hash-map-lookup (normalize-table-name name) tbl of
-  Some rows -> rows
+  Some rows -> reverse rows.newest
   None ->
     -- Also check unqualified short name (last `/`-segment) for user tables.
     let short = last-seg (string-split-on "/" (normalize-table-name name)) in
@@ -113,23 +120,32 @@ table-rows name (MetaTableStore tbl) = case hash-map-lookup (normalize-table-nam
 last-seg: List String -> String
 last-seg xs = from-option "" (last xs)
 
-find-short-table: String -> List (String, List (List (String, MetaVal))) -> Option (List (List (String, MetaVal)))
+find-short-table: String -> List (String, MetaRows) -> Option (List (List (String, MetaVal)))
 find-short-table short entries = case find (\(k, _) -> last-seg (string-split-on "/" k) == short) entries of
-  Some (_, rows) -> Some rows
+  Some (_, rows) -> Some (reverse rows.newest)
   None -> None
 
 table-insert-row: String -> List (String, MetaVal) -> MetaTableStore -> MetaTableStore
 table-insert-row name row (MetaTableStore tbl) =
   let key = normalize-table-name name in
-  let existing = case hash-map-lookup key tbl of Some rs -> rs; None -> [] in
-  if any (meta-row-eq row) existing then MetaTableStore tbl
-  else MetaTableStore (hash-map-insert key (existing <> [row]) tbl)
+  let current = case hash-map-lookup key tbl of
+        Some rs -> rs
+        None -> MetaRows [] hash-map-empty 0 in
+  -- Int and Nat with the same value compare equal and render alike.
+  -- Delimiter collisions and opaque fields are resolved by meta-row-eq.
+  let index = string-join "/" (map (\(_, v) -> meta-val-render v) row) in
+  let candidates = from-option [] (hash-map-lookup index current.buckets) in
+  if any (meta-row-eq row) candidates then MetaTableStore tbl
+  else
+    let updated = hash-map-insert index (row : candidates) current.buckets
+        rows = MetaRows (row : current.newest) updated (current.row-count + 1)
+    in MetaTableStore (hash-map-insert key rows tbl)
 
 table-insert-rows: String -> List (List (String, MetaVal)) -> MetaTableStore -> MetaTableStore
 table-insert-rows name rows store = foldl (\acc r -> table-insert-row name r acc) store rows
 
 table-total-rows: MetaTableStore -> Nat
-table-total-rows (MetaTableStore tbl) = foldl (\acc (_, rows) -> acc + list-length rows) 0 (hash-map-to-list tbl)
+table-total-rows (MetaTableStore tbl) = foldl (\acc (_, rows) -> acc + rows.row-count) 0 (hash-map-to-list tbl)
 
 #[diverges]
 meta-row-eq: List (String, MetaVal) -> List (String, MetaVal) -> Bool

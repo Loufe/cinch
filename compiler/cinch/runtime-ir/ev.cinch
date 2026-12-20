@@ -1,3 +1,4 @@
+import cinch/nominal (GlobalSymbol)
 import cinch/runtime-ir/resume (prepare-resumptions)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
@@ -6,7 +7,7 @@ import cinch/core/ops (CoreClause, CoreDefinition, handler-strip-evidence)
 import cinch/core/grind/simplex (erased-pattern)
 import cinch/foreign
 import cinch/source-emission
-import cinch/runtime-abi (runtime-header-format, runtime-header-frame-rc, runtime-header-frame-released-rc)
+import cinch/runtime-artifact (runtime-header-format, runtime-header-frame-rc, runtime-header-frame-released-rc)
 import cinch/index
 import cinch/instance
 import cinch/type/syntax (KEffect, KFun, KType, UApp, UCon, UFun, UFunEff, UPi, UProofFun, UType, UUsageArrow)
@@ -21,10 +22,10 @@ import cinch/borrow (any-borrowed)
 import cinch/ownership (term-uses-id, frame-let-mode, term-is-unique-alloc)
 import cinch/document
 import data/hash-map (hash-map-lookup)
-import cinch/runtime-ir/plan (RuntimeContext, Writer, arguments, arity, call, cat, constructor, data-declaration, definition-parameters, definition-uses-ev, entry, ev-in-ev-function, fresh, head, insn-parts, insn2, insn3, insn4, insn5, insn6, is-value-type, join, line, line-label, list-null, named, program-borrow-modes, program-returns-unique, proof-stage-arities, row-can-yield, runtime-parameters, source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev, value-llvm, value-llvms, wide-type, with-representations, word-class, worker-definition, worker-linkage, worker-open, writer-program)
+import cinch/runtime-ir/plan (RuntimeContext, Writer, arguments, arity, call, cat, constructor, data-declaration, definition-parameters, entry, ev-in-ev-function, fresh, head, insn-parts, insn2, insn3, insn4, insn5, insn6, is-value-type, join, line, line-label, list-null, named, program-borrow-modes, program-returns-unique, proof-stage-arities, row-can-yield, runtime-parameters, source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev, value-llvm, value-llvms, wide-type, with-representations, word-class, WorkerBinding, worker-binding, worker-definition, worker-linkage, worker-open, writer-program)
 import cinch/runtime-ir/llvm (all-i64-llvms, apply-ret-needs-sret, class-vector, closure-word-classes, constructor-context, constructor-tag, count-op, data-descriptor, description-escaped, description-field, final-result, load-word, payload-words, request-data, request-shape-for, runtime-source-closure, shape-description, store-fields, store-typed, typed-words, unsupported, val-code, wide-code)
 import cinch/runtime-ir/ownership (alloc-last-type, alloc-unbox-handle, apply-one, arena-err-helper, arena-helper-symbol, arena-ok-helper, bool-at-slot, case-scrutinee-only, count-line, deferred-value, emit-bubble-walk, emit-yield-guard, ev-label-hash, field-words, in-loop-locals, program-imported-borrows, reader-run-action, reader-unbox, request-layout, runtime-source-let, single-direct-move-slot, term-fields, term-has-val-auto-mut, term-types, typed-arguments, typed-call, typed-values, unwrap-let-var)
-import cinch/runtime-ir/array (capture-pairs, capture-types, capture-values, definition-has-poly-ev, ev-apply-words, ev-unpack-args, pattern-types, program-consumed-params, rec-needs-closure, take-types, value-param-llvms, value-sret-info)
+import cinch/runtime-ir/array (capture-pairs, capture-types, capture-values, ev-apply-words, ev-unpack-args, pattern-types, program-consumed-params, rec-needs-closure, take-types, value-param-llvms, value-sret-info)
 import cinch/runtime-ir/foreign (drop-typed-fields-rev, ev-lookup-op-slot, ev-op-sig, ev-row-first-label, frame-rhs-shape, lambda-parameters, program-frame-borrows, subst-given-ev, subst-given-evs)
 import cinch/runtime-ir/alloc (ExprHooks, allocate-typed, captures-from-patterns, closure, closure-with, concrete-ctor-descriptor, demand-worker, fresh-scoped, materialize-value-ptr, request-demand, store-typed-slots, trace-site)
 
@@ -33,7 +34,7 @@ export ev-let-yielding, arena-helper-worker, emit-let, ev-catch-dispatch-worker,
 #[diverges]
 subst-given-term: String -> CoreEvidence -> CoreTerm -> CoreTerm -> CoreTerm
 subst-given-term sym replacement fallback term = case term of
-  CUse sp ty name role actuals -> if role == "dictionary" && name == sym then fallback else term
+  CUse sp ty (GlobalSymbol name) role actuals -> if role == "dictionary" && name == sym then fallback else term
   CQualifiedUse sp ty name role actuals evs -> CQualifiedUse sp ty name role actuals (subst-given-evs sym replacement evs)
   CMethod sp ty name owner slot actuals evs -> CMethod sp ty name owner slot actuals (subst-given-evs sym replacement evs)
   CApply sp ty f x -> CApply sp ty (subst-given-term sym replacement fallback f) (subst-given-term sym replacement fallback x)
@@ -116,11 +117,11 @@ try-frame-partial-closure: ExprHooks -> List CoreDefinition -> List Local -> Wri
 try-frame-partial-closure hooks definitions locals w sp id ty rhs body mode =
   let inner = unwrap-rhs-casts rhs in
   case head inner of
-    CUse _ _ name "value" actuals ->
-      (case worker-definition name w of
-        Some d ->
+    CUse _ _ (GlobalSymbol name) "value" actuals ->
+      (case worker-binding name w of
+        Some (WorkerBinding d uses-ev _) ->
           let has-givens = (case scheme-requirements (d.scheme) of [] -> False; other -> True) in
-          if has-givens || definition-has-poly-ev d || definition-uses-ev d || wide-type (w.context) (final-result (scheme-body (d.scheme))) then None
+          if has-givens || uses-ev || wide-type (w.context) (final-result (scheme-body (d.scheme))) then None
           else
             let params = definition-parameters d
                 count = list-length params
@@ -208,7 +209,7 @@ try-move-into-alloc hooks definitions locals w id ty value body =
           None -> None)
       None -> None)
     other -> case head body of
-      CUse at cty cname role actuals | (role == "constructor") ->
+      CUse at cty (GlobalSymbol cname) role actuals | (role == "constructor") ->
         let args = arguments body [] in
         (case single-direct-move-slot id args 0 of
           None -> None
@@ -249,7 +250,7 @@ try-move-into-call: ExprHooks -> List CoreDefinition -> List Local -> Writer -> 
 try-move-into-call hooks definitions locals w id ty value body =
   if not (value-llvm (w.context) ty == "i64") then None
   else case head body of
-    CUse at cty cname role actuals | role /= "constructor" ->
+    CUse at cty (GlobalSymbol cname) role actuals | role /= "constructor" ->
       let args = arguments body [] in
       (case single-direct-move-slot id args 0 of
         None -> None
@@ -295,6 +296,12 @@ eval-let-body-live-inner hooks definitions locals w id ty value is-uniq body =
 try-sink-partial-escape: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> Nat -> String -> Scheme -> CoreTerm -> CoreTerm -> Option (Writer, String)
 try-sink-partial-escape hooks definitions locals w sp id name sc rhs body =
   case (scheme-params sc, scheme-requirements sc, deferred-value (writer-program w) rhs, body) of
+    -- An immediately scrutinized binding is not an escape. Lower the
+    -- producer with the ordinary case path so both local and imported
+    -- result workers retain their specialized representation.
+    ([], [], _, CCase at ty (CLocal _ _ key _ []) alternatives)
+      | key == id && not (term-uses-id id alternatives) && not (term-can-yield rhs) ->
+      Some (hooks.hook-expr definitions locals w (CCase at ty rhs alternatives))
     ([], [], Some plan, CIf isp ity cond yes no) | not (term-uses-id id cond) && not (term-can-yield rhs) ->
       let in-yes = term-uses-id id yes in
       let in-no = term-uses-id id no in

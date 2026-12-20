@@ -10,21 +10,23 @@
 -- original unmasked `src: Bytes` and re-enters `lex-source-slice` +
 -- `parse-expr` for each `${ expr }` hole with exact file-relative spans.
 
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import algebra/bits ((&), (|), (^), (<<), (>>))
 import algebra/semigroup
 import cinch/ast
 import cinch/ast/codec (source-expression-children)
+import cinch/parse/boundary (scan-quoted, skip-block-comment, skip-line-comment)
 import cinch/parse/token (Fix)
 import cinch/parse/type (PBad, POk, Ps, is-punct-t, sp-of)
 import data/bool
 import data/bytes
 import data/list
 import data/machine (
-  checked-u64-to-i64, le-u64, lt-u64, max-bound-u64, u8-to-u64,
-  wrapping-add-u64, wrapping-i64-to-u64, wrapping-mul-u64,
+  le-u64, lt-u64, u8-to-u64,
+  wrapping-add-u64, wrapping-mul-u64,
   wrapping-sub-u8, wrapping-u64-to-u8, wrapping-u64-to-u32
 )
-import data/nat (checked-nat-to-i64, nat-from-i64, saturating-sub)
+import data/nat (saturating-sub)
 import data/option (None, Option, Some)
 import data/string
 import relation/eq ((==), (/=))
@@ -73,16 +75,6 @@ data IslandScan = {
   open-span: Span,
   close-span: Span,
 }
-
-island-nat-to-u64: Nat -> U64
-island-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
-
-island-u64-to-nat: U64 -> Nat
-island-u64-to-nat u = case checked-u64-to-i64 u of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
-  None -> 0
 
 b-at: Bytes -> Nat -> U8
 b-at src idx = if idx < bytes-len src then bytes-get-u8 src idx else 0
@@ -154,15 +146,10 @@ is-bang-island-at src idx =
       b-at src (idx + 1 + k) == 123
     else False
 
-#[diverges]
-bytes-may-have-island: Bytes -> Nat -> Bool
-bytes-may-have-island src idx =
-  if idx >= bytes-len src then False
-  else
-    let b = b-at src idx in
-    if b == 96 then True
-    else if b == 33 && (b-at src (idx + 1) == 123 || b-at src (idx + 1) == 35) then True
-    else bytes-may-have-island src (idx + 1)
+bytes-may-have-island: Bytes -> Bool
+bytes-may-have-island src =
+  let end = bytes-len-i64 src in
+  bytes-find-byte-from src 0 end 96 >= 0 || bytes-find-byte-from src 0 end 33 >= 0
 
 #[diverges]
 skip-dashes: Bytes -> Nat -> Nat
@@ -387,7 +374,7 @@ scan-raw-island-at: Bytes -> Nat -> U64 -> U64 -> Option IslandScan
 scan-raw-island-at src bang-idx line col =
   let b0 = b-at src bang-idx in
   if b0 == 96 then
-    let open-sp = Span (island-nat-to-u64 bang-idx) (island-nat-to-u64 (bang-idx + 1)) line col in
+    let open-sp = Span (nat-to-u64-clamped bang-idx) (nat-to-u64-clamped (bang-idx + 1)) line col in
     let (i1, l1, c1) = step-byte src bang-idx line col in
     scan-island-loop src ModeBacktick i1 l1 c1 1 open-sp i1 l1 c1 [] [] []
   else if b0 == 33 then
@@ -397,7 +384,7 @@ scan-raw-island-at src bang-idx line col =
     in if b-at src brace-idx /= 123 then None
     else
       let (bi, bl, bc) = step-n-bytes src (bang-idx + 1) l1 c1 hashes in
-      let open-sp = Span (island-nat-to-u64 bi) (island-nat-to-u64 (bi + 1)) bl bc in
+      let open-sp = Span (nat-to-u64-clamped bi) (nat-to-u64-clamped (bi + 1)) bl bc in
       let (body-i, body-l, body-c) = step-byte src bi bl bc in
       scan-island-loop src (ModeBraced hashes) body-i body-l body-c 1 open-sp body-i body-l body-c [] [] []
   else None
@@ -428,8 +415,8 @@ scan-island-loop src mode idx line col depth open-sp seg-start seg-line seg-col 
           let (i2, l2, c2) = step-n-bytes src idx line col 2 in
           scan-island-loop src mode i2 l2 c2 depth open-sp seg-start seg-line seg-col (96 : rev-bs) rev-parts rev-holes
         else if b == 96 then
-          let seg-sp = Span (island-nat-to-u64 seg-start) (island-nat-to-u64 idx) seg-line seg-col
-              close-sp = Span (island-nat-to-u64 idx) (island-nat-to-u64 (idx + 1)) line col
+          let seg-sp = Span (nat-to-u64-clamped seg-start) (nat-to-u64-clamped idx) seg-line seg-col
+              close-sp = Span (nat-to-u64-clamped idx) (nat-to-u64-clamped (idx + 1)) line col
           in Some (IslandScan {
             parts = reverse ((finish-part-str rev-bs, seg-sp) : rev-parts),
             holes = reverse rev-holes,
@@ -442,9 +429,9 @@ scan-island-loop src mode idx line col depth open-sp seg-start seg-line seg-col 
         if b == 125 then
           if hashes > 0 then
             if hashes-follow src (idx + 1) hashes then
-              let seg-sp = Span (island-nat-to-u64 seg-start) (island-nat-to-u64 idx) seg-line seg-col
+              let seg-sp = Span (nat-to-u64-clamped seg-start) (nat-to-u64-clamped idx) seg-line seg-col
                   end-i = idx + 1 + hashes
-                  close-sp = Span (island-nat-to-u64 idx) (island-nat-to-u64 end-i) line col
+                  close-sp = Span (nat-to-u64-clamped idx) (nat-to-u64-clamped end-i) line col
               in Some (IslandScan {
                 parts = reverse ((finish-part-str rev-bs, seg-sp) : rev-parts),
                 holes = reverse rev-holes,
@@ -454,8 +441,8 @@ scan-island-loop src mode idx line col depth open-sp seg-start seg-line seg-col 
               })
             else scan-island-common src mode idx line col depth open-sp seg-start seg-line seg-col rev-bs rev-parts rev-holes
           else if depth <= 1 then
-            let seg-sp = Span (island-nat-to-u64 seg-start) (island-nat-to-u64 idx) seg-line seg-col
-                close-sp = Span (island-nat-to-u64 idx) (island-nat-to-u64 (idx + 1)) line col
+            let seg-sp = Span (nat-to-u64-clamped seg-start) (nat-to-u64-clamped idx) seg-line seg-col
+                close-sp = Span (nat-to-u64-clamped idx) (nat-to-u64-clamped (idx + 1)) line col
             in Some (IslandScan {
               parts = reverse ((finish-part-str rev-bs, seg-sp) : rev-parts),
               holes = reverse rev-holes,
@@ -493,12 +480,12 @@ scan-island-common src mode idx line col depth open-sp seg-start seg-line seg-co
     let (i3, l3, c3) = step-n-bytes src idx line col 3 in
     scan-island-loop src mode i3 l3 c3 depth open-sp seg-start seg-line seg-col (123 : 36 : rev-bs) rev-parts rev-holes
   else if b == 36 && b-at src (idx + 1) == 123 then
-    let seg-sp = Span (island-nat-to-u64 seg-start) (island-nat-to-u64 idx) seg-line seg-col in
+    let seg-sp = Span (nat-to-u64-clamped seg-start) (nat-to-u64-clamped idx) seg-line seg-col in
     let (h-start, h-line, h-col) = step-n-bytes src idx line col 2 in
     case scan-cinch-hole src h-start h-line h-col 1 of
       None -> None
       Some (h-end, after-i, after-l, after-c) ->
-        let h-sp = Span (island-nat-to-u64 h-start) (island-nat-to-u64 h-end) h-line h-col
+        let h-sp = Span (nat-to-u64-clamped h-start) (nat-to-u64-clamped h-end) h-line h-col
             hole = IslandHoleSlice { start-byte = h-start, end-byte = h-end, span = h-sp }
         in scan-island-loop src mode after-i after-l after-c depth open-sp after-i after-l after-c [] ((finish-part-str rev-bs, seg-sp) : rev-parts) (hole : rev-holes)
   else
@@ -556,61 +543,63 @@ push-raw-range src cur end-i rev-bs =
   if cur >= end-i then rev-bs
   else push-raw-range src (cur + 1) end-i (b-at src cur : rev-bs)
 
-#[diverges]
-push-masked-interior: Bytes -> Nat -> Nat -> List U8 -> List U8
-push-masked-interior src cur end-i rev-bs =
-  if cur >= end-i then rev-bs
-  else
-    let b = b-at src cur
-        out-b = (if b == 10 || b == 13 then b else 32: U8)
-    in push-masked-interior src (cur + 1) end-i (out-b : rev-bs)
-
-emit-masked-island: Bytes -> Nat -> Nat -> List U8 -> List U8
-emit-masked-island src bang-idx end-i rev-bs =
-  let acc1 = 123 : 33 : rev-bs
-      acc2 = push-masked-interior src (bang-idx + 2) (saturating-sub end-i 1) acc1
-  in 125 : acc2
+-- Only allocate a private copy once a real island has been found.
+-- Keep reading the original for raw text and hole spans. Even backtick
+-- and fenced forms must occupy exactly the same bytes after masking.
+copy-source-range: Bytes -> Nat -> Nat -> Bytes
+copy-source-range src start size =
+  let dst = bytes-new size in
+  if start + size <= bytes-len src && size <= bytes-len dst then
+    let copied = bytes-copy-range dst src 0 start size in dst
+  else dst
 
 #[diverges]
-mask-walk: Bytes -> Nat -> U64 -> U64 -> Bool -> List U8 -> List U8
-mask-walk src idx line col prev-ident rev-bs =
-  if idx >= bytes-len src then rev-bs
-  else if is-cinch-line-comment-at src idx then
-    let (i1, l1, c1) = skip-to-eol src idx line col in
-    mask-walk src i1 l1 c1 False (push-raw-range src idx i1 rev-bs)
-  else if b-at src idx == 123 && b-at src (idx + 1) == 45 then
-    let (i2, l2, c2) = step-n-bytes src idx line col 2 in
-    case skip-cinch-block-comment src i2 l2 c2 1 of
-      None -> push-raw-range src idx (bytes-len src) rev-bs
-      Some (i3, l3, c3) -> mask-walk src i3 l3 c3 False (push-raw-range src idx i3 rev-bs)
-  else if b-at src idx == 34 then
-    let (i1, l1, c1) = step-byte src idx line col in
-    case skip-cinch-string src i1 l1 c1 of
-      None -> push-raw-range src idx (bytes-len src) rev-bs
-      Some (i2, l2, c2) -> mask-walk src i2 l2 c2 False (push-raw-range src idx i2 rev-bs)
-  else if is-cinch-char-lit-at src idx then
-    let (i1, l1, c1) = step-byte src idx line col in
-    case skip-cinch-char src i1 l1 c1 of
-      None -> push-raw-range src idx (bytes-len src) rev-bs
-      Some (i2, l2, c2) -> mask-walk src i2 l2 c2 False (push-raw-range src idx i2 rev-bs)
-  else if prev-ident && (is-bang-island-at src idx || b-at src idx == 96) then
-    case scan-raw-island-at src idx line col of
-      Some scan | scan.end-byte >= idx + 3 ->
-        let (_, l2, c2) = step-n-bytes src idx line col (saturating-sub scan.end-byte idx) in
-        mask-walk src scan.end-byte l2 c2 False (emit-masked-island src idx scan.end-byte rev-bs)
-      _ ->
-        let b = b-at src idx in
-        let (i1, l1, c1) = step-byte src idx line col in
-        mask-walk src i1 l1 c1 (is-ident-byte b) (b : rev-bs)
+mask-interior: Bytes -> Nat -> Nat -> Unit
+mask-interior dst pos end-i =
+  if pos < end-i && pos < bytes-len dst then
+    let b = bytes-get-u8 dst pos in
+    let written = if b == 10 || b == 13 then () else bytes-set-u8 dst pos 32 in
+    mask-interior dst (pos + 1) end-i
+  else ()
+
+mask-island: Bytes -> Nat -> Nat -> Unit
+mask-island dst start last =
+  if start + 1 < last && last < bytes-len dst then
+    let bang = bytes-set-u8 dst start 33 in
+    let brace = bytes-set-u8 dst (start + 1) 123 in
+    let interior = mask-interior dst (start + 2) last in
+    bytes-set-u8 dst last 125
+  else ()
+
+-- Only byte offsets survive masking. Reuse the lexer's byte cursors for
+-- comments and quotes, and track source coordinates only when parsing
+-- the original island for its syntax and hole spans.
+#[diverges]
+mask-walk: Bytes -> Nat -> Bool -> Option Bytes -> Bytes
+mask-walk src idx prev-ident output =
+  let end = bytes-len src in
+  if idx >= end then (case output of None -> src; Some dst -> dst)
   else
-    let b = b-at src idx in
-    let (i1, l1, c1) = step-byte src idx line col in
-    mask-walk src i1 l1 c1 (is-ident-byte b) (b : rev-bs)
+    let b = bytes-get-u8 src idx in
+    if b == 45 && is-cinch-line-comment-at src idx then
+      mask-walk src (skip-line-comment src (idx + 2) end) False output
+    else if b == 123 && b-at src (idx + 1) == 45 then
+      mask-walk src (skip-block-comment src (idx + 2) end 1) False output
+    else if b == 34 || (b == 39 && is-cinch-char-lit-at src idx) then
+      mask-walk src (scan-quoted src (idx + 1) end b) False output
+    else if prev-ident && (b == 96 || (b == 33 && is-bang-island-at src idx)) then
+      -- Coordinates here are relative to the opener. Only end-byte is used.
+      case scan-raw-island-at src idx 1 1 of
+        Some scan | scan.end-byte >= idx + 3 ->
+          let dst = case output of None -> copy-source-range src 0 end; Some previous -> previous in
+          let masked = mask-island dst idx (saturating-sub scan.end-byte 1) in
+          mask-walk src scan.end-byte False (Some dst)
+        _ -> mask-walk src (idx + 1) False output
+    else mask-walk src (idx + 1) (is-ident-byte b) output
 
 mask-island-source: Bytes -> Bytes
 mask-island-source src =
-  if not (bytes-may-have-island src 0) then src
-  else bytes-from-u8s (reverse (mask-walk src 0 1 1 False []))
+  if bytes-may-have-island src then mask-walk src 0 False None else src
 
 -- ------------------------------------------------------------------
 -- Deterministic 128-bit FNV-1a / `meta-hash64` site hash & hex formatting
@@ -652,7 +641,7 @@ push-hex-loop: U64 -> Nat -> List U8 -> List U8
 push-hex-loop w rem rev-bs =
   if rem == 0 then rev-bs
   else
-    let shift = wrapping-u64-to-u32 (island-nat-to-u64 ((saturating-sub rem 1) * 4)) in
+    let shift = wrapping-u64-to-u32 (nat-to-u64-clamped ((saturating-sub rem 1) * 4)) in
     push-hex-loop w (saturating-sub rem 1) (hex-digit-u8 (w >> shift) : rev-bs)
 
 u64-to-hex: U64 -> String
@@ -676,7 +665,7 @@ push-parts-hash parts rev-bs = case parts of
   [] -> rev-bs
   (s, _) : rest ->
     let sb = string-to-bytes s
-        acc1 = push-u64-le-rev (island-nat-to-u64 (bytes-len sb)) rev-bs
+        acc1 = push-u64-le-rev (nat-to-u64-clamped (bytes-len sb)) rev-bs
         acc2 = push-raw-range sb 0 (bytes-len sb) acc1
     in push-parts-hash rest acc2
 
@@ -710,11 +699,13 @@ hole-tail-clean toks = case toks of
 
 mask-hole-subslice: Bytes -> Bytes -> Nat -> Nat -> Bytes
 mask-hole-subslice src outer-masked h-start h-end =
-  let sub-bytes = bytes-from-u8s (reverse (push-raw-range src h-start h-end []))
+  let sub-bytes = copy-source-range src h-start (saturating-sub h-end h-start)
       masked-sub = mask-island-source sub-bytes
-      prefix-rev = push-raw-range outer-masked 0 h-start []
-      full-rev = push-raw-range masked-sub 0 (bytes-len masked-sub) prefix-rev
-  in bytes-from-u8s (reverse full-rev)
+      combined = copy-source-range outer-masked 0 h-end
+      size = bytes-len masked-sub
+  in if h-start + size <= bytes-len combined then
+    let copied = bytes-copy-range combined masked-sub h-start 0 size in combined
+  else combined
 
 #[diverges]
 parse-one-hole:
@@ -725,8 +716,8 @@ parse-one-hole:
   IslandHoleSlice ->
   Option Expr
 parse-one-hole parse-expr-fn src lex-src fix hole =
-  let hs = island-nat-to-u64 hole.start-byte
-      he = island-nat-to-u64 hole.end-byte
+  let hs = nat-to-u64-clamped hole.start-byte
+      he = nat-to-u64-clamped hole.end-byte
       hl = span-line hole.span
       hole-lex-src = mask-hole-subslice src lex-src hole.start-byte hole.end-byte
   in case lex-source-slice hole-lex-src hs he hl of
@@ -781,7 +772,7 @@ try-parse-syntax-island:
 try-parse-syntax-island parse-expr-fn value bang-tok rest src fix =
   case value of
     EVar tag-sp tag-name ->
-      let bang-pos = island-u64-to-nat (span-start (sp-of bang-tok)) in
+      let bang-pos = u64-to-nat-clamped (span-start (sp-of bang-tok)) in
       if lt-virtual bang-tok || not (is-bang-island-at src bang-pos || b-at src bang-pos == 96) then None
       else
         case rest of
@@ -789,7 +780,7 @@ try-parse-syntax-island parse-expr-fn value bang-tok rest src fix =
             case scan-raw-island-at src bang-pos (span-line (sp-of bang-tok)) (span-col (sp-of bang-tok)) of
               None -> Some PBad
               Some scan ->
-                let end-u64 = island-nat-to-u64 scan.end-byte
+                let end-u64 = nat-to-u64-clamped scan.end-byte
                     after-toks = drop-tokens-until-byte rest end-u64
                     lex-src = mask-island-source src
                 in case parse-all-holes parse-expr-fn src lex-src fix scan.holes [] of

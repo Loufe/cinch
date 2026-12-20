@@ -55,14 +55,14 @@ fn actual_native_cabi_declaration_getter_and_consumer() {
         let mut collector = bootstrap::BootstrapContext::from_env();
         collector.root = root.to_path_buf();
         let source_inputs = collector.collect_compiler_sources(Some(&authority)).unwrap();
-        let selected_source = source_inputs.get("cinch/runtime-abi.cinch").unwrap();
+        let selected_source = source_inputs.get("cinch/runtime-artifact.cinch").unwrap();
         let rendered = std::str::from_utf8(selected_source).unwrap();
         assert!(rendered.contains(common::cinch_corpus::source("runtime_producer", "actual_native_cabi_declaration_getter_and_consumer")));
         use bootstrap::runtime_abi_manifest as shared;
         fs::write(output.join("Cinch.RuntimeAbi.selected.cinch"), selected_source).unwrap();
         let logical_inputs = collector.collect_compiler_sources(None).unwrap();
         fs::write(output.join("Cinch.RuntimeAbi.logical.cinch"),
-            logical_inputs.get("cinch/runtime-abi.cinch").unwrap()).unwrap();
+            logical_inputs.get("cinch/runtime-artifact.cinch").unwrap()).unwrap();
         let artifact = SelectedRuntimeArtifact::from_authority_for_profile(&authority, &profile).unwrap();
         let source = common::cinch_corpus::source("runtime_producer", "actual_native_cabi_declaration_getter_and_consumer_2");
         let checked = cinch::driver::check_sources_profile_with_source(source, "NativeDecl.cinch", &profile).unwrap()
@@ -175,7 +175,7 @@ fn actual_native_runtime_allocator_caller_and_fail_closed_authority() {
         let mut collector = bootstrap::BootstrapContext::from_env();
         collector.root = root.to_path_buf();
         let source_inputs = collector.collect_compiler_sources(Some(&authority)).unwrap();
-        let selected_source = source_inputs.get("cinch/runtime-abi.cinch").unwrap();
+        let selected_source = source_inputs.get("cinch/runtime-artifact.cinch").unwrap();
         assert!(String::from_utf8_lossy(selected_source).contains("runtime-selected-provider = Some"));
         fs::write(output.join("Cinch.RuntimeAbi.selected.cinch"), selected_source).unwrap();
 

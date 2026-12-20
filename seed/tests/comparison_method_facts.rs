@@ -53,8 +53,8 @@ fn run(mut program: Program) -> i32 {
     // The direct multi-module library API may omit the entry. Use the same
     // mathematical-Int exit conversion as the ordinary driver's adapter.
     if program.main.is_none() {
-        let id = GlobalId("Main.comparison-test-exit".into());
-        program.fns.push(FnDef { id: id.clone(), params: vec![], body: Core::App(Box::new(Core::Prim(PrimOp::Int(IntOp::ToI64))), vec![Core::Global(GlobalId("Main.main".into()), vec![])]), prim: None, ctor: None, hints: Default::default(), meta: Default::default(), repr: Default::default() });
+        let id = GlobalId::new("Main.comparison-test-exit");
+        program.fns.push(FnDef { id: id.clone(), params: vec![], body: Core::App(Box::new(Core::Prim(PrimOp::Int(IntOp::ToI64))), vec![Core::Global(GlobalId::new("Main.main"), vec![])]), prim: None, ctor: None, hints: Default::default(), meta: Default::default(), repr: Default::default() });
         program.main = Some(id);
     }
     cinch::driver::run_program(&program, &TargetProfile::native()).unwrap()

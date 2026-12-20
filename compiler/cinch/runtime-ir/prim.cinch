@@ -1,9 +1,10 @@
+import cinch/nominal (GlobalSymbol)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/elaboration (scalar-intrinsic-scheme)
 import cinch/body-contract (ForeignParameter, PrimUseContract, PrimitiveFragment, RuntimePrimVariant, InlinePrimitive)
 import cinch/object (object-unit, llvm-object-symbol, llvm-data-bytes)
-import cinch/core/syntax (CArgument, CArgumentsEnd, CInt, CLet, CLocal, CPrimitive, CString, CUse, CoreData, CoreTerm, OrdinarySlot, ProductSlot, RecordSlot, TransparentData, UnpackedRecord, ValueField, core-constructor-fields, core-data-constructors, core-data-layout, core-type, mutable-borrow)
+import cinch/core/syntax (CArgument, CArgumentsEnd, CInt, CLet, CLocal, CPrimitive, CString, CUse, CoreData, CoreTerm, OrdinarySlot, ProductSlot, RecordSlot, TransparentData, UnpackedRecord, ValueField, core-constructor-fields, core-data-constructors, core-data-layout, core-data-name, core-type, mutable-borrow)
 import cinch/core/ops (CoreClause, CoreDefinition, borrowed-carrier)
 import cinch/foreign
 import cinch/source-emission
@@ -27,7 +28,7 @@ import cinch/document
 import cinch/target (isa-llvm-features)
 import cinch/runtime-ir/plan (Writer, argument-words, arguments, array-symbol, base, call, cat, constructor, data-declaration, decimal-bytes, definition-context, definition-parameters, fresh, global, global-parts, insn-parts, insn2, insn3, insn4, insn5, insn6, is-val-class, is-value-type, join, line, line-label, list-non-empty, named, number, program-arch, program-wasm, program-word-bits, proof-stage-arities, raw-integer, refuse, specialized-name, symbol, type-value-size-align, value-llvm, value-llvms, value-parameters, wide-scalar, wide-type, word-class, worker-definition, worker-linkage, worker-open, writer-program)
 import cinch/runtime-ir/llvm (builtin-classes, class-vector, count-op, data-descriptor, emit-gep-offset, load-word, machine-integer-builtin, nat-runtime-extern, request-data, runtime-number, shape-description, store-fields, term-uses, unsupported, val-code, wide-code, wrapping-worker-plan)
-import cinch/runtime-ir/ownership (inline-arithmetic, inline-nat-sub, any-borrowed-local, apply-one, array-argument-classes, array-head-class, borrowed-local-word, builtin-arguments, builtin-borrow-mask, builtin-result-class, builtin-result-llvm, builtin-saved-tys, compare-typed, compare-word, count-line, deferred-constructor, drop-if, drop-locals, drop-terms, emit-stack-borrow-mut, erased-constructor-call, extract-option-alts, fast-bytes-builtin, foreign-c-parameter-types-for, foreign-c-result, foreign-marshal-one, is-int-const, is-local-id, mvar-argument-classes, mvar-monomorphic, request-layout, request-tuple-shape, resolve-array-op, take-terms, term-types, typed-arguments, typed-call, typed-values, val-refusal, wide-refusal, writer-type-is-deep-unique)
+import cinch/runtime-ir/ownership (writer-type-is-non-nullary-unique, any-borrowed-local, apply-one, array-argument-classes, array-head-class, borrowed-local-word, builtin-arguments, builtin-borrow-mask, builtin-result-class, builtin-result-llvm, builtin-saved-tys, compare-typed, compare-word, count-line, deferred-constructor, drop-if, drop-locals, drop-terms, emit-stack-borrow-mut, erased-constructor-call, extract-option-alts, fast-bytes-builtin, foreign-c-parameter-types-for, foreign-c-result, foreign-marshal-one, is-int-const, is-local-id, mvar-argument-classes, mvar-monomorphic, request-layout, request-tuple-shape, resolve-array-op, take-terms, term-types, typed-arguments, typed-call, typed-values, val-refusal, wide-refusal, writer-type-is-deep-unique, apply-one-returning, inline-arithmetic, inline-nat-sub)
 import cinch/runtime-ir/array (array-binder-field, array-drop-arguments, array-drop-classes, array-element-class, array-list-abi, atomic-runtime-extern, builtin-inline-attr, builtin-result-attr, bytes-access-worker, bytes-access-worker-ex, count-call, description-word, float-compare-word, length-word, mvar-drop-arguments, mvar-runtime-mode, mvar-runtime-operation, pair-classes, par-entry, pattern-types, platform-arguments, platform-drops, prelude-declared-intrinsic, prelude-declared-use, primitive-arguments, primitive-worker-isa, result-binder-fields, scalar-comparison-predicate, scalar-worker-operands, scalar-worker-to-u32, slot-lower, starts-with-dot-range, wrapping-word-worker)
 import cinch/runtime-ir/foreign (ascii-word, comparison, emit-prim-runtime-dispatcher, float-nonneg-word, float-nonzero-word, float-positive-word, float-pred-word, foreign-parameter-types, machine-ordering, ordered-word, primitive-register, primitive-registers, resolve-runtime-value-path, scalar, stack-cell-local, val-array-element, value-align-up, wide-array-element, wide-parallel-refusal)
 import cinch/runtime-ir/alloc (ExprHooks, allocate, allocate-typed, allocate-typed-fields, borrowed-operand, closure, closure-with, demand-worker, emit-load-at, emit-store-at, eval-borrow-args, foreign-result-word, inline-nat-mul, materialize-value-ptr, read-slot, request-demand, scalar-worker-shift, shaped-allocation)
@@ -624,12 +625,18 @@ flatten-unpacked-terms hooks definitions locals w slots args = case (slots, args
             (loaded, physical) -> case (flatten-unpacked-terms hooks) definitions locals (count-op False ty word loaded) more rest of
               (ready, tail) -> (ready, physical <> tail))))
   other -> (refuse w (Span 0 0 1 1) "logical constructor arity disagrees with unpack layout", [])
-allocate-constructor-fields: CoreData -> Writer -> Nat -> List UType -> List String -> (Writer, String)
+allocate-constructor-fields: CoreData -> Writer -> BlockShape -> List UType -> List String -> (Writer, String)
 allocate-constructor-fields d w descriptor tys values = case core-data-layout d of
   UnpackedRecord slots -> allocate-constructor d w descriptor (typed-values (value-llvms (w.context) tys) values)
   TransparentData label bytes align | bytes < 8 -> allocate-constructor d w descriptor (typed-values (value-llvms (w.context) tys) values)
-  other -> allocate-typed-fields w descriptor tys values
-allocate-constructor: CoreData -> Writer -> Nat -> List (String, String) -> (Writer, String)
+  -- Linear and affine declarations can skip uniqueness checks even
+  -- through a parameter. Never hoist their payload into a constant.
+  other ->
+    let owner = UCon (core-data-name d) KType in
+    if writer-type-is-non-nullary-unique w owner || writer-type-is-deep-unique w owner then
+      allocate-constructor d w descriptor (typed-values (value-llvms (w.context) tys) values)
+    else allocate-typed-fields w descriptor tys values
+allocate-constructor: CoreData -> Writer -> BlockShape -> List (String, String) -> (Writer, String)
 allocate-constructor d w descriptor values = case core-data-layout d of
   UnpackedRecord slots -> (case flatten-values slots values w of (ready, physical) -> allocate-typed ready descriptor physical)
   TransparentData label bytes align | bytes < 8 -> (case values of
@@ -802,15 +809,15 @@ scalar-worker-convert w source destination value =
 -- | Mask the canonical U32 shift count before any LLVM shift can observe an oversized operand.
 view-proxy-primitive: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> CoreTerm -> (Writer, String)
 view-proxy-primitive hooks definitions locals w sp ty op args = case args of
-  CArgument _ carrier (CArgument _ (CUse _ _ step-name _ _) (CArgumentsEnd _)) | op == "view-proxy-new-obj" || op == "view-proxy-new-raw" ->
+  CArgument _ carrier (CArgument _ (CUse _ _ (GlobalSymbol step-name) _ _) (CArgumentsEnd _)) | op == "view-proxy-new-obj" || op == "view-proxy-new-raw" ->
     case hooks.hook-expr definitions locals w carrier of
       (w1, carrier-w) ->
         let w2 = demand-worker step-name [] w1 in
         let (w3, step-w) = fresh w2 "%vpstep" in
         let w4 = insn-parts w3 ["  ", step-w, " = ptrtoint ptr ", symbol step-name, " to i64"]
             desc = if op == "view-proxy-new-obj" then 1022 else 766
-        in allocate w4 desc [carrier-w, "0", step-w]
-  CArgument _ scrut (CArgument _ (CUse _ _ step-name _ _) (CArgumentsEnd _)) | op == "view-proxy-is" ->
+        in allocate w4 (InlineShape desc) [carrier-w, "0", step-w]
+  CArgument _ scrut (CArgument _ (CUse _ _ (GlobalSymbol step-name) _ _) (CArgumentsEnd _)) | op == "view-proxy-is" ->
     case hooks.hook-expr definitions locals w scrut of
       (w1, sv) ->
         let w2 = demand-worker step-name [] w1 in
@@ -946,9 +953,9 @@ closure-is-impl hooks definitions locals w sp clo fn-name env-opt =
       None -> unsupported w sp "closure-is target definition not found"
 closure-primitive: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> CoreTerm -> (Writer, String)
 closure-primitive hooks definitions locals w sp ty op args = case args of
-  CArgument _ clo (CArgument _ (CUse _ _ fn-name "value" _) (CArgument _ (CInt _ _ env-text) (CArgumentsEnd _))) | op == "#closure-is" ->
+  CArgument _ clo (CArgument _ (CUse _ _ (GlobalSymbol fn-name) "value" _) (CArgument _ (CInt _ _ env-text) (CArgumentsEnd _))) | op == "#closure-is" ->
     (closure-is-impl hooks) definitions locals w sp clo fn-name (Some env-text)
-  CArgument _ clo (CArgument _ (CUse _ _ fn-name "value" _) (CArgumentsEnd _)) | op == "#closure-is-fn" ->
+  CArgument _ clo (CArgument _ (CUse _ _ (GlobalSymbol fn-name) "value" _) (CArgumentsEnd _)) | op == "#closure-is-fn" ->
     (closure-is-impl hooks) definitions locals w sp clo fn-name None
   CArgument _ clo (CArgument _ (CInt _ _ slot-text) (CArgumentsEnd _)) | op == "#closure-env" ->
     if wide-type (w.context) ty then unsupported w sp wide-refusal
@@ -1004,7 +1011,7 @@ primitive hooks definitions locals w sp ty op args =
     else if op == "memo-demand" then (memo-demand hooks) definitions locals w sp ty input
     else if op == "borrow" || op == "thunk-delay" then hooks.hook-expr definitions locals w input
     else if op == "thunk-force" then (case hooks.hook-expr definitions locals w input of
-      (ready, closure-word) -> apply-one ready closure-word "0")
+      (ready, closure-word) -> apply-one-returning ready closure-word "0" (case word-class (ready.context) ty of Some c -> c; None -> 0))
     else if wide-type (w.context) (core-type input) && (op == "mut-borrow" || op == "thunk-force") then unsupported w sp wide-refusal
     else if wide-type (w.context) ty && (op == "thunk-force" || op == "memo-demand") then unsupported w sp wide-refusal
     else if is-value-type (w.context) (core-type input) && (op == "mut-borrow" || op == "thunk-force") then unsupported w sp val-refusal

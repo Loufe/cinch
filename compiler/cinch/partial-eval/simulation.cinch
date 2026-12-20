@@ -1,6 +1,7 @@
 -- Translation validation for a single recursive entry. This evaluator
 -- has no access to the optimizer's substitutions, decision stack or
 -- selected arms. Both executions start with arbitrary worker arguments.
+import cinch/nominal (GlobalSymbol)
 import cinch/core/ops (CoreClause, CoreDefinition, rewrite-term-equal)
 import cinch/core/syntax (CDischarge, CRequire, CForget, CRefine, CProved, CAlternative, CApply, CApplyEff, CCase, CChar, CIf, CInt, CLet, CLocal, CMethod, CPConstructor, CPVar, CPrimitive, CQualifiedUse, CString, CUnit, CUse, CorePattern, CoreTerm, core-type, contract-equal)
 import cinch/partial-eval/domain (pe-base, pe-is-pure-row, pe-spine, pe-arg-list, pe-arg-spine, pe-rebuild-spine, pe-term-nodes)
@@ -68,7 +69,7 @@ pure-spine term = case term of
 #[diverges]
 closed-value: HashMap String CoreDefinition -> CoreTerm -> Bool
 closed-value defs x = case pe-spine x [] of
-  (CUse _ _ name "value" _, args) -> case definition defs name of
+  (CUse _ _ (GlobalSymbol name) "value" _, args) -> case definition defs name of
     Some d -> case d.clauses of
       [CoreClause _ ps _] -> pure-spine x && list-length args < list-length ps && all (closed-value defs) args
       _ -> False
@@ -190,7 +191,7 @@ apply-values rel tailpos b sp h xs k = case pe-rebuild-spine sp h xs of
   None -> Unknown
   Some call -> case h of
     CUse _ _ _ "constructor" _ -> k b call
-    CUse _ ty name "value" ts ->
+    CUse _ ty (GlobalSymbol name) "value" ts ->
       if name == rel.original.name || name == rel.worker.name then
         (if tailpos then edge rel b name xs else Unknown)
       else case definition rel.defs name of
@@ -228,7 +229,7 @@ evaluate rel tailpos env b term k =
         let child = Budget after.steps (remaining - 1) after.reply after.terminal in
         Choice c (evaluate rel tailpos env child yes k) (evaluate rel tailpos env child no k))
     CCase _ _ value arms -> go value (\after x -> case pe-spine x [] of
-      (CUse _ _ tag "constructor" _, fields) -> case match-arm env tag fields arms of
+      (CUse _ _ (GlobalSymbol tag) "constructor" _, fields) -> case match-arm env tag fields arms of
         Some (local, body) -> evaluate rel tailpos local after body k
         None -> Unknown
       _ -> Unknown)
@@ -255,8 +256,8 @@ evaluate rel tailpos env b term k =
       (CRequire _ _ _, _) -> opaque-application rel env go term k
       (CMethod _ _ _ _ _ _ _, _) -> opaque-application rel env go term k
       (CQualifiedUse _ _ _ _ _ _, _) -> opaque-application rel env go term k
-      (CUse loc t name role ts, args) | role /= "constructor" && name /= rel.worker.name && name /= rel.original.name
-        && (case pe-rebuild-spine (site term) (CUse loc t name role ts) args of None -> True; _ -> False) ->
+      (CUse loc t (GlobalSymbol name) role ts, args) | role /= "constructor" && name /= rel.worker.name && name /= rel.original.name
+        && (case pe-rebuild-spine (site term) (CUse loc t (GlobalSymbol name) role ts) args of None -> True; _ -> False) ->
           opaque-application rel env go term k
       (head, args) -> go head (\after f -> case pe-spine f [] of
         (h, saved) -> evaluate-list rel env after args (\last xs -> apply-values rel tailpos last (site term) h (saved <> xs) k))
@@ -302,7 +303,7 @@ factory rev args body expected = case body of
 entry: Relation -> List CoreTerm -> List CoreTerm -> Bool
 entry rel xs ys = case (xs, ys) of
   ([x], [y]) -> rewrite-term-equal [] x y || (case (pe-spine x [], pe-spine y []) of
-    ((CUse sp _ name "value" ts, args), (CUse _ _ _ "constructor" _, _)) | pure-spine x ->
+    ((CUse sp _ (GlobalSymbol name) "value" ts, args), (CUse _ _ _ "constructor" _, _)) | pure-spine x ->
       (case definition rel.defs name of
         Some d -> case pe-static-view sp 0 d ts [] args of
           Some view -> factory [] args view y

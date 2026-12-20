@@ -34,7 +34,7 @@
 //! tag), and dictionary slots by slot number. Two runs over the same program
 //! produce identical bytes.
 
-use crate::core::{CPat, Core, FnDef, ForeignPlan, InstanceDef, LocalId, PrimTier, Program, TargetProfile};
+use crate::core::{CPat, Core, FnDef, ForeignPlan, GlobalId, InstanceDef, LocalId, PrimTier, Program, TargetProfile};
 use crate::interface::Iface;
 use crate::repr::Class;
 use sha2::{Digest, Sha256};
@@ -284,8 +284,8 @@ pub fn module_of(unit: &str, modules: &BTreeSet<String>) -> String {
     let _ = end;
     match best {
         Some(prefix) => prefix.to_string(),
-        None => match unit.rsplit_once('.') {
-            Some((module, _)) => module.to_string(),
+        None => match crate::core::QualifiedName::parse(unit) {
+            Some(name) => name.module.to_string(),
             None => String::new(),
         },
     }
@@ -363,7 +363,7 @@ pub fn print_with(program: &Program, ctx: &Context) -> String {
 struct Printer<'a> {
     program: &'a Program,
     ctx: &'a Context<'a>,
-    fns: BTreeMap<String, &'a FnDef>,
+    fns: BTreeMap<GlobalId, &'a FnDef>,
     /// The printed name of every binder in the unit being printed: its
     /// parameters' own names where the artifact records one, and `t<n>` for
     /// every other binder, numbered in first-appearance order.
@@ -373,7 +373,7 @@ struct Printer<'a> {
     next_name: usize,
     /// The unit being printed, for the facts keyed by unit name (its frame
     /// allocation decision).
-    unit: String,
+    unit: Option<GlobalId>,
 }
 
 /// One record of the module body: a function, a dictionary, or a foreign
@@ -389,7 +389,7 @@ impl<'a> Printer<'a> {
     fn new(program: &'a Program, ctx: &'a Context<'a>) -> Self {
         let mut fns = BTreeMap::new();
         for f in &program.fns {
-            fns.entry(f.id.0.to_string()).or_insert(f);
+            fns.entry(f.id).or_insert(f);
         }
         Printer {
             program,
@@ -398,34 +398,34 @@ impl<'a> Printer<'a> {
             names: BTreeMap::new(),
             used: BTreeSet::new(),
             next_name: 0,
-            unit: String::new(),
+            unit: None,
         }
     }
 
     fn run(&mut self) -> String {
-        let mut records: Vec<(String, Record<'a>)> = Vec::new();
+        let mut records: Vec<(GlobalId, Record<'a>)> = Vec::new();
         for f in &self.program.fns {
-            if self.ctx.in_scope(&f.id.0) {
-                records.push((f.id.0.to_string(), Record::Fn(f)));
+            if self.ctx.in_scope(f.id.as_str()) {
+                records.push((f.id, Record::Fn(f)));
             }
         }
         for instance in &self.program.instances {
-            if self.ctx.in_scope(&instance.id.0) {
-                records.push((instance.id.0.to_string(), Record::Instance(instance)));
+            if self.ctx.in_scope(instance.id.as_str()) {
+                records.push((instance.id, Record::Instance(instance)));
             }
         }
         for plan in self.program.foreigns.values() {
             if self.ctx.in_scope(&plan.unit) {
-                records.push((plan.unit.clone(), Record::Foreign(plan)));
+                records.push((GlobalId::new(&plan.unit), Record::Foreign(plan)));
             }
         }
         records.sort_by(|a, b| a.0.cmp(&b.0));
         records.dedup_by(|a, b| a.0 == b.0);
 
-        let printed: BTreeSet<String> = records.iter().map(|(name, _)| name.clone()).collect();
+        let printed: BTreeSet<GlobalId> = records.iter().map(|(name, _)| *name).collect();
         let mut modules: BTreeSet<String> = BTreeSet::new();
         for name in &printed {
-            let module = self.ctx.signatures.module_of(name);
+            let module = self.ctx.signatures.module_of(name.as_str());
             if !module.is_empty() {
                 modules.insert(module);
             }
@@ -451,7 +451,7 @@ impl<'a> Printer<'a> {
         }
         for name in &referenced {
             out.push_str("global ");
-            out.push_str(&ident(name));
+            out.push_str(&ident(name.as_str()));
             out.push('\n');
         }
         for (_, record) in &records {
@@ -466,18 +466,18 @@ impl<'a> Printer<'a> {
 
     /// Names the printed bodies reference but the dump does not define: a
     /// filtered dump declares them so every reference still resolves.
-    fn referenced(&mut self, records: &[(String, Record<'a>)], printed: &BTreeSet<String>) -> BTreeSet<String> {
-        let mut referenced: BTreeSet<String> = BTreeSet::new();
+    fn referenced(&mut self, records: &[(GlobalId, Record<'a>)], printed: &BTreeSet<GlobalId>) -> BTreeSet<GlobalId> {
+        let mut referenced: BTreeSet<GlobalId> = BTreeSet::new();
         for (_, record) in records {
             match record {
                 Record::Fn(f) => {
                     walk_units(&f.body, &mut |name| {
-                        referenced.insert(name.to_string());
+                        referenced.insert(name);
                     });
                 }
                 Record::Instance(instance) => {
                     for method in &instance.methods {
-                        referenced.insert(method.0.to_string());
+                        referenced.insert(*method);
                     }
                 }
                 Record::Foreign(_) => {}
@@ -490,13 +490,13 @@ impl<'a> Printer<'a> {
     /// The frame site of local `id` in the unit being printed, when the
     /// stack allocation pass gave it one.
     fn frame_site(&self, id: LocalId) -> Option<&crate::stack::Site> {
-        self.program.frame.get(&self.unit).and_then(|plan| plan.site(id.0))
+        self.program.frame.get(self.unit?.as_str()).and_then(|plan| plan.site(id.0))
     }
 
     fn fn_unit(&mut self, f: &FnDef, out: &mut String) {
         self.reset_names(f);
-        let ty = self.ctx.signatures.get(&f.id.0).unwrap_or("-").to_string();
-        out.push_str(&format!("unit {} :: {}\n", ident(&f.id.0), ty));
+        let ty = self.ctx.signatures.get(&f.id.symbol()).unwrap_or("-").to_string();
+        out.push_str(&format!("unit {} :: {}\n", ident(f.id.as_str()), ty));
         let mut lines = self.fn_annotations(f);
         if !f.params.is_empty() {
             lines.push((rank("params"), format!("@params {}", self.params_line(f))));
@@ -529,7 +529,7 @@ impl<'a> Printer<'a> {
 
     fn body(&mut self, f: &FnDef) -> Node {
         if f.meta.prim_body {
-            if let Some(plan) = self.program.prims.iter().find(|p| p.unit == f.id.0) {
+            if let Some(plan) = self.program.prims.iter().find(|p| p.unit == f.id.symbol()) {
                 if let Some(body) = plan.bodies.get(plan.selected) {
                     return Node::list("prim-body")
                         .child(Node::atom(ident(&body.family)))
@@ -551,7 +551,7 @@ impl<'a> Printer<'a> {
             anns.push((rank("ctor"), format!("@ctor({tag}, {arity}, {data})")));
         }
         if f.meta.prim_body {
-            if let Some(plan) = self.program.prims.iter().find(|p| p.unit == f.id.0) {
+            if let Some(plan) = self.program.prims.iter().find(|p| p.unit == f.id.symbol()) {
                 let tier = match plan.tier {
                     PrimTier::Verified => "verified",
                     PrimTier::Justified => "justified",
@@ -565,7 +565,7 @@ impl<'a> Printer<'a> {
         // `@borrowed` annotation below is `Program::lent`, which is the
         // lending convention a call site uses and is populated for the units
         // this artifact calls through a worker, not for every lending unit.
-        if let Some(modes) = self.program.borrowed.get(f.id.0.as_str()) {
+        if let Some(modes) = self.program.borrowed.get(f.id.as_str()) {
             let lendable: Vec<String> = modes
                 .iter()
                 .enumerate()
@@ -576,7 +576,7 @@ impl<'a> Printer<'a> {
                 anns.push((rank("borrow-modes"), format!("@borrow-modes({})", lendable.join(","))));
             }
         }
-        if let Some(lent) = self.program.lent.get(f.id.0.as_str()) {
+        if let Some(lent) = self.program.lent.get(f.id.as_str()) {
             let borrowed: Vec<String> = lent
                 .iter()
                 .enumerate()
@@ -587,7 +587,7 @@ impl<'a> Printer<'a> {
                 anns.push((rank("borrowed"), format!("@borrowed({})", borrowed.join(","))));
             }
         }
-        if let Some(plan) = self.program.frame.get(f.id.0.as_str()).filter(|p| !p.is_empty()) {
+        if let Some(plan) = self.program.frame.get(f.id.as_str()).filter(|p| !p.is_empty()) {
             // Frame allocation (design/stack-allocation.md): the slots this
             // unit reserves and the bytes they add to its frame.
             anns.push((
@@ -595,7 +595,7 @@ impl<'a> Printer<'a> {
                 format!("@frame({} slot{}, {} bytes)", plan.slot_count(), plural(plan.slot_count()), plan.bytes),
             ));
         }
-        if let Some(facts) = self.program.inline.get(f.id.0.as_str()) {
+        if let Some(facts) = self.program.inline.get(f.id.as_str()) {
             // The inliner's copies in this unit (`inline` rule): the sites
             // and the callees their bodies came from.
             let mut callees = facts.callees.clone();
@@ -612,10 +612,10 @@ impl<'a> Printer<'a> {
                 ),
             ));
         }
-        if let Some((base, letters)) = specialisation(&f.id.0) {
+        if let Some((base, letters)) = specialisation(f.id.as_str()) {
             anns.push((rank("specialised"), format!("@specialised({letters}) from {}", ident(&base))));
         }
-        if let Some(rules) = self.ctx.rewrites.get(f.id.0.as_str()) {
+        if let Some(rules) = self.ctx.rewrites.get(f.id.as_str()) {
             let mut unique = rules.clone();
             unique.sort();
             unique.dedup();
@@ -652,7 +652,7 @@ impl<'a> Printer<'a> {
     /// guess.
     fn param_types(&self, f: &FnDef) -> Vec<String> {
         let unknown = vec!["-".to_string(); f.params.len()];
-        let Some(scheme) = self.ctx.signatures.get(&f.id.0) else {
+        let Some(scheme) = self.ctx.signatures.get(&f.id.symbol()) else {
             return unknown;
         };
         let Some(domains) = arrow_domains(scheme) else {
@@ -682,7 +682,7 @@ impl<'a> Printer<'a> {
     }
 
     fn instance_unit(&self, instance: &InstanceDef, out: &mut String) {
-        out.push_str(&format!("unit {} :: {}\n", ident(&instance.id.0), instance.class));
+        out.push_str(&format!("unit {} :: {}\n", ident(instance.id.as_str()), instance.class));
         out.push_str(&format!(
             "  @instance(tparams {}, subdicts {})\n",
             instance.tparams, instance.subdict_count
@@ -692,7 +692,7 @@ impl<'a> Printer<'a> {
             .methods
             .iter()
             .enumerate()
-            .map(|(slot, method)| format!("{slot} = {}", ident(&method.0)))
+            .map(|(slot, method)| format!("{slot} = {}", ident(method.as_str())))
             .collect();
         out.push_str(&format!("  static {{{}}}\n", slots.join(", ")));
         out.push_str("end\n");
@@ -726,15 +726,15 @@ impl<'a> Printer<'a> {
             Core::Unit => Node::list("unit"),
             Core::Var(id) => Node::list("local").child(Node::atom(self.local(*id))),
             Core::SpliceVal(index) => Node::list("splice").child(Node::atom(index.to_string())),
-            Core::Global(id, classes) => classes_mark(Node::list("global").child(Node::atom(ident(&id.0))), classes),
+            Core::Global(id, classes) => classes_mark(Node::list("global").child(Node::atom(ident(id.as_str()))), classes),
             Core::Ctor(id, classes) => {
-                let (tag, arity) = match self.fns.get(id.0.as_str()).and_then(|f| f.ctor) {
+                let (tag, arity) = match self.fns.get(id).and_then(|f| f.ctor) {
                     Some((tag, arity)) => (tag.to_string(), arity.to_string()),
                     None => ("-".to_string(), "-".to_string()),
                 };
                 classes_mark(
                     Node::list("ctor")
-                        .child(Node::atom(ident(&id.0)))
+                        .child(Node::atom(ident(id.as_str())))
                         .child(Node::atom(tag))
                         .child(Node::atom(arity)),
                     classes,
@@ -759,7 +759,7 @@ impl<'a> Printer<'a> {
             Core::ClosureIs { closure, fn_id, env_len, check_env_len } => {
                 let mut node = Node::list("closure-is")
                     .child(self.expr(closure))
-                    .child(Node::atom(ident(&fn_id.0)))
+                    .child(Node::atom(ident(fn_id.as_str())))
                     .child(Node::atom(env_len.to_string()));
                 if !*check_env_len {
                     node = node.mark("@fn-only");
@@ -777,7 +777,7 @@ impl<'a> Printer<'a> {
                 node
             }
             Core::InstDict(id, args, classes) => {
-                let mut node = Node::list("instdict").child(Node::atom(ident(&id.0)));
+                let mut node = Node::list("instdict").child(Node::atom(ident(id.as_str())));
                 for arg in args {
                     node = node.child(self.expr(arg));
                 }
@@ -795,7 +795,7 @@ impl<'a> Printer<'a> {
                 // unit's next `t<n>`: a closure's parameter can never share a
                 // name with a binder of the unit that builds it. The hoisted
                 // unit's own `@params` line numbers its formals within itself.
-                let arity = match self.fns.get(fn_id.0.as_str()) {
+                let arity = match self.fns.get(fn_id) {
                     Some(f) => f.params.len().saturating_sub(env.len()),
                     None => 0,
                 };
@@ -901,7 +901,7 @@ impl<'a> Printer<'a> {
                 }
                 let mut node = Node::list("reuse")
                     .child(Node::atom(self.local(*token)))
-                    .child(Node::atom(ident(&ctor.0)))
+                    .child(Node::atom(ident(ctor.as_str())))
                     .child(arglist);
                 if !already_set.is_empty() {
                     let kept: Vec<String> = already_set.iter().map(|i| i.to_string()).collect();
@@ -986,8 +986,7 @@ impl<'a> Printer<'a> {
     /// first-appearance order. Two binders of one unit never share a name, so
     /// a shadowed source binder prints as two distinct `t<n>`.
     fn reset_names(&mut self, f: &FnDef) {
-        self.unit.clear();
-        self.unit.push_str(f.id.0.as_str());
+        self.unit = Some(f.id);
         self.names.clear();
         self.used.clear();
         let naming = parameter_naming(f);
@@ -1431,24 +1430,24 @@ fn render_body(node: &Node) -> String {
 /// Every top-level unit a body references: globals, constructors, foreign
 /// wrappers, hoisted lambdas and dictionary units.
 #[crate::grows_stack]
-fn walk_units(body: &Core, f: &mut impl FnMut(&str)) {
+fn walk_units(body: &Core, f: &mut impl FnMut(GlobalId)) {
     match body {
-        Core::Global(id, _) | Core::Ctor(id, _) => f(&id.0),
+        Core::Global(id, _) | Core::Ctor(id, _) => f(*id),
         Core::Reuse { ctor, args, .. } => {
-            f(&ctor.0);
+            f(*ctor);
             for arg in args {
                 walk_units(arg, f);
             }
         }
-        Core::Foreign(unit) => f(unit),
+        Core::Foreign(unit) => f(GlobalId::new(unit)),
         Core::InstDict(id, args, _) => {
-            f(&id.0);
+            f(*id);
             for arg in args {
                 walk_units(arg, f);
             }
         }
         Core::Lam { fn_id, env, .. } => {
-            f(&fn_id.0);
+            f(*fn_id);
             for value in env {
                 walk_units(value, f);
             }
@@ -1480,7 +1479,7 @@ fn walk_units(body: &Core, f: &mut impl FnMut(&str)) {
             walk_units(dict, f)
         }
         Core::ClosureIs { closure, fn_id, .. } => {
-            f(&fn_id.0);
+            f(*fn_id);
             walk_units(closure, f);
         }
         Core::App(callee, args) => {
@@ -4913,7 +4912,7 @@ mod tests {
     #[test]
     fn parameter_names_keep_meaningful_names_and_number_the_rest() {
         let unit = |params: &[&str]| FnDef {
-            id: crate::core::GlobalId("Main.f".into()),
+            id: crate::core::GlobalId::new("Main.f"),
             params: params.iter().map(|name| name.to_string()).collect(),
             body: Core::Unit,
             prim: None,

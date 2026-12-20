@@ -1615,10 +1615,11 @@ record-member-path name error = case error of
       JsonPathError path error
 
 -- | Apply each object member in source order, preserving later duplicate updates and the first error.
-record-update-members: forall a. JsonTree String (FieldCandidate a) -> List (JsonField a) -> JsonReadOptions -> List JsonMember -> a -> Option JsonError -> JsonDecoded a
-record-update-members candidates fields options members prior error = case members of
-  Nil -> Decoded prior error False
-  Cons first rest ->
+#[diverges]
+record-update-members: forall a. JsonTree String (FieldCandidate a) -> List (JsonField a) -> JsonReadOptions -> JsonObjectCursor -> a -> Option JsonError -> JsonDecoded a
+record-update-members candidates fields options members prior error = case json-next-member members of
+  None -> Decoded prior error False
+  Some (first, rest) ->
     let name = json-member-name first in let source = json-member-value first in
     case record-find-field candidates fields options name of
       None ->
@@ -1635,7 +1636,7 @@ record-update-members candidates fields options members prior error = case membe
 record-update: forall a. String -> (Unit -> a) -> JsonTree String (FieldCandidate a) -> List (JsonField a) -> JsonReadOptions -> JsonValue -> a -> JsonDecoded a
 record-update label initial candidates fields options source prior = case json-value-kind source of
   JsonNullKind -> null-scalar options prior (initial ())
-  other -> case json-object-members source of None -> type-mismatch label source prior; Some members -> record-update-members candidates fields options members prior None
+  other -> case json-object-cursor source of None -> type-mismatch label source prior; Some members -> record-update-members candidates fields options members prior None
 
 -- | Construct a record descriptor with explicit default/zero capabilities and compiled field dominance.
 json-record-type: forall a. String -> (Unit -> a) -> (a -> Bool) -> List (JsonField a) -> JsonType a
@@ -2213,10 +2214,11 @@ key-member-error member error = case error of
   other -> error
 
 -- | Decode source members in order, retaining existing unrelated keys and the first conversion refusal.
-map-update-members: forall k v. JsonKey k -> JsonType v -> JsonReadOptions -> List JsonMember -> JsonMap k v -> Option JsonError -> JsonDecoded (JsonMap k v)
-map-update-members key descriptor options members prior error = case members of
-  Nil -> Decoded prior error False
-  Cons first rest -> case key of
+#[diverges]
+map-update-members: forall k v. JsonKey k -> JsonType v -> JsonReadOptions -> JsonObjectCursor -> JsonMap k v -> Option JsonError -> JsonDecoded (JsonMap k v)
+map-update-members key descriptor options members prior error = case json-next-member members of
+  None -> Decoded prior error False
+  Some (first, rest) -> case key of
     UnsupportedKey label compare -> Decoded prior (first-error error (Some (JsonUnsupportedType (string-concat "object key " label)))) True
     KeySpec label compare encode decode -> case decode options first of
       Err cause -> let saved = first-error error (Some (key-member-error first cause)) in
@@ -2229,7 +2231,7 @@ map-update-members key descriptor options members prior error = case members of
 map-update: forall k v. JsonKey k -> JsonType v -> String -> JsonReadOptions -> JsonValue -> JsonMap k v -> JsonDecoded (JsonMap k v)
 map-update key descriptor label options source prior = case json-value-kind source of
   JsonNullKind -> json-decoded-ok (json-map-null key)
-  other -> case json-object-members source of
+  other -> case json-object-cursor source of
     None -> type-mismatch label source prior
     Some members -> case key of
       UnsupportedKey key-label compare -> type-mismatch label source prior

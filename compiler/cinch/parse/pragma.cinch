@@ -15,11 +15,11 @@ import data/string
 import algebra/semigroup
 import cinch/parse/data (parse-codata, parse-data-decl, parse-extend, parse-open-data
   , parse-opaque-data-decl, parse-optional-type-mult, parse-refinement-decl, parse-type-alias)
-import cinch/parse/type (is-colon-t, is-qual-slash-t, PBad, POk, Ps, bytes-to-string, is-deriving-arg-start, is-punct-t, join-dots)
+import cinch/parse/type (token-budget, is-colon-t, is-qual-slash-t, PBad, POk, Ps, bytes-to-string, is-deriving-arg-start, is-punct-t, join-dots)
 import cinch/parse/type (parse-bounds, parse-enclosed-param, parse-params, parse-path, parse-type)
 import cinch/parse/type (parse-type-atom, parse-type-infix, sp-of, starts-type-atom)
-import cinch/parse/token (Fix, LocalSyntax, drop-toks, field-attribute-tail, is-close-tok, is-eof-t, is-open-tok, is-word-t, list-start-span, name-seen, run-span)
-import cinch/parse/token (slice-src, str-nat, take-bal)
+import cinch/parse/token (Fix, LocalSyntax, field-attribute-tail, clause-stop, is-eof-t, take-region, is-word-t, list-start-span, name-seen)
+import cinch/parse/token (recover-decl, slice-src, str-nat)
 import cinch/parse/pattern (expect-colon-t, expect-punct-t, expect-word-t, join-strings-with, let-patterns, local-spine, parse-pats)
 import cinch/parse/pattern (parse-value-name, strict-locals)
 import cinch/parse/expr (MachineDraft, MkMachineDraft, at-boundary, dedup-strs, empty-machine-draft, encode-fair-lists)
@@ -32,6 +32,7 @@ export parse-effect, parse-emitted-value, parse-field-declaration, parse-fields,
 export parse-foreign, parse-machine, parse-marked-decl, parse-named-sig-or-eq, parse-opaque, parse-prop-decl
 export parse-record, parse-refines, parse-repr-justify, parse-rewrite, parse-sig-or-eq, parse-static
 export parse-type-or-family, parse-upgrade, parse-when-atoms, split-specialize-clause, when-attribute, wrap-derive-decl
+export liveness-attribute
 
 parse-static: Span -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
 parse-static sp toks src fix = case toks of
@@ -46,17 +47,13 @@ parse-static sp toks src fix = case toks of
 -- select. The whole run is one `DConditional` whose clause list is the
 -- conjunction, so `when os darwin when arch aarch64 x :: T` is one
 -- declaration under two atoms.
+#[diverges]
 parse-when-atoms: List LToken -> List Expr -> Ps (List Expr)
-parse-when-atoms toks acc = parse-when-atoms-f (list-length toks + 1) toks acc
-
-#[decreases(fuel)]
-parse-when-atoms-f: Nat -> List LToken -> List Expr -> Ps (List Expr)
-parse-when-atoms-f fuel toks acc =
-  if fuel == 0 then PBad
-  else case toks of
+parse-when-atoms toks acc =
+  case toks of
     t : rest ->
       if prim-word (lt-token t) == "when" then case parse-when-atom rest of
-        POk atom tail -> parse-when-atoms-f (fuel - 1) tail (atom : acc)
+        POk atom tail -> parse-when-atoms tail (atom : acc)
         PBad -> PBad
       else POk (reverse acc) toks
     [] -> POk (reverse acc) []
@@ -178,7 +175,7 @@ parse-rewrite targeted toks src fix = case expect-word-t toks "rewrite" of
               let clauses = case expect-word-t after-context "where" of POk _ c -> c; PBad -> after-context in
               case expect-punct-t clauses "{" of
                 PBad -> PBad
-                POk opened body -> case parse-rewrite-clauses (list-length body + 1) body src fix [] of
+                POk opened body -> case parse-rewrite-clauses (token-budget body src + 1) body src fix [] of
                   PBad -> PBad
                   POk fields tail -> case (rewrite-clause "match" fields, rewrite-clause "replace" fields, rewrite-clause "justify" fields) of
                     (Some pattern, Some replacement, Some evidence) -> POk (DRewrite sp name
@@ -246,32 +243,27 @@ import-hiding-tail sp path mods hidden toks src fix = case toks of
 -- `hiding` is a contextual word: an ordinary name everywhere except
 -- between an import's module path and the parenthesis that opens its list,
 -- which is exactly where `hiding-clause` looks.
+#[diverges]
 hiding-items: List LToken -> List String -> Ps (List String)
-hiding-items toks acc = hiding-items-f (list-length toks + 1) toks acc
-
-#[decreases(fuel)]
-hiding-items-f: Nat -> List LToken -> List String -> Ps (List String)
-hiding-items-f fuel toks acc =
-  if fuel == 0 then PBad
-  else case parse-value-name toks of
-    POk name rest -> hiding-item-end (fuel - 1) name rest acc
+hiding-items toks acc =
+  case parse-value-name toks of
+    POk name rest -> hiding-item-end name rest acc
     PBad -> PBad
 
 -- A name hidden twice hides nothing more the second time, so it is refused
 -- rather than silently collapsing.
-#[decreases(fuel)]
-hiding-item-end: Nat -> String -> List LToken -> List String -> Ps (List String)
-hiding-item-end fuel name toks acc =
-  if fuel == 0 then PBad
-  else if name-seen name acc then PBad else case toks of
+#[diverges]
+hiding-item-end: String -> List LToken -> List String -> Ps (List String)
+hiding-item-end name toks acc =
+  if name-seen name acc then PBad else case toks of
     t : more ->
-      if is-punct-t (lt-token t) "," then hiding-items-f (fuel - 1) more (name : acc)
+      if is-punct-t (lt-token t) "," then hiding-items more (name : acc)
       else if is-punct-t (lt-token t) ")" then POk (reverse (name : acc)) more
       else PBad
     [] -> PBad
 
 import-items: List LToken -> Bytes -> List (String, Fix) -> List (Expr, Option String) -> Ps (List (Expr, Option String))
-import-items toks src fix acc = import-items-f (list-length toks + 1) toks src fix acc
+import-items toks src fix acc = import-items-f (token-budget toks src + 1) toks src fix acc
 
 #[decreases(fuel)]
 import-items-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> List (Expr, Option String) -> Ps (List (Expr, Option String))
@@ -472,7 +464,7 @@ parse-type-or-alias sp toks src = case toks of
     PBad -> parse-type-alias sp toks src
 
 parse-type-atom-list: List LToken -> Bytes -> List TypeExpr -> Ps (List TypeExpr)
-parse-type-atom-list toks src acc = parse-type-atom-list-f (list-length toks + 1) toks src acc
+parse-type-atom-list toks src acc = parse-type-atom-list-f (token-budget toks src + 1) toks src acc
 
 #[decreases(fuel)]
 parse-type-atom-list-f: Nat -> List LToken -> Bytes -> List TypeExpr -> Ps (List TypeExpr)
@@ -501,20 +493,13 @@ parse-type-family sp toks src = case parse-ctor-name toks of
     PBad -> PBad
   PBad -> PBad
 
-type-family-kind-tokens: List LToken -> Nat -> List LToken -> (List LToken, List LToken)
-type-family-kind-tokens toks depth rev = case toks of
-  [] -> (reverse rev, [])
-  first : rest -> let tok = lt-token first in
-    if depth == 0 && (is-word-t tok "where" || is-punct-t tok "{" || is-punct-t tok "=" || is-close-tok tok || is-punct-t tok ";" || is-eof-t tok) then
-      (reverse rev, toks)
-    else if is-open-tok tok then type-family-kind-tokens rest (depth + 1) (first : rev)
-    else if is-close-tok tok && 1 <= depth then type-family-kind-tokens rest (depth - 1) (first : rev)
-    else type-family-kind-tokens rest depth (first : rev)
+type-family-kind-stop: Token -> Bool
+type-family-kind-stop k = is-word-t k "where" || is-punct-t k "{" || is-punct-t k "=" || clause-stop k
 
 parse-optional-return-kind: List LToken -> Bytes -> Ps (Option TypeExpr)
 parse-optional-return-kind toks src = case toks of
   colon : rest | is-colon-t (lt-token colon) ->
-    let (kind-toks, tail) = type-family-kind-tokens rest 0 [] in
+    let (kind-toks, tail) = take-region type-family-kind-stop rest in
     (case kind-toks of
       [] -> PBad
       _ -> case parse-type kind-toks src of
@@ -525,11 +510,11 @@ parse-optional-return-kind toks src = case toks of
 parse-type-family-body: Span -> String -> List TypeParam -> Option TypeExpr -> List LToken -> Bytes -> Ps Decl
 parse-type-family-body sp name params rk toks src = case toks of
   t : rest | is-word-t (lt-token t) "where" -> case rest of
-    open : tail | is-punct-t (lt-token open) "{" -> case parse-type-family-eqs (list-length tail + 1) tail src [] of
+    open : tail | is-punct-t (lt-token open) "{" -> case parse-type-family-eqs (token-budget tail src + 1) tail src [] of
       POk eqs after -> POk (DTypeFamily sp name params rk True eqs) after
       PBad -> PBad
     other -> PBad
-  open : tail | is-punct-t (lt-token open) "{" -> case parse-type-family-eqs (list-length tail + 1) tail src [] of
+  open : tail | is-punct-t (lt-token open) "{" -> case parse-type-family-eqs (token-budget tail src + 1) tail src [] of
     POk eqs after -> POk (DTypeFamily sp name params rk True eqs) after
     PBad -> PBad
   t : rest | is-punct-t (lt-token t) "=" -> case parse-type rest src of
@@ -710,7 +695,7 @@ parse-effect toks src fix = case toks of
 parse-effect-fields: List LToken -> Bytes -> Ps (List (String, TypeExpr))
 parse-effect-fields toks src = case toks of
   t : rest ->
-    if is-punct-t (lt-token t) "{" then effect-fields-loop (list-length rest + 1) rest src []
+    if is-punct-t (lt-token t) "{" then effect-fields-loop (token-budget rest src + 1) rest src []
     else PBad
   [] -> PBad
 
@@ -732,12 +717,11 @@ effect-fields-loop fuel toks src acc =
 effect-field-step: Nat -> List LToken -> Bytes -> List (String, TypeExpr) -> Ps (List (String, TypeExpr))
 effect-field-step fuel toks src acc =
   if fuel == 0 then PBad
-  else case parse-effect-field (list-length toks + 1) toks src of
+  else case parse-effect-field (token-budget toks src + 1) toks src of
     POk f rest -> effect-fields-loop (fuel - 1) rest src (f : acc)
-    PBad -> case take-bal toks 0 [] of
-      consumed ->
-        let sp = run-span toks consumed in
-        effect-fields-loop (fuel - 1) (drop-toks toks (list-length consumed)) src (("", TUnmodeled sp (slice-src src sp)) : acc)
+    PBad -> case recover-decl toks of
+      (sp, tail) ->
+        effect-fields-loop (fuel - 1) tail src (("", TUnmodeled sp (slice-src src sp)) : acc)
 
 #[decreases(fuel)]
 parse-effect-field: Nat -> List LToken -> Bytes -> Ps (String, TypeExpr)
@@ -762,7 +746,7 @@ parse-fields toks src = parse-fields-with-evidence False toks src
 parse-fields-with-evidence: Bool -> List LToken -> Bytes -> Ps (List (String, TypeExpr))
 parse-fields-with-evidence evidence toks src = case toks of
   t : rest ->
-    if is-punct-t (lt-token t) "{" then fields-loop (list-length rest + 1) evidence rest src []
+    if is-punct-t (lt-token t) "{" then fields-loop (token-budget rest src + 1) evidence rest src []
     else PBad
   [] -> PBad
 
@@ -786,12 +770,11 @@ fields-loop fuel evidence toks src acc =
 field-step: Nat -> Bool -> List LToken -> Bytes -> List (String, TypeExpr) -> Ps (List (String, TypeExpr))
 field-step fuel evidence toks src acc =
   if fuel == 0 then PBad
-  else case (if evidence then parse-record-field (list-length toks + 1) toks src else parse-field toks src) of
+  else case (if evidence then parse-record-field (token-budget toks src + 1) toks src else parse-field toks src) of
     POk f rest -> fields-loop (fuel - 1) evidence rest src (f : acc)
-    PBad -> case take-bal toks 0 [] of
-      consumed ->
-        let sp = run-span toks consumed in
-        fields-loop (fuel - 1) evidence (drop-toks toks (list-length consumed)) src (("", TUnmodeled sp (slice-src src sp)) : acc)
+    PBad -> case recover-decl toks of
+      (sp, tail) ->
+        fields-loop (fuel - 1) evidence tail src (("", TUnmodeled sp (slice-src src sp)) : acc)
 
 #[decreases(fuel)]
 parse-record-field: Nat -> List LToken -> Bytes -> Ps (String, TypeExpr)
@@ -898,7 +881,7 @@ contract-subject sp kind name toks src fix = case parse-value-name toks of
 contract-block: Span -> String -> String -> String -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
 contract-block sp kind name subject toks src fix = case expect-punct-t toks "{" of
   PBad -> PBad
-  POk _ opened -> case contract-clauses (list-length opened + 1) opened src fix [] of
+  POk _ opened -> case contract-clauses (token-budget opened src + 1) opened src fix [] of
     PBad -> PBad
     POk clauses closed -> contract-finish sp kind name subject clauses closed
 
@@ -1044,6 +1027,59 @@ parse-leads-to-rhs sp name lhs toks src fix = case toks of
     else PBad
   Nil -> PBad
 
+-- The machine and clauses of `#[liveness(M, to = (Q), assume = (A), fair = [a])]`
+-- over the property `name`: `name ~> Q` when `to` is given, `eventually name`
+-- otherwise. A clause the attribute does not understand is `None`, so a
+-- misspelled `asssume = ...` cannot verify a weaker contract.
+liveness-attribute: Span -> String -> String -> List (String, Fix) -> Option (String, List ContractClause)
+liveness-attribute site name argument fix = case string-split-on "," argument of
+  [] -> None
+  [machine] -> Some (string-strip machine, [liveness-formula site name None])
+  machine : pieces ->
+    let source = string-to-bytes (string-join pieces ",") in
+    case lex-source source of
+      LexedTokens tokens -> case attribute-clauses (list-length tokens + 1) (when-strip-root tokens) source fix [] of
+        POk clauses rest | when-at-end rest -> case liveness-clauses site name clauses None [] of
+          Some body -> Some (string-strip machine, body)
+          None -> None
+        _ -> None
+      _ -> None
+
+liveness-formula: Span -> String -> Option Expr -> ContractClause
+liveness-formula site name target = case target of
+  Some goal -> ContractLeadsTo site "leads_to" (EVar site name) goal
+  None -> ContractFormula site "eventually" (EVar site name)
+
+-- The formula first, then the assumptions in the order written.
+liveness-clauses: Span -> String -> List ContractClause -> Option Expr -> List ContractClause -> Option (List ContractClause)
+liveness-clauses site name clauses target assumptions = case clauses of
+  [] -> Some (liveness-formula site name target : reverse assumptions)
+  clause : rest -> case (clause, target) of
+    (ContractFormula _ "to" goal, None) -> liveness-clauses site name rest (Some goal) assumptions
+    (ContractFormula _ _ _, _) -> None
+    (ContractAssume _ body, _) -> liveness-clauses site name rest target (ContractAssume site body : assumptions)
+    (ContractAssumeFair _ strong actions, _) -> liveness-clauses site name rest target (ContractAssumeFair site strong actions : assumptions)
+    _ -> None
+
+-- `<clause>, <clause>, ...` as written between an attribute's parentheses.
+#[decreases(fuel)]
+attribute-clauses: Nat -> List LToken -> Bytes -> List (String, Fix) -> List ContractClause -> Ps (List ContractClause)
+attribute-clauses fuel toks src fix acc =
+  if fuel == 0 then PBad
+  else case attribute-clause toks src fix of
+    PBad -> PBad
+    POk clause rest -> case rest of
+      comma : more | is-punct-t (lt-token comma) "," -> attribute-clauses (fuel - 1) more src fix (clause : acc)
+      _ -> POk (reverse (clause : acc)) rest
+
+-- `to` lexes as a word, so `to = (Q)` is read here rather than as a named clause.
+attribute-clause: List LToken -> Bytes -> List (String, Fix) -> Ps ContractClause
+attribute-clause toks src fix = case toks of
+  head : rest | is-leads-to-arrow (lt-token head) -> case expect-punct-t rest "=" of
+    POk _ value -> parse-contract-clause-term (sp-of head) "to" value src fix
+    PBad -> PBad
+  _ -> parse-contract-clause toks src fix
+
 is-leads-to-arrow: Token -> Bool
 is-leads-to-arrow tok = case tok of
   TOp op -> op == "~>"
@@ -1060,7 +1096,7 @@ parse-machine toks src fix = case toks of
       let after-where = case expect-word-t after-name "where" of POk _ after -> after; PBad -> after-name in
       case expect-punct-t after-where "{" of
         PBad -> PBad
-        POk _ opened -> case parse-machine-clauses (list-length opened + 1) opened src fix empty-machine-draft of
+        POk _ opened -> case parse-machine-clauses (token-budget opened src + 1) opened src fix empty-machine-draft of
           PBad -> PBad
           POk draft closed -> finish-machine (sp-of kw) name draft closed
   Nil -> PBad
@@ -1144,7 +1180,7 @@ parse-refines toks src fix = case toks of
         let after-where = case expect-word-t after-abstract "where" of POk _ after -> after; PBad -> after-abstract in
         case expect-punct-t after-where "{" of
           PBad -> PBad
-          POk _ opened -> case parse-refines-clauses (list-length opened + 1) opened src fix None None of
+          POk _ opened -> case parse-refines-clauses (token-budget opened src + 1) opened src fix None None of
             PBad -> PBad
             POk (Some view-expr, measure-opt) closed ->
               if at-boundary closed then POk (DRefines (sp-of kw) concrete (MkRefinesSyntax abstract view-expr measure-opt)) closed
@@ -1191,7 +1227,7 @@ parse-upgrade toks src fix = case toks of
           let after-where = case expect-word-t after-new "where" of POk _ after -> after; PBad -> after-new in
           case expect-punct-t after-where "{" of
             PBad -> PBad
-            POk _ opened -> case parse-upgrade-clauses (list-length opened + 1) opened src fix None None None None of
+            POk _ opened -> case parse-upgrade-clauses (token-budget opened src + 1) opened src fix None None None None of
               PBad -> PBad
               POk (mig-opt, rb-opt, rel-opt, strat-opt) closed ->
                 if at-boundary closed then
@@ -1308,11 +1344,10 @@ parse-deriving-class-rest toks acc = case toks of
     else POk (join-dots acc) toks
   [] -> POk (join-dots acc) []
 
-#[decreases(fuel)]
-parse-deriving-paren-list: Nat -> List LToken -> List String -> Ps (List String)
-parse-deriving-paren-list fuel toks acc =
-  if fuel == 0 then PBad
-  else case toks of
+#[diverges]
+parse-deriving-paren-list: List LToken -> List String -> Ps (List String)
+parse-deriving-paren-list toks acc =
+  case toks of
     t : rest ->
       if is-punct-t (lt-token t) ")" then
         case acc of
@@ -1321,7 +1356,7 @@ parse-deriving-paren-list fuel toks acc =
       else case parse-deriving-class toks of
         POk cls rest1 -> case rest1 of
           sep : rest2 ->
-            if is-punct-t (lt-token sep) "," then parse-deriving-paren-list (fuel - 1) rest2 (cls : acc)
+            if is-punct-t (lt-token sep) "," then parse-deriving-paren-list rest2 (cls : acc)
             else if is-punct-t (lt-token sep) ")" then POk (reverse (cls : acc)) rest2
             else PBad
           [] -> PBad
@@ -1333,7 +1368,7 @@ parse-deriving-clause toks = case toks of
   kw : rest -> case lt-token kw of
     TVar s | s == "deriving" -> case rest of
       t : rest1 ->
-        if is-punct-t (lt-token t) "(" then parse-deriving-paren-list (list-length rest1 + 1) rest1 []
+        if is-punct-t (lt-token t) "(" then parse-deriving-paren-list rest1 []
         else case parse-deriving-class rest of
           POk cls rest2 -> POk [cls] rest2
           PBad -> PBad
@@ -1341,16 +1376,12 @@ parse-deriving-clause toks = case toks of
     _ -> PBad
   [] -> PBad
 
+#[diverges]
 parse-deriving-clauses: List LToken -> List String -> Ps (List String)
-parse-deriving-clauses toks acc = parse-deriving-clauses-f (list-length toks + 1) toks acc
-
-#[decreases(fuel)]
-parse-deriving-clauses-f: Nat -> List LToken -> List String -> Ps (List String)
-parse-deriving-clauses-f fuel toks acc =
-  if fuel == 0 then PBad
-  else if at-deriving-clause toks then
+parse-deriving-clauses toks acc =
+  if at-deriving-clause toks then
     case parse-deriving-clause toks of
-      POk more rest -> parse-deriving-clauses-f (fuel - 1) rest (acc <> more)
+      POk more rest -> parse-deriving-clauses rest (acc <> more)
       PBad -> PBad
   else POk acc toks
 
@@ -1365,7 +1396,7 @@ parse-trailing-deriving toks =
 parse-fields-deriving: Bool -> List LToken -> Bytes -> Ps (List (String, TypeExpr), List String)
 parse-fields-deriving evidence toks src = case toks of
   t : rest ->
-    if is-punct-t (lt-token t) "{" then fields-deriving-loop (list-length rest + 1) evidence rest src [] []
+    if is-punct-t (lt-token t) "{" then fields-deriving-loop (token-budget rest src + 1) evidence rest src [] []
     else PBad
   [] -> PBad
 
@@ -1392,12 +1423,11 @@ fields-deriving-loop fuel evidence toks src acc derives =
 fields-deriving-step: Nat -> Bool -> List LToken -> Bytes -> List (String, TypeExpr) -> List String -> Ps (List (String, TypeExpr), List String)
 fields-deriving-step fuel evidence toks src acc derives =
   if fuel == 0 then PBad
-  else case (if evidence then parse-record-field (list-length toks + 1) toks src else parse-field toks src) of
+  else case (if evidence then parse-record-field (token-budget toks src + 1) toks src else parse-field toks src) of
     POk f rest -> fields-deriving-loop (fuel - 1) evidence rest src (f : acc) derives
-    PBad -> case take-bal toks 0 [] of
-      consumed ->
-        let sp = run-span toks consumed in
-        fields-deriving-loop (fuel - 1) evidence (drop-toks toks (list-length consumed)) src (("", TUnmodeled sp (slice-src src sp)) : acc) derives
+    PBad -> case recover-decl toks of
+      (sp, tail) ->
+        fields-deriving-loop (fuel - 1) evidence tail src (("", TUnmodeled sp (slice-src src sp)) : acc) derives
 
 json-marker-owner: String
 json-marker-owner = "__cinch_json__"

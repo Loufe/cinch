@@ -613,6 +613,53 @@ impl X86RtAsm {
     }
 
     /// `RT_BUF_PUSH_BUF(rdi = dst, rsi = src, rdx = off, rcx = len) -> rax = dst`
+    fn emit_buf_compare(&mut self) -> u32 {
+        let start = self.align16();
+        emit_load_mem(&mut self.out, R8, RDI, 8);
+        emit_load_mem(&mut self.out, R9, RSI, 8);
+        emit_mov_rr(&mut self.out, RCX, R8);
+        emit_cmp_rr(&mut self.out, R8, R9);
+        let shorter = self.emit_jcc_rel32(0x86); // jbe
+        emit_mov_rr(&mut self.out, RCX, R9);
+        self.patch_rel32(shorter, self.out.len());
+        // cmpsb subtracts [rdi] from [rsi]. Put the left buffer in rsi.
+        emit_load_mem(&mut self.out, RAX, RDI, 0);
+        emit_load_mem(&mut self.out, RDI, RSI, 0);
+        emit_mov_rr(&mut self.out, RSI, RAX);
+        emit_cmp_rr(&mut self.out, RCX, RCX); // ZF=1 for zero length
+        self.out.extend_from_slice(&[0xfc, 0xf3, 0xa6]); // cld; repe cmpsb
+        let different = self.emit_jcc_rel32(0x85);
+        emit_cmp_rr(&mut self.out, R8, R9);
+        self.patch_rel32(different, self.out.len());
+        emit_setcc_zx(&mut self.out, RDX, CC_B);
+        emit_setcc_zx(&mut self.out, RAX, CC_A);
+        emit_sub_rr(&mut self.out, RAX, RDX);
+        emit_ret(&mut self.out);
+        start
+    }
+
+    fn emit_memmove(&mut self) -> u32 {
+        let start = self.align16();
+        // Preserve the destination return value and restore the SysV
+        // direction flag before returning, including for overlapping copies.
+        emit_mov_rr(&mut self.out, RAX, RDI);
+        emit_mov_rr(&mut self.out, RCX, RDX);
+        emit_cmp_rr(&mut self.out, RDI, RSI);
+        let forward = self.emit_jcc_rel32(0x86); // jbe
+        for reg in [RDI, RSI] {
+            emit_add_rr(&mut self.out, reg, RDX);
+            self.emit_add_ri32(reg, -1);
+        }
+        self.out.push(0xfd); // std
+        self.out.extend_from_slice(&[0xf3, 0xa4]); // rep movsb backwards
+        self.out.push(0xfc); // cld
+        emit_ret(&mut self.out);
+        self.patch_rel32(forward, self.out.len());
+        self.emit_rep_movsb();
+        emit_ret(&mut self.out);
+        start
+    }
+
     fn emit_buf_push_buf(&mut self) -> u32 {
         let start = self.align16();
         emit_push(&mut self.out, RBX);
@@ -765,25 +812,44 @@ impl X86RtAsm {
         start
     }
 
-    /// `RT_STR_TO_BUF(rdi = rodata_str) -> rax = buf` (rodata layout: `[u64 len][bytes...]`)
-    fn emit_str_to_buf(&mut self) -> u32 {
-        let start = self.align16();
-        emit_push(&mut self.out, RBX);
-        emit_push(&mut self.out, R12);
-        emit_push(&mut self.out, R13);
-        emit_mov_rr(&mut self.out, RBX, RDI);
+    fn byte_view(&mut self) {
         emit_mov_ri64(&mut self.out, RDI, 24);
         self.call_local(self.alloc_raw_off);
-        emit_load_mem(&mut self.out, R8, RBX, 0); // len
-        emit_mov_rr(&mut self.out, R9, RBX);
-        self.emit_add_ri32(R9, 8);                // ptr = rodata + 8
-        emit_store_mem(&mut self.out, RAX, 0, R9);
-        emit_store_mem(&mut self.out, RAX, 8, R8);
-        emit_mov_ri64(&mut self.out, R10, 0);     // cap = 0 (immutable view; ensures alloc on push)
+        emit_store_mem(&mut self.out, RAX, 0, RBX);
+        emit_store_mem(&mut self.out, RAX, 8, R12);
+        emit_mov_ri64(&mut self.out, R10, 0);
         emit_store_mem(&mut self.out, RAX, 16, R10);
-        emit_pop(&mut self.out, R13);
-        emit_pop(&mut self.out, R12);
-        emit_pop(&mut self.out, RBX);
+    }
+
+    fn emit_str_to_buf(&mut self) -> u32 {
+        let start = self.align16();
+        for r in [RBX, R12, R13] { emit_push(&mut self.out, r); }
+        emit_load_mem(&mut self.out, R12, RDI, 0);
+        emit_mov_rr(&mut self.out, RBX, RDI);
+        self.emit_add_ri32(RBX, 8);
+        self.byte_view();
+        for r in [R13, R12, RBX] { emit_pop(&mut self.out, r); }
+        emit_ret(&mut self.out);
+        start
+    }
+
+    fn emit_map_package(&mut self) -> u32 {
+        let start = self.align16();
+        for r in [RBX, R12, R13] { emit_push(&mut self.out, r); }
+        emit_mov_rr(&mut self.out, R12, RSI);
+        emit_mov_rr(&mut self.out, R8, RDI);
+        emit_mov_ri64(&mut self.out, RDI, 0);
+        emit_mov_ri64(&mut self.out, RDX, 1); // PROT_READ
+        emit_mov_ri64(&mut self.out, R10, 2); // MAP_PRIVATE
+        emit_mov_ri64(&mut self.out, R9, 0);
+        emit_mov_ri64(&mut self.out, RAX, 9); // SYS_mmap
+        emit_syscall(&mut self.out);
+        self.emit_cmp_ri32(RAX, 0);
+        let failed = self.emit_jcc_rel32(0x8c); // Linux already returned -errno
+        emit_mov_rr(&mut self.out, RBX, RAX);
+        self.byte_view();
+        self.patch_rel32(failed, self.out.len());
+        for r in [R13, R12, RBX] { emit_pop(&mut self.out, r); }
         emit_ret(&mut self.out);
         start
     }
@@ -875,6 +941,64 @@ impl X86RtAsm {
         start
     }
 
+    // RBX = fd, R12 = limit, R13 = output. Store the number actually read.
+    fn read_buffer(&mut self, scratch: i32) {
+        // Alloc ByteBuf header (24B) + data (max(limit + 1, 64))
+        emit_mov_ri64(&mut self.out, RDI, 24);
+        self.call_local(self.alloc_raw_off);
+        emit_mov_rr(&mut self.out, R13, RAX); // buf_hdr
+        emit_mov_rr(&mut self.out, RDI, R12);
+        self.emit_add_ri32(RDI, 64);
+        emit_mov_rr(&mut self.out, R14, RDI); // cap
+        self.call_local(self.alloc_raw_off);
+        emit_store_mem(&mut self.out, R13, 0, RAX);
+        emit_store_mem(&mut self.out, R13, 8, R12);
+        emit_store_mem(&mut self.out, R13, 16, R14);
+
+        // Read loop: read(fd, data + off, limit - off)
+        emit_mov_rr(&mut self.out, R14, RAX); // data_ptr
+        emit_mov_ri64(&mut self.out, RAX, 0); // off -> store in [rsp + scratch]
+        emit_store_mem(&mut self.out, RSP, scratch, RAX);
+        let rlp = self.out.len();
+        emit_load_mem(&mut self.out, R8, RSP, scratch);
+        emit_cmp_rr(&mut self.out, R8, R12);
+        let j_rdone = self.emit_jcc_rel32(0x83); // jae
+        emit_mov_rr(&mut self.out, RDI, RBX);
+        emit_mov_rr(&mut self.out, RSI, R14);
+        emit_add_rr(&mut self.out, RSI, R8);
+        emit_mov_rr(&mut self.out, RDX, R12);
+        emit_sub_rr(&mut self.out, RDX, R8);
+        emit_mov_ri64(&mut self.out, RAX, 0); // SYS_read
+        emit_syscall(&mut self.out);
+        self.emit_cmp_ri32(RAX, 0);
+        let j_rdone2 = self.emit_jcc_rel32(0x8e); // jle
+        emit_load_mem(&mut self.out, R8, RSP, scratch);
+        emit_add_rr(&mut self.out, R8, RAX);
+        emit_store_mem(&mut self.out, RSP, scratch, R8);
+        let rjb = emit_jmp_rel32(&mut self.out);
+        self.patch_rel32(rjb, rlp);
+
+        let rdone_pos = self.out.len();
+        self.patch_rel32(j_rdone, rdone_pos);
+        self.patch_rel32(j_rdone2, rdone_pos);
+        emit_load_mem(&mut self.out, R8, RSP, scratch);
+        emit_store_mem(&mut self.out, R13, 8, R8);
+    }
+
+    fn emit_io_read(&mut self) -> u32 {
+        let start = self.align16();
+        for r in [RBX, R12, R13, R14] { emit_push(&mut self.out, r); }
+        emit_sub_rsp_imm32(&mut self.out, 8);
+        emit_mov_rr(&mut self.out, R12, RDI);
+        emit_mov_ri64(&mut self.out, RBX, 0);
+        self.read_buffer(0);
+        emit_mov_rr(&mut self.out, RAX, R13);
+        emit_add_rsp_imm32(&mut self.out, 8);
+        for r in [R14, R13, R12, RBX] { emit_pop(&mut self.out, r); }
+        emit_ret(&mut self.out);
+        start
+    }
+
     /// `RT_FS_READ_FILE(rdi = path_buf) -> rax = buf (0 on error)`
     fn emit_fs_read_file(&mut self) -> u32 {
         let start = self.align16();
@@ -916,44 +1040,7 @@ impl X86RtAsm {
         self.emit_add_ri32(RSI, 4096 + 48);
         emit_load_mem(&mut self.out, R12, RSI, 0); // file_size
 
-        // Alloc ByteBuf header (24B) + data (max(file_size + 1, 64))
-        emit_mov_ri64(&mut self.out, RDI, 24);
-        self.call_local(self.alloc_raw_off);
-        emit_mov_rr(&mut self.out, R13, RAX); // buf_hdr
-        emit_mov_rr(&mut self.out, RDI, R12);
-        self.emit_add_ri32(RDI, 64);
-        emit_mov_rr(&mut self.out, R14, RDI); // cap
-        self.call_local(self.alloc_raw_off);
-        emit_store_mem(&mut self.out, R13, 0, RAX);
-        emit_store_mem(&mut self.out, R13, 8, R12);
-        emit_store_mem(&mut self.out, R13, 16, R14);
-
-        // Read loop: read(fd, data + off, file_size - off)
-        emit_mov_rr(&mut self.out, R14, RAX); // data_ptr
-        emit_mov_ri64(&mut self.out, RAX, 0); // off -> store in [rsp + 4256]
-        emit_store_mem(&mut self.out, RSP, 4256, RAX);
-        let rlp = self.out.len();
-        emit_load_mem(&mut self.out, R8, RSP, 4256);
-        emit_cmp_rr(&mut self.out, R8, R12);
-        let j_rdone = self.emit_jcc_rel32(0x83); // jae
-        emit_mov_rr(&mut self.out, RDI, RBX);
-        emit_mov_rr(&mut self.out, RSI, R14);
-        emit_add_rr(&mut self.out, RSI, R8);
-        emit_mov_rr(&mut self.out, RDX, R12);
-        emit_sub_rr(&mut self.out, RDX, R8);
-        emit_mov_ri64(&mut self.out, RAX, 0); // SYS_read
-        emit_syscall(&mut self.out);
-        self.emit_cmp_ri32(RAX, 0);
-        let j_rdone2 = self.emit_jcc_rel32(0x8e); // jle
-        emit_load_mem(&mut self.out, R8, RSP, 4256);
-        emit_add_rr(&mut self.out, R8, RAX);
-        emit_store_mem(&mut self.out, RSP, 4256, R8);
-        let rjb = emit_jmp_rel32(&mut self.out);
-        self.patch_rel32(rjb, rlp);
-
-        let rdone_pos = self.out.len();
-        self.patch_rel32(j_rdone, rdone_pos);
-        self.patch_rel32(j_rdone2, rdone_pos);
+        self.read_buffer(4256);
         // close(fd)
         emit_mov_rr(&mut self.out, RDI, RBX);
         emit_mov_ri64(&mut self.out, RAX, 3); // SYS_close
@@ -1014,31 +1101,7 @@ impl X86RtAsm {
         let j_err = self.emit_jcc_rel32(0x8c);
         emit_mov_rr(&mut self.out, RBX, RAX); // fd
 
-        emit_load_mem(&mut self.out, R13, R12, 0); // ptr
-        emit_load_mem(&mut self.out, R14, R12, 8); // total_len
-        emit_mov_ri64(&mut self.out, R8, 0);
-        emit_store_mem(&mut self.out, RSP, 4096, R8);
-        let wlp = self.out.len();
-        emit_load_mem(&mut self.out, R8, RSP, 4096);
-        emit_cmp_rr(&mut self.out, R8, R14);
-        let j_wdone = self.emit_jcc_rel32(0x83);
-        emit_mov_rr(&mut self.out, RDI, RBX);
-        emit_mov_rr(&mut self.out, RSI, R13);
-        emit_add_rr(&mut self.out, RSI, R8);
-        emit_mov_rr(&mut self.out, RDX, R14);
-        emit_sub_rr(&mut self.out, RDX, R8);
-        emit_mov_ri64(&mut self.out, RAX, 1); // SYS_write
-        emit_syscall(&mut self.out);
-        self.emit_cmp_ri32(RAX, 0);
-        let j_werr = self.emit_jcc_rel32(0x8e);
-        emit_load_mem(&mut self.out, R8, RSP, 4096);
-        emit_add_rr(&mut self.out, R8, RAX);
-        emit_store_mem(&mut self.out, RSP, 4096, R8);
-        let wjb = emit_jmp_rel32(&mut self.out);
-        self.patch_rel32(wjb, wlp);
-
-        let wdone_pos = self.out.len();
-        self.patch_rel32(j_wdone, wdone_pos);
+        let j_werr = self.write_all(4096);
         emit_mov_rr(&mut self.out, RDI, RBX);
         emit_mov_ri64(&mut self.out, RAX, 3); // SYS_close
         emit_syscall(&mut self.out);
@@ -1069,6 +1132,56 @@ impl X86RtAsm {
         emit_pop(&mut self.out, RBX);
         emit_pop(&mut self.out, RBP);
         emit_ret(&mut self.out);
+        start
+    }
+
+    // R12 holds the buffer and RBX the descriptor. Return the failure jump.
+    fn write_all(&mut self, sent_slot: i32) -> usize {
+        emit_load_mem(&mut self.out, R13, R12, 0); // ptr
+        emit_load_mem(&mut self.out, R14, R12, 8); // total_len
+        emit_mov_ri64(&mut self.out, R8, 0);
+        emit_store_mem(&mut self.out, RSP, sent_slot, R8);
+        let wlp = self.out.len();
+        emit_load_mem(&mut self.out, R8, RSP, sent_slot);
+        emit_cmp_rr(&mut self.out, R8, R14);
+        let j_wdone = self.emit_jcc_rel32(0x83);
+        emit_mov_rr(&mut self.out, RDI, RBX);
+        emit_mov_rr(&mut self.out, RSI, R13);
+        emit_add_rr(&mut self.out, RSI, R8);
+        emit_mov_rr(&mut self.out, RDX, R14);
+        emit_sub_rr(&mut self.out, RDX, R8);
+        emit_mov_ri64(&mut self.out, RAX, 1); // SYS_write
+        emit_syscall(&mut self.out);
+        self.emit_cmp_ri32(RAX, 0);
+        let j_werr = self.emit_jcc_rel32(0x8e);
+        emit_load_mem(&mut self.out, R8, RSP, sent_slot);
+        emit_add_rr(&mut self.out, R8, RAX);
+        emit_store_mem(&mut self.out, RSP, sent_slot, R8);
+        let wjb = emit_jmp_rel32(&mut self.out);
+        self.patch_rel32(wjb, wlp);
+
+        let wdone_pos = self.out.len();
+        self.patch_rel32(j_wdone, wdone_pos);
+        j_werr
+    }
+
+    fn emit_io_write(&mut self) -> u32 {
+        let start = self.align16();
+        for r in [RBX, R12, R13, R14] {
+            emit_push(&mut self.out, r);
+        }
+        emit_sub_rsp_imm32(&mut self.out, 8);
+        emit_mov_rr(&mut self.out, R12, RDI);
+        emit_mov_ri64(&mut self.out, RBX, 1);
+        let failed = self.write_all(0);
+        emit_add_rsp_imm32(&mut self.out, 8);
+        for r in [R14, R13, R12, RBX] {
+            emit_pop(&mut self.out, r);
+        }
+        emit_mov_ri64(&mut self.out, RAX, 0);
+        emit_ret(&mut self.out);
+        self.patch_rel32(failed, self.out.len());
+        self.out.extend_from_slice(&[0x0f, 0x0b]); // ud2
         start
     }
 
@@ -1660,8 +1773,10 @@ pub fn emit_standalone_x86_64_runtime() -> EmittedX86Runtime {
     rt_offsets[RT_BUF_PUSH_U32_BE as usize] = asm.emit_buf_push_int(4, true);
     rt_offsets[RT_BUF_PUSH_U64_BE as usize] = asm.emit_buf_push_int(8, true);
     rt_offsets[RT_BUF_PUSH_ZEROS as usize] = asm.emit_buf_push_zeros();
+    rt_offsets[RT_MEMMOVE as usize] = asm.emit_memmove();
     rt_offsets[RT_BUF_PUSH_BUF as usize] = asm.emit_buf_push_buf();
     rt_offsets[RT_BUF_FREE as usize] = noop;
+    rt_offsets[RT_BUF_COMPARE as usize] = asm.emit_buf_compare();
     rt_offsets[RT_BUF_EQ as usize] = asm.emit_buf_eq();
     rt_offsets[RT_BUF_SLICE_EQ as usize] = asm.emit_buf_slice_eq();
     rt_offsets[RT_BUF_FNV1A as usize] = asm.emit_buf_fnv1a();
@@ -1672,6 +1787,9 @@ pub fn emit_standalone_x86_64_runtime() -> EmittedX86Runtime {
     rt_offsets[RT_FS_READ_FILE as usize] = asm.emit_fs_read_file();
     rt_offsets[RT_FS_WRITE_FILE as usize] = asm.emit_fs_write(0o644);
     rt_offsets[RT_FS_WRITE_EXEC as usize] = asm.emit_fs_write(0o755);
+    rt_offsets[RT_MAP_PACKAGE as usize] = asm.emit_map_package();
+    rt_offsets[RT_IO_READ as usize] = asm.emit_io_read();
+    rt_offsets[RT_IO_WRITE as usize] = asm.emit_io_write();
     rt_offsets[RT_IO_PRINT_BUF as usize] = asm.emit_io_print_buf(1);
     rt_offsets[RT_IO_EPRINT_BUF as usize] = asm.emit_io_print_buf(2);
     rt_offsets[RT_IO_PRINT_INT as usize] = asm.emit_io_print_int();

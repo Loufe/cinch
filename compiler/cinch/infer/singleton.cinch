@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/type/syntax (KFun, KProp, KRow, KType, Kind, Store, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropAscii, UPropFinite, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQual, URefine, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, add-error, cell, index-measure-name, index-of-type, integer-carrier, map-uquals, store-error-count, type-all-ids, type-free-bound, type-text, value-kind, wide-carrier)
 import cinch/type/pretty (display-type-text, fresh-id, restore-level)
@@ -17,13 +18,12 @@ import data/bytes (bytes-len, bytes-get)
 import data/string (string-slice, string-from-u64)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge, CEArgument, CEArgumentsEnd, CEInstance, CENeeded, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPConstructor, CPDone, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEffect, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-effects, core-type, recursive-functions)
 import cinch/core/ops (ProofScope, abstract-term, call-operand-writes, core-mutable-writes, map-term-types, memo-demand-type, normalize-pattern-types, normalize-term-types, normalized-fallthrough-writes, scope-region-closed, stable-index-source, term-aborts-uninhabited)
-import cinch/core/total (erasable-value-argument, volatile-borrow-index)
-import cinch/core/grind/poly (facts-after-writes, required-body)
+import cinch/core/obligations (erasable-value-argument, volatile-borrow-index)
+import cinch/core/contract-ops (facts-after-writes, required-body)
 import cinch/core/grind/simplex (case-pattern-may-prove)
 import cinch/core/reduce (scope-case-pattern, scoped-core-case-facts, scoped-core-let-fact, scoped-core-predicates, scoped-prove-predicates, scoped-ref-set-post-fact)
 import cinch/core/bytes (let-type-may-prove, normalized-case-rest-facts, refresh-certificates)
 import cinch/instance
-import cinch/global
 import cinch/export-type (export-global, diagnostic-member-name)
 import cinch/typing/context (task-free, task-pattern-ids)
 import cinch/dictionary (defer-method-search, resolve-inventory-term)
@@ -86,7 +86,7 @@ reify-bisim-argument sp env term st = case term of
           Some bidx -> (UIndex (normalize checked ty) (IProj bidx field), checked)
           None -> bad sp "projection base needs a checked index" checked)
       None -> reify-argument sp env term st
-  CUse source ty symbol role actuals ->
+  CUse source ty (GlobalSymbol symbol) role actuals ->
     if role == "constructor" || role == "function" || role == "value" || role == "external" then
       (UIndex (normalize st ty) (IGlobal symbol), st)
     else reify-argument sp env term st
@@ -337,7 +337,7 @@ emit-sing-eq-bool sp kinds families env raw-carrier x1 x2 st =
   in if integer-carrier carrier || wide-carrier carrier || same-shape carrier bool-ty || same-shape carrier (primitive-type "Char") || same-shape carrier (literal-type kinds "String") then
     (CPrimitive sp bool-ty "==" (CArgument sp x1 (CArgument sp x2 (CArgumentsEnd sp))), st)
   else if same-shape carrier (primitive-type "Unit") then
-    (CUse sp bool-ty "True" "constructor" [], st)
+    (CUse sp bool-ty (GlobalSymbol "True") "constructor" [], st)
   else case carrier of
     UTuple fields -> emit-sing-eq-tuple sp kinds families env carrier fields x1 x2 st
     UApp (UCon list-con _) elem-ty | (list-con == global-data-core-list) || list-con == "m.data/core.List" ->
@@ -373,14 +373,14 @@ emit-sing-eq-pair-list: Span -> TypeContext -> ConstructorFamilies -> List Check
 emit-sing-eq-pair-list sp kinds families env vs1 vs2 st =
   let bool-ty = primitive-type "Bool" in
   case (vs1, vs2) of
-    ([], []) -> (CUse sp bool-ty "True" "constructor" [], st)
+    ([], []) -> (CUse sp bool-ty (GlobalSymbol "True") "constructor" [], st)
     ((id1, n1, ty1) : r1, (id2, n2, ty2) : r2) ->
       case emit-sing-eq-bool sp kinds families env ty1 (CLocal sp ty1 id1 n1 []) (CLocal sp ty2 id2 n2 []) st of
         (eq1, s1) -> case r1 of
           [] -> (eq1, s1)
           other -> case emit-sing-eq-pair-list sp kinds families env r1 r2 s1 of
-            (eq-rest, s2) -> (CIf sp bool-ty eq1 eq-rest (CUse sp bool-ty "False" "constructor" []), s2)
-    other -> (CUse sp bool-ty "False" "constructor" [], st)
+            (eq-rest, s2) -> (CIf sp bool-ty eq1 eq-rest (CUse sp bool-ty (GlobalSymbol "False") "constructor" []), s2)
+    other -> (CUse sp bool-ty (GlobalSymbol "False") "constructor" [], st)
 
 #[diverges]
 emit-sing-eq-list: Span -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> UType -> UType -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
@@ -405,8 +405,8 @@ emit-sing-eq-list sp kinds families env list-ty elem-ty x1 x2 st =
                           cons1-pat = CPConstructor sp list-ty cons-sym [elem-ty] cons-ctor-ty (CPField sp (CPVar sp elem-ty h1-id "h1") (CPField sp (CPVar sp list-ty t1-id "t1") (CPDone sp)))
                           cons2-pat = CPConstructor sp list-ty cons-sym [elem-ty] cons-ctor-ty (CPField sp (CPVar sp elem-ty h2-id "h2") (CPField sp (CPVar sp list-ty t2-id "t2") (CPDone sp)))
                           rec-call = CApply sp bool-ty (CApply sp (UFun list-ty bool-ty) (CLocal sp go-ty go-id "$sing_eq_list" []) (CLocal sp list-ty t1-id "t1" [])) (CLocal sp list-ty t2-id "t2" [])
-                          true-t = CUse sp bool-ty "True" "constructor" []
-                          false-t = CUse sp bool-ty "False" "constructor" []
+                          true-t = CUse sp bool-ty (GlobalSymbol "True") "constructor" []
+                          false-t = CUse sp bool-ty (GlobalSymbol "False") "constructor" []
                           ys-var = CLocal sp list-ty ys-id "ys" []
                           nil-branch = CCase sp bool-ty ys-var (CAlternative sp nil-pat true-t (CAlternative sp cons-wild-pat false-t (CAlternativesEnd sp)))
                           cons-branch = CCase sp bool-ty ys-var (CAlternative sp nil-pat false-t (CAlternative sp cons2-pat (CIf sp bool-ty head-eq rec-call false-t) (CAlternativesEnd sp)))
@@ -445,7 +445,7 @@ emit-sing-eq-adt-alts sp kinds families env carrier ctors y-ref st = case ctors 
                 let bool-ty = primitive-type "Bool"
                     p1 = CPConstructor sp carrier cname actuals norm-ctor fpat1
                     p2 = CPConstructor sp carrier cname actuals norm-ctor fpat2
-                    inner = CCase sp bool-ty y-ref (CAlternative sp p2 eq-fields (CAlternative sp (CPWild sp carrier) (CUse sp bool-ty "False" "constructor" []) (CAlternativesEnd sp)))
+                    inner = CCase sp bool-ty y-ref (CAlternative sp p2 eq-fields (CAlternative sp (CPWild sp carrier) (CUse sp bool-ty (GlobalSymbol "False") "constructor" []) (CAlternativesEnd sp)))
                 in case emit-sing-eq-adt-alts sp kinds families env carrier rest y-ref s5 of
                   (more, s6) -> (CAlternative sp p1 inner more, s6)
 
@@ -939,13 +939,13 @@ arrow-row-of ty = case arrow-shape ty of
 parallel-callback-literal: CoreTerm -> Bool
 parallel-callback-literal core = case core of
   CLambda sp ty p body -> True
-  CUse sp ty name role actuals -> True
+  CUse sp ty _ role actuals -> True
   CApply sp ty f x -> parallel-callback-head f
   CApplyEff sp ty row f x -> parallel-callback-head f
   other -> False
 parallel-callback-head: CoreTerm -> Bool
 parallel-callback-head core = case core of
-  CUse sp ty name role actuals -> True
+  CUse sp ty _ role actuals -> True
   CApply sp ty f x -> parallel-callback-head f
   CApplyEff sp ty row f x -> parallel-callback-head f
   other -> False
@@ -1265,7 +1265,7 @@ discharge-call classes sp env input before =
 -- whole subtree. Unknown forms still take the resolver.
 dictionary-free-operand: CoreTerm -> Bool
 dictionary-free-operand term = case term of
-  CUse sp ty name role actuals -> True
+  CUse sp ty _ role actuals -> True
   CLocal sp ty id name actuals -> True
   CInt sp ty text -> True
   CChar sp ty text -> True
@@ -1335,7 +1335,7 @@ diagnostic-argument: Nat -> List CheckedBinding -> CoreTerm -> Option String
 diagnostic-argument depth env term = if depth == 0 then None else case term of
   CInt at ty text -> Some text
   CLocal at ty id name actuals -> Some name
-  CUse at ty name role actuals -> if role == "intrinsic" then diagnostic-intrinsic name env
+  CUse at ty (GlobalSymbol name) role actuals -> if role == "intrinsic" then diagnostic-intrinsic name env
     else (case export-global name of Ok identity -> Some identity; Err message -> None)
   CApply at ty f x -> (case (diagnostic-argument (depth - 1) env f, diagnostic-argument (depth - 1) env x) of
     (Some function, Some argument) -> Some ("(" <> function <> " " <> argument <> ")")

@@ -1,0 +1,127 @@
+-- Inhabitedness of the types `#[diverges]` and `Nonempty` speak about.
+--
+-- A `#[diverges]` definition is never run to a value by the checker, so
+-- nothing but its return type stands between it and a proof of anything:
+-- `#[diverges] boom: Never` would inhabit the empty type. The marker is
+-- therefore refused where the return type has no values, and `Nonempty`
+-- evidence is refused for such a type (surface syntax v2 section 7.7).
+
+import algebra/semigroup
+import data/bool
+import data/list (any, all, concat-map, elem, map)
+import data/option (Option, Some, None)
+import data/string (string-concat-all)
+import text/lex/token (Span)
+import text/scan (string-starts-with)
+import cinch/type/syntax (Store, UApp, UArg, UBound, UCon, UEnd, UForall, UFun, UFunEff, UPi, UProofFun, UQual, URefine, URequire, URigid, UTuple, UType, UUsageArrow, add-error, type-text)
+import cinch/type (Requirement, Scheme, scheme-body, scheme-requirements)
+import cinch/core/syntax (CEArgument, CEInstance, CENonempty, CMethod, CQualElim, CQualifiedUse, CScope, CoreData, CoreEvidence, CoreTerm, core-constructor-fields, core-data-constructors, core-data-name, term-children)
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/infer/termination/arith (short-global-name)
+
+export type-uninhabited, check-inhabited
+
+-- | Whether a type has no values: an empty data type, a data type each of
+-- whose constructors needs a value of such a type, or a tuple with such a
+-- component. A type met again on the way down is taken to be inhabited,
+-- which is the reading that refuses less. So is a type that comes from an
+-- interface: an abstract export shows no constructors here and has them
+-- all the same.
+type-uninhabited: List CoreData -> UType -> Bool
+type-uninhabited datas ty = uninhabited datas [] ty
+
+#[diverges]
+uninhabited: List CoreData -> List String -> UType -> Bool
+uninhabited datas seen ty = case ty of
+  UCon name _ -> if elem name seen || string-starts-with "i." name then False else data-uninhabited datas (name : seen) name datas
+  UApp head _ -> uninhabited datas seen head
+  UTuple items -> any-item datas seen items
+  URefine _ _ carrier _ -> uninhabited datas seen carrier
+  _ -> False
+
+#[diverges]
+any-item: List CoreData -> List String -> UType -> Bool
+any-item datas seen items = case items of
+  UArg first rest -> uninhabited datas seen first || any-item datas seen rest
+  _ -> False
+
+#[diverges]
+data-uninhabited: List CoreData -> List String -> String -> List CoreData -> Bool
+data-uninhabited datas seen name candidates = case candidates of
+  [] -> False
+  d : rest ->
+    if core-data-name d == name then
+      all (\c -> any (uninhabited datas seen) (core-constructor-fields c)) (core-data-constructors d)
+    else data-uninhabited datas seen name rest
+
+-- | The type a definition finally returns, under its binders and arrows.
+#[diverges]
+final-result: UType -> UType
+final-result ty = case ty of
+  UUsageArrow _ arrow -> final-result arrow
+  UForall _ body -> final-result body
+  UQual _ body -> final-result body
+  URequire _ body -> final-result body
+  UPi _ _ _ _ result -> final-result result
+  UFun _ result -> final-result result
+  UFunEff _ _ result -> final-result result
+  UProofFun _ _ result -> final-result result
+  other -> other
+
+-- | Whether the scheme states `Nonempty` of the type variable `id`.
+states-nonempty: Nat -> List Requirement -> Bool
+states-nonempty id requirements = any (\r -> case (r: Requirement).ty of
+    UApp (UCon class _) (UBound other _ _) -> class == "Nonempty" && other == id
+    UApp (UCon class _) (URigid other _ _ _) -> class == "Nonempty" && other == id
+    _ -> False) requirements
+
+-- | Refuse each marked definition whose return type has no values, and
+-- each use of `Nonempty` evidence at such a type.
+check-inhabited: List CoreData -> List String -> List CoreDefinition -> Store -> Store
+check-inhabited datas marked defs st = case defs of
+  [] -> st
+  d : rest ->
+    let next = check-inhabited datas marked rest st in
+    let evidenced = check-evidence datas (concat-map evidence-parts (concat-map (\c -> term-evidence ((c: CoreClause).field2)) (d.clauses))) next in
+    if elem (d.name) marked then check-marked datas d evidenced else evidenced
+
+check-marked: List CoreData -> CoreDefinition -> Store -> Store
+check-marked datas d st =
+  let short = short-global-name (d.name) in
+  case final-result (scheme-body (d.scheme)) of
+    UBound id name _ ->
+      if states-nonempty id (scheme-requirements (d.scheme)) then st
+      else add-error (d.s) (string-concat-all ["`#[diverges]` on `", short, "` requires a provably inhabited (`Nonempty`) return type; `", name, "` is uninstantiated without a `Nonempty ", name, " =>` constraint"]) st
+    result ->
+      if type-uninhabited datas result then
+        add-error (d.s) (string-concat-all ["`#[diverges]` on `", short, "` requires an inhabited (`Nonempty`) return type, got uninhabited `", type-text result, "`"]) st
+      else st
+
+check-evidence: List CoreData -> List CoreEvidence -> Store -> Store
+check-evidence datas evidence st = case evidence of
+  [] -> st
+  (CENonempty sp carrier) : rest ->
+    let next = check-evidence datas rest st in
+    if type-uninhabited datas carrier then
+      add-error sp (string-concat-all ["no Nonempty evidence for ", type-text carrier, " (a `#[diverges]` return type must be provably inhabited)"]) next
+    else next
+  _ : rest -> check-evidence datas rest st
+
+-- | A piece of evidence and the evidence it is built from.
+evidence-parts: CoreEvidence -> List CoreEvidence
+evidence-parts evidence = case evidence of
+  CEInstance _ _ _ _ args -> evidence-parts args
+  CEArgument _ first more -> evidence-parts first <> evidence-parts more
+  other -> [other]
+
+-- | Every piece of evidence a term passes, at any depth.
+#[diverges]
+term-evidence: CoreTerm -> List CoreEvidence
+term-evidence term =
+  let below = concat-map term-evidence (term-children term) in
+  case term of
+    CQualifiedUse _ _ _ _ _ evidence -> evidence <> below
+    CMethod _ _ _ _ _ _ evidence -> evidence <> below
+    CQualElim _ _ _ evidence -> evidence <> below
+    CScope _ _ _ evidence _ -> evidence : below
+    _ -> below
