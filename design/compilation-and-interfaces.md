@@ -133,6 +133,35 @@ and Stage 3 additionally checks placement of the slot reads. The argument
 above assumes correct closure analysis, ownership and lowering of the
 back edges. It does not prove those compiler components.
 
+### When a callback target set is complete
+
+A helper can return a callback from an option even when its callers and
+the two callback factories live in separate modules. In the
+`lambda_targets` fixture the empty arm creates a one-word capture. The
+other arms can supply that same target or a target with two captures.
+Once the solver stabilizes, the consumer can branch on those two labels
+and call each worker with its own layout. A third factory with an unknown
+capture source forces generic application. None of these decisions depend
+on the names of the factories.
+
+Each round joins newly discovered flows into the current approximation.
+An unchanged round establishes closure under the transfer rules, assuming
+sound inputs and transfer functions. An iteration limit alone provides
+no such evidence. A long chain of helpers can still add a target or reveal
+a call through a parameter. Reversing the declarations can change how
+many rounds that takes. Dispatching on a partial set can select a worker
+with the wrong environment.
+
+The self-hosted compiler checks convergence before specializing and
+again after rewrites that invalidate the analysis. It discards tentative
+rewrites that depend on unfinished analysis. If the final web analysis
+runs out of rounds, earlier independently justified rewrites still stand.
+Both compilers omit summaries for the analysis unit on export exhaustion.
+Importers then lack permission to assume a closed return set or an
+uncalled parameter. This can cost optimization opportunities for unrelated
+functions in the same unit. The limit bounds analysis work and has no
+bearing on the order or number of evaluations in the source program.
+
 ### Selecting a callback worker at loop entry
 
 A factory can return a partial application of another module's public

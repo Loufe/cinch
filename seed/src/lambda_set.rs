@@ -10145,6 +10145,11 @@ pub fn compute_lss_summaries(
             break;
         }
     }
+    // A partial summary can omit a return target or a called parameter.
+    // Let importers use their conservative fallback if the budget ran out.
+    if analyzer.changed {
+        return BTreeMap::new();
+    }
     let mut out = BTreeMap::new();
     for f in &program.fns {
         let name = f.id.as_str();
