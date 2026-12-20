@@ -939,8 +939,16 @@ impl BootstrapContext {
         }
     }
 
-    pub fn pgo_workload(&self) -> Result<(PathBuf, String), String> {
-        let (data, workload) = pgo::workload_source(&self.root)?;
+    pub fn pgo_workload(&self, family: &str) -> Result<(PathBuf, String), String> {
+        // Self-hosted training imports the selected provider's interfaces.
+        // Its sources must come from the same revision, including on cold CI.
+        // Seed training and checkout-built library artifacts use local sources.
+        let root = if family == "cinch" && self.library_artifact.is_none() && self.provider_hook.is_none() {
+            bootstrap_objects::provider_snapshot(self, &self.library_provider_lock()?)?
+        } else {
+            self.root.clone()
+        };
+        let (data, workload) = pgo::workload_source(&root)?;
         // A shared cache must never send the trainer into another checkout.
         let manifest_id = sha256::digest(&data);
         let path = self
@@ -963,7 +971,7 @@ impl BootstrapContext {
         source: &str,
         ir: Option<&Path>,
     ) -> Result<Option<Json>, String> {
-        let (_, workload) = self.pgo_workload()?;
+        let (_, workload) = self.pgo_workload(family)?;
         let (_, version) = pgo::profdata_tool()?;
         let exact = pgo::load(&self.pgo_dir(), source, family, &workload, &version);
         if let Some(prof) = exact {
@@ -1023,7 +1031,7 @@ impl BootstrapContext {
         instrumented_seconds: Option<f64>,
         package: &Path,
     ) -> Result<(Json, StepTelemetry), String> {
-        let (workload, workload_sha) = self.pgo_workload()?;
+        let (workload, workload_sha) = self.pgo_workload(family)?;
         let (_, version) = pgo::profdata_tool()?;
         let work = directory.join("pgo");
         let env_map = environment()?;
