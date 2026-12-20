@@ -6,7 +6,7 @@ import cinch/nominal (GlobalSymbol, dotted-owner)
 import algebra/semigroup
 import data/bool
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (any, concat-map, filter, filter-map, list-length, map, reverse, take)
+import data/list (all, any, concat-map, filter, filter-map, list-length, map, reverse, take)
 import data/nat (nat-to-int)
 import data/option (Option, Some, None)
 import data/result (Result, Ok, Err)
@@ -953,17 +953,22 @@ termination-attributes ds = case ds of
   other : rest -> termination-attributes rest
 
 -- Probe each definition & check non-diverges ones
-process-sccs: CompileTuning -> String -> List Decl -> Store -> CallGraph -> List (String, List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> List (List String) -> (List CandidateInfo, List String, Store)
-process-sccs tuning home ds st graph helpers all-defs sccs = case sccs of
+process-sccs: (String -> Bool) -> CompileTuning -> String -> List Decl -> Store -> CallGraph -> List (String, List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> List (List String) -> (List CandidateInfo, List String, Store)
+process-sccs productive tuning home ds st graph helpers all-defs sccs = case sccs of
   [] -> ([], [], st)
   members : rest ->
-    let (more-cands, more-proved, st1) = process-sccs tuning home ds st graph helpers all-defs rest in
+    let (more-cands, more-proved, st1) = process-sccs productive tuning home ds st graph helpers all-defs rest in
     let scc-defs = map-scc-defs members all-defs in
     let any-div = any-def-diverges ds scc-defs in
     let st2 = if any-div && any-def-jpl tuning home ds scc-defs then report-jpl-diverges ds scc-defs st1 else st1 in
     if not any-div then
       let hd = head-def scc-defs in
-      case verify-scc-terminates st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs of
+      -- Module preparation checks productivity before removing DCorec.
+      -- Use its exact binding index for the outer cycle only. Mixed
+      -- groups and local recursive helpers still need termination.
+      let reason-opt = if all (\d -> productive ((d: CoreDefinition).name)) scc-defs then None
+                       else verify-scc-terminates st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs in
+      case reason-opt of
         Some reason -> (more-cands, more-proved, add-error (hd.s) reason st2)
         None ->
           if check-all-local-groups st2 (graph.local-owners) scc-defs then (more-cands, more-proved, st2)
@@ -1070,8 +1075,8 @@ out-edge-reaches-div self-name refs div-set = case refs of
     Some _ | r /= self-name -> True
     other -> out-edge-reaches-div self-name rest div-set
 
-check-termination-and-redundant-diverges: CompileTuning -> String -> List Decl -> List String -> List Decl -> List CoreDefinition -> Store -> (List (String, String), List (String, String), Store)
-check-termination-and-redundant-diverges tuning home ds imported specs all-defs st =
+check-termination-and-redundant-diverges: CompileTuning -> String -> List Decl -> (String -> Bool) -> List String -> List Decl -> List CoreDefinition -> Store -> (List (String, String), List (String, String), Store)
+check-termination-and-redundant-diverges tuning home ds productive imported specs all-defs st =
   let skipped = skipped-decl-names ds specs in
   let defs = filter-runtime-defs skipped all-defs in
   let names = map (\d -> (d: CoreDefinition).name) defs in
@@ -1081,7 +1086,7 @@ check-termination-and-redundant-diverges tuning home ds imported specs all-defs 
   let bwd = graph.callers in
   let sccs = reverse (fold-graph-components fwd bwd names (\_ _ members acc -> members : acc) []) in
   let attrs = termination-attributes ds in
-  case process-sccs tuning home attrs st graph (helper-table defs) indexed sccs of
+  case process-sccs productive tuning home attrs st graph (helper-table defs) indexed sccs of
     (cands, proved, checked) ->
       let init-div = collect-initial-div attrs defs
           outside = outside-callers imported defs

@@ -1732,6 +1732,19 @@ impl Analyzer {
                 let rv = self.eval(&f.id.symbol(), &f.body);
                 self.join_return(&f.id.symbol(), &rv);
             }
+            // An unknown caller of an escaped closure can also observe its
+            // result. In particular a delayed producer can return a record
+            // of closures. All consumers of a field must agree on its ABI.
+            // Revisit growing results, including transitive escapes where
+            // the new closure has no remaining parameters to widen.
+            let escaped = self.escaped_lams.len();
+            let results: Vec<_> = self.escaped_lams.iter()
+                .filter_map(|(id, _)| self.returns.get(id).cloned())
+                .collect();
+            for result in results {
+                self.mark_escape(&result);
+            }
+            self.changed |= self.escaped_lams.len() != escaped;
             if !self.changed {
                 return true;
             }
@@ -9086,7 +9099,9 @@ fn specialize_webs(program: &mut Program, next_local: &mut usize, stats: &mut Ls
         return 0;
     }
     let mut analyzer = Analyzer::new(program);
-    analyzer.run_fixpoint(program);
+    if !analyzer.run_fixpoint(program) {
+        return 0;
+    }
     let main_id = program.main.as_ref().map(|m| m.as_str());
     let (nullary_ctors, single_ctors) = collect_ctor_catalog(program);
     let scan_ctx = WebScanCtx {

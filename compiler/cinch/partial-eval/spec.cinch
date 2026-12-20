@@ -17,7 +17,8 @@ import cinch/partial-eval/domain (pe-arg-list, pe-arg-spine, pe-alias-prefix, pe
 import cinch/partial-eval/domain (pe-is-pure-row, pe-is-true, pe-max-nat, pe-max-per-callee, pe-max-shape-depth, pe-max-shape-free)
 import cinch/partial-eval/domain (pe-max-spec-nodes, pe-max-total-clones, pe-named, pe-pats-max-id, pe-rebuild-spine, pe-span, pe-spine)
 import cinch/partial-eval/domain (pe-term-max-id, pe-term-nodes, pe-type-closed, pe-type-tag, pe-types-closed, pe-unit-ty)
-import cinch/partial-eval/env (PeTables, pe-build-method-tables, pe-build-tables, pe-empty-env, pe-env-resolve, pe-evidences-no-given, pe-mentions-global, pe-term-simple-for-inline)
+import cinch/partial-eval/observations (fuse-observations)
+import cinch/partial-eval/env (PeEnv, PeTables, pe-build-method-tables, pe-build-tables, pe-empty-env, pe-env-resolve, pe-evidences-no-given, pe-mentions-global, pe-term-simple-for-inline)
 import cinch/partial-eval/pipeline (adapter-candidate, fuse-pipeline, open-packet)
 import cinch/partial-eval/closed-loop (loop-candidate, close-loop, consume-callback, propagate-aliases)
 import cinch/partial-eval/online (pe-static-view, pe-restore-call, pe-term, pe-wrap-lets)
@@ -171,11 +172,19 @@ pe-dce-acc tables term used = case term of
       (b2, u1) -> (CDischarge sp ty ev flag b2, u1)
   other -> (term, used)
 
+-- Opening a factory inside a larger call must reserve all surrounding
+-- binders, including the ones absent from the factory argument itself.
+-- Generated workers have a fresh set of parameters to reserve as well.
+pe-reduce-clause: PeTables -> List CorePattern -> CoreTerm -> CoreTerm
+pe-reduce-clause tables pats body =
+  let scope = PeEnv { ..pe-empty-env, max-val-id = pe-max-nat (pe-pats-max-id pats) (pe-term-max-id body) }
+  in pe-dce-term tables (pe-term tables scope 512 body)
+
 pe-online-clauses: PeTables -> List CoreClause -> List CoreClause
 pe-online-clauses tables clauses = case clauses of
   [] -> []
   (CoreClause sp pats body) : rest ->
-    (CoreClause sp pats (pe-dce-term tables (pe-term tables pe-empty-env 512 body))) : (pe-online-clauses tables rest)
+    (CoreClause sp pats (pe-reduce-clause tables pats body)) : (pe-online-clauses tables rest)
 
 pe-online-def: PeTables -> CoreDefinition -> CoreDefinition
 pe-online-def tables d =
@@ -703,7 +712,7 @@ pe-get-or-make-clone tables eligible def pos shape st =
               let free-vars = pe-free-locals (shape.free-tys) (shape.free-ids) in
               let redirected = pe-redirect-self callee arity pos pid cname new-ty free-vars body in
               let wrapped = CLet csp (core-type redirected) pid pname (mono pty) (shape.template) redirected in
-              let reduced = pe-dce-term tables (pe-term tables pe-empty-env 512 wrapped) in
+              let reduced = pe-reduce-clause tables new-pats wrapped in
               let simplified = case shape.template of
                     CUse _ _ (GlobalSymbol name) "value" [] | (case hash-map-lookup ("#loop:" <> base-callee) eligible of Some _ -> True; None -> False) ->
                       (case hash-map-lookup name eligible of
@@ -1020,10 +1029,14 @@ pe-spec-term tables eligible caller env st term = case term of
 -- Already monomorphic calls can use the same transformation directly.
 pe-fused-call: PeTables -> HashMap String CoreDefinition -> PeSpecState -> Span -> CoreDefinition -> CoreDefinition -> List CoreTerm -> Nat -> Option (PeSpecState, CoreTerm)
 pe-fused-call tables eligible st sp original closed args count =
-  case fuse-pipeline eligible closed (original.name <> "$worker" <> nat-to-string st.made) st.next-id args of
+  let target = original.name <> "$worker" <> nat-to-string st.made
+      proposal = case fuse-pipeline eligible closed target st.next-id args of
+        None -> fuse-observations eligible closed target args
+        hit -> hit
+  in case proposal of
     Some (worker, inputs) -> case worker.clauses of
       [CoreClause loc ps rhs] ->
-        let body = pe-dce-term tables (pe-term tables pe-empty-env 512 rhs) in
+        let body = pe-reduce-clause tables ps rhs in
         case pe-freshen-term (pe-max-nat st.next-id (pe-pats-max-id ps + 1)) [] body of
           (fresh, nid) ->
             let name = worker.name

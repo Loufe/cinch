@@ -1114,6 +1114,9 @@ data GuardFlow
   | NoGuardFlow: GuardFlow
   | CodataResultFlow: String -> GuardFlow
   | LaterResultFlow: GuardFlow
+  | DelayedResultFlow: GuardFlow
+is-delayed-result: GuardFlow -> Bool
+is-delayed-result flow = case flow of DelayedResultFlow -> True; other -> False
 is-later-flow: GuardFlow -> Bool
 is-later-flow flow = case flow of LaterResultFlow -> True; other -> False
 is-codata-flow: String -> GuardFlow -> Bool
@@ -1141,22 +1144,24 @@ later-observation label fields = case fields of
 guarded-recursive-reference: HashMap String RecordShape -> (String -> Bool) -> Bool -> Bool -> ObservationPosition -> GuardFlow -> Expr -> Option (Span, String)
 guarded-recursive-reference records group productive diverges position flow expression =
   case expression of
-    ERecord sp name values -> (case position of
-      GuardedObservation -> None
-      other -> (case hash-map-lookup name records of
-        Some (RecordShape owner labels (Some fields)) -> guarded-observation-fields records group productive diverges (is-codata-flow owner flow) fields values
-        other -> guarded-recursive-reference records group productive diverges position NoGuardFlow values))
+    ERecord sp name values -> (case hash-map-lookup name records of
+      Some (RecordShape owner labels (Some fields)) ->
+        guarded-observation-fields records group productive diverges
+          (is-codata-flow owner flow || is-delayed-result flow) fields values
+      other -> guarded-recursive-reference records group productive diverges position NoGuardFlow values)
     ERecordField sp name value rest ->
       first-guard-error
         (guarded-recursive-reference records group productive diverges position NoGuardFlow value)
         (guarded-recursive-reference records group productive diverges position NoGuardFlow rest)
-    EApp sp (EVar at name) (ELam site patterns body) | (name == "b.delay") -> (case position of
-      GuardedObservation -> None
-      other -> guarded-recursive-reference records group productive diverges
-        (if is-later-flow flow then GuardedObservation else DeferredObservation) NoGuardFlow body)
+    EApp sp (EVar at name) (ELam site patterns body) | (name == "b.delay") ->
+      if is-later-flow flow then guarded-recursive-reference records group productive diverges GuardedObservation DelayedResultFlow body
+      else guarded-recursive-reference records group productive diverges DeferredObservation NoGuardFlow body
+    -- A guard covers the returned call spine, never its arguments.
+    -- In particular, forcing the next transition inside the delay
+    -- consumes the guard before an observation can be returned.
     EApp sp first second ->
       first-guard-error
-        (guarded-recursive-reference records group productive diverges position NoGuardFlow first)
+        (guarded-recursive-reference records group productive diverges position (if is-delayed-result flow then flow else NoGuardFlow) first)
         (guarded-recursive-reference records group productive diverges position NoGuardFlow second)
     EForget sp atoms body -> guarded-recursive-reference records group productive diverges position flow body
     EAnn sp body annotation -> guarded-recursive-reference records group productive diverges position flow body
@@ -1245,7 +1250,7 @@ guarded-recursive-reference records group productive diverges position flow expr
         (guarded-recursive-reference records group productive diverges position NoGuardFlow rest)
     EQuote sp body -> guarded-recursive-reference records group productive diverges position flow body
     ESplice sp body -> guarded-recursive-reference records group productive diverges position NoGuardFlow body
-    other -> if recursive-call-allowed productive diverges position then None else case first-recursive-reference group (expr-references expression) of
+    other -> if recursive-call-allowed productive diverges position && (not productive || is-delayed-result flow) then None else case first-recursive-reference group (expr-references expression) of
       Some name -> Some (expr-span expression, name)
       None -> None
 guarded-observation-fields: HashMap String RecordShape -> (String -> Bool) -> Bool -> Bool -> Bool -> List (String, TypeExpr) -> Expr -> Option (Span, String)
