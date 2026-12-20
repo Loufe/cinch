@@ -29801,6 +29801,15 @@ fn ecore_local_escapes(e: &ECore, k: LocalId) -> bool {
     }
 }
 
+// A strict identity let adds no work after its right-hand side. Resolve by
+// binder identity, looking through source positions only.
+fn returns_binding(mut e: &ECore, binding: LocalId) -> bool {
+    while let ECore::At(_, inner) = e {
+        e = inner;
+    }
+    matches!(e, ECore::Var(id) if *id == binding)
+}
+
 /// Returns `true` iff every control-flow exit of `e` is a direct tail call
 /// `k expr` and `k` is not referenced anywhere else in `e`.
 fn ecore_is_tail_resumptive(e: &ECore, k: LocalId) -> bool {
@@ -29810,6 +29819,9 @@ fn ecore_is_tail_resumptive(e: &ECore, k: LocalId) -> bool {
             ECore::App(f, args) => {
                 matches!(&**f, ECore::Var(l) if *l == k)
                     && args.len() == 1 && !ecore_mentions_local(&args[0], k)
+            }
+            ECore::Let(l, value, body) if *l != k && returns_binding(body, *l) => {
+                walk(value, k, joins)
             }
             ECore::Let(l, value, body) => {
                 !ecore_mentions_local(value, k) && *l != k && walk(body, k, joins)
@@ -29852,6 +29864,9 @@ fn strip_tail_resumption(e: &ECore, k: LocalId) -> ECore {
     match e {
         ECore::App(f, args) if matches!(&**f, ECore::Var(l) if *l == k) && args.len() == 1 => {
             args[0].clone()
+        }
+        ECore::Let(l, v, body) if *l != k && returns_binding(body, *l) => {
+            strip_tail_resumption(v, k)
         }
         ECore::Let(l, v, body) => {
             ECore::Let(*l, v.clone(), Box::new(strip_tail_resumption(body, k)))

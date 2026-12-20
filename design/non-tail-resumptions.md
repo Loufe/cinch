@@ -63,6 +63,49 @@ as the semantic model. The implementation can specialize it for Cinch's
 existing deep handlers. Preserve the fast paths of
 [Generalized Evidence Passing](https://www.microsoft.com/en-us/research/wp-content/uploads/2021/08/genev-icfp21.pdf).
 
+## Counting resumes on a clause path
+
+The self-hosted classifier uses the resolved resumption binder. Along a
+sequence, add the direct uses from each part. For a conditional, add the
+test's uses to the minimum and maximum across the two branches. A guarded
+case may continue to a later alternative after evaluating the guard.
+A call that receives the binder as data can store it and call it later,
+so an escape makes the invocation count unknown. The source usage check
+still counts consumption separately. Passing a value to a function once
+cannot establish that the function invokes it once.
+
+The `resume_paths` fixture compiles the retaining helper separately. These
+are normal-path facts and residual calls in the handler's own Stage 3 IR.
+The capture mask uses bit zero for transfer to the iterative driver and
+bits one and above for operation slots.
+
+| Handler | Demand | Abort / capture masks | Caught test | Take continuation |
+| --- | --- | --- | --- | --- |
+| Direct reference, exclusive branches | Exactly once, tail | 0 / 0 | 0 | 0 |
+| Discarded | Zero | 2 / 0 | 1 | 0 |
+| Optional | Zero or one | 0 / 3 | 1 | 1 |
+| Pending addition | Exactly once, pending work | 0 / 3 | 1 | 1 |
+| Sequential | May repeat | 0 / 3 | 1 | 1 |
+| Stored by imported helper | Unknown | 0 / 2 | 1 | 1 |
+| Mixed operations | Zero on slot 1, pending work on slot 2 | 2 / 5 | 1 | 1 |
+
+A strict `let r = e in r` evaluates `e` once and returns the same value.
+If it suspends, the only pending action is returning the result unchanged.
+Both compilers therefore recognize a tail resumption through this binding
+and remove the binding when stripping the tail call. The result reference
+must name that binder. Any arithmetic on the result still needs a frame.
+The test distinguishes the two paths by weighting successive replies and
+by applying a nonidentity return clause on each replay.
+
+The emitter consults the masks only after the yield marker matches this
+prompt. A matching abort-only prompt needs just the identity closure.
+A matching capture-only prompt always takes the continuation. A mixed
+prompt checks the runtime yield kind. A yield for an outer prompt still
+runs the full propagation path, even across a shadowing handler. The
+argument assumes correct effect masks and marker matching. It does not
+prove that a clause returns, that effects cannot abort earlier, or that a
+retained callback is linear.
+
 ## A driver with explicit returns
 
 Use one driver per active execution boundary, with state belonging to
