@@ -1,0 +1,38 @@
+-- expect: run 0
+-- modules: fixture/visitor.cinch
+import fixture/visitor
+import data/nat
+import data/bytes
+import data/string
+import data/core (Result, Err, Ok)
+
+add: Nat -> Nat -> Nat -> Nat
+add a b n = a + b + n
+
+twice: Nat -> Nat
+twice n = n + n
+
+#[decreases(fuel)]
+wait: forall r. Nat -> [IO r, Cancel r] Nat
+wait fuel = if fuel == 0 then 0 else case pollCancel () of
+  True -> 7
+  False -> case ioSleep 5 of
+    _ -> wait (fuel - 1)
+
+work: forall r. Nat -> [IO r, Cancel r] Nat
+work k = do
+  let action = add k k
+  n <- wait 400
+  _marker <- ioWrite (string-to-bytes (if visit n action twice 10 == 20 then "C" else "X"))
+  1
+
+race: forall r. [Async r, IO r, Cancel r] Result Int (Unit, Unit)
+race = withScope $ \s -> do
+  h <- spawn s (\() -> case work 7 of _ -> Ok ())
+  timer <- spawn s (\() -> case ioSleep 50 of _ -> Err 9)
+  joinAllOrCancel s h timer
+
+main: [Async r, IO r, Cancel r] Int
+main = case race of
+  Err n -> if n == 9 then 0 else 1
+  Ok _ -> 2

@@ -1,5 +1,5 @@
-
-import cinch/lambda-set/prefix (fuse-prefix)
+import cinch/lambda-set/local-escape (split-destinations)
+import cinch/lambda-set/prefix (fuse-callback, fuse-prefix)
 import cinch/nominal (GlobalSymbol)
 import cinch/lambda-set/analysis (LssCtorKnown, LssCtorTop, LssCtx, LssDefInfo, LssDictKnown, LssDictSet, LssDictTop, LssLam, LssLamKnown, LssLamOpen, LssLamSet, LssLamTop)
 import cinch/lambda-set/analysis (LssState, LssVal, lss-all-in-closed-web, lss-apply-lams, lss-bind-all-top, lss-bind-args-lr, lss-bind-pat, lss-bind-pat-list, lss-bot, lss-build-cascade, lss-classify-fields, lss-clauses-have-indirect)
@@ -18,7 +18,7 @@ import cinch/partial-eval/domain (pe-is-pure-row, pe-has-usage-arrow, pe-arg-lis
 import cinch/partial-eval/online (pe-wrap-lets)
 import cinch/partial-eval/spec (pe-freshen-pat, pe-freshen-term, pe-in-string-set, pe-is-word-type)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (all, is-empty, list-length, lookup, reverse)
+import data/list (all, filter, is-empty, list-length, lookup, reverse)
 import data/string (string-compare)
 import text/show (nat-to-string)
 import text/scan (string-starts-with, string-contains)
@@ -54,7 +54,11 @@ lss-try-devirt ctx known-envs sp res-ty head args hval excluded nid =
             let filtered = case head of
                   CLocal _ _ hid _ [] -> (case hash-map-lookup hid excluded of Some ex -> lss-filter-excluded ts ex; None -> ts)
                   other -> ts in
-            Some (filtered, False, 2) in
+            -- An open cascade already ends with the original application.
+            -- Leave mismatched entries there, including calls returning a
+            -- second function. Never discard an arm of an exhaustive set.
+            if list-length filtered > 2 then None
+            else Some (filter (\target -> lss-targets-valid ctx [target] (list-length args) 1 False) filtered, False, 2) in
     case pair of
       None -> None
       Some (targets, exhaustive, cap) ->
@@ -62,7 +66,7 @@ lss-try-devirt ctx known-envs sp res-ty head args hval excluded nid =
             nargs = list-length args
         in if ntargets == 0 || ntargets > cap || not (lss-targets-valid ctx targets nargs ntargets exhaustive) then None
         else
-          let distinct-names = lss-targets-distinct-names targets [] in
+          let distinct-names = exhaustive && lss-targets-distinct-names targets [] in
           let (head-binds, clo-var, nid1, known-envs1) = case head of
                 CLocal _ _ _ _ [] -> ([], head, nid, known-envs)
                 other ->
@@ -110,33 +114,16 @@ lss-rw-list ctx st env gdicts excluded known-envs can-rw nid sid xs = case xs of
         case lss-rw-list ctx st env gdicts excluded known-envs can-rw nid1 sid1 rest of
           (ts, vs, nid2, sid2, rw2) -> (t1 : ts, v1 : vs, nid2, sid2, lss-join-rw rw1 rw2)
 
--- Direct argument slots can have different escape contracts, even on
--- calls to the same function. The frame pass will check each independently.
-argument-slot: Nat -> Nat -> List CoreTerm -> Option Nat
-argument-slot id pos args = case args of
-  [] -> None
-  CLocal _ _ key _ [] : _ | key == id -> Some pos
-  _ : rest -> argument-slot id (pos + 1) rest
-
--- Keep the renamed arm binder-free apart from the introduced let.
--- In particular, do not rename into a handler or recursive binding.
-plain-operand: CoreTerm -> Bool
-plain-operand term = case term of
-  CUse _ _ (GlobalSymbol _) "value" [] -> True
-  _ -> lss-is-trivial-arg term
-
-distinct-slots: Nat -> CoreTerm -> CoreTerm -> Bool
-distinct-slots id yes no = case (pe-spine yes [], pe-spine no []) of
-  ((CUse _ _ (GlobalSymbol f) "value" [], xs), (CUse _ _ (GlobalSymbol g) "value" [], ys)) ->
-    (case (argument-slot id 0 xs, argument-slot id 0 ys) of
-      (Some i, Some j) -> (f /= g || i /= j) && all plain-operand ys
-      _ -> False)
-  _ -> False
-
 -- The prefix only captures values. Build it once on the selected arm,
 -- after the independent pure predicate. Give each let its own binder.
+#[diverges]
 split-return: Nat -> CoreTerm -> Option (CoreTerm, Nat)
 split-return nid term = case term of
+  CLet sp ty id name sc rhs (CLet _ _ alias label scheme (CLocal _ _ key _ []) rest)
+    | key == id && not (term-uses-id id rest) ->
+      (case (scheme-params scheme, scheme-requirements scheme) of
+        ([], []) -> split-return nid (CLet sp ty alias label scheme rhs rest)
+        _ -> None)
   CLet sp ty id name sc rhs (CIf at result cond yes no) ->
     if term-uses-id id cond || not (pe-is-pure-row (core-effects cond))
       || pe-has-usage-arrow (core-type rhs) || not (lss-is-pure-spine rhs) then None
@@ -145,9 +132,12 @@ split-return nid term = case term of
         Some (CIf at result cond rhs (CLet sp ty id name sc rhs other), nid)
       (other, CLocal _ _ key _ []) | key == id && term-uses-id id other ->
         Some (CIf at result cond (CLet sp ty id name sc rhs other) rhs, nid)
-      _ | distinct-slots id yes no ->
+      _ | split-destinations id yes no ->
         (case pe-freshen-term nid [] (CLet sp ty id name sc rhs no) of
           (other, next) -> Some (CIf at result cond (CLet sp ty id name sc rhs yes) other, next))
+      _ | split-destinations id no yes ->
+        (case pe-freshen-term nid [] (CLet sp ty id name sc rhs yes) of
+          (other, next) -> Some (CIf at result cond other (CLet sp ty id name sc rhs no), next))
       _ -> None
   _ -> None
 
@@ -201,30 +191,36 @@ lss-rw-term ctx st env gdicts excluded known-envs can-rw nid sid term = case ter
     case lss-rw-term ctx st env2 gdicts excluded known-envs can-rw nid sid body of
       (b1, _, nid1, sid1, rw1) -> (CLambda sp ty p b1, LssVal (LssLamOpen []) (LssCtorKnown []) (LssDictKnown []), nid1, sid1, rw1)
   CLet sp ty id name sc rhs body ->
-    case lss-rw-term ctx st env gdicts excluded known-envs can-rw nid sid rhs of
-      (r1, rv, nid1, sid1, rw1) ->
-        let is-mono = (case (scheme-params sc, scheme-requirements sc) of ([], []) -> True; other -> False) in
-        let env2 = lss-env-set id (if is-mono then rv else lss-top) env in
-        let excluded2 = case r1 of
-              CLocal _ _ src _ [] -> (case hash-map-lookup src excluded of Some ex -> hash-map-insert id ex excluded; None -> excluded)
-              other -> excluded in
-        let prefix = if is-mono then lss-extract-trivial-partial ctx r1 else None
-            known2 = case prefix of
-              Some entry -> hash-map-insert id entry known-envs
-              None -> known-envs
-        in case lss-rw-term ctx st env2 gdicts excluded2 known2 can-rw nid1 sid1 body of
-          (b1, bv, nid2, sid2, rw2) ->
-            let binding = CLet sp ty id name sc r1 b1
-                tally = lss-join-rw rw1 rw2
-                split = case prefix of
-                  Some _ | can-rw -> split-return nid2 binding
-                  _ -> None
-            in case split of
-              Some (moved, next) -> (moved, bv, next, sid2, lss-join-rw tally (LssRwTally True 0 0 0))
-              None ->
-                let fused = if can-rw && is-mono then fuse-prefix ctx nid2 binding else None
-                in case fused of
-                  Some (call, next) -> (call, bv, next, sid2, lss-join-rw tally (LssRwTally True 1 0 0))
+    -- Fuse before rewriting either application independently. The normal
+    -- saturated call path retains ownership, capture order and ABI checks.
+    let mono = case (scheme-params sc, scheme-requirements sc) of ([], []) -> True; other -> False
+        combined = if not (can-rw && mono) then None
+          else case fuse-prefix ctx nid term of
+            Some hit -> Some hit
+            None -> fuse-callback ctx env nid sp id rhs body
+    in case combined of
+      Some (call, next) -> case lss-rw-term ctx st env gdicts excluded known-envs can-rw next sid call of
+        (result, v, end, site, tally) -> (result, v, end, site, lss-join-rw tally (LssRwTally True 0 0 0))
+      None ->
+        case lss-rw-term ctx st env gdicts excluded known-envs can-rw nid sid rhs of
+          (r1, rv, nid1, sid1, rw1) ->
+            let env2 = lss-env-set id (if mono then rv else lss-top) env in
+            let excluded2 = case r1 of
+                  CLocal _ _ src _ [] -> (case hash-map-lookup src excluded of Some ex -> hash-map-insert id ex excluded; None -> excluded)
+                  other -> excluded in
+            let prefix = if mono then lss-extract-trivial-partial ctx r1 else None
+                known2 = case prefix of
+                  Some entry -> hash-map-insert id entry known-envs
+                  None -> known-envs
+            in case lss-rw-term ctx st env2 gdicts excluded2 known2 can-rw nid1 sid1 body of
+              (b1, bv, nid2, sid2, rw2) ->
+                let binding = CLet sp ty id name sc r1 b1
+                    tally = lss-join-rw rw1 rw2
+                    split = case prefix of
+                      Some _ | can-rw -> split-return nid2 binding
+                      _ -> None
+                in case split of
+                  Some (moved, next) -> (moved, bv, next, sid2, lss-join-rw tally (LssRwTally True 0 0 0))
                   None -> (binding, bv, nid2, sid2, tally)
   CIf sp ty c y n ->
     case lss-rw-term ctx st env gdicts excluded known-envs can-rw nid sid c of
@@ -376,7 +372,7 @@ lss-rw-app ctx st env gdicts excluded known-envs can-rw nid sid term = case pe-s
                 (rebuilt, rv, nid1, sid1, rw1)
               else if n < ar then
                 let is-mono-use = (case gactuals of [] -> True; other -> False) in
-                if not (info.is-external) && is-mono-use && info.eligible-target then
+                if is-mono-use && info.eligible-target then
                   (rebuilt, LssVal (LssLamKnown [LssLam gname n]) (LssCtorKnown []) (LssDictKnown []), nid1, sid1, rw1)
                 else (rebuilt, lss-top, nid1, sid1, rw1)
               else

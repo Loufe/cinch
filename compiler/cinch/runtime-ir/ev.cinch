@@ -149,13 +149,21 @@ try-frame-partial-closure hooks definitions locals w sp id ty rhs body mode =
                 other -> None
         None -> None)
     other -> None
+-- Both partial applications and literal lambdas must keep the allocating
+-- activation alive through release. hook-expr returns here for cleanup
+-- (never the tail-jump emitter), hence False for the initial tail flag.
+-- A continuation can return here *before* its last use of the binding.
+activation-mode: Writer -> Nat -> CoreTerm -> Nat
+activation-mode w id body =
+  let info = writer-program w in
+  if not (info.reclaim) || term-uses-ev body || term-can-yield body then 0
+  else frame-let-mode id body (program-frame-borrows info) (program-consumed-params info) (program-imported-borrows info) False
+
 try-frame-let: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> Option (Writer, String)
 try-frame-let hooks definitions locals w sp id ty rhs body =
-  if not ((writer-program w).reclaim) || term-uses-ev body then None
-  else case word-class (w.context) ty of
+  case word-class (w.context) ty of
     Some 1 ->
-      let info = writer-program w
-          mode = frame-let-mode id body (program-frame-borrows info) (program-consumed-params info) (program-imported-borrows info) False
+      let mode = activation-mode w id body
       in if mode == 0 then None
       else (case frame-rhs-shape w rhs of
         None -> (try-frame-partial-closure hooks) definitions locals w sp id ty rhs body mode
@@ -345,15 +353,13 @@ try-let-lambda hooks definitions locals w sp id ty rhs body = case rhs of
               else
                 (case capture-values saved planned of
                   (captured, cap-vals) ->
-                    let mode = (if not ((writer-program captured).reclaim) || in-loop-locals locals || not (all (\x -> case x of
+                    let mode = (if in-loop-locals locals || not (all (\x -> case x of
                           Local _ _ _ -> True
                           Borrowed _ _ _ -> True
                           GivenLocal _ _ _ -> True
                           SelfValue _ _ _ _ -> True
                           other -> False) saved) then 0
-                          else (
-                            let pinfo = writer-program captured in
-                            frame-let-mode id body (program-frame-borrows pinfo) (program-consumed-params pinfo) (program-imported-borrows pinfo) False)) in
+                          else activation-mode captured id body) in
                     let frame-res =
                           if mode == 0 then None
                           else (alloc-frame-closure hooks) definitions locals captured lsp id ty name classes ret-class cap-tys cap-vals mode [kw] body in

@@ -1,0 +1,52 @@
+-- expect: run 0
+-- modules: fixture/observe.cinch
+import fixture/observe
+import data/nat
+
+effect Pause
+  pause: Nat -> [Pause] Nat
+
+twice: Nat -> Nat
+twice n = n + n
+
+-- The continuation must own the callback until observe returns.
+#[inline(never)]
+suspended: Nat -> [Pause] (Nat -> Nat)
+suspended base = do
+  let action = (\n -> base + n)
+  _ <- pause base
+  observe action twice
+
+-- Transfer the callback before the callee suspends and unwinds the caller.
+#[inline(never)]
+receive: Nat -> (Nat -> Nat) -> [Pause] Nat
+receive base action = do
+  n <- pause base
+  action n
+
+#[inline(never)]
+handoff: Nat -> [Pause] Nat
+handoff base = let action = (\n -> base + n) in receive base action
+
+resumed: Nat -> Nat
+resumed base = handle (handoff base) with Pause
+  return v -> v
+  pause n resume k -> n + k (n + 1)
+
+-- An unknown target can retain its argument.
+#[inline(never)]
+forward: ((Nat -> Nat) -> (Nat -> Nat)) -> Nat -> (Nat -> Nat)
+forward target base = let action = (\n -> base + n) in target action
+
+#[inline(never)]
+keep: (Nat -> Nat) -> (Nat -> Nat)
+keep f = f
+
+run: Nat -> Nat
+run base = handle (suspended base 10) with Pause
+  return v -> v
+  pause n resume k -> n + k (n + 1)
+
+main: [IO] Int
+main = let saved = forward keep 30 in
+  if resumed 8 == 25 && run 7 == 27 && run 9 == 20 && saved 12 == 42 then 0 else 1
