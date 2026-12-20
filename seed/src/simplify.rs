@@ -6377,6 +6377,15 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
     };
     let mut new_fns: Vec<FnDef> = Vec::new();
     let mut redirects: Vec<(usize, String, usize, String, String)> = Vec::new();
+    // Reserve the last two callback slots for shapes requested more than
+    // once in this round. Count before rewriting so the first caller also
+    // records its capture projection, even when the next site is elsewhere.
+    let mut demand = HashMap::new();
+    for (_, callee, i, shape) in &sites {
+        if shape.kind == ShapeKind::Func && (!callbacks_only || specs.workers.contains(callee.as_str())) {
+            *demand.entry((callee.clone(), *i, shape.key.clone())).or_insert(0usize) += 1;
+        }
+    }
     for (ui, callee, i, shape) in sites {
         if callbacks_only && (shape.kind != ShapeKind::Func || !specs.workers.contains(callee.as_str())) {
             continue;
@@ -6394,7 +6403,15 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 if caller_base == callee_base && matches!(shape.kind, ShapeKind::Int | ShapeKind::Ctor) {
                     continue;
                 }
-                if specs.made >= SPEC_TOTAL || specs.per_callee.get(&callee_base).copied().unwrap_or(0) >= SPEC_PER_CALLEE { continue; }
+                let count = specs.per_callee.get(&callee_base).copied().unwrap_or(0);
+                if specs.made >= SPEC_TOTAL || count >= SPEC_PER_CALLEE { continue; }
+                if shape.kind == ShapeKind::Func && count + 2 >= SPEC_PER_CALLEE
+                    // Allow an admitted worker to close a further argument.
+                    && callee == callee_base
+                    && demand.get(&key).copied().unwrap_or(0) < 2
+                {
+                    continue;
+                }
                 let Some(&def_idx) = fn_index.get(callee.as_str()) else { continue };
                 let def = &program.fns[def_idx];
                 if def.meta.linear.iter().any(|(k, _)| *k == i) { continue; }
