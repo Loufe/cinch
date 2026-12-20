@@ -133,6 +133,45 @@ and Stage 3 additionally checks placement of the slot reads. The argument
 above assumes correct closure analysis, ownership and lowering of the
 back edges. It does not prove those compiler components.
 
+### Selecting a callback worker at loop entry
+
+A factory can return a partial application of another module's public
+worker. For monomorphic external uses, the summary writer checks the
+provider's exported object symbol, single-word ABI and positive prefix
+shorter than the worker arity. The same parameter projection check used
+for local factories must succeed on all exits. The existing target record
+carries the worker's original public identity, arity, width and parameter
+indices. A private target or a computed prefix loses this fact. The object
+ABI and CPK schema are unchanged.
+
+After specialization, consider a monomorphic single-clause function with
+variable patterns. Suppose its callback parameter has exactly two possible
+code identities, both valid for a unary call, and every saturated self
+call passes the identical variable at that position. The compiler builds
+one entry test and two fresh copies of the body. It redirects self calls
+in each copy to that same copy, then reruns flow analysis. The true and
+false edges carry distinct singleton sets. Ordinary call lowering can now
+select a direct target and the borrowed-loop rule above can load that
+target's fields after the entry test.
+
+The test observes the immutable code pointer of an already evaluated
+argument, including when a traversal is empty. The exhaustive pair makes
+the false edge unambiguous. Induction on the self calls preserves that
+choice. Only the selected copy runs, with the original arguments, effects
+and exit paths. Ownership analysis runs on the resulting program. This
+argument assumes sound flow sets and valid closure representations.
+
+A changing argument, open set or partial self reference prevents the
+split. The pass skips opaque definitions and rounds where contification
+invalidated the flow facts. It considers one parameter per definition
+and caps duplication at eight splits per pass and 96 Core nodes per
+original body. No split depends on a library name.
+
+The `recursive_callback_shape` cases cover distinct layouts, alternating
+targets and a producer, callback module and consumer compiled separately.
+The rebuild test changes only the producer, forcing an unchanged consumer
+through direct, generic and direct calls again in the same project.
+
 ## 3. Incremental, parallel, and modular compilation
 
 ### Query-based incremental checking (`seed/src/query.rs`, `seed/src/incremental.rs`)
