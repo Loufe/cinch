@@ -1,0 +1,100 @@
+-- Cache immutable closure words for one invocation of a borrowed self loop.
+-- A changing argument or a guarded layout must use the ordinary load.
+import cinch/core/ops (CoreClause)
+import cinch/core/syntax (CArgument, CArgumentsEnd, CInt, CLocal, CPVar, CPrimitive, CQualifiedUse, CUse, CorePattern, CoreTerm, runtime-term-children)
+import cinch/nominal (GlobalSymbol)
+import cinch/runtime-ir/cache (Local, LoopCapture)
+import cinch/runtime-ir/llvm (load-word)
+import cinch/runtime-ir/plan (Writer, arguments, base, cat, fresh, head, insn5)
+import cinch/type (arrow-shape)
+import cinch/type/syntax (computational-arrow)
+import category/foldable (elem)
+import text/show (nat-to-string)
+
+export prepare-loop-captures, load-capture
+
+data Candidate = {
+  self: String,
+  id: Nat,
+  position: Nat,
+}
+
+-- Only the identical binder can cross a back edge. Check all calls,
+-- including calls nested in arguments. All other uses must be direct
+-- field reads, ruling out aliases, escape and code/width dispatch.
+#[diverges]
+scan: Candidate -> CoreTerm -> List String -> Option (List String)
+scan c term slots = case term of
+  CPrimitive _ _ "#closure-env" (CArgument _ (CLocal _ _ id _ []) (CArgument _ (CInt _ _ slot) (CArgumentsEnd _))) | id == c.id ->
+    Some (if elem slot slots then slots else slot : slots)
+  CLocal _ _ id _ _ | id == c.id -> None
+  _ -> case head term of
+    CQualifiedUse _ _ (GlobalSymbol name) _ _ _ | name == c.self -> None
+    CUse _ _ (GlobalSymbol name) _ _ | name == c.self ->
+      scan-call c 0 (arguments term []) slots
+    _ -> scan-children c (runtime-term-children term) slots
+
+#[diverges]
+scan-call: Candidate -> Nat -> List CoreTerm -> List String -> Option (List String)
+scan-call c i args slots = case args of
+  [] -> None
+  arg : rest -> if i == c.position then
+    (case arg of
+      CLocal _ _ id _ [] | id == c.id -> scan-children c rest slots
+      _ -> None)
+    else case scan c arg slots of
+      Some more -> scan-call c (i + 1) rest more
+      None -> None
+
+#[diverges]
+scan-children: Candidate -> List CoreTerm -> List String -> Option (List String)
+scan-children c terms slots = case terms of
+  [] -> Some slots
+  t : rest -> case scan c t slots of
+    Some more -> scan-children c rest more
+    None -> None
+
+read-slots: String -> String -> List String -> (Writer, List Local) -> (Writer, List Local)
+read-slots arg ptr slots state = case slots of
+  [] -> state
+  slot : rest -> case state of
+    (w, locals) -> case load-word w ptr slot of
+      (ready, word) -> read-slots arg ptr rest (ready, LoopCapture arg slot word : locals)
+
+#[diverges]
+prepare: String -> CoreTerm -> Nat -> List CorePattern -> List Bool -> (Writer, List Local) -> (Writer, List Local)
+prepare self body i patterns mask state = case (patterns, mask) of
+  (p : rest, borrowed : more) ->
+    let next = case p of
+          CPVar _ ty id _ | borrowed && computational-arrow (arrow-shape (base ty)) -> case scan (Candidate self id i) body [] of
+            Some (slot : slots) -> case state of
+              (w, locals) ->
+                let arg = cat ["%arg", nat-to-string i]
+                    (start, ptr) = fresh w "%capture"
+                    ready = insn5 start "  " ptr " = inttoptr i64 " arg ".initial to ptr"
+                in read-slots arg ptr (slot : slots) (ready, locals)
+            _ -> state
+          _ -> state
+    in prepare self body (i + 1) rest more next
+  _ -> state
+
+#[diverges]
+prepare-loop-captures: String -> List CoreClause -> List Bool -> Writer -> List Local -> (Writer, List Local)
+prepare-loop-captures self clauses mask w locals = case clauses of
+  [CoreClause _ pats body] | list-length pats == list-length mask -> prepare self body 0 pats mask (w, locals)
+  _ -> (w, locals)
+
+-- Match the resolved SSA operand so inlining cannot confuse local ids.
+cached-capture: String -> String -> List Local -> Option String
+cached-capture arg slot locals = case locals of
+  [] -> None
+  LoopCapture a s value : _ | a == arg && s == slot -> Some value
+  _ : rest -> cached-capture arg slot rest
+
+load-capture: Writer -> List Local -> String -> String -> (Writer, String)
+load-capture w locals clo slot = case cached-capture clo slot locals of
+  Some word -> (w, word)
+  None ->
+    let (w1, ptr) = fresh w "%clop"
+        w2 = insn5 w1 "  " ptr " = inttoptr i64 " clo " to ptr"
+    in load-word w2 ptr slot
