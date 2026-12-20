@@ -628,6 +628,20 @@ lss-scan-web-term ctx st caller env gdicts in-tail skip-env term wg =
 lss-wg-consume-lams: List LssLam -> LssWebGraph -> LssWebGraph
 lss-wg-consume-lams lams wg = foldl (\acc lam -> case lss-wg-intern lam acc of (k, w1) -> lss-wg-mark-consume k w1) wg lams
 
+-- Generic over-application invokes the returned closure through its stub.
+-- A closed use elsewhere cannot change that value to an untagged payload.
+lss-taint-indirect: LssCtx -> LssState -> LssVal -> Nat -> LssWebGraph -> LssWebGraph
+lss-taint-indirect ctx st hv argc wg =
+  let targets = case hv.lams of LssLamKnown ts -> ts; LssLamOpen ts -> ts; other -> []
+  in foldl (\acc lam -> case lam of
+    LssLam name filled ->
+      (case hash-map-lookup name (ctx.defs-info) of
+        Some info | filled + argc > info.arity ->
+          (case hash-map-lookup name (st.fn-ret) of
+            Some result -> lss-wg-taint-val st result acc
+            None -> acc)
+        other -> acc)) (lss-wg-taint-val st hv wg) targets
+
 lss-scan-web-app: LssCtx -> LssState -> String -> HashMap Nat LssVal -> HashMap String LssDictSet -> Bool -> Option Nat -> CoreTerm -> LssWebGraph -> LssWebGraph
 lss-scan-web-app ctx st caller env gdicts in-tail skip-env term wg = case pe-spine term [] of
   (head, args) -> case head of
@@ -680,7 +694,7 @@ lss-scan-web-app ctx st caller env gdicts in-tail skip-env term wg = case pe-spi
                 let w0 = lss-wg-absorb-lams (case hv.lams of LssLamKnown ts -> ts; other -> []) None False wg in
                 let wc = lss-wg-consume-lams (case hv.lams of LssLamKnown ts -> ts; other -> []) w0 in
                 lss-taint-args-list ctx st env gdicts args wc
-              else lss-taint-args-list ctx st env gdicts args (lss-wg-taint-val st hv wg) in
+              else lss-taint-args-list ctx st env gdicts args (lss-taint-indirect ctx st hv (list-length args) wg) in
       lss-scan-web-list ctx st caller env gdicts skip-env args w1
     other ->
       let hv = lss-eval-ro ctx st env gdicts head in
@@ -697,7 +711,7 @@ lss-scan-web-app ctx st caller env gdicts in-tail skip-env term wg = case pe-spi
             w1 = lss-taint-args-list ctx st env gdicts args wc
         in lss-scan-web-list ctx st caller env gdicts skip-env args w1
       else
-        let w1 = lss-taint-args-list ctx st env gdicts args (lss-wg-taint-val st hv wg) in
+        let w1 = lss-taint-args-list ctx st env gdicts args (lss-taint-indirect ctx st hv (list-length args) wg) in
         lss-scan-web-list ctx st caller env gdicts skip-env args (lss-scan-web-term ctx st caller env gdicts False skip-env head w1)
 
 lss-wg-seed-vals: List LssVal -> LssWebGraph -> LssWebGraph

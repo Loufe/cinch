@@ -2069,11 +2069,11 @@ fn plan_devirt(
     args: &[Core],
     closed_web_keys: &HashSet<TargetKey>,
 ) -> Option<Plan> {
-    plan_devirt_inner(analyzer, main_id, hv, args, Some(closed_web_keys))
+    plan_devirt_inner(&analyzer.fns, main_id, hv, args, Some(closed_web_keys))
 }
 
 fn plan_devirt_inner(
-    analyzer: &Analyzer,
+    fns: &HashMap<String, FnInfo>,
     main_id: Option<&str>,
     hv: &AbsVal,
     args: &[Core],
@@ -2107,7 +2107,12 @@ fn plan_devirt_inner(
         if main_id.is_some_and(|m| m == t.fn_id) {
             return None;
         }
-        let info = analyzer.fns.get(&t.fn_id)?;
+        let info = fns.get(&t.fn_id)?;
+        // The original call remains the fallback for every open set.
+        // Mismatched entries belong there, never in the exact-call arm.
+        if !exhaustive && t.env_len.checked_add(argc) != Some(info.arity) {
+            continue;
+        }
         if (!info.definable && !info.external_callable) || t.env_len >= info.arity {
             return None;
         }
@@ -2161,13 +2166,16 @@ fn plan_devirt_inner(
             final_classes.push(c);
         } else if is_trivial_arg(&args[j]) {
             final_classes.push(Class::Raw);
-        } else if let Some(ac) = approx_word_class(&args[j], &analyzer.fns) {
+        } else if let Some(ac) = approx_word_class(&args[j], fns) {
             final_classes.push(ac);
         } else {
             return None;
         }
     }
-    let check_env_len = !all_distinct_fn_ids(&targets);
+    if targets.is_empty() {
+        return None;
+    }
+    let check_env_len = !exhaustive || !all_distinct_fn_ids(&targets);
     Some(Plan {
         targets,
         arg_classes: final_classes,
@@ -2177,6 +2185,34 @@ fn plan_devirt_inner(
         overapply_prefix: None,
         identity_resumption: false,
     })
+}
+
+#[test]
+fn guarded_dispatch_selects_only_exact_residual_arity() {
+    // The same worker can reach the site with distinct prefix lengths.
+    // Matching only its code pointer would dispatch the wrong closure.
+    let fns = HashMap::from([("worker".to_owned(), FnInfo {
+        arity: 3,
+        params: vec![Class::Raw; 3],
+        result: Some(Class::Obj),
+        definable: true,
+        external_callable: false,
+    })]);
+    let target = |env_len| ClosureTarget {
+        fn_id: "worker".to_owned(),
+        env_len,
+        classes: vec![Class::Raw; env_len],
+    };
+    let args = [Core::Int(1), Core::Int(2)];
+    let plan = |lams| plan_devirt_inner(&fns, None, &AbsVal { lams, ..AbsVal::top() }, &args, None);
+    for mismatch in [0, 2] {
+        let set = BTreeSet::from([target(1), target(mismatch)]);
+        let guarded = plan(LamSet::OpenWith(set)).unwrap();
+        assert_eq!(guarded.targets, vec![target(1)]);
+        assert!(!guarded.exhaustive && guarded.check_env_len);
+        assert!(plan(LamSet::OpenWith(BTreeSet::from([target(mismatch)]))).is_none());
+    }
+    assert!(plan(LamSet::Unknown).is_none());
 }
 
 #[crate::grows_stack]
@@ -7379,7 +7415,7 @@ fn scan_webs_expr(
                     let hv = analyzer.eval_readonly(unit, head);
                     let devirt_ok = ctx.pre_devirt_allow_closed
                         && matches!(&hv.lams, LamSet::Finite(_))
-                        && plan_devirt_inner(analyzer, ctx.main_id, &hv, args, None).is_some();
+                        && plan_devirt_inner(&analyzer.fns, ctx.main_id, &hv, args, None).is_some();
                     if devirt_ok {
                         if let LamSet::Finite(set) = &hv.lams {
                             for t in set {
@@ -7398,6 +7434,19 @@ fn scan_webs_expr(
                         return;
                     } else {
                         uf.taint_absval(analyzer, &hv);
+                        // Generic over-application calls the returned closure via
+                        // its apply stub. Its representation must stay callable.
+                        if let LamSet::Finite(set) | LamSet::OpenWith(set) = &hv.lams {
+                            for t in set {
+                                if let Some(info) = analyzer.fns.get(&t.fn_id) {
+                                    if t.env_len + args.len() > info.arity {
+                                        if let Some(ret) = analyzer.returns.get(&t.fn_id) {
+                                            uf.taint_absval(analyzer, ret);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         for a in args {
                             let av = analyzer.eval_readonly(unit, a);
                             uf.taint_absval(analyzer, &av);

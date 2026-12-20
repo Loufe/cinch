@@ -71,6 +71,7 @@ data LssDefInfo = {
   eligible-target: Bool,
   is-mono-plain: Bool,
   is-external: Bool,
+  forwarding-head: Option CoreTerm,
 
 }
 data LssStats = {
@@ -396,6 +397,21 @@ lss-index-instances instances (methods-map, method-set) = case instances of
     lss-index-instances rest next
 
 
+-- Only positional forwarding is transparent. A local head consumes the
+-- first formal, while a global head consumes no formals itself.
+positional: List CorePattern -> List CoreTerm -> Bool
+positional pats args = case (pats, args) of
+  ([], []) -> True
+  ((CPVar _ _ id _) : ps, (CLocal _ _ key _ []) : xs) -> id == key && positional ps xs
+  _ -> False
+
+detect-forwarder: List CorePattern -> CoreTerm -> Option CoreTerm
+detect-forwarder pats body = case pe-spine body [] of
+  (head, args) -> case head of
+    CLocal _ _ _ _ [] | positional pats (head : args) -> Some head
+    CUse _ _ _ _ [] | positional pats args -> Some head
+    _ -> None
+
 lss-index-defs-info: HashMap String Bool -> HashMap String Bool -> HashMap String Bool -> List CoreDefinition -> HashMap String LssDefInfo -> HashMap String LssDefInfo
 lss-index-defs-info non-words opaque-set inst-method-set defs acc = case defs of
   [] -> acc
@@ -425,7 +441,9 @@ lss-index-defs-info non-words opaque-set inst-method-set defs acc = case defs of
                   && pe-all-var-or-wild pats
                   && pe-all-word-types non-words ptys
                   && pe-is-word-type non-words rty in
-            let info = LssDefInfo (d.name) (scheme-body (d.scheme)) ar ptys rty elig is-mono-plain False in
+            let forward = if elig && is-mono-plain && lss-is-fun-ty rty && lss-is-pure-spine body
+                  then detect-forwarder pats body else None
+                info = LssDefInfo (d.name) (scheme-body (d.scheme)) ar ptys rty elig is-mono-plain False forward in
             hash-map-insert (d.name) info acc in
     lss-index-defs-info non-words opaque-set inst-method-set rest next
 
@@ -474,7 +492,7 @@ lss-index-ext-units units acc = case units of
               let ptys = map lss-ext-synth-param-ty (u.params)
                   rty = lss-ext-synth-ret-ty (u.result)
                   fty = lss-fun-chain ptys rty
-              in hash-map-insert i-name (LssDefInfo i-name fty (list-length (u.params)) ptys rty True False True) acc
+              in hash-map-insert i-name (LssDefInfo i-name fty (list-length (u.params)) ptys rty True False True None) acc
             else acc in
     lss-index-ext-units rest next
 
@@ -1155,7 +1173,11 @@ lss-eval-app ctx env gdicts st sid term = case pe-spine term [] of
           Some info ->
             let n = list-length args
                 ar = info.arity
-            in if info.is-external then
+            in if info.is-external && n < ar && info.eligible-target && is-empty gactuals then
+              -- An imported prefix packs arguments without entering the worker.
+              -- Its slots can escape even though the target and length are known.
+              (lss-escape-list ctx avals st1, sid1, LssVal (LssLamKnown [LssLam gname n]) (LssCtorKnown []) (LssDictKnown []))
+            else if info.is-external then
               (case hash-map-lookup gname (ctx.imported-lss) of
                 Some sum ->
                   if n == ar then

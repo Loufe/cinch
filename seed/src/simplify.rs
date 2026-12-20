@@ -7133,9 +7133,9 @@ fn saturate_partial(
             }
         }
     }
-    let Core::Let(l, _, value, body) = e else { return false };
+    let Core::Let(l, class, value, body) = e else { return false };
     let count = occ.get(l).copied().unwrap_or_default();
-    if count.uses != 1 || count.in_join {
+    if !matches!(count.uses, 1 | 2) || count.in_join {
         return false;
     }
     let Core::App(head, given) = &**value else { return false };
@@ -7150,6 +7150,38 @@ fn saturate_partial(
     let Some(arity) = arity else { return false };
     if given.len() >= arity {
         return false;
+    }
+    // Two exclusive uses of a proper prefix. Only move already
+    // evaluated captures. The other branch keeps the original let,
+    // including its class, so it may publish or retain the closure.
+    if count.uses == 2 {
+        let Core::If(cond, _, _) = &**body else { return false };
+        if given.is_empty() || !given.iter().all(|arg| matches!(arg,
+            Core::Var(_) | Core::Int(_) | Core::ConstBig { .. } | Core::Bool(_) | Core::Unit
+        ))
+            || mentions(cond, *l) || carries_quote(body)
+        {
+            return false;
+        }
+        let Core::If(_, yes, no) = &mut **body else { unreachable!() };
+        if uses_of(&yes.body, *l) != 1 || uses_of(&no.body, *l) != 1 {
+            return false;
+        }
+        let fuse = |arm: &Core| {
+            if !spine_only(arm, *l, true) { return None; }
+            let mut merged = arm.clone();
+            merge_in_head(&mut merged, *l, head, given, arity).then_some(merged)
+        };
+        let (direct, saved, merged) = match (fuse(&yes.body), fuse(&no.body)) {
+            (Some(call), None) => (yes, no, call),
+            (None, Some(call)) => (no, yes, call),
+            _ => return false,
+        };
+        direct.0.body = Box::new(merged);
+        let rest = std::mem::replace(&mut saved.0.body, Box::new(Core::Unit));
+        saved.0.body = Box::new(Core::Let(*l, *class, value.clone(), rest));
+        *e = std::mem::replace(&mut **body, Core::Unit);
+        return true;
     }
     // The partial closure can move to its single unconditional read once
     // every saved computation remains bound at the closure's old position.
@@ -7773,6 +7805,16 @@ pub(crate) fn simplify_with_foreign_and_projection(
             ticks.lss.merge_from(&lss_stats);
             prev_devirt = devirt;
             if devirt > 0 {
+                // Closure lowering adds constructors and can remove
+                // aliases. Refresh layout facts by identity so the next
+                // sweep recognizes calls lowered to case reads.
+                for f in &program.fns {
+                    if let Some(layout) = f.ctor {
+                        if !tables.ctors.contains_key(f.id.as_str()) {
+                            tables.ctors.insert(f.id.to_string(), layout);
+                        }
+                    }
+                }
                 // Devirtualization closed-world specializes bodies against the
                 // current call graph; invalidate specialization caches so later
                 // iterations never redirect new callers with different closures
@@ -9643,6 +9685,62 @@ fn only_scrutinized_or_proj(e: &Core, l: LocalId) -> bool {
     }
 }
 
+// Before counting, a lifted lambda or under-saturated global with only
+// captured values is just a record. Moving it across an independent test
+// cannot move a computation. The stack pass still checks every transfer.
+fn callback_record(e: &Core, tables: &Tables) -> bool {
+    match e {
+        Core::Lam { env, .. } => env.iter().all(capture_value),
+        Core::App(head, args) => matches!(&**head, Core::Global(id, _)
+            if tables.arity.get(id.as_str()).is_some_and(|n| args.len() < *n))
+            && !args.is_empty() && args.iter().all(capture_value),
+        _ => false,
+    }
+}
+
+#[derive(PartialEq)]
+enum Destination<'a> {
+    Return,
+    Capture,
+    Store,
+    Invoke,
+    Slot(&'a str, usize),
+    Unknown,
+}
+
+fn destination<'a>(e: &'a Core, id: LocalId, tables: &Tables) -> Destination<'a> {
+    let local = |v: &Core| matches!(v, Core::Var(k) if *k == id);
+    match e {
+        Core::Let(alias, _, rhs, rest) if local(rhs) && !mentions(rest, id) =>
+            destination(rest, *alias, tables),
+        // Observe the destination beyond independent work, including a
+        // possible suspension. Sinking retains the entire arm under the
+        // binding so the frame pass still sees every capture.
+        Core::Let(key, _, rhs, rest) if *key != id && !mentions(rhs, id) =>
+            destination(rest, id, tables),
+        _ if local(e) => Destination::Return,
+        Core::Lam { .. } if mentions(e, id) => Destination::Capture,
+        _ if ctor_app(e, tables).is_some() && mentions(e, id) => Destination::Store,
+        Core::App(head, args) if local(head) && !args.iter().any(|a| mentions(a, id)) =>
+            Destination::Invoke,
+        Core::App(head, args) => {
+            if let (Core::Global(g, _), Some(i)) = (&**head, args.iter().position(local)) {
+                return Destination::Slot(g.as_str(), i);
+            }
+            Destination::Unknown
+        }
+        _ => Destination::Unknown,
+    }
+}
+
+fn split_callback(id: LocalId, yes: &Core, no: &Core, tables: &Tables) -> bool {
+    use Destination::*;
+    let a = destination(yes, id, tables);
+    let b = destination(no, id, tables);
+    a != b && a != Unknown && b != Unknown
+        && (matches!(a, Invoke | Slot(..)) || matches!(b, Invoke | Slot(..)))
+}
+
 /// Partial escape split (pre-RC SROA): sink `let l = Ctor a1..ak in If/Case`
 /// into only the branches that mention `l` when either at least one branch does
 /// not mention `l` (dead-branch sinking) or at least one branch only scrutinizes
@@ -9650,16 +9748,34 @@ fn only_scrutinized_or_proj(e: &Core, l: LocalId) -> bool {
 /// the allocation completely on the non-escaping path).
 fn sink_partial_escape(e: &mut Core, tables: &Tables, fresh: &mut Fresh) -> bool {
     let Core::Let(l, c, value, body) = e else { return false };
-    if ctor_app(value, tables).is_none() || carries_quote(body) {
+    let callback = callback_record(value, tables);
+    if (!callback && ctor_app(value, tables).is_none()) || carries_quote(body) {
         return false;
     }
-    let l = *l;
+    let mut l = *l;
+    let mut body = body;
+    if callback {
+        // Follow only exclusive, representation-preserving copies. On
+        // success the final alias becomes the binder on the first arm.
+        while matches!(&**body, Core::Let(..)) {
+            let Core::Let(alias, class, rhs, rest) = &mut **body else { unreachable!() };
+            if class != c || !matches!(&**rhs, Core::Var(k) if *k == l) || mentions(rest, l) {
+                return false;
+            }
+            l = *alias;
+            body = rest;
+        }
+        let Core::If(_, yes, no) = &**body else { return false };
+        if !split_callback(l, &yes.body, &no.body, tables) {
+            return false;
+        }
+    }
     let c = *c;
     match &**body {
         Core::If(cond, th, el) if !mentions(cond, l) => {
             let in_t = mentions(&th.body, l);
             let in_e = mentions(&el.body, l);
-            let should_sink = (in_t ^ in_e)
+            let should_sink = callback || (in_t ^ in_e)
                 || (in_t && in_e && (only_scrutinized_or_proj(&th.body, l) || only_scrutinized_or_proj(&el.body, l)));
             if !should_sink {
                 return false;
@@ -10725,6 +10841,35 @@ mod prim_fold_tests {
             prim_bodies: HashSet::new(),
             prims: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn local_escape_destinations() {
+        use Destination::*;
+        let mut tables = empty_tables();
+        tables.ctors.insert("Cell".into(), (0, 1));
+        let id = LocalId(1);
+        let alias = LocalId(2);
+        let through = |body| Core::Let(alias, Class::Obj, Box::new(Core::Var(id)), Box::new(body));
+        let call = |head| Core::App(Box::new(head), vec![Core::Var(alias)]);
+        let invoke = Core::App(Box::new(Core::Var(alias)), vec![Core::Int(3)]);
+        let stored = call(Core::Ctor(GlobalId::new("Cell"), vec![]));
+        let captured = Core::Lam {
+            fn_id: GlobalId::new("worker"),
+            env: vec![Core::Var(alias)].into(),
+            classes: vec![].into(),
+        };
+        let passed = call(Core::Global(GlobalId::new("callee"), vec![]));
+        let prefix = |rhs| Core::Let(LocalId(3), Class::Obj, Box::new(rhs), Box::new(Core::Var(id)));
+        assert!(destination(&prefix(Core::Int(1)), id, &tables) == Return);
+        assert!(destination(&prefix(call(Core::Var(id))), id, &tables) == Unknown);
+        assert!(destination(&through(invoke), id, &tables) == Invoke);
+        assert!(destination(&through(Core::Var(alias)), id, &tables) == Return);
+        assert!(destination(&through(stored), id, &tables) == Store);
+        assert!(destination(&through(captured), id, &tables) == Capture);
+        assert!(destination(&through(passed), id, &tables) == Slot("callee", 0));
+        assert!(destination(&through(call(Core::Var(LocalId(3)))), id, &tables) == Unknown);
+        assert!(destination(&through(call(Core::Var(id))), id, &tables) == Unknown);
     }
 
     fn run_pass(mut e: Core) -> Core {

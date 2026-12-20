@@ -38,3 +38,67 @@ partial from a branch and apply a factory's result, respectively. Both
 retain generic code. Seed exercises behavior, order and leak checks.
 Stage 3 also checks emitted worker IR and managed allocation counts for
 the original and renamed programs.
+
+## Through callback parameters (CT-023)
+
+An eligible imported worker applied to fewer arguments than its object
+arity is still a known target. Track its name and number of filled slots
+in the existing lambda set. Continue treating the supplied values as
+escaping. No body or return summary of the import is required to pack a
+prefix. The normal parameter analysis propagates this fact through local
+calls subject to the existing scope restrictions.
+
+For a monomorphic callback local, require a nonempty closed set of
+eligible targets. Every target must agree on the number of arguments
+remaining before entry (object or definition arity less captured slots).
+A pure proper prefix then cannot call any of those workers. Apply the
+same strict single-use test as above before independently rewriting the
+two calls. The combined application keeps the original callback as its
+head. This leaves closure reads, dispatch limits and ABI checks to the
+ordinary saturated call rewrite. Captures precede the bound prefix,
+which precedes the final arguments. The callback stays live across
+intervening effects. Initial capture construction can still allocate.
+
+Unknown or mixed remaining arities, usage arrows, effectful prefixes,
+escaping intermediates and uses beyond the first entry do not qualify.
+In particular a factory may run when given the first argument even
+though the callback type has two arrows. Its returned function must
+survive the intervening effect. The uncurry corpus checks this case
+and a pair of aliases returned to the caller.
+
+## Raising through forwarding wrappers (CT-024)
+
+Consider a local chain whose intermediate result is itself a function.
+
+```text
+consume f x = f x
+relay f x = consume f x
+let next = relay (worker a b) c in
+let token = action in
+finish token (next d)
+```
+
+At the call site, pass the final argument straight to the worker.
+Evaluate a, b and c in order before the action, then d after it. Leave
+the definitions and their calling conventions alone. This allows other
+callers to retain the ordinary first-class result.
+
+A forwarding summary records only the head of a pure, monomorphic,
+eligible single-clause definition with a function result. The body must
+apply a global to every parameter in order, or the first parameter to
+all remaining parameters in order. Only variable patterns and uninstantiated
+references qualify. For the latter form, substitute the actual callback
+spine for the first parameter. Each step preserves evaluation order and
+multiplicity. Require exact wrapper arities and stop after eight steps,
+including cycles. Only a known imported worker with strictly more slots
+than the accumulated arguments permits removing the intermediate calls.
+This proves none of the eliminated applications enters the worker.
+The same strict-use check as CT-022 requires exactly the missing number
+of arguments at the final use.
+
+The raising corpus compares two wrappers against a saturated worker.
+Returning two aliases breaks the single-use condition. A factory with
+the same arrow type but one fewer entry slot must enter before the
+intervening IO. Both retain ordinary lowering, including independent
+optimizations. Imported wrapper bodies without local summaries, argument
+permutations, computed wrapper arguments and unknown callbacks fall back.

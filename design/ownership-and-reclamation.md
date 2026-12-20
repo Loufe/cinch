@@ -158,6 +158,43 @@ Frame placement must prove every use in that arm safe, independently.
 Rebuilding the relay with a possibly retaining helper must force heap
 allocation even when the branch outcome happens to avoid retention.
 
+### Caller storage across recursive visits
+
+The existing frame convention also works when multiple environments
+are live at once. In `seed/tests/cinch/caller_storage/recursive.cinch`,
+each invocation captures two words, computes a recursive argument, then
+passes its own callback to an imported visitor. The visitor checks the
+capture against the depth and forwards the inner result. Reusing one
+scratch buffer would overwrite an outer depth. Each activation instead
+reserves its own six-word slot, aligned to eight bytes on the 64-bit
+target. The ordinary closure pointer points one word past the header.
+The recursive call and visitor both return before the slot is released.
+
+Run `python3 tooling/check-caller-storage.py` against a built Stage 3,
+then repeat with `--renamed`. The test builds the visitor object and its
+interface first. Both function arguments at the call site are locals.
+Writing the recursive application directly as an argument can instead
+request a portable body for specialization. A combined project can
+also pass captures directly and eliminate the slot. The packed test
+checks the layout independently of those optimizations.
+
+With 32 levels the ordinary run has 1,536 bytes of live closure slots
+at maximum depth. Saving the innermost callback instead leaves 31 live
+slots (1,488 bytes) and one 48-byte heap object. These figures describe
+LLVM storage for closures alone. Machine stack frames also contain
+spills and may reserve space even on untaken paths. Explicit branch-local
+construction in `explicit.cinch` has the same costs. Both versions use
+the saved callback only after all 32 calls have returned.
+
+The imported parameter contract matters even when the fault would be
+rare. Allow the visitor to return its first callback at depth seven
+and all 32 closures require the heap, including those at other depths.
+An indirect target without a matching summary gives no permission to
+lend the slot either. A separate cancellation test holds a callback
+across a polling loop and checks its value after the sibling cancels
+the task. The synchronous proof supplies no general right to keep
+stack pointers in a suspended continuation.
+
 ---
 
 ## 5. Allocators, arenas, and proven budgets
