@@ -148,7 +148,21 @@ const COUNT_HELPERS: &[&str] = &[
     "cinch.rc.drop.tobj",
     "cinch.rc.unique",
     "cinch.typed.rc.dup",
+    "cinch.typed.rc.dup.boxed",
+    "cinch.typed.rc.dup.obj",
+    "cinch.typed.rc.dup.local",
+    "cinch.typed.rc.dup.local.obj",
     "cinch.typed.rc.drop",
+    "cinch.typed.rc.drop.boxed",
+    "cinch.typed.rc.drop.obj",
+    "cinch.typed.rc.drop.local",
+    "cinch.typed.rc.drop.local.obj",
+    "cinch.typed.rc.drop.leaf",
+    "cinch.typed.rc.drop.leaf.boxed",
+    "cinch.typed.rc.drop.leaf.obj",
+    "cinch.typed.rc.drop.leaf.local",
+    "cinch.typed.rc.drop.leaf.local.obj",
+    "cinch.typed.rc.unique",
 ];
 
 /// The callee a call line names, or `None`. A call is `call void @f(...)`
@@ -420,4 +434,33 @@ fn returning_a_matched_parameter_keeps_its_aliases_live() {
 #[test]
 fn rebuilding_a_shared_list_preserves_the_original_fields() {
     expect_leaked("shared-rebuild", common::cinch_corpus::source("reclamation", "rebuilding_a_shared_list_preserves_the_original_fields"), 0, 0);
+}
+
+#[test]
+fn zero_cost_keep_alive_holds_ffi_buffers_and_allows_unused_len_dce() {
+    let src = common::cinch_corpus::source("reclamation", "keep_alive_zero_cost");
+    let ir = common::source_frontend::emit_optimized_ir(src)
+        .unwrap_or_else(|e| panic!("emit optimized IR for keep_alive_zero_cost failed:\n{e}"));
+    // `measure-cstr` has an unused `bytes-len b` plus `with-alive b (c-strlen (bytes-data b))`:
+    // neither a `cinch_bytes_len` / `bytesLen` call nor a `cinch_finalized_*` call should remain in `measure-cstr`.
+    let measure_body = ir
+        .split("\ndefine ")
+        .find(|fn_ir| {
+            let sig = fn_ir.lines().next().unwrap_or("");
+            (sig.contains("measure$2dcstr") || sig.contains("measure-cstr"))
+                && !sig.contains(".app")
+        })
+        .expect("measure-cstr definition in emitted IR")
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    assert!(
+        !measure_body.contains("bytes_len") && !measure_body.contains("bytesLen"),
+        "unused bytes-len and zero-cost keep-alive must emit no bytes-len read in measure-cstr:\n{measure_body}"
+    );
+    assert!(
+        !measure_body.contains("@cinch_finalized_"),
+        "keep-alive must emit zero finalized runtime calls:\n{measure_body}"
+    );
+    expect_leaked("keep-alive-zero-cost", src, 42, 0);
 }

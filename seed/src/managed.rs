@@ -27,10 +27,12 @@ pub enum ManagedOp {
     WithMut,
     /// `Owned a %1 -> a`
     IntoRaw,
+    /// `a -> Unit`: zero-instruction Perceus FFI keep-alive barrier.
+    KeepAlive,
 }
 
 impl ManagedOp {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::New,
         Self::LocalNew,
         Self::OwnedNew,
@@ -39,6 +41,7 @@ impl ManagedOp {
         Self::OwnedBorrow,
         Self::WithMut,
         Self::IntoRaw,
+        Self::KeepAlive,
     ];
 
     /// The operation part of the intrinsic symbol (`cinch.runtime.<name>`).
@@ -52,6 +55,7 @@ impl ManagedOp {
             Self::OwnedBorrow => "ownedBorrow",
             Self::WithMut => "ownedWithMut",
             Self::IntoRaw => "ownedIntoRaw",
+            Self::KeepAlive => "keepAlive",
         }
     }
 
@@ -134,6 +138,7 @@ impl ManagedOp {
                 (vec![cell, callback], b)
             }
             Self::IntoRaw => (vec![Self::owned(a.clone())], a),
+            Self::KeepAlive => (vec![a], Ty::Unit),
         }
     }
 
@@ -145,7 +150,7 @@ impl ManagedOp {
             Self::New | Self::LocalNew | Self::OwnedNew => i == 0 || i == 1,
             Self::WithMut => i == 1,
             Self::IntoRaw => i == 0,
-            Self::Borrow | Self::LocalBorrow | Self::OwnedBorrow => false,
+            Self::Borrow | Self::LocalBorrow | Self::OwnedBorrow | Self::KeepAlive => false,
         }
     }
 
