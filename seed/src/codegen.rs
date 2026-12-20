@@ -737,6 +737,7 @@ fn emit_module_cow(
         reg.tailcc = tail_units(program, &reg, &profile.arch);
     }
     reg.rc_debug = profile.rc_debug;
+    reg.native_typed_alloc = cx.native && reg.pointer_bytes == 8 && !reg.rc_debug;
     reg.convention = crate::cabi::Convention::of(profile);
     reg.reclaim = profile.reclaim;
     reg.emit_modules = emit_modules.clone();
@@ -1214,6 +1215,9 @@ fn emit_module_cow(
         out.push('\n');
     }
     out.push_str(&bytes_eq_helper_ir(size_ty));
+    if reg.native_typed_alloc {
+        out.push_str(&typed_alloc_ctor_helpers_ir(&reg));
+    }
     // Deterministic pure parallelism (design/parallel-evaluation.md
     // section 3; `seed/runtime/src/par.rs`): the work-stealing entries,
     // or their sequential readings on the cooperative backend
@@ -2332,6 +2336,10 @@ struct Registry {
     /// Count operations call the out-of-line runtime entries
     /// ([`crate::core::TargetProfile::rc_debug`]).
     rc_debug: bool,
+    /// Native 64-bit non-debug modules route 8/16/24-byte constructor
+    /// allocations through `@cinch.typed.alloc.ctor.{8,16,24}` (inline
+    /// freelist pop + bump pointer).
+    native_typed_alloc: bool,
     /// The target's C convention for aggregates crossing by value
     /// ([`crate::cabi`]); `None` where this compiler has no rule, and a
     /// by-value crossing there is refused.
@@ -4243,6 +4251,8 @@ fn ctor_alloc_call(reg: &Registry, dst: &str, bytes: impl std::fmt::Display, des
     if desc_escaped(desc) {
         let sym = desc_symbol_for(&reg.descs.borrow(), desc);
         format!("{dst} = call ptr @cinch_alloc_ctor_desc(i64 {b}, ptr {sym})")
+    } else if reg.native_typed_alloc && matches!(b.as_str(), "8" | "16" | "24") {
+        format!("{dst} = call ptr @cinch.typed.alloc.ctor.{b}(i64 {})", desc_field(desc))
     } else if b == "8" {
         format!("{dst} = call ptr @cinch_alloc_ctor_8(i64 {})", desc_field(desc))
     } else if b == "16" {
@@ -4847,7 +4857,15 @@ fn classify_callee(sym: &str, units: &HashSet<String>, extra: Option<&str>) -> C
         return Callee::Unit;
     }
     match sym {
-        "cinch_alloc_raw" | "cinch_alloc_ctor" | "cinch_alloc_ctor_8" | "cinch_alloc_ctor_16" | "cinch_alloc_ctor_24" | "cinch_alloc_shaped" => Callee::Alloc,
+        "cinch_alloc_raw"
+        | "cinch_alloc_ctor"
+        | "cinch_alloc_ctor_8"
+        | "cinch_alloc_ctor_16"
+        | "cinch_alloc_ctor_24"
+        | "cinch_alloc_shaped"
+        | "cinch.typed.alloc.ctor.8"
+        | "cinch.typed.alloc.ctor.16"
+        | "cinch.typed.alloc.ctor.24" => Callee::Alloc,
         "memcpy" => Callee::Copy,
         // A dup writes a header (design/reclamation.md section 11, item 9);
         // the uniqueness test reads one, and its unit also frees.
@@ -9943,6 +9961,74 @@ ret_false:\n\
   ret i64 0\n\
 }}\n"
     )
+}
+
+/// Emit `@CINCH_FAST_SOLE_HEAP_V2` and `@cinch.typed.alloc.ctor.{8,16,24}`:
+/// once-per-module (`noinline`) freelist pop (`Page.free`) + inline bump-pointer
+/// (`Page.bump < Page.end`) fast path before falling back to `@cinch_alloc_ctor_*`.
+/// Grounds: Chris Wellons's bump-pointer arena idiom and Travis Downs /
+/// Paul Khuong's single-cache-line `Page` metadata layout (`free` +0, `bump` +8,
+/// `end` +16, `used` +24). `EMPTY` has `free = bump = end = null` so `null < null`
+/// evaluates false and enters `%slow` safely.
+fn typed_alloc_ctor_helpers_ir(reg: &Registry) -> String {
+    use std::fmt::Write;
+    let prof_likely = reg.prof_likely();
+    let tbaa_hdr = reg.tbaa_hdr();
+    let mut out = String::from("@CINCH_FAST_SOLE_HEAP_V2 = weak global ptr null\n");
+    for &(bytes, pg_off, total) in &[(8usize, 8usize, 16usize), (16, 16, 24), (24, 24, 32)] {
+        let _ = write!(
+            out,
+            "define internal ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline {{\n\
+entry:\n\
+  %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align 8\n\
+  %hok = icmp ne ptr %h, null\n\
+  br i1 %hok, label %has_heap, label %slow, !prof {prof_likely}\n\
+has_heap:\n\
+  %cp = getelementptr inbounds i8, ptr %h, i64 544\n\
+  %cr = load i64, ptr %cp, align 8\n\
+  %cok = icmp uge i64 %cr, {total}\n\
+  br i1 %cok, label %has_credit, label %slow, !prof {prof_likely}\n\
+has_credit:\n\
+  %pgp = getelementptr inbounds i8, ptr %h, i64 {pg_off}\n\
+  %pg = load ptr, ptr %pgp, align 8\n\
+  %blk = load ptr, ptr %pg, align 8\n\
+  %bok = icmp ne ptr %blk, null\n\
+  br i1 %bok, label %pop, label %try_bump\n\
+pop:\n\
+  %nxt = load ptr, ptr %blk, align 8\n\
+  store ptr %nxt, ptr %pg, align 8\n\
+  br label %commit\n\
+try_bump:\n\
+  %bp = getelementptr inbounds i8, ptr %pg, i64 8\n\
+  %b = load ptr, ptr %bp, align 8\n\
+  %ep = getelementptr inbounds i8, ptr %pg, i64 16\n\
+  %e = load ptr, ptr %ep, align 8\n\
+  %can_bump = icmp ult ptr %b, %e\n\
+  br i1 %can_bump, label %bump, label %slow, !prof {prof_likely}\n\
+bump:\n\
+  %bnxt = getelementptr inbounds i8, ptr %b, i64 {total}\n\
+  store ptr %bnxt, ptr %bp, align 8\n\
+  br label %commit\n\
+commit:\n\
+  %blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]\n\
+  %cr1 = sub i64 %cr, {total}\n\
+  store i64 %cr1, ptr %cp, align 8\n\
+  %up = getelementptr inbounds i8, ptr %pg, i64 24\n\
+  %u = load i32, ptr %up, align 4\n\
+  %u1 = add i32 %u, 1\n\
+  store i32 %u1, ptr %up, align 4\n\
+  %sh = shl i64 %shape, 40\n\
+  %hdr = or i64 %sh, 34359738369\n\
+  store i64 %hdr, ptr %blk_out, align 8, !tbaa {tbaa_hdr}\n\
+  %res = getelementptr inbounds i8, ptr %blk_out, i64 8\n\
+  ret ptr %res\n\
+slow:\n\
+  %fb = tail call ptr @cinch_alloc_ctor_{bytes}(i64 %shape)\n\
+  ret ptr %fb\n\
+}}\n"
+        );
+    }
+    out
 }
 
 /// Read or update a validated byte-buffer payload directly. Null/wrong-kind
@@ -15513,7 +15599,7 @@ impl CoreEmitter<'_, '_> {
             }
             ValOp::RawCellBorrowMut => {
                 let p = self.b.reg();
-                self.b.line(&format!("{p} = call ptr @cinch_alloc_ctor_8(i64 0)"));
+                self.b.line(&ctor_alloc_call(self.reg, &p, 8, 0));
                 let init_w = self.emit_expr(&args[0])?;
                 self.b.line(&format!("store i64 {init_w}, ptr {p}, align 8"));
                 let w = Cross::PTR.widen(self.b, &p);
@@ -23914,8 +24000,10 @@ mod counted_primitive_occurrence_tests {
             "same-constructor reuse must elide header store on reuse hit:\n{body}"
         );
         let hot_start = body.find("\nbb11:\n").or_else(|| {
-            // Find the second target of the `br i1 ..., label %lhot, label %lcold` after `cinch_alloc_ctor_24`.
-            body.find("@cinch_alloc_ctor_24").and_then(|alloc_pos| {
+            // Find the second target of the `br i1 ..., label %lhot, label %lcold` after the ctor_24 alloc call.
+            body.find("@cinch.typed.alloc.ctor.24")
+                .or_else(|| body.find("@cinch_alloc_ctor_24"))
+                .and_then(|alloc_pos| {
                 let after_alloc = &body[alloc_pos..];
                 after_alloc.find("br label %").and_then(|br| after_alloc[br..].find(":\n").map(|c| alloc_pos + br + c))
             })
@@ -23965,5 +24053,67 @@ mod counted_primitive_occurrence_tests {
                 "streaming spilled unit Main.main must not be marked noreturn: {attr_line}"
             );
         }
+    }
+
+    #[test]
+    fn typed_alloc_ctor_helpers_emit_inline_bump_fast_path_and_rc_debug_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Main.cinch");
+        let ll_fast = dir.path().join("Main.fast.ll");
+        let ll_dbg = dir.path().join("Main.dbg.ll");
+        std::fs::write(
+            &src,
+            crate::cinch_corpus::source(
+                "src_codegen",
+                "same_constructor_reuse_elides_header_and_already_set_stores",
+            ),
+        )
+        .unwrap();
+
+        let mut fast_profile = crate::core::TargetProfile::native();
+        fast_profile.reclaim = true;
+        fast_profile.rc_debug = false;
+        let status = crate::driver::driver_with_profile_opts(
+            Mode::EmitIr,
+            crate::check::StageMode::Live,
+            &src,
+            Some(&ll_fast),
+            &fast_profile,
+            &DriverOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        let ir = std::fs::read_to_string(&ll_fast).unwrap();
+        assert!(ir.contains("@CINCH_FAST_SOLE_HEAP_V2 = weak global ptr null"));
+        for (bytes, pg_off, total) in [(8, 8, 16), (16, 16, 24), (24, 24, 32)] {
+            let name = format!("define internal ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline");
+            let start = ir.find(&name).unwrap_or_else(|| panic!("missing {name}"));
+            let body = &ir[start..start + ir[start..].find("\n}\n").unwrap()];
+            assert!(body.contains(&format!("i64 {pg_off}")));
+            assert!(body.contains(&format!("icmp uge i64 %cr, {total}")));
+            assert!(body.contains("try_bump:"));
+            assert!(body.contains("icmp ult ptr %b, %e"));
+            assert!(body.contains("commit:"));
+            assert!(body.contains("%blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]"));
+            assert!(body.contains(&format!("tail call ptr @cinch_alloc_ctor_{bytes}(i64 %shape)")));
+        }
+        assert!(ir.contains("call ptr @cinch.typed.alloc.ctor.24("));
+
+        let mut dbg_profile = crate::core::TargetProfile::native();
+        dbg_profile.reclaim = true;
+        dbg_profile.rc_debug = true;
+        let status_dbg = crate::driver::driver_with_profile_opts(
+            Mode::EmitIr,
+            crate::check::StageMode::Live,
+            &src,
+            Some(&ll_dbg),
+            &dbg_profile,
+            &DriverOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(status_dbg, 0);
+        let ir_dbg = std::fs::read_to_string(&ll_dbg).unwrap();
+        assert!(!ir_dbg.contains("@cinch.typed.alloc.ctor.24"));
+        assert!(ir_dbg.contains("call ptr @cinch_alloc_ctor_24("));
     }
 }
