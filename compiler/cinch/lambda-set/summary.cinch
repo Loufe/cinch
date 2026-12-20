@@ -1,6 +1,6 @@
 
 import cinch/nominal (GlobalSymbol)
-import cinch/lambda-set/analysis (LssDefInfo, lss-imported-summary, lss-index-defs-info)
+import cinch/lambda-set/analysis (LssDefInfo, lss-ext-supported, lss-imported-summary, lss-index-defs-info)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDischarge, CErasedApply, CForget, CGuard, CHandle)
 import cinch/core/syntax (CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CPAs, CPVar, CPWild)
 import cinch/core/syntax (CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRequire, CScope)
@@ -9,7 +9,7 @@ import cinch/lambda-set/captures (capture-sources)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/type/syntax (UType)
 import cinch/type (scheme-params, scheme-requirements)
-import cinch/object (LssTarget, LssUnitSummary, RuntimeObject)
+import cinch/object (LssTarget, LssUnitSummary, RuntimeObject, RuntimeUnit, object-exported-unit)
 import cinch/partial-eval/domain (pe-base, pe-is-scalar-gvn-ty, pe-spine)
 import cinch/partial-eval/spec (pe-in-string-set, pe-index-non-word-datas, pe-type-head-name)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
@@ -155,6 +155,14 @@ lss-sum-inst-callee callee avals scan = case hash-map-lookup callee (scan.summar
     in if not (cret.sum-closed) then (lss-sum-top, next)
        else (lss-sum-inst-params (cret.sum-params) avals base, next)
 
+-- Resolve partial applications through the provider's public object table.
+imported-prefix: Option RuntimeObject -> String -> Nat -> Option RuntimeUnit
+imported-prefix provider name width = case provider of
+  Some obj -> case object-exported-unit name obj of
+    Some u | width > 0 && width < list-length (u.params) && lss-ext-supported u -> Some u
+    _ -> None
+  None -> None
+
 lss-sum-inst-imported: LssUnitSummary -> List LssSumVal -> LssScan -> (LssSumVal, LssScan)
 lss-sum-inst-imported sum avals scan =
   let next = lss-sum-mark-mask avals (sum.called-params) scan in
@@ -263,7 +271,11 @@ lss-sum-eval defs-info provider env scan term = case term of
               else (lss-sum-top, lss-sum-mark-list-called avals c1)
             None -> case lss-imported-summary provider gname (list-length avals) of
               Some esum -> lss-sum-inst-imported esum avals c1
-              None -> (lss-sum-top, lss-sum-mark-list-called avals c1)
+              None ->
+                let next = lss-sum-mark-list-called avals c1 in
+                case imported-prefix provider gname (list-length avals) of
+                  Some _ | role == "external" -> (LssSumVal True [] [(gname, list-length avals)], next)
+                  _ -> (lss-sum-top, next)
     (CUse _ _ (GlobalSymbol cname) "constructor" _, args) ->
       case lss-sum-eval-list defs-info provider env scan args of
         (avals, c1) -> (lss-sum-top, lss-sum-mark-list-called avals c1)
@@ -372,13 +384,18 @@ lss-sum-insert-tgt t xs = case xs of
     else if cmp < 0 then t : xs
     else first : lss-sum-insert-tgt t rest
 
-lss-sum-export-targets: (String -> Nat -> Option (List Nat)) -> HashMap String LssDefInfo -> HashMap String String -> List (String, Nat) -> List LssTarget -> Option (List LssTarget)
-lss-sum-export-targets sources defs-info root-map pairs acc = case pairs of
+lss-sum-export-targets: Option RuntimeObject -> (String -> Nat -> Option (List Nat)) -> HashMap String LssDefInfo -> HashMap String String -> List (String, Nat) -> List LssTarget -> Option (List LssTarget)
+lss-sum-export-targets provider sources defs-info root-map pairs acc = case pairs of
   [] -> Some acc
   (tfn, elen) : rest ->
     case (hash-map-lookup tfn root-map, hash-map-lookup tfn defs-info, sources tfn elen) of
       (Some tpub, Some info, Some slots) | info.eligible-target && info.arity > elen ->
-        lss-sum-export-targets sources defs-info root-map rest (lss-sum-insert-tgt (LssTarget tpub elen (info.arity) slots) acc)
+        lss-sum-export-targets provider sources defs-info root-map rest (lss-sum-insert-tgt (LssTarget tpub elen (info.arity) slots) acc)
+      (None, None, Some slots) -> case imported-prefix provider tfn elen of
+        Some u ->
+          let target = LssTarget (u.symbol) elen (list-length (u.params)) slots
+          in lss-sum-export-targets provider sources defs-info root-map rest (lss-sum-insert-tgt target acc)
+        None -> None
       other -> None
 
 lss-sum-root-map: List (String, List Nat, String) -> HashMap String String -> HashMap String String
@@ -394,23 +411,23 @@ lss-sum-has-uncalled-obj non-words ptys called = case (ptys, called) of
       || lss-sum-has-uncalled-obj non-words prest crest
   other -> False
 
-lss-sum-collect-exports: HashMap String CoreDefinition -> HashMap String LssDefInfo -> HashMap String Bool -> HashMap String String -> HashMap String LssFnSum -> List (String, List Nat, String) -> HashMap String LssUnitSummary -> HashMap String LssUnitSummary
-lss-sum-collect-exports definitions defs-info non-words root-map states roots acc = case roots of
+lss-sum-collect-exports: Option RuntimeObject -> HashMap String CoreDefinition -> HashMap String LssDefInfo -> HashMap String Bool -> HashMap String String -> HashMap String LssFnSum -> List (String, List Nat, String) -> HashMap String LssUnitSummary -> HashMap String LssUnitSummary
+lss-sum-collect-exports provider definitions defs-info non-words root-map states roots acc = case roots of
   [] -> acc
   (iname, [], pub) : rest ->
     let next = case (hash-map-lookup iname defs-info, hash-map-lookup iname states) of
           (Some info, Some fst) | info.eligible-target ->
             let rv = fst.fn-ret in
             let (rc, rps, rts) = if not (rv.sum-closed) then (False, [], [])
-                  else (case lss-sum-export-targets (capture-sources definitions iname rv.sum-pairs) defs-info root-map (rv.sum-pairs) [] of
+                  else (case lss-sum-export-targets provider (capture-sources definitions iname rv.sum-pairs) defs-info root-map (rv.sum-pairs) [] of
                     Some ets -> (True, rv.sum-params, ets)
                     None -> (False, [], [])) in
             let has-ret = rc && (not (is-empty rps) || not (is-empty rts))
                 has-uncalled = lss-sum-has-uncalled-obj non-words (info.param-tys) (fst.fn-called)
             in if has-ret || has-uncalled then hash-map-insert pub (LssUnitSummary rc rps rts (fst.fn-called)) acc else acc
           other -> acc in
-    lss-sum-collect-exports definitions defs-info non-words root-map states rest next
-  _ : rest -> lss-sum-collect-exports definitions defs-info non-words root-map states rest acc
+    lss-sum-collect-exports provider definitions defs-info non-words root-map states rest next
+  _ : rest -> lss-sum-collect-exports provider definitions defs-info non-words root-map states rest acc
 
 lss-compute-export-summaries: List CoreData -> List (String, List Nat, String) -> Option RuntimeObject -> List CoreDefinition -> HashMap String LssUnitSummary
 lss-compute-export-summaries datas roots provider defs =
@@ -420,4 +437,4 @@ lss-compute-export-summaries datas roots provider defs =
       definitions = foldl (\acc d -> hash-map-insert (d: CoreDefinition).name d acc) hash-map-empty defs
       init-st = lss-sum-init-states defs-info defs hash-map-empty
       settled = lss-sum-fixpoint defs-info provider defs init-st 1 8
-  in lss-sum-collect-exports definitions defs-info non-words root-map settled roots hash-map-empty
+  in lss-sum-collect-exports provider definitions defs-info non-words root-map settled roots hash-map-empty

@@ -1394,12 +1394,30 @@ fn imported_layout_join() {
 #[test]
 fn recursive_callback_shape() {
     use common::cinch_corpus::{project_files, source};
-    for case in ["shape_values", "shape_change", "shape_mixed"] {
-        let files = project_files("fold_loops", source("fold_loops", case));
+    for case in [
+        "shape_values",
+        "shape_change",
+        "shape_mixed",
+        "shape_switch",
+        "choice_consumer",
+        "computed_prefix",
+    ] {
+        let fixture = if case == "computed_prefix" {
+            "choice_consumer"
+        } else {
+            case
+        };
+        let files = project_files("fold_loops", source("fold_loops", fixture));
         for renamed in [false, true] {
             let inputs: Vec<_> = files
                 .iter()
                 .map(|(path, src)| {
+                    let src = if case == "computed_prefix" {
+                        src.replace("add-offset k else", "add-offset (k + 1) else")
+                            .replace("== 752", "== 784")
+                    } else {
+                        src.to_string()
+                    };
                     let code = if renamed {
                         src.replace("make-short", "create-step")
                             .replace("add-offset", "translate")
@@ -1407,8 +1425,10 @@ fn recursive_callback_shape() {
                             .replace("weighted", "score")
                             .replace("fold-count", "drain")
                             .replace("rotate", "advance")
+                            .replace("choose", "select-step")
+                            .replace("scaled", "multiply")
                     } else {
-                        src.to_string()
+                        src
                     };
                     (*path, code)
                 })
@@ -1424,7 +1444,7 @@ fn recursive_callback_shape() {
                 continue;
             }
 
-            let key = match (case != "shape_change", renamed) {
+            let key = match (!matches!(case, "shape_change" | "shape_switch"), renamed) {
                 (true, false) => ".fold$2dcount",
                 (true, true) => ".drain",
                 (false, false) => ".rotate",
@@ -1436,25 +1456,107 @@ fn recursive_callback_shape() {
                 .filter(|(name, _)| name.contains(key))
                 .filter_map(|(_, body)| cycle_lines(body).map(|lines| (*body, lines)))
                 .collect();
-            assert_eq!(loops.len(), 1, "{case}: {:?}", defs.keys());
-            let (body, lines) = &loops[0];
-            assert!(!cycle_calls(lines).contains(&"__apply"), "{body}");
-            let slot = |line: &str| line.contains("getelementptr i64") && line.ends_with(", i64 3");
-            let expected = if case == "shape_mixed" { 2 } else { 1 };
+            let split = matches!(case, "shape_mixed" | "choice_consumer");
             assert_eq!(
-                body.lines().filter(|line| slot(line)).count(),
-                expected,
-                "{body}"
+                loops.len(),
+                if split { 2 } else { 1 },
+                "{case}: {:?}",
+                defs.keys()
             );
-            let in_loop = if case == "shape_values" { 0 } else { expected };
+            let slot = |line: &str, index| {
+                line.contains("getelementptr i64") && line.ends_with(&format!(", i64 {index}"))
+            };
+            let comparison = |line: &str| line.contains("%cloeq") && line.contains("icmp eq");
+            if split {
+                let guards = defs
+                    .iter()
+                    .filter(|(name, _)| name.contains(key))
+                    .flat_map(|(_, body)| body.lines())
+                    .filter(|line| comparison(line))
+                    .count();
+                assert_eq!(guards, 1, "{case}");
+            }
+            let mut wide = 0;
+            for (body, lines) in loops {
+                let generic = case == "computed_prefix";
+                assert_eq!(
+                    cycle_calls(&lines).contains(&"__apply"),
+                    generic,
+                    "{case}: {body}"
+                );
+                assert_eq!(
+                    lines.iter().any(|line| comparison(line)),
+                    case == "shape_switch",
+                    "{body}"
+                );
+                if generic {
+                    continue;
+                }
+                let reads = if case == "shape_switch" { 2 } else { 1 };
+                assert_eq!(
+                    body.lines().filter(|line| slot(line, 3)).count(),
+                    reads,
+                    "{body}"
+                );
+                let changing = matches!(case, "shape_change" | "shape_switch");
+                assert_eq!(
+                    lines.iter().filter(|line| slot(line, 3)).count(),
+                    if changing { reads } else { 0 },
+                    "{body}"
+                );
+                wide += body.lines().filter(|line| slot(line, 4)).count();
+                assert_eq!(
+                    lines.iter().any(|line| slot(line, 4)),
+                    case == "shape_switch",
+                    "{body}"
+                );
+            }
             assert_eq!(
-                lines.iter().filter(|line| slot(line)).count(),
-                in_loop,
-                "{body}"
+                wide,
+                usize::from(matches!(case, "shape_mixed" | "shape_switch"))
             );
-            if case == "shape_mixed" {
-                assert!(lines.iter().any(|line|line.contains("getelementptr i64") && line.ends_with(", i64 4")), "{body}");
+        }
+    }
+}
+
+#[test]
+fn recursive_callback_shape_rebuild() {
+    use common::cinch_corpus::{project_files, source};
+    let files = project_files("fold_loops", source("fold_loops", "choice_consumer"));
+    let dir = common::project("choice_rebuild", &files);
+    let exe = dir.join("program");
+    let profile = cinch::core::TargetProfile::native();
+    let factory = dir.join("fixture/dispatch_source.cinch");
+    let original = std::fs::read_to_string(&factory).unwrap();
+    // Same module, signature, consumer bytes and build directory. The conditional
+    // prefix preserves these outputs but can no longer be projected from k.
+    let computed = original.replace("add-offset k else", "add-offset (if k == 0 then 1 else k) else");
+    assert_ne!(original, computed);
+    for code in [&original, &computed, &original] {
+        std::fs::write(&factory, code).unwrap();
+        assert_eq!(
+            common::build_executable_with_profile(&dir, "Main.cinch", &exe, &profile).unwrap(),
+            0
+        );
+        assert!(std::process::Command::new(&exe)
+            .env("CINCH_LEAK_CHECK", "1")
+            .env("CINCH_RC_DEBUG", "1")
+            .status()
+            .unwrap()
+            .success());
+        if common::external_frontend::configured().unwrap().is_some() {
+            let ir = std::fs::read_to_string(exe.with_extension("ll")).unwrap();
+            let defs = definitions(&ir);
+            let generic = code == &computed;
+            let loops: Vec<_> = defs.iter()
+                .filter(|(name, _)| name.contains(".fold$2dcount"))
+                .filter_map(|(_, body)| cycle_lines(body))
+                .collect();
+            assert_eq!(loops.len(), if generic { 1 } else { 2 });
+            for lines in loops {
+                assert_eq!(cycle_calls(&lines).contains(&"__apply"), generic);
             }
         }
     }
+    common::cleanup(&dir);
 }
