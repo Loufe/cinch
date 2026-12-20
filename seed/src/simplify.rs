@@ -6440,15 +6440,19 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 }
                 let count = specs.per_callee.get(&callee_base).copied().unwrap_or(0);
                 if specs.made >= SPEC_TOTAL || count >= SPEC_PER_CALLEE { continue; }
+                let Some(&def_idx) = fn_index.get(callee.as_str()) else { continue };
+                let def = &program.fns[def_idx];
+                // A single call site can feed multiple child edges. Reserve
+                // slots for repeated shapes when the formal has at most
+                // the ordinary one invocation and one forwarding use.
                 if shape.kind == ShapeKind::Func && count + 2 >= SPEC_PER_CALLEE
                     // Allow an admitted worker to close a further argument.
                     && callee == callee_base
                     && demand.get(&key).copied().unwrap_or(0) < 2
+                    && uses_of(&def.body, LocalId(i)) <= 2
                 {
                     continue;
                 }
-                let Some(&def_idx) = fn_index.get(callee.as_str()) else { continue };
-                let def = &program.fns[def_idx];
                 if def.meta.linear.iter().any(|(k, _)| *k == i) { continue; }
                 if def.repr.params.get(i).is_some_and(|c| matches!(c, Class::Wide) || c.is_val()) { continue; }
                 if matches!(shape.kind, ShapeKind::Int | ShapeKind::Bool)

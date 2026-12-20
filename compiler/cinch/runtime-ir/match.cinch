@@ -16,7 +16,7 @@ import cinch/type (Scheme, mono, scheme-body, scheme-params, scheme-requirements
 import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string)
-import data/list (foldl)
+import data/list (foldl, map)
 import text/lex/token (Span)
 import data/array
 import cinch/ownership (term-uses-id, arm-has-reuse-alloc, alts-have-reuse-alloc)
@@ -222,12 +222,15 @@ inline-call hooks definitions locals w sp (WorkerBinding d uses-ev _) classes gi
   else None
 inline-copy: ExprHooks -> List CoreDefinition -> List Local -> Writer -> CoreDefinition -> List Nat -> List (Nat, Nat) -> List (Nat, Nat) -> List CoreTerm -> List CorePattern -> CoreTerm -> (Writer, String)
 inline-copy hooks definitions locals w definition classes bounds rigids args patterns body =
-  case hooks.hook-exprs definitions locals w args of
-    (evaluated, words) ->
+  -- parameter-locals binds borrowed words for the duration of the copy.
+  -- Duplicating and releasing a caller local here would release a live
+  -- stack frame (its retain is a no-op). Drop only owned temporaries.
+  case eval-borrow-args hooks definitions locals w args (map (\_ -> True) args) of
+    (evaluated, words, drops) ->
       let formals = parameter-locals patterns words
           position = runtime-source-position evaluated
       in case hooks.hook-expr definitions (formals <> locals) (runtime-source-inline definition classes formals (with-representations bounds rigids evaluated)) body of
-        (done, result) -> (release-terms (term-types args) words (runtime-source-restore position done), result)
+        (done, result) -> (drop-locals drops (runtime-source-restore position done), result)
 try-select-case: ExprHooks -> List CoreDefinition -> List Local -> Writer -> UType -> String -> Bool -> CoreTerm -> Option (Writer, String)
 try-select-case hooks definitions locals w ty value owned alternatives = case alternatives of
   CAlternative _ pat1 body1 (CAlternative _ pat2 body2 (CAlternativesEnd _)) ->

@@ -13,6 +13,7 @@ import data/list (all, any, foldl, list-length, reverse)
 import text/show (nat-to-string)
 import text/scan (string-starts-with, string-split-on)
 import text/lex/token (Span)
+import cinch/ownership (term-use-count)
 import algebra/semigroup
 import cinch/partial-eval/domain (pe-arg-list, pe-arg-spine, pe-alias-prefix, pe-base, pe-discardable-with, pe-has-usage-arrow, pe-is-false)
 import cinch/partial-eval/domain (pe-is-pure-row, pe-is-true, pe-max-nat, pe-max-per-callee, pe-max-shape-depth, pe-max-shape-free)
@@ -695,6 +696,16 @@ pe-find-best-arg tables env caller-name callee-def args idx base-id best st = ca
           other -> best in
     pe-find-best-arg tables env caller-name callee-def rest (idx + 1) base-id next-best st
 
+-- One use and one forward are typical of a linear fold. A branching
+-- worker can reuse a single incoming callback on several child edges.
+-- This is a profitability hint only. The same hard caps still apply.
+pe-reused-formal: CoreDefinition -> Nat -> Bool
+pe-reused-formal def pos = case def.clauses of
+  [CoreClause _ pats body] -> (case pe-pat-var-at pos pats of
+    Some (_, _, pid, _) -> term-use-count pid body > 2
+    None -> False)
+  _ -> False
+
 pe-get-or-make-clone: PeTables -> HashMap String CoreDefinition -> CoreDefinition -> Nat -> PeShape -> PeSpecState -> (PeSpecState, Option PeCloneInfo)
 pe-get-or-make-clone tables eligible def pos shape st =
   let callee = def.name
@@ -711,6 +722,7 @@ pe-get-or-make-clone tables eligible def pos shape st =
       -- Refining an admitted worker can close another callback slot.
       -- Keep the family ceiling but avoid stranding a partial worker.
       else if shape.kind == 0 && callee == base-callee && count + 2 >= pe-max-per-callee
+          && not (pe-reused-formal def pos)
           && (case hash-map-lookup key st.deferred of None -> True; Some _ -> False) then
         (PeSpecState (hash-map-insert key True st.deferred) st.memo st.per-callee
           st.made st.clones st.next-id st.source-request, None)
