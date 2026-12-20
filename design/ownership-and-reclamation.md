@@ -132,6 +132,32 @@ that remains callable after the frame is released. Allowing the helper
 to return either parameter instead requires heap storage even when the
 first parameter happens to stay local in a particular invocation.
 
+### Different call contracts on exclusive paths
+
+The same argument can be borrowed on one edge and published by a call
+on another. For example, suppose a relay calls its first parameter and
+returns its second:
+
+```cinch
+let action = add k in
+if publish then relay twice action else relay action twice
+```
+
+As above, the pure prefix captures only values, and the independent
+pure condition runs once. Distribute the let into both arms and give
+the second copy a fresh binder. Each run still creates exactly one
+callback and all references within that path see the same value.
+Only the result of the selected call crosses the join. The rewrite
+adds one static prefix and duplicates no condition or call.
+
+We require direct calls whose first occurrence of the callback is in
+different slots or goes to different targets. This limits code growth.
+The renamed arm only accepts plain operands, so renaming cannot cross a
+handler or inner binding. Slot differences alone never license borrowing.
+Frame placement must prove every use in that arm safe, independently.
+Rebuilding the relay with a possibly retaining helper must force heap
+allocation even when the branch outcome happens to avoid retention.
+
 ---
 
 ## 5. Allocators, arenas, and proven budgets

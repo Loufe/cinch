@@ -4,7 +4,7 @@ import cinch/nominal (GlobalSymbol)
 import cinch/lambda-set/analysis (LssCtorKnown, LssCtorTop, LssCtx, LssDefInfo, LssDictKnown, LssDictSet, LssDictTop, LssLam, LssLamKnown, LssLamOpen, LssLamSet, LssLamTop)
 import cinch/lambda-set/analysis (LssState, LssVal, lss-all-in-closed-web, lss-apply-lams, lss-bind-all-top, lss-bind-args-lr, lss-bind-pat, lss-bind-pat-list, lss-bot, lss-build-cascade, lss-classify-fields, lss-clauses-have-indirect)
 import cinch/lambda-set/analysis (lss-closure-env-info, lss-closure-is-info, lss-ctor-top-val, lss-env-set, lss-eval-closure-env, lss-eval-dict-use, lss-eval-method, lss-ext-overapply-ok, lss-extract-trivial-partial, lss-filter-excluded)
-import cinch/lambda-set/analysis (lss-is-fun-ty, lss-is-pure-spine, lss-is-scalar-prim-op, lss-join, lss-narrow-closure-is, lss-rebuild-curried-call, lss-rec-env, lss-ro-imported-summary, lss-targets-distinct-names, lss-targets-valid)
+import cinch/lambda-set/analysis (lss-is-trivial-arg, lss-is-fun-ty, lss-is-pure-spine, lss-is-scalar-prim-op, lss-join, lss-narrow-closure-is, lss-rebuild-curried-call, lss-rec-env, lss-ro-imported-summary, lss-targets-distinct-names, lss-targets-valid)
 import cinch/lambda-set/analysis (lss-top, lss-ty-has-arrow)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge, CErasedApply, CForget, CGuard)
 import cinch/core/syntax (CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPolyElim)
@@ -18,7 +18,7 @@ import cinch/partial-eval/domain (pe-is-pure-row, pe-has-usage-arrow, pe-arg-lis
 import cinch/partial-eval/online (pe-wrap-lets)
 import cinch/partial-eval/spec (pe-freshen-pat, pe-freshen-term, pe-in-string-set, pe-is-word-type)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (is-empty, list-length, lookup, reverse)
+import data/list (all, is-empty, list-length, lookup, reverse)
 import data/string (string-compare)
 import text/show (nat-to-string)
 import text/scan (string-starts-with, string-contains)
@@ -110,19 +110,44 @@ lss-rw-list ctx st env gdicts excluded known-envs can-rw nid sid xs = case xs of
         case lss-rw-list ctx st env gdicts excluded known-envs can-rw nid1 sid1 rest of
           (ts, vs, nid2, sid2, rw2) -> (t1 : ts, v1 : vs, nid2, sid2, lss-join-rw rw1 rw2)
 
--- An already evaluated prefix may escape on just the return arm.
--- Keep its let on the other arm so frame placement can inspect that
--- path's actual call contract. No binder or evaluation is duplicated.
-split-return: CoreTerm -> Option CoreTerm
-split-return term = case term of
+-- Direct argument slots can have different escape contracts, even on
+-- calls to the same function. The frame pass will check each independently.
+argument-slot: Nat -> Nat -> List CoreTerm -> Option Nat
+argument-slot id pos args = case args of
+  [] -> None
+  CLocal _ _ key _ [] : _ | key == id -> Some pos
+  _ : rest -> argument-slot id (pos + 1) rest
+
+-- Keep the renamed arm binder-free apart from the introduced let.
+-- In particular, do not rename into a handler or recursive binding.
+plain-operand: CoreTerm -> Bool
+plain-operand term = case term of
+  CUse _ _ (GlobalSymbol _) "value" [] -> True
+  _ -> lss-is-trivial-arg term
+
+distinct-slots: Nat -> CoreTerm -> CoreTerm -> Bool
+distinct-slots id yes no = case (pe-spine yes [], pe-spine no []) of
+  ((CUse _ _ (GlobalSymbol f) "value" [], xs), (CUse _ _ (GlobalSymbol g) "value" [], ys)) ->
+    (case (argument-slot id 0 xs, argument-slot id 0 ys) of
+      (Some i, Some j) -> (f /= g || i /= j) && all plain-operand ys
+      _ -> False)
+  _ -> False
+
+-- The prefix only captures values. Build it once on the selected arm,
+-- after the independent pure predicate. Give each let its own binder.
+split-return: Nat -> CoreTerm -> Option (CoreTerm, Nat)
+split-return nid term = case term of
   CLet sp ty id name sc rhs (CIf at result cond yes no) ->
     if term-uses-id id cond || not (pe-is-pure-row (core-effects cond))
       || pe-has-usage-arrow (core-type rhs) || not (lss-is-pure-spine rhs) then None
     else case (yes, no) of
       (CLocal _ _ key _ [], other) | key == id && term-uses-id id other ->
-        Some (CIf at result cond rhs (CLet sp ty id name sc rhs other))
+        Some (CIf at result cond rhs (CLet sp ty id name sc rhs other), nid)
       (other, CLocal _ _ key _ []) | key == id && term-uses-id id other ->
-        Some (CIf at result cond (CLet sp ty id name sc rhs other) rhs)
+        Some (CIf at result cond (CLet sp ty id name sc rhs other) rhs, nid)
+      _ | distinct-slots id yes no ->
+        (case pe-freshen-term nid [] (CLet sp ty id name sc rhs no) of
+          (other, next) -> Some (CIf at result cond (CLet sp ty id name sc rhs yes) other, next))
       _ -> None
   _ -> None
 
@@ -192,10 +217,10 @@ lss-rw-term ctx st env gdicts excluded known-envs can-rw nid sid term = case ter
             let binding = CLet sp ty id name sc r1 b1
                 tally = lss-join-rw rw1 rw2
                 split = case prefix of
-                  Some _ | can-rw -> split-return binding
+                  Some _ | can-rw -> split-return nid2 binding
                   _ -> None
             in case split of
-              Some moved -> (moved, bv, nid2, sid2, lss-join-rw tally (LssRwTally True 0 0 0))
+              Some (moved, next) -> (moved, bv, next, sid2, lss-join-rw tally (LssRwTally True 0 0 0))
               None ->
                 let fused = if can-rw && is-mono then fuse-prefix ctx nid2 binding else None
                 in case fused of

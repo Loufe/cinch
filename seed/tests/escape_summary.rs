@@ -107,3 +107,11 @@ fn effect_order_and_lifetime() {
     let (exit, output, _) = common::source_frontend::run_project_ir_at_scope(&files, true).unwrap();
     assert_eq!((exit, output.as_str()), (0, "abcabd"));
 }
+
+#[test]
+fn separate_publication_edges() {
+    run("explicit-edges", false, false, false);
+    run("explicit-edges", true, false, false);
+    run("edges", false, false, true);
+    run("edges", true, true, true);
+}
