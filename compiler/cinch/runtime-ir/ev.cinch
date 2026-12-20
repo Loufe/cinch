@@ -10,7 +10,7 @@ import cinch/source-emission
 import cinch/runtime-artifact (runtime-header-format, runtime-header-frame-rc, runtime-header-frame-released-rc)
 import cinch/index
 import cinch/instance
-import cinch/type/syntax (KEffect, KFun, KType, UApp, UCon, UFun, UFunEff, UPi, UProofFun, UType, UUsageArrow)
+import cinch/type/syntax (KEffect, KFun, KType, UApp, UCon, UError, UFun, UFunEff, UPi, UProofFun, UType, UUsageArrow)
 import cinch/type (Scheme, scheme-body, scheme-params, scheme-requirements)
 import cinch/report
 import algebra/semigroup
@@ -364,9 +364,22 @@ try-let-lambda hooks definitions locals w sp id ty rhs body = case rhs of
                           (ready, clo-word) -> case hooks.hook-expr definitions (kw : (Local id ty clo-word) : locals) ready body of
                             (done, result) -> Some (count-op False ty clo-word done, result))))))
   other -> None
+-- A literal handler creates its own prompt. Even a captured continuation
+-- inside it cannot suspend the enclosing strict binding when neither
+-- unhandled body effects nor handler clauses can yield to the caller.
+-- Still emit the handler in place, including its own yield checks.
+contained-handler: CoreTerm -> Bool
+contained-handler term = case term of
+  CHandle _ _ _ residual _ (CHandler _ ty _ _) -> case (residual, handler-parts ty) of
+    (UError, _) -> False
+    (_, Some (_, _, _, UError)) -> False
+    (_, Some (_, _, _, row)) -> not (row-can-yield residual || row-can-yield row)
+    _ -> False
+  _ -> False
+
 emit-let: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 emit-let hooks definitions locals w sp id ty rhs body =
-  if ev-in-ev-function locals && term-can-yield rhs then
+  if ev-in-ev-function locals && term-can-yield rhs && not (contained-handler rhs) then
     (ev-let-yielding False hooks) definitions locals w sp id ty rhs body
   else if not (term-uses-id id body) then
     (case hooks.hook-expr definitions locals w rhs of
@@ -408,6 +421,7 @@ ev-clause-arg-types closure = case closure of
 -- references. The fast edge transfers just the owned RHS to the caller.
 ev-let-yielding: Bool -> ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 ev-let-yielding inline-fast hooks definitions locals w sp id rhs-ty rhs body = case body of
+  _ | inline-fast && contained-handler rhs -> hooks.hook-expr definitions locals w rhs
   CLocal _ _ key _ [] | key == id -> hooks.hook-expr definitions locals w rhs
   other ->
     let out-ty = core-type body in
