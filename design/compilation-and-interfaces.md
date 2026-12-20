@@ -145,7 +145,7 @@ indices. A private target or a computed prefix loses this fact. The object
 ABI and CPK schema are unchanged.
 
 After specialization, consider a monomorphic single-clause function with
-variable patterns. Suppose its callback parameter has exactly two possible
+variable patterns or ignored `Unit` arguments. Suppose its callback parameter has exactly two possible
 code identities, both valid for a unary call, and every saturated self
 call passes the identical variable at that position. The compiler builds
 one entry test and two fresh copies of the body. It redirects self calls
@@ -171,6 +171,29 @@ The `recursive_callback_shape` cases cover distinct layouts, alternating
 targets and a producer, callback module and consumer compiled separately.
 The rebuild test changes only the producer, forcing an unchanged consumer
 through direct, generic and direct calls again in the same project.
+
+### Versioning after a tag becomes static
+
+Partial evaluation may specialize a tag while keeping an ignored `Unit`
+parameter in the calling convention. The dispatcher can forward the sole
+value of that type. The caller has evaluated the argument already, and
+the wildcard introduces no binding, so no expression is replayed and no
+resource needs to be duplicated. A wildcard of any other type still stops
+the split. The callback itself must still be a named invariant variable.
+
+In `version_pair`, both the callback and a tag pass into the fold. A
+static tag in one caller context leaves a `Unit` slot. The other context
+still takes a tag. Both can now enter distinct loop headers for the two
+possible targets. The compiler does not assume that the tag determines
+the callback. Only a separate proof of that correlation would allow a
+single test to stand in for both decisions. The same size and clone
+budgets apply across both contexts.
+
+In `version_transfer` a back edge replaces the callback and flips the
+tag. The identical-binder check fails, so the ordinary loop checks the
+current closure on each trip. The callback and tag for this step still
+come from the previous iteration. Both variants check the final sum and
+run with renamed bindings in `versioned_callback`.
 
 ## 3. Incremental, parallel, and modular compilation
 
