@@ -376,6 +376,7 @@ struct InstInfo {
 }
 
 struct Analyzer {
+    first_loss: Option<String>,
     /// Function metadata for every locally defined unit in `program.fns`.
     fns: HashMap<String, FnInfo>,
     /// Instance dictionary metadata: instance id -> methods & subdict count.
@@ -472,6 +473,7 @@ impl Analyzer {
             );
         }
         Analyzer {
+            first_loss: None,
             fns,
             instances,
             ctors,
@@ -988,13 +990,45 @@ impl Analyzer {
         Some((then_narrowed, else_narrowed))
     }
 
+    fn note_escape(&mut self, unit: &str, args: &[AbsVal], missing: Option<&str>) {
+        if self.first_loss.is_some() {
+            return;
+        }
+        for (i, arg) in args.iter().enumerate() {
+            if let LamSet::Finite(set) = &arg.lams {
+                if let Some(target) = set.first() {
+                    let reason = match missing {
+                        Some(name) => format!("missing-summary at={name}"),
+                        None => "escape at=indirect".to_owned(),
+                    };
+                    self.first_loss = Some(format!(
+                        "{reason} arg={i} target={} in={unit}", target.fn_id
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    fn branch_result(&mut self, unit: &str, mut yes: AbsVal, no: AbsVal) -> AbsVal {
+        let closed = matches!((&yes.lams, &no.lams), (LamSet::Finite(_), LamSet::Finite(_)));
+        yes.join_from(&no);
+        if closed && matches!(yes.lams, LamSet::Unknown) && self.first_loss.is_none() {
+            self.first_loss = Some(format!("budget at=if in={unit}"));
+        }
+        yes
+    }
+
     #[crate::grows_stack]
-    fn eval_indirect_app(&mut self, hv: &AbsVal, arg_vals: &[AbsVal], depth: usize) -> AbsVal {
+    fn eval_indirect_app(&mut self, unit: &str, hv: &AbsVal, arg_vals: &[AbsVal], depth: usize) -> AbsVal {
         if depth > 4 {
             for a in arg_vals {
                 self.mark_escape(a);
             }
             return AbsVal::top();
+        }
+        if !matches!(hv.lams, LamSet::Finite(_)) {
+            self.note_escape(unit, arg_vals, None);
         }
         let targets = match &hv.lams {
             LamSet::Unknown => {
@@ -1062,7 +1096,7 @@ impl Analyzer {
                         if arg_vals.len() == ar {
                             res.join_from(&ret);
                         } else {
-                            let tail_res = self.eval_indirect_app(&ret, &arg_vals[ar..], depth + 1);
+                            let tail_res = self.eval_indirect_app(unit, &ret, &arg_vals[ar..], depth + 1);
                             res.join_from(&tail_res);
                         }
                         continue;
@@ -1097,7 +1131,7 @@ impl Analyzer {
                     self.join_local(&t.fn_id, LocalId(t.env_len + k), a);
                 }
                 let ret = self.get_return(&t.fn_id);
-                let tail_res = self.eval_indirect_app(&ret, &arg_vals[need..], depth + 1);
+                let tail_res = self.eval_indirect_app(unit, &ret, &arg_vals[need..], depth + 1);
                 res.join_from(&tail_res);
             }
         }
@@ -1312,6 +1346,9 @@ impl Analyzer {
                         };
                         if !info.definable {
                             let ar = info.arity;
+                            if info.external_callable && !self.imported_lss.contains_key(id.as_str()) {
+                                self.note_escape(unit, &arg_vals, Some(id.as_str()));
+                            }
                             if let Some(sum) = self.imported_lss.get(id.as_str()).cloned() {
                                 if args.len() == ar {
                                     for (j, v) in arg_vals.iter().enumerate() {
@@ -1328,7 +1365,7 @@ impl Analyzer {
                                     }
                                     let ret =
                                         self.eval_imported_summary_val(&sum, &arg_vals[..ar]);
-                                    return self.eval_indirect_app(&ret, &arg_vals[ar..], 0);
+                                    return self.eval_indirect_app(unit, &ret, &arg_vals[ar..], 0);
                                 }
                             }
                             for v in &arg_vals {
@@ -1356,12 +1393,12 @@ impl Analyzer {
                                 self.join_local(&id.symbol(), LocalId(j), v);
                             }
                             let ret = self.get_return(&id.symbol());
-                            self.eval_indirect_app(&ret, &arg_vals[ar..], 0)
+                            self.eval_indirect_app(unit, &ret, &arg_vals[ar..], 0)
                         }
                     }
                     _ => {
                         let hv = self.eval_with_narrowing(unit, head, narrowed);
-                        self.eval_indirect_app(&hv, &arg_vals, 0)
+                        self.eval_indirect_app(unit, &hv, &arg_vals, 0)
                     }
                 }
             }
@@ -1409,15 +1446,13 @@ impl Analyzer {
             Core::If(cond, then_b, else_b) => {
                 let _ = self.eval_with_narrowing(unit, cond, narrowed);
                 if let Some((then_n, else_n)) = self.narrow_for_closure_is(unit, narrowed, cond) {
-                    let mut res = self.eval_with_narrowing(unit, &then_b.body, &then_n);
+                    let res = self.eval_with_narrowing(unit, &then_b.body, &then_n);
                     let ev = self.eval_with_narrowing(unit, &else_b.body, &else_n);
-                    res.join_from(&ev);
-                    res
+                    self.branch_result(unit, res, ev)
                 } else {
-                    let mut res = self.eval_with_narrowing(unit, &then_b.body, narrowed);
+                    let res = self.eval_with_narrowing(unit, &then_b.body, narrowed);
                     let ev = self.eval_with_narrowing(unit, &else_b.body, narrowed);
-                    res.join_from(&ev);
-                    res
+                    self.branch_result(unit, res, ev)
                 }
             }
             Core::Case { scrut, alts } => {
@@ -3482,6 +3517,7 @@ pub fn devirtualize(program: &mut Program, next_local: &mut usize) -> (usize, Ls
     if !analyzer.run_fixpoint(program) {
         return (dedup_count, stats);
     }
+    let first_loss = analyzer.first_loss.take();
     let mut cloned = false;
     let fac_count = factory_specialize(program, &analyzer);
     if fac_count > 0 {
@@ -3571,6 +3607,9 @@ pub fn devirtualize(program: &mut Program, next_local: &mut usize) -> (usize, Ls
     let web_rw = specialize_webs(program, next_local, &mut stats);
     stats.remaining_indirect_apply = count_remaining_indirect_applies(program);
     if std::env::var_os("CINCH_LSS_STATS").is_some() {
+        if let Some(loss) = first_loss {
+            eprintln!("lss first-loss: {loss}");
+        }
         eprintln!(
             "lss stats: devirt={} guarded={} poly={} factory={} dicts={} webs(obj={},raw={},enum={},adt={}) slots(pruned={},dedup={},flat={}) contified={} remaining_apply={}",
             stats.devirtualized_calls,
