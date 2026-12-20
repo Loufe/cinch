@@ -38,6 +38,7 @@ data LssTarget = {
   fn-symbol: String,
   env-len: Nat,
   arity: Nat,
+  capture-params: List Nat,
 }
 data LssUnitSummary = {
   ret-closed: Bool,
@@ -582,10 +583,22 @@ parse-lss-targets: Json -> Option (List LssTarget)
 parse-lss-targets doc = case doc of
   JArr (JArr (JStr sym) (JArr (JNum elen) (JArr (JNum ar) JArrEnd))) rest | elen >= 0 && ar >= 0 ->
     (case parse-lss-targets rest of
-      Some more -> Some (LssTarget sym (nat-from-int elen) (nat-from-int ar) : more)
+      Some more -> Some (LssTarget sym (nat-from-int elen) (nat-from-int ar) [] : more)
       None -> None)
   JArrEnd -> Some []
   other -> None
+
+-- Legacy target triples have no projection. Positional rows are
+-- accepted only as a complete vector, one per target in wire order.
+attach-captures: Nat -> List LssTarget -> Json -> Option (List LssTarget)
+attach-captures count targets rows = case (targets, rows) of
+  ([], JArrEnd) -> Some []
+  (target : rest, JArr row more) -> case (parse-nats row, attach-captures count rest more) of
+    (Some slots, Some tail) | list-length slots == target.env-len && target.env-len < target.arity
+        && not (any (\i -> i >= count) slots) ->
+      Some (LssTarget { ..target, capture-params = slots } : tail)
+    _ -> None
+  _ -> None
 
 parse-lss-summary: List Nat -> Json -> Result String (Option LssUnitSummary)
 parse-lss-summary params doc = case doc of
@@ -597,7 +610,11 @@ parse-lss-summary params doc = case doc of
     let cp-opt = case field "called_params" doc of JNull -> Some []; arr -> parse-bools arr in
     case (rc-opt, rp-opt, rt-opt, cp-opt) of
       (Some rc, Some rp, Some rt, Some cp) ->
-        Ok (Some (LssUnitSummary rc rp rt cp))
+        (case field "ret_capture_params" doc of
+          JNull -> Ok (Some (LssUnitSummary rc rp rt cp))
+          rows -> case attach-captures (list-length params) rt rows of
+            Some targets | rc && list-length cp == list-length params -> Ok (Some (LssUnitSummary rc rp targets cp))
+            _ -> Ok None)
       other2 -> Err "malformed runtime object lss summary"
 
 -- Preserve the first summary error, but report it only after checking

@@ -1187,3 +1187,83 @@ fn branching_tree_effects_discard_or_replay_pending_frames() {
     common::cleanup(exe.parent().unwrap());
     assert!(out.status.success(), "{out:?}");
 }
+
+#[test]
+fn imported_callback_capture_relations() {
+    let source = common::cinch_corpus::source("fold_loops", "dispatch_client");
+    let files = common::cinch_corpus::project_files("fold_loops", source);
+    for rename in [false, true] {
+        let inputs: Vec<_> = files
+            .iter()
+            .map(|(path, src)| {
+                let code = if rename {
+                    src.replace("choose-step", "select-action")
+                        .replace("shift", "offset-by")
+                        .replace("scale", "multiply-by")
+                        .replace("walk-values", "consume-values")
+                } else {
+                    src.to_string()
+                };
+                (*path, code)
+            })
+            .collect();
+        let refs: Vec<_> = inputs
+            .iter()
+            .map(|(path, src)| (*path, src.as_str()))
+            .collect();
+        let (exit, output, _) =
+            common::source_frontend::run_project_ir_at_scope(&refs, true).unwrap();
+        assert_eq!((exit, output.as_str()), (0, "xyxyxyxy"));
+    }
+}
+
+#[test]
+fn imported_callback_capture_summary() {
+    use common::external_frontend;
+    use serde_json::json;
+    let Some(frontend) = external_frontend::configured().unwrap() else {
+        return;
+    };
+    let source = common::cinch_corpus::source("fold_loops", "dispatch_factory");
+    let dir = common::project("callback-summary", &[("Main.cinch", source)]);
+    let obj = dir.join("factory.o");
+    // Reuse both paths. Only which parameter is captured changes.
+    for (original, slots) in [(true, json!([[2], [1]])), (false, json!([[1], [2]]))] {
+        if !original {
+            let changed = common::cinch_corpus::source("fold_loops", "dispatch_factory_changed");
+            assert_ne!(changed, source);
+            std::fs::write(dir.join("Main.cinch"), changed).unwrap();
+        }
+        let status = external_frontend::drive(
+            &frontend,
+            cinch::driver::Mode::EmitObject,
+            &dir,
+            "Main.cinch",
+            Some(obj.clone()),
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        let doc: serde_json::Value = serde_json::from_str(&common::object_metadata(&obj)).unwrap();
+        let units = doc["units"].as_array().unwrap();
+        let lookup = |symbol: &str| units.iter().find(|u| u["symbol"] == symbol).unwrap();
+        let factory = lookup("Main.choose-step");
+        assert_eq!(factory["lss"]["ret_closed"], true, "{factory}");
+        assert_eq!(
+            factory["lss"]["ret_targets"],
+            json!([["Main.scale", 1, 2], ["Main.shift", 1, 2]])
+        );
+        assert_eq!(factory["lss"]["ret_capture_params"], slots);
+        let reversed = lookup("Main.reversed");
+        assert_eq!(
+            reversed["lss"]["ret_targets"],
+            json!([["Main.blend", 2, 3]])
+        );
+        assert_eq!(reversed["lss"]["ret_capture_params"], json!([[1, 0]]));
+        for symbol in ["Main.ambiguous", "Main.computed", "Main.apply-unknown"] {
+            let unit = lookup(symbol);
+            assert_ne!(unit["lss"]["ret_closed"], true, "{unit}");
+            assert!(unit["lss"]["ret_capture_params"].is_null(), "{unit}");
+        }
+    }
+    common::cleanup(&dir);
+}

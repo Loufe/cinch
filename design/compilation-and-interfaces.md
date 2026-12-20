@@ -34,6 +34,41 @@ Cinch supports two distinct object-linkage mechanisms so clients do not re-compi
 
 ---
 
+### Returned callbacks in object summaries
+
+A self-hosted library can report where an exported factory gets the
+environment of a returned partial application. The optional
+`lss.ret_capture_params` array has one row per `ret_targets` triple, in
+the same order. Each row lists zero-based factory parameter indices in
+closure slot order. For a factory that returns either `shift delta` or
+`scale factor`, with parameters `flag delta factor`, targets sorted as
+`scale` then `shift` have rows `[[2], [1]]`.
+
+The compiler checks every exit of a direct conditional tree. Each leaf
+must name an eligible exported target and each captured value must come
+directly from a parameter. If two exits use the same target and prefix
+length, their ordered indices must agree. This follows by induction on
+the conditional tree. Each leaf identifies its slots by binder identity,
+and joining branches retains a projection only when either branch
+returning that target guarantees the same projection. An unknown exit,
+computed capture or conflicting projection prevents a closed summary.
+This argument covers recognition of the projection. It grants no right
+to duplicate effects, skip factory evaluation or borrow beyond a lifetime.
+
+The existing target triples and calling convention are unchanged. Older
+objects have no projection. Malformed projection lengths or indices
+discard the optional summary. The relation belongs to the checked
+object and its interface identity. A changed implementation can change
+this relation even when every public type stays the same. Consumers
+must use the matching object package and keep generic dispatch when
+the relation or target is unavailable.
+
+The `imported_callback_capture` tests in `seed/tests/fold_loops.rs`
+exercise target order, reversed slots, ambiguous and computed captures,
+a renamed client and a rebuild that swaps the parameter indices.
+The seed runs the client checks. The selected self-hosted compiler
+also emits the package whose metadata the tests inspect.
+
 ## 3. Incremental, parallel, and modular compilation
 
 ### Query-based incremental checking (`seed/src/query.rs`, `seed/src/incremental.rs`)
