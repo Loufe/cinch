@@ -1390,3 +1390,71 @@ fn imported_layout_join() {
         }
     }
 }
+
+#[test]
+fn recursive_callback_shape() {
+    use common::cinch_corpus::{project_files, source};
+    for case in ["shape_values", "shape_change", "shape_mixed"] {
+        let files = project_files("fold_loops", source("fold_loops", case));
+        for renamed in [false, true] {
+            let inputs: Vec<_> = files
+                .iter()
+                .map(|(path, src)| {
+                    let code = if renamed {
+                        src.replace("make-short", "create-step")
+                            .replace("add-offset", "translate")
+                            .replace("make-long", "build-step")
+                            .replace("weighted", "score")
+                            .replace("fold-count", "drain")
+                            .replace("rotate", "advance")
+                    } else {
+                        src.to_string()
+                    };
+                    (*path, code)
+                })
+                .collect();
+            let refs: Vec<_> = inputs
+                .iter()
+                .map(|(path, src)| (*path, src.as_str()))
+                .collect();
+            let (exit, output, ir) =
+                common::source_frontend::run_project_ir_at_scope(&refs, true).unwrap();
+            assert_eq!((exit, output.as_str()), (0, ""));
+            if common::external_frontend::configured().unwrap().is_none() {
+                continue;
+            }
+
+            let key = match (case != "shape_change", renamed) {
+                (true, false) => ".fold$2dcount",
+                (true, true) => ".drain",
+                (false, false) => ".rotate",
+                (false, true) => ".advance",
+            };
+            let defs = definitions(&ir);
+            let loops: Vec<_> = defs
+                .iter()
+                .filter(|(name, _)| name.contains(key))
+                .filter_map(|(_, body)| cycle_lines(body).map(|lines| (*body, lines)))
+                .collect();
+            assert_eq!(loops.len(), 1, "{case}: {:?}", defs.keys());
+            let (body, lines) = &loops[0];
+            assert!(!cycle_calls(lines).contains(&"__apply"), "{body}");
+            let slot = |line: &str| line.contains("getelementptr i64") && line.ends_with(", i64 3");
+            let expected = if case == "shape_mixed" { 2 } else { 1 };
+            assert_eq!(
+                body.lines().filter(|line| slot(line)).count(),
+                expected,
+                "{body}"
+            );
+            let in_loop = if case == "shape_values" { 0 } else { expected };
+            assert_eq!(
+                lines.iter().filter(|line| slot(line)).count(),
+                in_loop,
+                "{body}"
+            );
+            if case == "shape_mixed" {
+                assert!(lines.iter().any(|line|line.contains("getelementptr i64") && line.ends_with(", i64 4")), "{body}");
+            }
+        }
+    }
+}

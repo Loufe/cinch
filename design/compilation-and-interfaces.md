@@ -101,6 +101,38 @@ captures and zero versus two captures, including renamed variants. The
 seventeen-target fixture must still use generic application. None of these
 rules permits removing the factory allocation itself.
 
+### Invariant captures in recursive workers
+
+A specialization key describes the callback code and prefix length. Values
+in the prefix are runtime inputs. In particular, two calls with different
+offsets can enter the same worker. The existing specialization pass already
+produces one recursive worker for this case.
+
+For a borrowed callback parameter in a single-clause word loop, the LLVM
+emitter checks each self call for the identical binder at the same argument
+position. It admits other uses of the binder only as direct closure slot
+reads. Testing the layout, passing an alias, changing the argument or
+calling through checked evidence prevents this optimization. The scan
+relies on the preceding closure analysis to justify the field reads. A
+guarded dispatch uses the callback in its guard and fails the scan.
+
+Let `c₀` be the incoming closure. On the first iteration the argument
+is `c₀`. If it is `c₀` on iteration i, every admitted back edge passes
+that same value on iteration i + 1. The caller keeps this borrowed object
+alive, and its captured words are immutable while it is live. Therefore
+reading a slot at worker entry gives the value at every later use. The
+read copies a word without taking ownership, even on an empty traversal.
+Retains and releases still happen at the original uses. The cache belongs
+to the current worker invocation and is keyed by the resolved LLVM operand
+and slot. A different tail callee enters its own worker with a fresh cache.
+
+The `recursive_callback_shape` test checks the loop and the result for
+4,096 different offsets. Its controls replace the callback on each step
+and join two layouts with different widths. The seed checks the programs
+and Stage 3 additionally checks placement of the slot reads. The argument
+above assumes correct closure analysis, ownership and lowering of the
+back edges. It does not prove those compiler components.
+
 ## 3. Incremental, parallel, and modular compilation
 
 ### Query-based incremental checking (`seed/src/query.rs`, `seed/src/incremental.rs`)
