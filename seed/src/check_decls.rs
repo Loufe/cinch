@@ -903,6 +903,9 @@ type RecursionGroups = HashMap<String, Arc<HashSet<String>>>;
 /// specification section 9; codata and guardedness design, section 3).
 #[derive(Clone, Copy, Default)]
 struct GuardPos {
+    /// A record here can supply the next observation layer. A temporary
+    /// record in a strict operand can be projected and forced immediately.
+    result: bool,
     /// Inside a `delay` argument: a lambda body here runs at force.
     delay_arg: bool,
     /// Inside a `delay` thunk body.
@@ -19511,7 +19514,7 @@ impl Checker {
                     pat_names(p, &mut bound);
                 }
                 for term in e.terms() {
-                    self.walk_guard(term, GuardPos::default(), &group, &GuardMode::Corec, &mut bound)?;
+                    self.walk_guard(term, GuardPos { result: true, ..GuardPos::default() }, &group, &GuardMode::Corec, &mut bound)?;
                 }
             }
             for e in eqs {
@@ -19623,6 +19626,16 @@ impl Checker {
                 }
             }
         };
+        // A Later guard follows the result of its delayed body. Arguments,
+        // projections and strict bindings can consume a recursive result
+        // before returning an observation (e.g. force (self x).tail).
+        let strict = GuardPos {
+            result: false,
+            guarded: false,
+            obs_later: false,
+            delay_arg: false,
+            ..pos
+        };
         match t {
             ast::Term::Var(p) => {
                 if p.quals.is_empty() && !bound.contains(&p.name.text) {
@@ -19661,7 +19674,7 @@ impl Checker {
                 }
                 self.walk_guard(f, pos, group, mode, bound)?;
                 for a in args {
-                    self.walk_guard(a, pos, group, mode, bound)?;
+                    self.walk_guard(a, strict, group, mode, bound)?;
                 }
             }
             ast::Term::Lam(pats, body, _) => {
@@ -19669,11 +19682,13 @@ impl Checker {
                     GuardPos {
                         delay_arg: false,
                         in_delay: true,
-                        guarded: pos.guarded || (pos.in_obs && pos.obs_later),
+                        guarded: pos.in_obs && pos.obs_later,
+                        result: pos.in_obs && pos.obs_later,
+                        obs_later: false,
                         ..pos
                     }
                 } else {
-                    GuardPos { delay_arg: false, ..pos }
+                    GuardPos { obs_later: pos.obs_later, ..strict }
                 };
                 let mut bound2 = bound.clone();
                 for p in pats {
@@ -19691,12 +19706,12 @@ impl Checker {
                             for p in pats {
                                 pat_names(p, &mut bound2);
                             }
-                            self.walk_guard(b, pos, group, mode, &mut bound2)?;
+                            self.walk_guard(b, strict, group, mode, &mut bound2)?;
                         }
                         ast::LocalDecl::Bind { pat, body: b, .. }
                         | ast::LocalDecl::Lazy { pat, body: b, .. } => {
                             pat_names(pat, &mut bound2);
-                            self.walk_guard(b, pos, group, mode, &mut bound2)?;
+                            self.walk_guard(b, strict, group, mode, &mut bound2)?;
                         }
                     }
                 }
@@ -19713,23 +19728,23 @@ impl Checker {
                 self.walk_guard(body, pos, group, mode, &mut bound2)?;
             }
             ast::Term::If { cond: c, then: a, els: b, .. } => {
-                self.walk_guard(c, pos, group, mode, bound)?;
+                self.walk_guard(c, strict, group, mode, bound)?;
                 self.walk_guard(a, pos, group, mode, bound)?;
                 self.walk_guard(b, pos, group, mode, bound)?;
             }
             ast::Term::Case(scrut, alts, _) => {
-                self.walk_guard(scrut, pos, group, mode, bound)?;
+                self.walk_guard(scrut, strict, group, mode, bound)?;
                 for alt in alts {
                     match alt {
                         ast::Alt::Arm(alt) => {
                             if let Some(g) = &alt.guard {
-                                self.walk_guard(g, pos, group, mode, bound)?;
+                                self.walk_guard(g, strict, group, mode, bound)?;
                             }
                             let mut bound2 = bound.clone();
                             pat_names(&alt.pat, &mut bound2);
                             self.walk_guard(&alt.body, pos, group, mode, &mut bound2)?;
                         }
-                        ast::Alt::Splice(b, _) => self.walk_guard(b, pos, group, mode, bound)?,
+                        ast::Alt::Splice(b, _) => self.walk_guard(b, strict, group, mode, bound)?,
                     }
                 }
             }
@@ -19747,19 +19762,20 @@ impl Checker {
                     self.walk_guard(&arm.body, pos, group, mode, &mut bound2)?;
                 }
             }
-            ast::Term::Ann(e, _, _) | ast::Term::Neg(e, _) | ast::Term::Proj(e, _, _) => {
-                self.walk_guard(e, pos, group, mode, bound)?
+            ast::Term::Ann(e, _, _) => self.walk_guard(e, pos, group, mode, bound)?,
+            ast::Term::Neg(e, _) | ast::Term::Proj(e, _, _) => {
+                self.walk_guard(e, strict, group, mode, bound)?
             }
             ast::Term::ProjSplice { base, field_expr, .. } => {
-                self.walk_guard(base, pos, group, mode, bound)?;
-                self.walk_guard(field_expr, pos, group, mode, bound)?;
+                self.walk_guard(base, strict, group, mode, bound)?;
+                self.walk_guard(field_expr, strict, group, mode, bound)?;
             }
             ast::Term::Forget { value, .. } => {
                 self.walk_guard(value, pos, group, mode, bound)?
             }
             ast::Term::Narrow { value, witness, .. } => {
                 self.walk_guard(value, pos, group, mode, bound)?;
-                self.walk_guard(witness, pos, group, mode, bound)?
+                self.walk_guard(witness, strict, group, mode, bound)?
             }
             ast::Term::Infix(terms, ops, _) => {
                 for o in ops {
@@ -19768,40 +19784,40 @@ impl Checker {
                     }
                 }
                 for x in terms {
-                    self.walk_guard(x, pos, group, mode, bound)?;
+                    self.walk_guard(x, strict, group, mode, bound)?;
                 }
             }
             ast::Term::Tuple(items, _) | ast::Term::List(items, _) => {
                 for x in items {
-                    self.walk_guard(x, pos, group, mode, bound)?;
+                    self.walk_guard(x, strict, group, mode, bound)?;
                 }
             }
             ast::Term::Map(kvs, _) => {
                 for (k, v) in kvs {
-                    self.walk_guard(k, pos, group, mode, bound)?;
-                    self.walk_guard(v, pos, group, mode, bound)?;
+                    self.walk_guard(k, strict, group, mode, bound)?;
+                    self.walk_guard(v, strict, group, mode, bound)?;
                 }
             }
             ast::Term::Range(start, step, end, _) => {
-                self.walk_guard(start, pos, group, mode, bound)?;
+                self.walk_guard(start, strict, group, mode, bound)?;
                 if let Some(x) = step {
-                    self.walk_guard(x, pos, group, mode, bound)?;
+                    self.walk_guard(x, strict, group, mode, bound)?;
                 }
-                self.walk_guard(end, pos, group, mode, bound)?;
+                self.walk_guard(end, strict, group, mode, bound)?;
             }
             ast::Term::Record { con, spread, fields, .. } => {
                 // A codata observation's value runs at observation time:
                 // it is a fresh closure, and a `Later`-typed one is the
                 // guarded position of the discipline.
                 if let Some(sp) = spread {
-                    self.walk_guard(sp, GuardPos { delay_arg: false, ..pos }, group, mode, bound)?;
+                    self.walk_guard(sp, strict, group, mode, bound)?;
                 }
                 let codata = con.as_ref().is_some_and(|path| self.is_codata_path(path));
                 for f in fields {
                     let (fpath, Some(fval)) = (match f {
                         ast::RecordFieldInit::Field { path, value, .. } => (path.as_slice(), value.as_ref()),
                         ast::RecordFieldInit::Splice(tm, _) => {
-                            self.walk_guard(tm, GuardPos { delay_arg: false, ..pos }, group, mode, bound)?;
+                            self.walk_guard(tm, strict, group, mode, bound)?;
                             continue;
                         }
                     }) else { continue };
@@ -19813,11 +19829,13 @@ impl Checker {
                         GuardPos {
                             delay_arg: false,
                             in_obs: true,
-                            obs_later: later,
+                            result: false,
+                            obs_later: pos.result && later,
+                            guarded: false,
                             ..pos
                         }
                     } else {
-                        GuardPos { delay_arg: false, ..pos }
+                        strict
                     };
                     self.walk_guard(fval, fpos, group, mode, bound)?;
                 }
@@ -19828,7 +19846,7 @@ impl Checker {
                         ast::DoStmt::Bind { pat, term, .. } => {
                             let mut bound2 = bound.clone();
                             pat_names(pat, &mut bound2);
-                            self.walk_guard(term, pos, group, mode, &mut bound2)?;
+                            self.walk_guard(term, strict, group, mode, &mut bound2)?;
                         }
                         ast::DoStmt::Using { pat, term, close, .. } => {
                             if let Some(close) = close {
@@ -19844,30 +19862,30 @@ impl Checker {
                                     ast::LocalDecl::Eq { name: n, body: b, .. } => {
                                         let mut bound2 = bound.clone();
                                         bound2.push(n.text.clone());
-                                        self.walk_guard(b, pos, group, mode, &mut bound2)?;
+                                        self.walk_guard(b, strict, group, mode, &mut bound2)?;
                                     }
                                     ast::LocalDecl::Bind { pat, body: b, .. }
                                     | ast::LocalDecl::Lazy { pat, body: b, .. } => {
                                         let mut bound2 = bound.clone();
                                         pat_names(pat, &mut bound2);
-                                        self.walk_guard(b, pos, group, mode, &mut bound2)?;
+                                        self.walk_guard(b, strict, group, mode, &mut bound2)?;
                                     }
                                 }
                             }
                         }
                         ast::DoStmt::Expr { term, .. } | ast::DoStmt::Splice { body: term, .. } => {
-                            self.walk_guard(term, pos, group, mode, bound)?
+                            self.walk_guard(term, strict, group, mode, bound)?
                         }
                     }
                 }
             }
             ast::Term::Handle(e, h, _) => {
-                self.walk_guard(e, pos, group, mode, bound)?;
-                self.walk_guard(h, pos, group, mode, bound)?;
+                self.walk_guard(e, strict, group, mode, bound)?;
+                self.walk_guard(h, strict, group, mode, bound)?;
             }
-            ast::Term::Handler(h) => self.walk_handler(h, pos, group, mode, bound)?,
+            ast::Term::Handler(h) => self.walk_handler(h, strict, group, mode, bound)?,
             ast::Term::With { name: _, value, body, .. } => {
-                self.walk_guard(value, pos, group, mode, bound)?;
+                self.walk_guard(value, strict, group, mode, bound)?;
                 self.walk_guard(body, pos, group, mode, bound)?;
             }
             ast::Term::WithRepr { body, .. } => {
@@ -19877,7 +19895,7 @@ impl Checker {
                 self.walk_guard(head, pos, group, mode, bound)?;
                 for (_, x) in supplies {
                     if let Some(t) = x.as_term() {
-                        self.walk_guard(t, pos, group, mode, bound)?;
+                        self.walk_guard(t, strict, group, mode, bound)?;
                     }
                 }
             }
