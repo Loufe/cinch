@@ -4,7 +4,7 @@ import cinch/runtime-ir/discovery
 import cinch/elaboration (checked-name, checked-scheme, checked-role, checked-conditional-target)
 import cinch/body-contract (ForeignParameter)
 import cinch/total (TotalFunction, TotalTerm, TotalArguments, total-identity, total-term, total-parameters, total-result, term-node, argument-node, LocalTerm, NumberTerm, PrimitiveTerm, NextArgument, NoArguments)
-import cinch/object (RuntimeUnit, LentContract, object-variant, object-dictionary, object-family, object-conditional-unit, llvm-object-symbol)
+import cinch/object (RuntimeUnit, LentContract, object-exported-unit, object-variant, object-dictionary, object-family, object-conditional-unit, llvm-object-symbol)
 import cinch/core/syntax (CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENonempty, CEProperty, CEShare, CErasedApply, CForget, CHandle, CHandler, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPProof, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEvidence, CoreGiven, CorePattern, CoreTerm, NicheNullary, NichePacked, UnboxedData, UnpackedRecord, ValueData, ValueField, core-constructor-fields, core-data-layout, core-data-params, core-type, evidence-type, handler-is-evidence, recursive-member-use)
 import cinch/core/syntax (core-effects)
 import cinch/type/syntax (URow)
@@ -311,6 +311,17 @@ self-method-call definitions locals w sp name owner slot actuals evidence args =
   other -> None
 application: List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> CoreTerm -> CoreTerm -> (Writer, String)
 application definitions locals w sp term f x = case head term of
+    -- A closed callback summary may name an exported worker that the
+    -- source never mentions. Demand the exact base unit. The ordinary
+    -- external call path still checks every parameter and result class.
+    CUse _ function (GlobalSymbol name) "object-target" [] ->
+      let args = arguments term [] in
+      case (writer-program w).object of
+        Some provider -> case object-exported-unit name provider of
+          Some unit | list-length args == list-length unit.params ->
+            external-call-unit definitions locals w sp unit (mono function) [] args
+          _ -> unsupported w sp "callback target must be an exported, saturated runtime unit"
+        None -> unsupported w sp "callback target has no runtime object"
     CUse at function (GlobalSymbol name) role actuals -> if role == "operation" then
       let args = arguments term []
           arity = ev-op-arity function

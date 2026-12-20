@@ -1267,3 +1267,126 @@ fn imported_callback_capture_summary() {
     }
     common::cleanup(&dir);
 }
+
+// Object unit names are byte-escaped LLVM globals. Check the actual call
+// (including a possible borrowed entry), ignoring the closure address getter.
+fn check_layout_arm(body: &str, module: &str, target: &str, slots: usize) -> bool {
+    let symbol = format!("fixture/layout_{module}.{target}");
+    let encode = |name: &str| {
+        name.bytes()
+            .map(|b| format!("\\{b:02X}"))
+            .collect::<String>()
+    };
+    let owned = encode(&symbol);
+    let lent = encode(&format!("{symbol}.lent"));
+    let lines: Vec<_> = body.lines().collect();
+    let Some(position) = lines
+        .iter()
+        .position(|line| calls(line).any(|c| c == owned || c == lent))
+    else {
+        return false;
+    };
+    let mut reads: Vec<_> = lines[..position]
+        .iter()
+        .rev()
+        .take_while(|line| !line.ends_with(':'))
+        .filter(|line| line.contains("getelementptr i64"))
+        .map(|line| {
+            line.split_whitespace()
+                .last()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        })
+        .collect();
+    reads.reverse();
+    assert_eq!(
+        reads,
+        (3..3 + slots).collect::<Vec<_>>(),
+        "wrong closure layout for {symbol} in {body}"
+    );
+    true
+}
+
+#[test]
+fn imported_layout_join() {
+    use common::cinch_corpus::{project_files, source};
+    for (case, expected) in [
+        ("layout_client", "abab"),
+        ("layout_empty", "abab"),
+        ("layout_wide", ""),
+    ] {
+        let files = project_files("fold_loops", source("fold_loops", case));
+        for renamed in [false, true] {
+            let inputs: Vec<_> = files
+                .iter()
+                .map(|(path, src)| {
+                    let code = if renamed {
+                        src.replace("make-short", "single-factory")
+                            .replace("make-long", "pair-factory")
+                            .replace("make-empty", "plain-factory")
+                            .replace("double-value", "twice")
+                            .replace("add-offset", "translate")
+                            .replace("weighted", "score")
+                    } else {
+                        src.to_string()
+                    };
+                    (*path, code)
+                })
+                .collect();
+            let refs: Vec<_> = inputs
+                .iter()
+                .map(|(path, src)| (*path, src.as_str()))
+                .collect();
+            let (exit, output, ir) =
+                common::source_frontend::run_project_ir_at_scope(&refs, true).unwrap();
+            assert_eq!((exit, output.as_str()), (0, expected));
+            if common::external_frontend::configured().unwrap().is_some() {
+                let key = if case != "layout_wide" {
+                    ".check$2dlayout"
+                } else {
+                    ".widened"
+                };
+                let defs = definitions(&ir);
+                let mut workers = defs
+                    .iter()
+                    .filter(|(name, _)| {
+                        (name.contains(key) || (case != "layout_wide" && name.contains(".trial")))
+                            && !name.contains(".app")
+                            && !name.contains("$ll")
+                    })
+                    .peekable();
+                assert!(
+                    workers.peek().is_some(),
+                    "missing {key} in {:?}",
+                    defs.keys()
+                );
+                // Partial evaluation may inline the join into a trial worker.
+                // Inspect every surviving arm and require both across the set.
+                let mut seen = (false, false);
+                for (name, body) in workers {
+                    let indirect = calls(body).any(|callee| callee == "__apply");
+                    assert_eq!(indirect, case == "layout_wide", "{name}: {body}");
+                    if case != "layout_wide" {
+                        let (short, slots) = match (case, renamed) {
+                            ("layout_empty", true) => ("twice", 0),
+                            ("layout_empty", false) => ("double-value", 0),
+                            (_, true) => ("translate", 1),
+                            (_, false) => ("add-offset", 1),
+                        };
+                        seen.0 |= check_layout_arm(body, "short", short, slots);
+                        seen.1 |= check_layout_arm(
+                            body,
+                            "long",
+                            if renamed { "score" } else { "weighted" },
+                            2,
+                        );
+                    }
+                }
+                if case != "layout_wide" {
+                    assert_eq!(seen, (true, true), "{case} lost a worker");
+                }
+            }
+        }
+    }
+}
