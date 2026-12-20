@@ -7931,6 +7931,10 @@ impl Checker {
             for (decl_attrs, d) in &state.flat {
                 self.collect_module_type_decl(&module, decl_attrs, d)?;
             }
+            // Header registration may have queried a record before its
+            // fields were known. Filling in constructors changes neither
+            // table length used in the multiplicity cache key.
+            self.type_mult_0ary_cache.get_mut().2.clear();
             Ok(())
         })();
         self.in_world_root_scope = prev_world_scope;
