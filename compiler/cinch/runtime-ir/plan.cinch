@@ -17,7 +17,7 @@ import cinch/core/grind/simplex (erased-pattern)
 import cinch/foreign
 import cinch/source-emission
 import cinch/layout (fixed-array-parts, pod-type-layout)
-import data/nat (to-i64)
+import data/nat (to-i64, to-int)
 import cinch/builtin/names (state-effect-name)
 import cinch/builtin (array-type-name, cell-type-name)
 import cinch/index
@@ -34,10 +34,10 @@ import data/array-list (ArrayList, arraylist-empty)
 import data/list (is-empty)
 import text/show (nat-to-string)
 import text/scan (string-starts-with, string-contains, string-split-on)
-import data/string (compare, byte-length, utf8-first, to-bytes, slice, from-i64, Builder, with-capacity, len, push-str, push-ascii, push-i64, push-line, push-line-strs, push-builder, finish, join)
+import data/string (compare, byte-length, utf8-first, to-bytes, slice, from-i64, Builder, with-capacity, push-str, push-ascii, push-i64, push-line, push-line-strs, push-builder, finish, join)
 import data/list (foldl, elem, lookup, map, find, drop, take, any, all, reverse)
 import data/option (is-some)
-import data/bytes (len, get)
+import data/bytes (get)
 import prim/machine (ge-i64, lt-i64, wrapping-add-i64, wrapping-i64-to-u64, wrapping-u64-to-i64, wrapping-mul-u64, bit-xor-u64)
 import text/lex/token (Span)
 import data/array
@@ -225,7 +225,7 @@ data Writer = {
   layouts: LayoutPlan,
   context: RuntimeContext,
   block: String,
-  block-ptrs: List (String, String),
+  block-ptrs: list/List (String, String),
   imm-bounds: HashMap String (Int, Int),
 
 }
@@ -258,40 +258,41 @@ sb-push-nat sb n =
 cat: list/List String -> String
 cat xs = concat-all xs
 line: Writer -> String -> Writer
-line w text = case runtime-source-header text w of Writer next globals code errors layouts datas blk -> Writer next globals (push-line code text) errors layouts datas (line-block blk text)
+line w text = case runtime-source-header text w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
     let next-blk = line-block blk text
         next-ptrs = if next-blk == blk then ptrs else []
         next-bounds = if text == "}" || text == "entry:" then hash-map-empty else bounds
-    in Writer next globals (sb-push-line code text) errors layouts datas next-blk next-ptrs next-bounds
+    in Writer next globals (push-line code text) errors layouts datas next-blk next-ptrs next-bounds
 -- Zero-allocation direct-to-StringBuilder emitters for LLVM IR lines.
 line-label: Writer -> String -> Writer
 line-label w lbl = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-ascii (push-ascii (push-str code lbl) 58) 10) errors layouts datas lbl
+    Writer next globals (push-ascii (push-ascii (push-str code lbl) 58) 10) errors layouts datas lbl [] bounds
 insn2: Writer -> String -> String -> Writer
 insn2 w a b = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-ascii (push-str (push-str code a) b) 10) errors layouts datas blk
+    Writer next globals (push-ascii (push-str (push-str code a) b) 10) errors layouts datas blk ptrs bounds
 insn3: Writer -> String -> String -> String -> Writer
 insn3 w a b c = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-ascii (push-str (push-str (push-str code a) b) c) 10) errors layouts datas blk
+    Writer next globals (push-ascii (push-str (push-str (push-str code a) b) c) 10) errors layouts datas blk ptrs bounds
 insn4: Writer -> String -> String -> String -> String -> Writer
 insn4 w a b c d = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-ascii (push-str (push-str (push-str (push-str code a) b) c) d) 10) errors layouts datas blk
+    Writer next globals (push-ascii (push-str (push-str (push-str (push-str code a) b) c) d) 10) errors layouts datas blk ptrs bounds
 insn5: Writer -> String -> String -> String -> String -> String -> Writer
 insn5 w a b c d e = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-ascii (push-str (push-str (push-str (push-str (push-str code a) b) c) d) e) 10) errors layouts datas blk
+    Writer next globals (push-ascii (push-str (push-str (push-str (push-str (push-str code a) b) c) d) e) 10) errors layouts datas blk ptrs bounds
 insn6: Writer -> String -> String -> String -> String -> String -> String -> Writer
 insn6 w a b c d e f = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-ascii (push-str (push-str (push-str (push-str (push-str (push-str code a) b) c) d) e) f) 10) errors layouts datas blk
+    Writer next globals (push-ascii (push-str (push-str (push-str (push-str (push-str (push-str code a) b) c) d) e) f) 10) errors layouts datas blk ptrs bounds
 insn-parts: Writer -> list/List String -> Writer
 insn-parts w xs = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
+    Writer next globals (push-line-strs code xs) errors layouts datas blk ptrs bounds
 -- Block-local `inttoptr` deduplication cache.
 inttoptr-word: Writer -> String -> (Writer, String)
 inttoptr-word w word = case w of
@@ -299,24 +300,24 @@ inttoptr-word w word = case w of
     case lookup word ptrs of
       Some ptr -> (w, ptr)
       None ->
-        let ptr = string-concat "%ptr" (nat-to-string next)
-            code1 = sb-push-ascii (sb-push-str (sb-push-str (sb-push-str (sb-push-str (sb-push-str code "  ") ptr) " = inttoptr i64 ") word) " to ptr") 10
+        let ptr = string/concat "%ptr" (nat-to-string next)
+            code1 = push-ascii (push-str (push-str (push-str (push-str (push-str code "  ") ptr) " = inttoptr i64 ") word) " to ptr") 10
         in (Writer (next + 1) globals code1 errors layouts datas blk ((word, ptr) : ptrs) bounds, ptr)
 -- Function-local known-immediate `Int`/`Nat` value bounds.
 parse-imm-digits: Bytes -> Nat -> Int -> Option Int
 parse-imm-digits bs idx acc =
-  if idx < bytes-len bs then
-    let b = bytes-get bs idx in
+  if idx < bytes/len bs then
+    let b = get bs idx in
     if b < 48 || b > 57 then None
     else if idx >= 18 then None
-    else parse-imm-digits bs (idx + 1) (acc * 10 + nat-to-int (b - 48))
+    else parse-imm-digits bs (idx + 1) (acc * 10 + to-int (b - 48))
   else Some acc
 parse-signed-word: String -> Option Int
 parse-signed-word text =
-  let bs = string-to-bytes text
-  in if 0 < bytes-len bs then
-       if bytes-get bs 0 == 45 then
-         if bytes-len bs == 1 then None
+  let bs = to-bytes text
+  in if 0 < bytes/len bs then
+       if get bs 0 == 45 then
+         if bytes/len bs == 1 then None
          else case parse-imm-digits bs 1 0 of Some v -> Some (0 - v); None -> None
        else parse-imm-digits bs 0 0
      else None
@@ -335,17 +336,16 @@ record-imm-bound: String -> Int -> Int -> Writer -> Writer
 record-imm-bound word lo hi w = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
     Writer next globals code errors layouts datas blk ptrs (hash-map-insert word (lo, hi) bounds)
-    Writer next globals (push-line-strs code xs) errors layouts datas blk
 emit-lines: Writer -> list/List String -> Writer
 emit-lines = foldl line
 global: Writer -> String -> Writer
 global w text = case runtime-source-header text w of
   Writer next (GlobalOutput output defined shared source-trace) code errors layouts context blk ptrs bounds ->
-    Writer next (GlobalOutput (push-line output text) defined shared source-trace) code errors layouts context blk
+    Writer next (GlobalOutput (push-line output text) defined shared source-trace) code errors layouts context blk ptrs bounds
 global-parts: Writer -> list/List String -> Writer
 global-parts w parts = case w of
   Writer next (GlobalOutput output defined shared source-trace) code errors layouts context blk ptrs bounds ->
-    Writer next (GlobalOutput (push-line-strs output parts) defined shared source-trace) code errors layouts context blk
+    Writer next (GlobalOutput (push-line-strs output parts) defined shared source-trace) code errors layouts context blk ptrs bounds
 shared-global: Writer -> String -> String -> Writer
 shared-global w key text = case w of
   Writer next (GlobalOutput output defined shared source-trace) code errors layouts context blk ptrs bounds ->
@@ -368,7 +368,7 @@ nat-to-i64-clamped: Nat -> I64
 nat-to-i64-clamped n = if n <= 4611686018427387903 then to-i64 n else 65536
 assemble-ir-module: String -> String -> String -> String -> String -> Builder %1 -> String -> String
 assemble-ir-module header decls par globals apply code suffix =
-  case len code of
+  case string/len code of
     (code-n, code1) ->
       let extra = byte-length header + byte-length decls + byte-length par + byte-length globals + byte-length apply + byte-length suffix
           cap = wrapping-add-i64 code-n (nat-to-i64-clamped extra)
@@ -402,7 +402,7 @@ assemble-ir-module header decls par globals apply code suffix =
 -- unit-local metadata placeholders (`!__cmN__`) in parallel frontier mode
 -- that are deterministically renumbered at wave merge.
 fresh: Writer -> String -> (Writer, String)
-fresh w prefix = case w of Writer next globals code errors layouts datas blk -> (Writer (next + 1) globals code errors layouts datas blk, string/concat prefix (nat-to-string next))
+fresh w prefix = case w of Writer next globals code errors layouts datas blk ptrs bounds -> (Writer (next + 1) globals code errors layouts datas blk ptrs bounds, string/concat prefix (nat-to-string next))
 fresh-serial: Writer -> String -> (Writer, String)
 fresh-serial w prefix = case w of
   Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode sites) inlining) blk ptrs ibounds ->
@@ -1784,7 +1784,7 @@ runtime-source-header text writer = case writer.globals.source-trace of
       None -> writer
       Some name -> case writer of
         Writer next (GlobalOutput output defined shared actual) code errors layouts context block ptrs ibounds ->
-          Writer next (GlobalOutput output defined shared (Some (source-emission-define name (bool/not (string-contains " internal " text || string-contains " private " text)) trace))) code errors layouts context block
+          Writer next (GlobalOutput output defined shared (Some (source-emission-define name (bool/not (string-contains " internal " text || string-contains " private " text)) trace))) code errors layouts context block ptrs ibounds
 #[diverges]
 runtime-source-header-symbol: String -> Bytes -> Nat -> Option String
 runtime-source-header-symbol text bytes index =

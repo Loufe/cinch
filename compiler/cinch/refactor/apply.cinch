@@ -149,8 +149,8 @@ next-spelling rest = case rest of
 line-of: TokenView -> U64
 line-of t = token/line t.token-view-span
 
-scan-token: HashMap String String -> List String -> TokenScanState -> TokenView -> List TokenView -> List ExactEdit
-scan-token renames skips st t rest =
+scan-token: HashMap String String -> TokenScanState -> TokenView -> List TokenView -> List ExactEdit
+scan-token renames st t rest =
   let line = line-of t
       st0 = if line /= st.ts-line then TokenScanState line st.ts-import-line False False st.ts-export-module-line st.ts-prev-spelling else st
       is-import-kw = t.token-view-spelling == "import"
@@ -174,21 +174,20 @@ scan-token renames skips st t rest =
             else if skip-alias then TokenScanState line line False False st1.ts-export-module-line t.token-view-spelling
             else TokenScanState st1.ts-line st1.ts-import-line st1.ts-import-prefix st1.ts-alias-next st1.ts-export-module-line t.token-view-spelling
   in if is-identifier-token t && not (in-path || skip-alias || skip-module-segment) then
-       if elem t.token-view-spelling skips then token-edits-scan renames skips rest st2
-       else case hash-map-lookup t.token-view-spelling renames of
-         None -> token-edits-scan renames skips rest st2
+       case hash-map-lookup t.token-view-spelling renames of
+         None -> token-edits-scan renames rest st2
          Some replacement ->
-           if t.token-view-spelling == replacement then token-edits-scan renames skips rest st2
-           else ReplaceSpan t.token-view-span replacement : token-edits-scan renames skips rest st2
-     else token-edits-scan renames skips rest st2
+           if t.token-view-spelling == replacement then token-edits-scan renames rest st2
+           else ReplaceSpan t.token-view-span replacement : token-edits-scan renames rest st2
+     else token-edits-scan renames rest st2
 
-token-edits-scan: HashMap String String -> List String -> List TokenView -> TokenScanState -> List ExactEdit
-token-edits-scan renames skips tokens st = case tokens of
+token-edits-scan: HashMap String String -> List TokenView -> TokenScanState -> List ExactEdit
+token-edits-scan renames tokens st = case tokens of
   [] -> []
-  t : rest -> if t.token-view-virtual then token-edits-scan renames skips rest st else scan-token renames skips st t rest
+  t : rest -> if t.token-view-virtual then token-edits-scan renames rest st else scan-token renames st t rest
 
-token-edits: HashMap String String -> List String -> Bytes -> List TokenView -> List ExactEdit
-token-edits renames skips src tokens = token-edits-scan renames skips tokens empty-scan-state
+token-edits: HashMap String String -> Bytes -> List TokenView -> List ExactEdit
+token-edits renames src tokens = token-edits-scan renames tokens empty-scan-state
 
 exact-error-text: ExactError -> String
 exact-error-text e = case e of
@@ -230,34 +229,16 @@ filter-token-edits base quals = case base of
     then filter-token-edits rest quals
     else e : filter-token-edits rest quals
 
-has-local-rename: List CodemodOp -> String -> String -> Bool
-has-local-rename ops mod-name old-name =
-  any (\op -> case op of
-    RenameOperation r -> r.rename-module == mod-name && r.rename-from == old-name
-    QualifyOperation q -> False) ops
-
-local-rename-skips: List CodemodOp -> String -> List SymbolView -> List String
-local-rename-skips ops mod-name syms =
-  reverse (foldl (\acc s ->
-    if has-local-rename ops mod-name s.symbol-view-name then acc
-    else if elem s.symbol-view-name acc then acc
-    else s.symbol-view-name : acc) [] syms)
-
-plan-module: List CodemodOp -> Workspace -> List SelectedPlugin -> List PreludeRule -> WorkspaceModule -> HashMap String String -> Result String (Option ChangedFile, Nat)
-plan-module ops ws plugins qrules wm renames =
-  let parsed-original = parse-module wm
-      syms-original = case parsed-original of
-        Ok p -> module-symbols p
-        Err _ -> []
-      skips = local-rename-skips ops wm.workspace-module-name syms-original
-      plugin-result = case plugins of
+plan-module: Workspace -> List SelectedPlugin -> List PreludeRule -> WorkspaceModule -> HashMap String String -> Result String (Option ChangedFile, Nat)
+plan-module ws plugins qrules wm renames =
+  let plugin-result = case plugins of
         [] -> Ok []
         _ -> run-plugins-module ws plugins wm
   in case plugin-result of
     Err e -> Err e
     Ok plugin-edits ->
       let tokens = tokens-of-module wm
-          base-edits = token-edits renames skips wm.workspace-module-bytes tokens <> plugin-edits
+          base-edits = token-edits renames wm.workspace-module-bytes tokens <> plugin-edits
       in case qualify-edits-for-module ws renames qrules wm of
         Err e -> Err e
         Ok q-edits ->
@@ -276,13 +257,13 @@ plan-module ops ws plugins qrules wm renames =
                        Err err -> Err ("edited module no longer parses: " <> library-error-text err)
                        Ok _ -> Ok (Some (ChangedFile wm.workspace-module-path bytes), length-nat edits)
 
-plan-modules: List CodemodOp -> Workspace -> List SelectedPlugin -> List PreludeRule -> List WorkspaceModule -> HashMap String String -> List ChangedFile -> Nat -> Result String (List ChangedFile, Nat)
-plan-modules ops ws plugins qrules mods renames changed edit-count = case mods of
+plan-modules: Workspace -> List SelectedPlugin -> List PreludeRule -> List WorkspaceModule -> HashMap String String -> List ChangedFile -> Nat -> Result String (List ChangedFile, Nat)
+plan-modules ws plugins qrules mods renames changed edit-count = case mods of
   [] -> Ok (reverse changed, edit-count)
-  wm : rest -> case plan-module ops ws plugins qrules wm renames of
+  wm : rest -> case plan-module ws plugins qrules wm renames of
     Err e -> Err e
-    Ok (None, n) -> plan-modules ops ws plugins qrules rest renames changed (edit-count + n)
-    Ok (Some cf, n) -> plan-modules ops ws plugins qrules rest renames (cf : changed) (edit-count + n)
+    Ok (None, n) -> plan-modules ws plugins qrules rest renames changed (edit-count + n)
+    Ok (Some cf, n) -> plan-modules ws plugins qrules rest renames (cf : changed) (edit-count + n)
 
 -- Write every changed file through a sibling temp and rename.
 write-changed: List ChangedFile -> [IO r] Result String Nat
@@ -318,7 +299,7 @@ apply-rule-file should-write ws rules = case validate-operations ws rules.rule-o
       Err e -> Err e
       Ok plugins -> case prelude-qualify-rules ws renames of
         Err e -> Err e
-        Ok qrules -> case plan-modules rules.rule-operations ws plugins qrules ws.workspace-files renames [] 0 of
+        Ok qrules -> case plan-modules ws plugins qrules ws.workspace-files renames [] 0 of
           Err e -> Err e
           Ok (changed, edit-count) ->
             if should-write then case write-changed changed of
