@@ -148,3 +148,7 @@ tooling/module-build.sh
 ```
 
 [tooling/README.md](tooling/README.md) covers per-module builds, the shared bootstrap cache, PGO, nightly publishing, and CI tooling. Compiler internals are in [compiler/README.md](compiler/README.md) and [seed/README.md](seed/README.md); website development is in [website/README.md](website/README.md).
+
+## License
+
+Cinch is licensed under the [Apache License, Version 2.0 with the LLVM Exception](LICENSE) (`Apache-2.0 WITH LLVM-exception`).
