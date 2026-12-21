@@ -3892,15 +3892,25 @@ impl Checker {
                             format!("unknown record field {} on {}", n.text, names.join(", "));
                         let written: Vec<_> = n.text.chars().collect();
                         if written.len() >= 2 {
-                            let mut nearby = names.iter().filter(|name| {
-                                if assigned.contains_key(name.as_str()) {
-                                    return false;
-                                }
-                                let candidate: Vec<_> = name.chars().collect();
-                                candidate.len() >= 2 && one_field_edit(&written, &candidate)
-                            });
-                            if let (Some(name), None) = (nearby.next(), nearby.next()) {
-                                message.push_str(&format!(" (did you mean `{name}`?)"));
+                            let nearby: Vec<_> = names
+                                .iter()
+                                .filter(|name| {
+                                    if assigned.contains_key(name.as_str()) {
+                                        return false;
+                                    }
+                                    let candidate: Vec<_> = name.chars().collect();
+                                    candidate.len() >= 2 && one_field_edit(&written, &candidate)
+                                })
+                                .take(3)
+                                .map(|name| format!("`{name}`"))
+                                .collect();
+                            match nearby.as_slice() {
+                                [] => {}
+                                [name] => message.push_str(&format!(" (did you mean {name}?)")),
+                                _ => message.push_str(&format!(
+                                    " (did you mean one of {}?)",
+                                    nearby.join(", ")
+                                )),
                             }
                         }
                         return Err(Error::at(n.span, message));
