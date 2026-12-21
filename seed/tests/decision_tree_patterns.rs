@@ -169,3 +169,58 @@ fn nontail_multi_clause_function_uses_decision_tree() {
         );
     }
 }
+
+#[test]
+fn dtree_nested_reuse_emits_unique_check_and_runs_leak_free() {
+    let src = common::cinch_corpus::source("decision_tree_patterns", "dtree_nested_reuse_no_leak");
+    assert_eq!(run_main("dtree_nested_reuse", src), 0);
+
+    if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
+        let llvm = common::source_frontend::emit_ir(src).unwrap();
+        let defs: Vec<&str> = llvm
+            .split("\ndefine ")
+            .filter(|d| {
+                d.lines().next().is_some_and(|l| {
+                    (l.contains("rewrite-nested") || l.contains("rewrite$2dnested"))
+                        && !l.contains(".app")
+                })
+            })
+            .collect();
+        assert!(!defs.is_empty(), "rewrite-nested was not emitted");
+        let any_unique = defs.iter().any(|d| {
+            let body = d.split("\n}").next().unwrap();
+            body.contains("@cinch.typed.rc.unique")
+        });
+        assert!(
+            any_unique,
+            "expected Stage 3 rewrite-nested decision tree to emit @cinch.typed.rc.unique"
+        );
+    }
+}
+
+#[test]
+fn known_imm_arith_elides_boxed_add_and_mul_slow_paths() {
+    let src = common::cinch_corpus::source("decision_tree_patterns", "known_imm_arith_elision");
+    assert_eq!(run_main("known_imm_arith", src), 0);
+
+    if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
+        let llvm = common::source_frontend::emit_ir(src).unwrap();
+        let defs: Vec<&str> = llvm
+            .split("\ndefine ")
+            .filter(|d| {
+                d.lines().next().is_some_and(|l| {
+                    (l.contains("compute-bounded") || l.contains("compute$2dbounded"))
+                        && !l.contains(".app")
+                })
+            })
+            .collect();
+        assert!(!defs.is_empty(), "compute-bounded was not emitted");
+        for def in &defs {
+            let body = def.split("\n}").next().unwrap();
+            assert!(
+                !body.contains("@cinch_int_add") && !body.contains("@cinch_int_mul"),
+                "expected bounded-immediate arithmetic to elide @cinch_int_add and @cinch_int_mul:\n{body}"
+            );
+        }
+    }
+}

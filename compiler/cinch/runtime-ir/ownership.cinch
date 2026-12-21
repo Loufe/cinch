@@ -33,7 +33,7 @@ import cinch/ownership (pattern-binds-id, term-uses-id, terms-use-id, type-is-no
 import cinch/document
 import cinch/target (isa-capability-bit)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import cinch/runtime-ir/plan (BindingIndex, CallableBindings, ForeignBindings, NoInline, ProgramInfo, RuntimeContext, Writer, active-niche-layout, arg-word-classes, argument-words, arguments, arity, base, call, cat, class-bindings, constructor, data-declaration, decision-word-type, dictionary-name, display-global-name, empty-queue, entry, ev-in-ev-function, ev-label-key, ev-string-hash, foreign-type-equal, fresh, head, insn-parts, insn2, insn3, insn4, insn5, insn6, join, line, line-label, local, named, program-arch, program-returns-unique, program-wasm32, refuse, row-guarded, runtime-source-call, runtime-source-set-trace, runtime-source-word-call, scheme-supported, source-scheme-classes, symbol, type-arg-list, uniform-owner, val-class-align, val-class-size, value-llvm, value-llvms, wide-type, word-class, word-type, worker-definition, writer-program, ev-runtime-label-hash)
+import cinch/runtime-ir/plan (BindingIndex, CallableBindings, ForeignBindings, NoInline, ProgramInfo, RuntimeContext, Writer, active-niche-layout, arg-word-classes, argument-words, arguments, arity, base, call, cat, class-bindings, constructor, data-declaration, decision-word-type, dictionary-name, display-global-name, empty-queue, entry, ev-in-ev-function, ev-label-key, ev-string-hash, foreign-type-equal, fresh, head, imm-word-bound, insn-parts, insn2, insn3, insn4, insn5, insn6, join, line, line-label, local, named, program-arch, program-returns-unique, program-wasm32, record-imm-bound, refuse, row-guarded, runtime-source-call, runtime-source-set-trace, runtime-source-word-call, scheme-supported, source-scheme-classes, symbol, type-arg-list, uniform-owner, val-class-align, val-class-size, value-llvm, value-llvms, wide-type, word-class, word-type, worker-definition, writer-program, ev-runtime-label-hash)
 import cinch/runtime-ir/llvm (all-i64-llvms, apply-ret-needs-sret, builtin-classes, class-vector, constant-word, constructor-context, count-line-class-obj, count-op, data-descriptor, description-escaped, description-field, descriptor-symbol, same-block-shape, external-shape, gep-i64-slot, is-single-ctor-data, load-word, machine-integer-builtin, nat-arithmetic-builtin, nat-runtime-extern, niche-pow2, niche-word-literal, program-callable-bindings, regular-constructor, request-data, runtime-source-count, same-classes, shape-description, store-fields, string-bytes, term-uses, typed-words, val-code, with-descriptor, word-codes)
 
 export ImportedBinary, ImportedConstant, ImportedLocal, ImportedNot, ImportedOperations, SwitchJoin (..), alloc-last-type, alloc-unbox-handle, alternatives-llvm, any-borrowed-local, any-wide-term, apply-one, apply-word-batch, apply-words, arena-err-helper, arena-helper-symbol, arena-ok-helper, array-argument-classes
@@ -45,7 +45,7 @@ export is-immortal-borrow-arg, is-int-const, is-local-id, is-string-type, isa-ma
 export program-imported-borrows, reader-run-action, reader-unbox, request-layout, request-tuple-shape, reset-partition-fields, resolve-array-op, resolve-foreign-target, runtime-source-let, single-direct-move-slot, split-atomic-args, stamp-reuse-header, store-reuse-words, switch-join, symbol-for-dictionary, tag-group-switch-entries, take-bools, take-terms
 export term-fields, term-has-val-auto-mut, term-types, typed-arguments, typed-call, typed-call-kind, typed-values, unwrap-let-var, val-refusal, wide-refusal, writer-capture-list-deep-unique, writer-type-is-deep-unique, writer-type-is-non-nullary-unique, apply-one-returning, emit-using-close, typed-self-tail-call
 
-export emit-yield-guard-with
+export emit-yield-guard-with, bounds-fit-imm, bounds-mul-safe
 #[diverges]
 deep-type-head-name: UType -> Option String
 deep-type-head-name ty = case shared-pattern-carrier ty of
@@ -949,21 +949,52 @@ inline-nat-to-int w operand drop-a =
 -- Two immediate `Nat`s `a = 2x + 1` and `b = 2y + 1` with `a >=u b`
 -- subtract in place: `(a - b) | 1 = 2(x - y) + 1`, which always fits in
 -- immediate `Nat` since `0 <= x - y <= x < 2^63`.
+bounds-fit-imm: Writer -> Bool -> Int -> Int -> Bool
+bounds-fit-imm w signed lo hi =
+  let w32 = program-wasm32 (writer-program w) in
+  if signed then
+    let lim = if w32 then 536870912 else 1152921504606846976 in
+    lo >= (0 - lim) && hi <= lim
+  else
+    let lim = if w32 then 1073741824 else 2305843009213693952 in
+    lo >= 0 && hi <= lim
+
+bounds-mul-safe: Writer -> Int -> Int -> Int -> Int -> Option (Int, Int)
+bounds-mul-safe w l0 l1 r0 r1 =
+  let abs-i x = if x < 0 then 0 - x else x
+      lim = if program-wasm32 (writer-program w) then 16384 else 1073741824 in
+  if abs-i l0 <= lim && abs-i l1 <= lim && abs-i r0 <= lim && abs-i r1 <= lim then
+    let p0 = l0 * r0
+        p1 = l0 * r1
+        p2 = l1 * r0
+        p3 = l1 * r1
+        min-i a b = if a <= b then a else b
+        max-i a b = if a >= b then a else b
+    in Some (min-i (min-i p0 p1) (min-i p2 p3), max-i (max-i p0 p1) (max-i p2 p3))
+  else None
+
 inline-nat-sub: Writer -> String -> Bool -> String -> Bool -> (Writer, String)
 inline-nat-sub w left drop-l right drop-r =
-  let (one, fast) = fresh w "immediate" in
-  let (two, slow) = fresh one "boxed" in
-  let (three, kept) = fresh two "small" in
-  let (four, joined) = fresh three "diffed" in
-  let started = line-label (inline-immediates four left right fast slow) fast in
-  let (five, underflow) = fresh started "%v" in
-  let (six, diff) = fresh five "%v" in
-  let (seven, quick) = fresh six "%v" in
-  let branched = (line-label (insn2 (insn5 (insn6 (line-label (insn-parts (insn6 seven "  " underflow " = icmp ult i64 " left ", " right) ["  br i1 ", underflow, ", label %", slow, ", label %", kept, ", !prof !7"]) kept) "  " diff " = sub i64 " left ", " right) "  " quick " = or i64 " diff ", 1") "  br label %" joined) slow) in
-  case inline-runtime branched (UCon "Nat" KType) "@cinch_nat_sub" left drop-l right drop-r joined of
-    (called, general) ->
-      let (done, result) = fresh (line-label called joined) "%v" in
-      (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", kept, " ], [ ", general, ", %", slow, " ]"], result)
+  case (imm-word-bound w left, imm-word-bound w right) of
+    (Some (l0, l1), Some (r0, r1)) | l0 >= r1 && bounds-fit-imm w False (l0 - r1) (l1 - r0) ->
+      let (w1, diff) = fresh w "%v"
+          (w2, quick) = fresh w1 "%v"
+          e = insn5 (insn6 w2 "  " diff " = sub i64 " left ", " right) "  " quick " = or i64 " diff ", 1"
+      in (record-imm-bound quick (l0 - r1) (l1 - r0) e, quick)
+    other ->
+      let (one, fast) = fresh w "immediate" in
+      let (two, slow) = fresh one "boxed" in
+      let (three, kept) = fresh two "small" in
+      let (four, joined) = fresh three "diffed" in
+      let started = line-label (inline-immediates four left right fast slow) fast in
+      let (five, underflow) = fresh started "%v" in
+      let (six, diff) = fresh five "%v" in
+      let (seven, quick) = fresh six "%v" in
+      let branched = (line-label (insn2 (insn5 (insn6 (line-label (insn-parts (insn6 seven "  " underflow " = icmp ult i64 " left ", " right) ["  br i1 ", underflow, ", label %", slow, ", label %", kept, ", !prof !7"]) kept) "  " diff " = sub i64 " left ", " right) "  " quick " = or i64 " diff ", 1") "  br label %" joined) slow) in
+      case inline-runtime branched (UCon "Nat" KType) "@cinch_nat_sub" left drop-l right drop-r joined of
+        (called, general) ->
+          let (done, result) = fresh (line-label called joined) "%v" in
+          (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", kept, " ], [ ", general, ", %", slow, " ]"], result)
 inline-abi-agrees: Writer -> RuntimeUnit -> Scheme -> Bool
 inline-abi-agrees w unit sc = case scheme-requirements sc of
   [] -> (case external-shape (list-length (unit.params)) (scheme-body sc) [] of
@@ -1114,12 +1145,12 @@ inline-nat-cmp-const-rhs w op left drop-l k =
 
 inline-immediates: Writer -> String -> String -> String -> String -> Writer
 inline-immediates w left right fast slow =
-  let l-odd = is-odd-const left
-      r-odd = is-odd-const right
-  in if l-odd && r-odd then
+  let l-imm = case imm-word-bound w left of Some _ -> True; None -> is-odd-const left
+      r-imm = case imm-word-bound w right of Some _ -> True; None -> is-odd-const right
+  in if l-imm && r-imm then
     insn4 w "  br i1 true, label %" fast ", label %" slow
-  else if l-odd || r-odd then
-    let dyn = if l-odd then right else left in
+  else if l-imm || r-imm then
+    let dyn = if l-imm then right else left in
     let (two, tag) = fresh w "%v" in
     let (three, immediate) = fresh two "%v" in
     (insn-parts (insn5 (insn5 three "  " tag " = and i64 " dyn ", 1") "  " immediate " = icmp ne i64 " tag ", 0") ["  br i1 ", immediate, ", label %", fast, ", label %", slow, ", !prof !6"])
@@ -1196,38 +1227,69 @@ inline-ordering w ty sign entry left drop-l right drop-r =
 -- signed for an `Int`), and then the runtime entry builds the answer.
 inline-arithmetic: Writer -> UType -> String -> String -> String -> Bool -> String -> Bool -> (Writer, String)
 inline-arithmetic w ty operation entry left drop-l right drop-r =
-  let (one, fast) = fresh w "immediate" in
-  let (two, slow) = fresh one "boxed" in
-  let (three, kept) = fresh two "small" in
-  let (four, joined) = fresh three "summed" in
-  let started = line-label (inline-immediates four left right fast slow) fast in
-  let (five, lowered) = fresh started "%v" in
-  let (six, total) = fresh five "%v" in
-  let (seven, overflow) = fresh six "%v" in
-  let subtraction = operation == "IntSub" in
-  let computed = (if subtraction then
-      (insn5 (insn6 seven "  " lowered " = sub i64 " left ", " right) "  " total " = or i64 " lowered ", 1")
-    else (insn6 (insn5 seven "  " lowered " = sub i64 " left ", 1") "  " total " = add i64 " lowered ", " right)) in
-  let (tested, quick) = (if operation == "NatAdd" then
-      (insn6 computed "  " overflow " = icmp ult i64 " total ", " right, total)
-    else
-      -- Signed overflow: the operands' signs agree with each other (or,
-      -- for a difference, disagree) and not with the result's.
-      (let (eight, first) = fresh computed "%v" in
-       let (nine, second) = fresh eight "%v" in
-       let (ten, mixed) = fresh nine "%v" in
-       let checked = (if subtraction then
-           (insn6 (insn6 ten "  " first " = xor i64 " left ", " right) "  " second " = xor i64 " left ", " lowered)
-         else (insn6 (insn6 ten "  " first " = xor i64 " lowered ", " total) "  " second " = xor i64 " right ", " total)) in
-       ((insn5 (insn6 checked "  " mixed " = and i64 " first ", " second) "  " overflow " = icmp slt i64 " mixed ", 0"), total))) in
-  let branched = (line-label (insn2 (line-label (insn-parts tested ["  br i1 ", overflow, ", label %", slow, ", label %", kept, ", !prof !7"]) kept) "  br label %" joined) slow) in
-  case inline-runtime branched ty entry left drop-l right drop-r joined of
-    (called, general) -> let (done, result) = fresh (line-label called joined) "%v" in
-      (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", kept, " ], [ ", general, ", %", slow, " ]"], result)
+  let subtraction = operation == "IntSub"
+      signed = operation /= "NatAdd"
+      fast-bounds = case (imm-word-bound w left, imm-word-bound w right) of
+        (Some (l0, l1), Some (r0, r1)) ->
+          let lo = if subtraction then l0 - r1 else l0 + r0
+              hi = if subtraction then l1 - r0 else l1 + r1
+          in if bounds-fit-imm w signed lo hi then Some (lo, hi) else None
+        other -> None
+  in case fast-bounds of
+    Some (lo, hi) ->
+      let (w1, lowered) = fresh w "%v"
+          (w2, total) = fresh w1 "%v"
+          computed = if subtraction then
+              insn5 (insn6 w2 "  " lowered " = sub i64 " left ", " right) "  " total " = or i64 " lowered ", 1"
+            else insn6 (insn5 w2 "  " lowered " = sub i64 " left ", 1") "  " total " = add i64 " lowered ", " right
+      in (record-imm-bound total lo hi computed, total)
+    None ->
+      let (one, fast) = fresh w "immediate" in
+      let (two, slow) = fresh one "boxed" in
+      let (three, kept) = fresh two "small" in
+      let (four, joined) = fresh three "summed" in
+      let started = line-label (inline-immediates four left right fast slow) fast in
+      let (five, lowered) = fresh started "%v" in
+      let (six, total) = fresh five "%v" in
+      let (seven, overflow) = fresh six "%v" in
+      let computed = (if subtraction then
+          (insn5 (insn6 seven "  " lowered " = sub i64 " left ", " right) "  " total " = or i64 " lowered ", 1")
+        else (insn6 (insn5 seven "  " lowered " = sub i64 " left ", 1") "  " total " = add i64 " lowered ", " right)) in
+      let (tested, quick) = (if operation == "NatAdd" then
+          (insn6 computed "  " overflow " = icmp ult i64 " total ", " right, total)
+        else
+          (let (eight, first) = fresh computed "%v" in
+           let (nine, second) = fresh eight "%v" in
+           let (ten, mixed) = fresh nine "%v" in
+           let checked = (if subtraction then
+               (insn6 (insn6 ten "  " first " = xor i64 " left ", " right) "  " second " = xor i64 " left ", " lowered)
+             else (insn6 (insn6 ten "  " first " = xor i64 " lowered ", " total) "  " second " = xor i64 " right ", " total)) in
+           ((insn5 (insn6 checked "  " mixed " = and i64 " first ", " second) "  " overflow " = icmp slt i64 " mixed ", 0"), total))) in
+      let branched = (line-label (insn2 (line-label (insn-parts tested ["  br i1 ", overflow, ", label %", slow, ", label %", kept, ", !prof !7"]) kept) "  br label %" joined) slow) in
+      case inline-runtime branched ty entry left drop-l right drop-r joined of
+        (called, general) -> let (done, result) = fresh (line-label called joined) "%v" in
+          (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", kept, " ], [ ", general, ", %", slow, " ]"], result)
 
 -- Check both operands are immediates (and within 32-bit range when targeting wasm32).
 inline-immediates-width-cond: Writer -> Bool -> String -> String -> (Writer, String)
 inline-immediates-width-cond w signed left right =
+  let l-ok = case imm-word-bound w left of Some (a, b) -> bounds-fit-imm w signed a b; None -> False
+      r-ok = case imm-word-bound w right of Some (a, b) -> bounds-fit-imm w signed a b; None -> False
+  in if l-ok && r-ok then (w, "true")
+  else if l-ok || r-ok then
+    let dyn = if l-ok then right else left
+        (w1, tag) = fresh w "%v"
+        (w2, is-imm) = fresh w1 "%v"
+        base-w = insn-parts (insn-parts w2 ["  ", tag, " = and i64 ", dyn, ", 1"]) ["  ", is-imm, " = icmp ne i64 ", tag, ", 0"]
+    in if not (program-wasm32 (writer-program base-w)) then (base-w, is-imm)
+       else if signed then
+         let (a0, t0) = fresh base-w "%v" in let (a1, s0) = fresh a0 "%v" in
+         let (a2, f0) = fresh a1 "%v" in let (a3, cond) = fresh a2 "%v" in
+         (insn-parts (insn-parts (insn-parts (insn-parts a3 ["  ", t0, " = trunc i64 ", dyn, " to i32"]) ["  ", s0, " = sext i32 ", t0, " to i64"]) ["  ", f0, " = icmp eq i64 ", s0, ", ", dyn]) ["  ", cond, " = and i1 ", is-imm, ", ", f0], cond)
+       else
+         let (a0, f0) = fresh base-w "%v" in let (a1, cond) = fresh a0 "%v" in
+         (insn-parts (insn-parts a1 ["  ", f0, " = icmp ule i64 ", dyn, ", 4294967295"]) ["  ", cond, " = and i1 ", is-imm, ", ", f0], cond)
+  else
   let (w1, both) = fresh w "%v" in
   let (w2, tag) = fresh w1 "%v" in
   let (w3, is-imm) = fresh w2 "%v" in
@@ -1257,41 +1319,67 @@ inline-immediates-width-cond w signed left right =
         e3 = insn-parts e2 ["  ", cond, " = and i1 ", is-imm, ", ", f01]
     in (e3, cond)
 
+record-rem-bound: Bool -> Bool -> Option (Int, Int) -> String -> Writer -> Writer
+record-rem-bound signed is-div rbound res w =
+  if is-div then w
+  else case rbound of
+    Some (m, m2) | m == m2 && m /= 0 ->
+      let am = if m < 0 then 0 - m else m in
+      if signed then record-imm-bound res (0 - (am - 1)) (am - 1) w
+      else record-imm-bound res 0 (am - 1) w
+    other -> w
+
 -- Immediate Nat multiplication via @llvm.umul.with.overflow on `(2*x) * y`.
 inline-nat-divrem: Writer -> Bool -> String -> Bool -> String -> Bool -> (Writer, String)
 inline-nat-divrem w is-div left drop-l right drop-r =
+  let rb = imm-word-bound w right
+      r-nz = case rb of Some (r0, r1) -> r0 > 0; None -> False
+      l-ok = case imm-word-bound w left of Some (a, b) -> bounds-fit-imm w False a b; None -> False
+      r-ok = case rb of Some (a, b) -> bounds-fit-imm w False a b; None -> False
+      opcode = if is-div then "udiv" else "urem"
+  in if l-ok && r-ok && r-nz then
+    let (a0, lv) = fresh w "%v" in let (a1, rv) = fresh a0 "%v" in
+    let (a2, q) = fresh a1 "%v" in let (a3, sh) = fresh a2 "%v" in let (a4, quick) = fresh a3 "%v" in
+    let c = insn-parts (insn-parts (insn-parts (insn-parts (insn-parts a4 ["  ", lv, " = lshr i64 ", left, ", 1"]) ["  ", rv, " = lshr i64 ", right, ", 1"]) ["  ", q, " = ", opcode, " i64 ", lv, ", ", rv]) ["  ", sh, " = shl i64 ", q, ", 1"]) ["  ", quick, " = or i64 ", sh, ", 1"] in
+    (record-rem-bound False is-div rb quick c, quick)
+  else
   let (w1, imm-cond) = inline-immediates-width-cond w False left right in
-  let (w2, nonzero) = fresh w1 "%v" in
-  let (w3, cond) = fresh w2 "%v" in
-  let (w4, fast) = fresh w3 "immediate" in
-  let (w5, slow) = fresh w4 "boxed" in
+  let (w4, cond) = if r-nz then (w1, imm-cond) else
+        let (w2, nonzero) = fresh w1 "%v" in let (w3, c) = fresh w2 "%v" in
+        (insn-parts (insn-parts w3 ["  ", nonzero, " = icmp ne i64 ", right, ", 1"]) ["  ", c, " = and i1 ", imm-cond, ", ", nonzero], c) in
+  let (w4b, fast) = fresh w4 "immediate" in
+  let (w5, slow) = fresh w4b "boxed" in
   let (w6, joined) = fresh w5 "divdone" in
-  let s0 = insn-parts w6 ["  ", nonzero, " = icmp ne i64 ", right, ", 1"] in
-  let s1 = insn-parts s0 ["  ", cond, " = and i1 ", imm-cond, ", ", nonzero] in
-  let started = line-label (insn-parts s1 ["  br i1 ", cond, ", label %", fast, ", label %", slow, ", !prof !6"]) fast in
+  let started = line-label (insn-parts w6 ["  br i1 ", cond, ", label %", fast, ", label %", slow, ", !prof !6"]) fast in
   let (a0, lv) = fresh started "%v" in let (a1, rv) = fresh a0 "%v" in
   let (a2, q) = fresh a1 "%v" in let (a3, sh) = fresh a2 "%v" in let (a4, quick) = fresh a3 "%v" in
-  let opcode = if is-div then "udiv" else "urem"
-      c0 = insn-parts a4 ["  ", lv, " = lshr i64 ", left, ", 1"]
-      c1 = insn-parts c0 ["  ", rv, " = lshr i64 ", right, ", 1"]
-      c2 = insn-parts c1 ["  ", q, " = ", opcode, " i64 ", lv, ", ", rv]
-      c3 = insn-parts c2 ["  ", sh, " = shl i64 ", q, ", 1"]
-      c4 = insn-parts c3 ["  ", quick, " = or i64 ", sh, ", 1"]
-      fast-done = line-label (insn-parts c4 ["  br label %", joined]) slow
+  let c = insn-parts (insn-parts (insn-parts (insn-parts (insn-parts a4 ["  ", lv, " = lshr i64 ", left, ", 1"]) ["  ", rv, " = lshr i64 ", right, ", 1"]) ["  ", q, " = ", opcode, " i64 ", lv, ", ", rv]) ["  ", sh, " = shl i64 ", q, ", 1"]) ["  ", quick, " = or i64 ", sh, ", 1"]
+      fast-done = line-label (insn-parts c ["  br label %", joined]) slow
       entry = if is-div then "@cinch_nat_div" else "@cinch_nat_rem"
   in case inline-runtime fast-done (UCon "Nat" KType) entry left drop-l right drop-r joined of
     (called, general) ->
       let (done, result) = fresh (line-label called joined) "%v" in
-      (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", fast, " ], [ ", general, ", %", slow, " ]"], result)
+      (record-rem-bound False is-div rb result (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", fast, " ], [ ", general, ", %", slow, " ]"]), result)
 
 -- Immediate Int multiplication via @llvm.smul.with.overflow on `(2*x) * y`.
 inline-int-divrem: Writer -> Bool -> String -> Bool -> String -> Bool -> (Writer, String)
 inline-int-divrem w is-div left drop-l right drop-r =
-  let wasm32 = program-wasm32 (writer-program w) in
+  let wasm32 = program-wasm32 (writer-program w)
+      rb = imm-word-bound w right
+      r-nz = case rb of Some (r0, r1) -> r0 > 0 || r1 < 0; None -> False
+      l-ok = case imm-word-bound w left of Some (a, b) -> bounds-fit-imm w True a b; None -> False
+      r-ok = case rb of Some (a, b) -> bounds-fit-imm w True a b; None -> False
+      opcode = if is-div then "sdiv" else "srem"
+  in if l-ok && r-ok && r-nz then
+    let (a0, lv) = fresh w "%v" in let (a1, rv) = fresh a0 "%v" in
+    let (a2, q) = fresh a1 "%v" in let (a3, sh) = fresh a2 "%v" in let (a4, quick) = fresh a3 "%v" in
+    let c = insn-parts (insn-parts (insn-parts (insn-parts (insn-parts a4 ["  ", lv, " = ashr i64 ", left, ", 1"]) ["  ", rv, " = ashr i64 ", right, ", 1"]) ["  ", q, " = ", opcode, " i64 ", lv, ", ", rv]) ["  ", sh, " = shl i64 ", q, ", 1"]) ["  ", quick, " = or i64 ", sh, ", 1"] in
+    (record-rem-bound True is-div rb quick c, quick)
+  else
   let (w1, imm-cond) = inline-immediates-width-cond w True left right in
-  let (w2, nonzero) = fresh w1 "%v" in
-  let (w3, cond0) = fresh w2 "%v" in
-  let w4 = insn-parts (insn-parts w3 ["  ", nonzero, " = icmp ne i64 ", right, ", 1"]) ["  ", cond0, " = and i1 ", imm-cond, ", ", nonzero] in
+  let (w4, cond0) = if r-nz then (w1, imm-cond) else
+        let (w2, nonzero) = fresh w1 "%v" in let (w3, c) = fresh w2 "%v" in
+        (insn-parts (insn-parts w3 ["  ", nonzero, " = icmp ne i64 ", right, ", 1"]) ["  ", c, " = and i1 ", imm-cond, ", ", nonzero], c) in
   let (w5, cond) =
         if is-div then
           let imm-min-word = if wasm32 then "-2147483647" else "-9223372036854775807" in
@@ -1310,18 +1398,13 @@ inline-int-divrem w is-div left drop-l right drop-r =
   let started = line-label (insn-parts w8 ["  br i1 ", cond, ", label %", fast, ", label %", slow, ", !prof !6"]) fast in
   let (a0, lv) = fresh started "%v" in let (a1, rv) = fresh a0 "%v" in
   let (a2, q) = fresh a1 "%v" in let (a3, sh) = fresh a2 "%v" in let (a4, quick) = fresh a3 "%v" in
-  let opcode = if is-div then "sdiv" else "srem"
-      c0 = insn-parts a4 ["  ", lv, " = ashr i64 ", left, ", 1"]
-      c1 = insn-parts c0 ["  ", rv, " = ashr i64 ", right, ", 1"]
-      c2 = insn-parts c1 ["  ", q, " = ", opcode, " i64 ", lv, ", ", rv]
-      c3 = insn-parts c2 ["  ", sh, " = shl i64 ", q, ", 1"]
-      c4 = insn-parts c3 ["  ", quick, " = or i64 ", sh, ", 1"]
-      fast-done = line-label (insn-parts c4 ["  br label %", joined]) slow
+  let c = insn-parts (insn-parts (insn-parts (insn-parts (insn-parts a4 ["  ", lv, " = ashr i64 ", left, ", 1"]) ["  ", rv, " = ashr i64 ", right, ", 1"]) ["  ", q, " = ", opcode, " i64 ", lv, ", ", rv]) ["  ", sh, " = shl i64 ", q, ", 1"]) ["  ", quick, " = or i64 ", sh, ", 1"]
+      fast-done = line-label (insn-parts c ["  br label %", joined]) slow
       entry = if is-div then "@cinch_int_div" else "@cinch_int_rem"
   in case inline-runtime fast-done (UCon "Int" KType) entry left drop-l right drop-r joined of
     (called, general) ->
       let (done, result) = fresh (line-label called joined) "%v" in
-      (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", fast, " ], [ ", general, ", %", slow, " ]"], result)
+      (record-rem-bound True is-div rb result (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", fast, " ], [ ", general, ", %", slow, " ]"]), result)
 is-immortal-borrow-arg: CoreTerm -> Bool
 is-immortal-borrow-arg term = case term of
   CForget sp ty inner -> is-immortal-borrow-arg inner

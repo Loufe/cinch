@@ -468,7 +468,7 @@ library-factory-facts w instances = case instances of
         other -> more
 library-object-facts: Writer -> Json
 library-object-facts w = case w of
-  Writer next globals code errors (LayoutPlan names) context blk ->
+  Writer next globals code errors (LayoutPlan names) context blk ptrs ibounds ->
     let datas = program-data (writer-program w) in
     let dictionary-demand = (case context of RuntimeContext info bounds rigids (WorkerQueue pending keys emitted scope serial unit-mode _) inlining -> emitted) in
     JObj "dictionaries" (library-factory-facts w ((writer-program w).instances)) (JObj "method_families" (library-method-family-facts w ((writer-program w).classes)) (JObj "unpublished_dictionaries" (JBool dictionary-demand)
@@ -539,15 +539,15 @@ emit-runtime-library-artifact-for-caps-with-source: Option SourceEmissionRequest
 emit-runtime-library-artifact-for-caps-with-source source-request tuning header caps artifact inlining checked provider roots =
   let wasm = is-wasm-arch (caps.caps-arch) in
   case library-emission source-request tuning caps inlining checked provider roots of
-    (Writer next globals code [] layouts context blk, units, info, definitions) ->
-      let facts = if artifact then JObjEnd else library-object-facts (Writer next globals (sb-new ()) [] layouts context blk) in
+    (Writer next globals code [] layouts context blk ptrs ibounds, units, info, definitions) ->
+      let facts = if artifact then JObjEnd else library-object-facts (Writer next globals (sb-new ()) [] layouts context blk ptrs ibounds) in
       let has-vp = program-uses-view-proxies definitions in
       let ir = assemble-ir-module (module-ir-header header checked) (declarations-counting-vp-arch (caps.caps-arch) False True True has-vp) (par-preamble info definitions) (render-globals globals) (apply-entry-with-linkage wasm "internal ") code "" in
       let emission = case (source-request, globals.source-trace) of
             (Some request, Some trace) -> Some (source-emission-finish request trace ir)
             other -> None in
       Ok (ir, units, facts, emission)
-    (Writer next globals code errors layouts context blk, units, info, definitions) -> Err errors
+    (Writer next globals code errors layouts context blk ptrs ibounds, units, info, definitions) -> Err errors
 
 -- The units and object facts of a library module whose emission refused
 -- only because the library object lacks variants it calls: the module's
@@ -557,8 +557,8 @@ emit-runtime-library-artifact-for-caps-with-source source-request tuning header 
 library-partial-facts: CompileTuning -> TargetProfile -> Bool -> CheckedProgram -> Option RuntimeObject -> List (String, List Nat, String) -> (Json, Json)
 library-partial-facts tuning profile inlining checked provider roots =
   case library-emission None tuning (target-caps-of-profile profile) inlining checked provider roots of
-    (Writer next globals code errors layouts context blk, units, info, definitions) ->
-      (units, library-object-facts (Writer next globals (sb-new ()) [] layouts context blk))
+    (Writer next globals code errors layouts context blk ptrs ibounds, units, info, definitions) ->
+      (units, library-object-facts (Writer next globals (sb-new ()) [] layouts context blk ptrs ibounds))
 
 library-emission: Option SourceEmissionRequest -> CompileTuning -> TargetCaps -> Bool -> CheckedProgram -> Option RuntimeObject -> List (String, List Nat, String) -> (Writer, Json, ProgramInfo, List CoreDefinition)
 library-emission source-request tuning caps inlining checked provider roots =
@@ -624,14 +624,14 @@ finish-runtime-program-with-source: String -> Bool -> Bool -> ProgramInfo -> Lis
 finish-runtime-program-with-source header debug concurrent info definitions exports writer next-cache emitted-n reused-n suffix =
   let wasm = is-wasm-arch ((info.caps).caps-arch) in
   case workers definitions (foreign-export-bridges exports writer) of
-    Writer next globals code [] layouts context blk ->
+    Writer next globals code [] layouts context blk ptrs ibounds ->
       let has-vp = program-uses-view-proxies definitions in
       let ir = assemble-ir-module header (declarations-counting-vp-arch ((info.caps).caps-arch) debug (info.reclaim) concurrent has-vp) (par-preamble info definitions) (render-globals globals) (apply-entry-with-linkage wasm "") code suffix in
       let emission = case (info.source-emission, globals.source-trace) of
             (Some request, Some trace) -> Some (source-emission-finish request trace ir)
             other -> None in
       Ok (ir, next-cache, emitted-n, reused-n, emission)
-    Writer next globals code errors layouts context blk -> Err errors
+    Writer next globals code errors layouts context blk ptrs ibounds -> Err errors
 emit-runtime-program-for-caps-cached-with-source: Option SourceEmissionRequest -> CompileTuning -> String -> TargetCaps -> Bool -> Bool -> Bool -> CheckedProgram -> Option RuntimeObject -> Option UnitIrCache -> HashMap String Nat -> Result (List Diagnostic) (String, UnitIrCache, Nat, Nat, Option SourceEmission)
 emit-runtime-program-for-caps-cached-with-source source-request tuning header caps inlining debug reclaim checked provider cache dirty-names =
   case emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning header caps inlining debug reclaim checked provider cache dirty-names of
@@ -1081,9 +1081,9 @@ emit-runtime-test-harness-for-profile-tuned tuning profile inlining debug reclai
       in case settled-workers-with-plan-cached tuning plan definitions roots info None hash-map-empty of
         (settled, _, _, _) ->
           case settled of
-            Writer next globals code [] layouts context blk ->
+            Writer next globals code [] layouts context blk ptrs ibounds ->
               Ok (assemble-ir-module header (declarations-counting-vp-arch (caps.caps-arch) debug reclaim concurrent has-vp) (par-preamble info definitions) (render-globals globals) (apply-entry-with-linkage wasm "") code (test-harness-entry wasm tests reclaim), tests)
-            Writer next globals code errors layouts context blk -> Err errors
+            Writer next globals code errors layouts context blk ptrs ibounds -> Err errors
 
 -- ------------------------------------------------------------------
 -- Benchmark pragmas: boundary enforcement, discovery, and single-binary
@@ -1657,11 +1657,11 @@ emit-runtime-bench-harness-for-profile-tuned tuning profile inlining debug recla
       in case settled-workers-with-plan-cached tuning plan definitions roots info None hash-map-empty of
         (settled, _, _, _) ->
           case settled of
-            Writer next globals code [] layouts context blk ->
+            Writer next globals code [] layouts context blk ptrs ibounds ->
               let rendered-globals = render-globals globals
                   need-clock-decl = not (string-contains "@cinch_clock_monotonic_ns(" rendered-globals)
               in Ok (assemble-ir-module header (declarations-counting-vp-arch (caps.caps-arch) debug reclaim concurrent has-vp) (par-preamble info definitions) rendered-globals (apply-entry-with-linkage wasm "") code (bench-library-declarations benches definitions rendered-globals <> bench-harness-entry wasm need-clock-decl benches definitions reclaim), benches)
-            Writer next globals code errors layouts context blk -> Err errors
+            Writer next globals code errors layouts context blk ptrs ibounds -> Err errors
 
 -- This extracts only the exact residual LLVM identifier emitted on this
 -- header. It never selects an original definition or a semantic type.
