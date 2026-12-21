@@ -21283,6 +21283,7 @@ impl Checker {
                 name,
                 eqs,
                 &sig_tys,
+                &mults,
                 logical,
                 eqs[0].span,
             )?;
@@ -31960,6 +31961,32 @@ pub(crate) struct AllocRec {
     pub closure: bool,
 }
 
+/// Classification of an argument passed at a call site for `#[alloc("in-place")]`
+/// and `#[alloc("bounded(n)")]` uniqueness checking (issue #328).
+#[derive(crate::StackClone, Debug, PartialEq, Eq)]
+pub(crate) enum CallArgKind {
+    /// Freshly constructed unique value or non-allocating literal/nullary constructor.
+    FreshUnique,
+    /// A local variable bound to a freshly unique value and not aliased on this path.
+    UniqueLocal(String),
+    /// A direct parameter (or destructured field derived from a parameter) not aliased on this path.
+    Param {
+        idx: usize,
+        name: String,
+        is_linear: bool,
+    },
+    /// A variable that is aliased (used earlier, in sibling args, in callee head, or later in continuation).
+    Aliased(String),
+    /// A call result whose uniqueness depends on the callee's contract.
+    CallResult {
+        callee: String,
+        quals: Vec<String>,
+        is_self: bool,
+    },
+    /// Any other expression whose uniqueness cannot be established.
+    SharedOrBorrowed(String),
+}
+
 /// Structured per-path allocation expression for `#[alloc("bounded(n)")]`.
 #[derive(crate::StackClone, Debug)]
 pub(crate) enum AllocExpr {
@@ -31979,6 +32006,7 @@ pub(crate) enum AllocExpr {
         span: ast::Span,
         is_self: bool,
         is_local_var: bool,
+        args: Vec<CallArgKind>,
     },
 }
 
@@ -31998,6 +32026,8 @@ pub(crate) enum FipNode {
         span: ast::Span,
         is_self: bool,
         is_local_var: bool,
+        args: Vec<CallArgKind>,
+        arg_roots: Vec<Option<usize>>,
     },
     /// Sequential execution threading remaining reuse credits.
     Seq(Vec<FipNode>),
@@ -32009,6 +32039,7 @@ pub(crate) enum FipNode {
 #[derive(crate::StackClone, Debug)]
 pub(crate) struct FipBranch {
     pub earned_credits: Vec<usize>,
+    pub reused_root_param: Option<usize>,
     pub aliased_scrutinee: Option<String>,
     pub body: FipNode,
 }
@@ -32032,6 +32063,8 @@ pub(crate) struct BodyFacts {
     pub alloc_expr: Option<AllocExpr>,
     /// Branch-wise Perceus reuse-credit tree for `#[fip]`.
     pub fip_node: Option<FipNode>,
+    /// Parameters directly destructured for reuse or passed to a COW op (issue #328).
+    pub direct_reused_params: Vec<usize>,
     pub calls: Vec<CallRec>,
     pub self_calls: Vec<SelfCallRec>,
     /// Self references in value position (a recursive use that is not a
@@ -33143,11 +33176,12 @@ fn collect_body_facts(
     self_mod: &str,
     self_name: &str,
     eqs: &[&ast::Equation],
+    param_mults: &[Mult],
     foreign: &ForeignMarks,
     constructor_allocations: &[(ast::SyntaxNode, bool)],
     vocab: &dyn Fn(&str, ast::Span) -> Option<&'static str>,
 ) -> BodyFacts {
-    collect_body_facts_inner(self_mod, self_name, eqs, foreign, constructor_allocations, vocab, true)
+    collect_body_facts_inner(self_mod, self_name, eqs, param_mults, foreign, constructor_allocations, vocab, true)
 }
 
 /// Collect only termination/self-call facts from equations without scanning
@@ -33159,13 +33193,14 @@ fn collect_termination_facts(
     vocab: &dyn Fn(&str, ast::Span) -> Option<&'static str>,
 ) -> BodyFacts {
     let empty = ForeignMarks::default();
-    collect_body_facts_inner(self_mod, self_name, eqs, &empty, &[], vocab, false)
+    collect_body_facts_inner(self_mod, self_name, eqs, &[], &empty, &[], vocab, false)
 }
 
 fn collect_body_facts_inner(
     self_mod: &str,
     self_name: &str,
     eqs: &[&ast::Equation],
+    param_mults: &[Mult],
     foreign: &ForeignMarks,
     constructor_allocations: &[(ast::SyntaxNode, bool)],
     vocab: &dyn Fn(&str, ast::Span) -> Option<&'static str>,
@@ -33217,8 +33252,10 @@ fn collect_body_facts_inner(
         facts.body_lines = (facts.max_line - facts.min_line + 1) as u64;
     }
     if compute_alloc {
-        facts.alloc_expr = Some(build_alloc_expr(self_mod, self_name, eqs, foreign));
-        facts.fip_node = Some(build_fip_node(self_mod, self_name, eqs, foreign));
+        facts.alloc_expr = Some(build_alloc_expr(self_mod, self_name, eqs, param_mults, foreign));
+        let (fip_node, direct_reused) = build_fip_node(self_mod, self_name, eqs, param_mults, foreign);
+        facts.fip_node = Some(fip_node);
+        facts.direct_reused_params = direct_reused;
     }
     facts
 }
@@ -33369,10 +33406,139 @@ fn alloc_expr_may_allocate(expr: &AllocExpr) -> bool {
     }
 }
 
+/// Whether a term constructs a freshly unique heap cell or is an immutable
+/// literal / nullary constructor that requires no reuse copy (issue #328).
+fn is_fresh_unique_term(t: &ast::Term) -> bool {
+    match t {
+        ast::Term::Ann(inner, _, _) | ast::Term::CpsWrap(inner, _) | ast::Term::Forget { value: inner, .. } => {
+            is_fresh_unique_term(inner)
+        }
+        ast::Term::Con(_)
+        | ast::Term::Int(..)
+        | ast::Term::Float(..)
+        | ast::Term::Char(..)
+        | ast::Term::Sym(..)
+        | ast::Term::Str(..)
+        | ast::Term::Unit(_)
+        | ast::Term::Tuple(..)
+        | ast::Term::List(..)
+        | ast::Term::Map(..)
+        | ast::Term::Range(..)
+        | ast::Term::Record { .. } => true,
+        ast::Term::App(f, _, _) => matches!(&**f, ast::Term::Con(_)),
+        _ => false,
+    }
+}
+
+/// Strip transparent wrappers around a variable term.
+fn unwrap_var_term(mut t: &ast::Term) -> Option<&ast::VarPath> {
+    loop {
+        match t {
+            ast::Term::Var(p) => return Some(p),
+            ast::Term::Ann(inner, _, _)
+            | ast::Term::CpsWrap(inner, _)
+            | ast::Term::Forget { value: inner, .. } => t = inner,
+            _ => return None,
+        }
+    }
+}
+
+/// Shared variable-aliasing & uniqueness tracker used by both `AllocWalk` and `FipWalk`.
+fn classify_call_arg(
+    arg: &ast::Term,
+    arg_idx: usize,
+    head: &ast::Term,
+    all_args: &[ast::Term],
+    self_mod: &str,
+    self_name: &str,
+    scopes: &[Vec<String>],
+    used_before: &HashSet<String>,
+    later_used: &[HashSet<String>],
+    unique_locals: &HashSet<String>,
+    param_info: &HashMap<String, (usize, bool)>,
+    var_param_root: &HashMap<String, usize>,
+) -> CallArgKind {
+    let is_local = |name: &str| scopes.iter().any(|g| g.iter().any(|b| b == name));
+    let is_self_path = |p: &ast::VarPath| {
+        let m = p.quals.is_empty() || (p.quals.len() == 1 && p.quals[0].text == self_mod);
+        m && p.name.text == self_name && !is_local(&p.name.text)
+    };
+    if is_fresh_unique_term(arg) {
+        return CallArgKind::FreshUnique;
+    }
+    if let Some(vp) = unwrap_var_term(arg) {
+        if vp.quals.is_empty() && is_local(&vp.name.text) {
+            let v = &vp.name.text;
+            let in_siblings = all_args
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != arg_idx && term_uses_var(other, v));
+            let in_head = term_uses_var(head, v);
+            let in_later = later_used.iter().any(|s| s.contains(v));
+            if used_before.contains(v) || in_siblings || in_head || in_later {
+                return CallArgKind::Aliased(v.clone());
+            }
+            if let Some(&(idx, is_linear)) = param_info.get(v) {
+                return CallArgKind::Param {
+                    idx,
+                    name: v.clone(),
+                    is_linear,
+                };
+            }
+            if unique_locals.contains(v) {
+                return CallArgKind::UniqueLocal(v.clone());
+            }
+            if let Some(&root_idx) = var_param_root.get(v) {
+                // Derived from a parameter by destructuring (e.g. `rest` of `xs`).
+                return CallArgKind::Param {
+                    idx: root_idx,
+                    name: v.clone(),
+                    is_linear: false,
+                };
+            }
+            return CallArgKind::SharedOrBorrowed(v.clone());
+        }
+        return CallArgKind::SharedOrBorrowed(vp.name.text.clone());
+    }
+    let mut inner = arg;
+    loop {
+        match inner {
+            ast::Term::Ann(x, _, _)
+            | ast::Term::CpsWrap(x, _)
+            | ast::Term::Forget { value: x, .. } => inner = x,
+            _ => break,
+        }
+    }
+    if let ast::Term::App(f, _, _) = inner {
+        if let ast::Term::Var(p) = &**f {
+            if is_self_path(p) {
+                return CallArgKind::CallResult {
+                    callee: p.name.text.clone(),
+                    quals: p.quals.iter().map(|q| q.text.clone()).collect(),
+                    is_self: true,
+                };
+            }
+            if !is_local(&p.name.text) {
+                return CallArgKind::CallResult {
+                    callee: p.name.text.clone(),
+                    quals: p.quals.iter().map(|q| q.text.clone()).collect(),
+                    is_self: false,
+                };
+            }
+        }
+    }
+    CallArgKind::SharedOrBorrowed("<expr>".to_string())
+}
+
 struct AllocWalk<'a> {
     self_mod: &'a str,
     self_name: &'a str,
     scopes: Vec<Vec<String>>,
+    used_before: HashSet<String>,
+    later_used: Vec<HashSet<String>>,
+    unique_locals: HashSet<String>,
+    param_info: HashMap<String, (usize, bool)>,
+    var_param_root: HashMap<String, usize>,
     foreign: &'a ForeignMarks,
 }
 
@@ -33389,11 +33555,58 @@ impl<'a> AllocWalk<'a> {
     fn push_pat(&mut self, pat: &ast::Pat) {
         let mut names = Vec::new();
         collect_pat_names(pat, &mut names);
+        for n in &names {
+            self.used_before.remove(n);
+            self.unique_locals.remove(n);
+            self.param_info.remove(n);
+            self.var_param_root.remove(n);
+        }
         self.scopes.push(names);
     }
 
+    fn mark_unique_if_fresh(&mut self, pat: &ast::Pat, rhs: &ast::Term) {
+        if let ast::Pat::Var(n, _) = pat {
+            if is_fresh_unique_term(rhs) {
+                self.unique_locals.insert(n.text.clone());
+            } else if let Some(vp) = unwrap_var_term(rhs) {
+                if vp.quals.is_empty() && self.unique_locals.contains(&vp.name.text) {
+                    let v = &vp.name.text;
+                    let used_elsewhere = self.used_before.contains(v)
+                        || self.later_used.iter().any(|s| s.contains(v));
+                    if !used_elsewhere {
+                        self.unique_locals.insert(n.text.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_args_with_siblings(&mut self, head: &ast::Term, args: &[ast::Term]) -> Vec<AllocExpr> {
+        let mut head_uses = HashSet::new();
+        collect_var_uses(head, &mut head_uses);
+        let mut arg_uses: Vec<HashSet<String>> = Vec::with_capacity(args.len());
+        for a in args {
+            let mut u = HashSet::new();
+            collect_var_uses(a, &mut u);
+            arg_uses.push(u);
+        }
+        let mut out = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let mut sib = head_uses.clone();
+            for (j, u) in arg_uses.iter().enumerate() {
+                if j != i {
+                    sib.extend(u.iter().cloned());
+                }
+            }
+            self.later_used.push(sib);
+            out.push(self.walk_term(a));
+            self.later_used.pop();
+        }
+        out
+    }
+
     #[crate::grows_stack]
-    fn walk_decls(&mut self, decls: &[ast::LocalDecl], recursive: bool) -> Vec<AllocExpr> {
+    fn walk_decls(&mut self, decls: &[ast::LocalDecl], recursive: bool, body_uses: &HashSet<String>) -> Vec<AllocExpr> {
         let mut out = Vec::new();
         if recursive {
             let names: Vec<String> = decls
@@ -33405,12 +33618,30 @@ impl<'a> AllocWalk<'a> {
                 .collect();
             self.scopes.push(names);
         }
-        for d in decls {
+        for (idx, d) in decls.iter().enumerate() {
+            let mut later = body_uses.clone();
+            for rem in &decls[idx + 1..] {
+                match rem {
+                    ast::LocalDecl::Bind { body: b, .. }
+                    | ast::LocalDecl::Lazy { body: b, .. }
+                    | ast::LocalDecl::Eq { body: b, .. } => collect_var_uses(b, &mut later),
+                    ast::LocalDecl::Sig { .. } => {}
+                }
+            }
             match d {
                 ast::LocalDecl::Sig { .. } => {}
                 ast::LocalDecl::Bind { pat, body, .. } => {
+                    let mut bound = Vec::new();
+                    collect_pat_names(pat, &mut bound);
+                    for n in &bound {
+                        later.remove(n);
+                    }
+                    self.later_used.push(later);
                     out.push(self.walk_term(body));
+                    self.later_used.pop();
+                    collect_var_uses(body, &mut self.used_before);
                     self.push_pat(pat);
+                    self.mark_unique_if_fresh(pat, body);
                 }
                 ast::LocalDecl::Lazy { pat, body, span } => {
                     let inner = self.walk_term(body);
@@ -33430,11 +33661,19 @@ impl<'a> AllocWalk<'a> {
                 ast::LocalDecl::Eq { name, pats, body, span } => {
                     if !pats.is_empty() {
                         let depth = self.scopes.len();
+                        let saved_used = self.used_before.clone();
+                        let saved_uniq = self.unique_locals.clone();
+                        let saved_pi = self.param_info.clone();
+                        let saved_pr = self.var_param_root.clone();
                         for p in pats {
                             self.push_pat(p);
                         }
                         let inner = self.walk_term(body);
                         self.scopes.truncate(depth);
+                        self.used_before = saved_used;
+                        self.unique_locals = saved_uniq;
+                        self.param_info = saved_pi;
+                        self.var_param_root = saved_pr;
                         if alloc_expr_may_allocate(&inner) {
                             out.push(AllocExpr::AllocatingClosure {
                                 what: format!("an allocating local function `{}`", name.text),
@@ -33447,10 +33686,21 @@ impl<'a> AllocWalk<'a> {
                             });
                         }
                     } else {
+                        later.remove(&name.text);
+                        self.later_used.push(later);
                         out.push(self.walk_term(body));
+                        self.later_used.pop();
+                        collect_var_uses(body, &mut self.used_before);
                     }
                     if !recursive {
+                        self.used_before.remove(&name.text);
+                        self.unique_locals.remove(&name.text);
+                        self.param_info.remove(&name.text);
+                        self.var_param_root.remove(&name.text);
                         self.scopes.push(vec![name.text.clone()]);
+                        if pats.is_empty() && is_fresh_unique_term(body) {
+                            self.unique_locals.insert(name.text.clone());
+                        }
                     }
                 }
             }
@@ -33462,6 +33712,9 @@ impl<'a> AllocWalk<'a> {
     fn walk_term(&mut self, t: &ast::Term) -> AllocExpr {
         match t {
             ast::Term::Var(p) => {
+                if p.quals.is_empty() && self.is_local(&p.name.text) {
+                    self.used_before.insert(p.name.text.clone());
+                }
                 if self.is_self_path(p) {
                     AllocExpr::Call {
                         callee: p.name.text.clone(),
@@ -33469,6 +33722,7 @@ impl<'a> AllocWalk<'a> {
                         span: p.span(),
                         is_self: true,
                         is_local_var: false,
+                        args: Vec::new(),
                     }
                 } else {
                     AllocExpr::Zero
@@ -33496,16 +33750,44 @@ impl<'a> AllocWalk<'a> {
                         let init = self.walk_term(&args[0]);
                         if let ast::Term::Lam(pats, body, _) = &args[1] {
                             let depth = self.scopes.len();
+                            let saved_used = self.used_before.clone();
+                            let saved_uniq = self.unique_locals.clone();
+                            let saved_pi = self.param_info.clone();
+                            let saved_pr = self.var_param_root.clone();
                             for pat in pats {
                                 self.push_pat(pat);
                             }
                             let b = self.walk_term(body);
                             self.scopes.truncate(depth);
+                            self.used_before = saved_used;
+                            self.unique_locals = saved_uniq;
+                            self.param_info = saved_pi;
+                            self.var_param_root = saved_pr;
                             return AllocExpr::Seq(vec![init, b]);
                         }
                     }
                 }
-                let mut seq: Vec<AllocExpr> = args.iter().map(|a| self.walk_term(a)).collect();
+                let call_args: Vec<CallArgKind> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, a)| {
+                        classify_call_arg(
+                            a,
+                            idx,
+                            f,
+                            args,
+                            self.self_mod,
+                            self.self_name,
+                            &self.scopes,
+                            &self.used_before,
+                            &self.later_used,
+                            &self.unique_locals,
+                            &self.param_info,
+                            &self.var_param_root,
+                        )
+                    })
+                    .collect();
+                let mut seq = self.walk_args_with_siblings(f, args);
                 match &**f {
                     ast::Term::Con(p) => {
                         let cname = *p.parts().last().unwrap_or(&"");
@@ -33543,6 +33825,7 @@ impl<'a> AllocWalk<'a> {
                                 span,
                                 is_self: true,
                                 is_local_var: false,
+                                args: call_args,
                             });
                         } else if self.is_local(name) {
                             seq.push(AllocExpr::Call {
@@ -33551,6 +33834,7 @@ impl<'a> AllocWalk<'a> {
                                 span,
                                 is_self: false,
                                 is_local_var: true,
+                                args: call_args,
                             });
                         } else if !is_zero_alloc_builtin(name) {
                             seq.push(AllocExpr::Call {
@@ -33559,6 +33843,7 @@ impl<'a> AllocWalk<'a> {
                                 span,
                                 is_self: false,
                                 is_local_var: false,
+                                args: call_args,
                             });
                         }
                     }
@@ -33570,6 +33855,7 @@ impl<'a> AllocWalk<'a> {
                             span: other.span(),
                             is_self: false,
                             is_local_var: true,
+                            args: call_args,
                         });
                     }
                 }
@@ -33604,24 +33890,75 @@ impl<'a> AllocWalk<'a> {
                     });
                 }
                 let depth = self.scopes.len();
-                seq.extend(self.walk_decls(decls, recursive));
+                let saved_used = self.used_before.clone();
+                let saved_uniq = self.unique_locals.clone();
+                let saved_pi = self.param_info.clone();
+                let saved_pr = self.var_param_root.clone();
+                let mut body_uses = HashSet::new();
+                collect_var_uses(body, &mut body_uses);
+                seq.extend(self.walk_decls(decls, recursive, &body_uses));
                 seq.push(self.walk_term(body));
                 self.scopes.truncate(depth);
+                self.used_before = saved_used;
+                self.unique_locals = saved_uniq;
+                self.param_info = saved_pi;
+                self.var_param_root = saved_pr;
                 AllocExpr::Seq(seq)
             }
             ast::Term::If { cond, then, els, .. } => {
                 let c = self.walk_term(cond);
+                let saved_used = self.used_before.clone();
+                let saved_uniq = self.unique_locals.clone();
+                let saved_pi = self.param_info.clone();
+                let saved_pr = self.var_param_root.clone();
                 let t1 = self.walk_term(then);
+                self.used_before = saved_used.clone();
+                self.unique_locals = saved_uniq.clone();
+                self.param_info = saved_pi.clone();
+                self.var_param_root = saved_pr.clone();
                 let t2 = self.walk_term(els);
+                self.used_before = saved_used;
+                self.unique_locals = saved_uniq;
+                self.param_info = saved_pi;
+                self.var_param_root = saved_pr;
                 AllocExpr::Seq(vec![c, AllocExpr::Branch(vec![t1, t2])])
             }
             ast::Term::Case(scrut, alts, _) => {
+                let mut alt_uses = HashSet::new();
+                for a in alts {
+                    match a {
+                        ast::Alt::Arm(a) => {
+                            let mut u = HashSet::new();
+                            if let Some(g) = &a.guard {
+                                collect_var_uses(g, &mut u);
+                            }
+                            collect_var_uses(&a.body, &mut u);
+                            let mut bound = Vec::new();
+                            collect_pat_names(&a.pat, &mut bound);
+                            for n in &bound {
+                                u.remove(n);
+                            }
+                            alt_uses.extend(u);
+                        }
+                        ast::Alt::Splice(b, _) => collect_var_uses(b, &mut alt_uses),
+                    }
+                }
+                self.later_used.push(alt_uses);
                 let sc = self.walk_term(scrut);
+                self.later_used.pop();
+                let saved_used = self.used_before.clone();
+                let saved_uniq = self.unique_locals.clone();
+                let saved_pi = self.param_info.clone();
+                let saved_pr = self.var_param_root.clone();
                 let mut branches = Vec::new();
                 for a in alts {
                     match a {
                         ast::Alt::Arm(a) => {
                             let depth = self.scopes.len();
+                            self.used_before = saved_used.clone();
+                            self.unique_locals = saved_uniq.clone();
+                            self.param_info = saved_pi.clone();
+                            self.var_param_root = saved_pr.clone();
                             self.push_pat(&a.pat);
                             let mut arm = Vec::new();
                             if let Some(g) = &a.guard {
@@ -33634,6 +33971,10 @@ impl<'a> AllocWalk<'a> {
                         ast::Alt::Splice(b, _) => branches.push(self.walk_term(b)),
                     }
                 }
+                self.used_before = saved_used;
+                self.unique_locals = saved_uniq;
+                self.param_info = saved_pi;
+                self.var_param_root = saved_pr;
                 AllocExpr::Seq(vec![sc, AllocExpr::Branch(branches)])
             }
             ast::Term::TryCatch { body, arms, .. } => {
@@ -33677,6 +34018,7 @@ impl<'a> AllocWalk<'a> {
                             span: op.span,
                             is_self: false,
                             is_local_var: false,
+                            args: Vec::new(),
                         });
                     }
                 }
@@ -33773,7 +34115,7 @@ impl<'a> AllocWalk<'a> {
                             e
                         }
                         ast::DoStmt::Let { decls, .. } => {
-                            AllocExpr::Seq(self.walk_decls(decls, false))
+                            AllocExpr::Seq(self.walk_decls(decls, false, &HashSet::new()))
                         }
                         ast::DoStmt::Expr { term, .. } => self.walk_term(term),
                         ast::DoStmt::Splice { body, .. } => self.walk_term(body),
@@ -33849,6 +34191,7 @@ fn build_alloc_expr(
     self_mod: &str,
     self_name: &str,
     eqs: &[&ast::Equation],
+    param_mults: &[Mult],
     foreign: &ForeignMarks,
 ) -> AllocExpr {
     let mut eq_nodes = Vec::new();
@@ -33857,12 +34200,33 @@ fn build_alloc_expr(
             self_mod,
             self_name,
             scopes: Vec::new(),
+            used_before: HashSet::new(),
+            later_used: Vec::new(),
+            unique_locals: HashSet::new(),
+            param_info: HashMap::new(),
+            var_param_root: HashMap::new(),
             foreign,
         };
-        for p in &e.pats {
+        for (idx, p) in e.pats.iter().enumerate() {
+            let is_linear = param_mults
+                .get(idx)
+                .is_some_and(|m| matches!(m, Mult::One | Mult::Aff));
+            let mut names = Vec::new();
+            collect_pat_names(p, &mut names);
             w.push_pat(p);
+            for n in names {
+                if matches!(p, ast::Pat::Var(..)) {
+                    w.param_info.insert(n.clone(), (idx, is_linear));
+                }
+                w.var_param_root.insert(n, idx);
+            }
         }
-        let mut seq = w.walk_decls(&e.locals, true);
+        let mut body_uses = HashSet::new();
+        if let Some(g) = &e.guard {
+            collect_var_uses(g, &mut body_uses);
+        }
+        collect_var_uses(&e.body, &mut body_uses);
+        let mut seq = w.walk_decls(&e.locals, true, &body_uses);
         if let Some(g) = &e.guard {
             seq.push(w.walk_term(g));
         }
@@ -34354,8 +34718,18 @@ struct FipWalk<'a> {
     self_name: &'a str,
     scopes: Vec<Vec<String>>,
     /// Local variables already referenced earlier on the current path
-    /// (preventing a later `case` over them from claiming unique ownership).
+    /// (preventing a later `case` or `in-place` call over them from claiming unique ownership).
     used_before: HashSet<String>,
+    /// Variables referenced in enclosing continuations / sibling args.
+    later_used: Vec<HashSet<String>>,
+    /// Locals bound to freshly constructed unique values.
+    unique_locals: HashSet<String>,
+    /// Direct top-level parameter bindings `(param_idx, is_linear)`.
+    param_info: HashMap<String, (usize, bool)>,
+    /// Root parameter index that each parameter/destructured-field local derives from.
+    var_param_root: HashMap<String, usize>,
+    /// Parameter indices directly destructured for reuse or passed to a COW op.
+    direct_reused_params: std::collections::BTreeSet<usize>,
     foreign: &'a ForeignMarks,
 }
 
@@ -34374,12 +34748,56 @@ impl<'a> FipWalk<'a> {
         collect_pat_names(pat, &mut names);
         for n in &names {
             self.used_before.remove(n);
+            self.unique_locals.remove(n);
+            self.param_info.remove(n);
+            self.var_param_root.remove(n);
         }
         self.scopes.push(names);
     }
 
+    fn mark_unique_if_fresh(&mut self, pat: &ast::Pat, rhs: &ast::Term) {
+        if let ast::Pat::Var(n, _) = pat {
+            if is_fresh_unique_term(rhs) {
+                self.unique_locals.insert(n.text.clone());
+            } else if let Some(vp) = unwrap_var_term(rhs) {
+                if vp.quals.is_empty() && self.unique_locals.contains(&vp.name.text) {
+                    let v = &vp.name.text;
+                    let used_elsewhere = self.used_before.contains(v)
+                        || self.later_used.iter().any(|s| s.contains(v));
+                    if !used_elsewhere {
+                        self.unique_locals.insert(n.text.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_args_with_siblings(&mut self, head: &ast::Term, args: &[ast::Term]) -> Vec<FipNode> {
+        let mut head_uses = HashSet::new();
+        collect_var_uses(head, &mut head_uses);
+        let mut arg_uses: Vec<HashSet<String>> = Vec::with_capacity(args.len());
+        for a in args {
+            let mut u = HashSet::new();
+            collect_var_uses(a, &mut u);
+            arg_uses.push(u);
+        }
+        let mut out = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let mut sib = head_uses.clone();
+            for (j, u) in arg_uses.iter().enumerate() {
+                if j != i {
+                    sib.extend(u.iter().cloned());
+                }
+            }
+            self.later_used.push(sib);
+            out.push(self.walk_term(a));
+            self.later_used.pop();
+        }
+        out
+    }
+
     #[crate::grows_stack]
-    fn walk_decls(&mut self, decls: &[ast::LocalDecl], recursive: bool) -> Vec<FipNode> {
+    fn walk_decls(&mut self, decls: &[ast::LocalDecl], recursive: bool, body_uses: &HashSet<String>) -> Vec<FipNode> {
         let mut out = Vec::new();
         if recursive {
             let names: Vec<String> = decls
@@ -34391,13 +34809,30 @@ impl<'a> FipWalk<'a> {
                 .collect();
             self.scopes.push(names);
         }
-        for d in decls {
+        for (idx, d) in decls.iter().enumerate() {
+            let mut later = body_uses.clone();
+            for rem in &decls[idx + 1..] {
+                match rem {
+                    ast::LocalDecl::Bind { body: b, .. }
+                    | ast::LocalDecl::Lazy { body: b, .. }
+                    | ast::LocalDecl::Eq { body: b, .. } => collect_var_uses(b, &mut later),
+                    ast::LocalDecl::Sig { .. } => {}
+                }
+            }
             match d {
                 ast::LocalDecl::Sig { .. } => {}
                 ast::LocalDecl::Bind { pat, body, .. } => {
+                    let mut bound = Vec::new();
+                    collect_pat_names(pat, &mut bound);
+                    for n in &bound {
+                        later.remove(n);
+                    }
+                    self.later_used.push(later);
                     out.push(self.walk_term(body));
+                    self.later_used.pop();
                     collect_var_uses(body, &mut self.used_before);
                     self.push_pat(pat);
+                    self.mark_unique_if_fresh(pat, body);
                 }
                 ast::LocalDecl::Lazy { pat, span, .. } => {
                     out.push(FipNode::ForbiddenAlloc {
@@ -34413,12 +34848,21 @@ impl<'a> FipWalk<'a> {
                             span: *span,
                         });
                     } else {
+                        later.remove(&name.text);
+                        self.later_used.push(later);
                         out.push(self.walk_term(body));
+                        self.later_used.pop();
                         collect_var_uses(body, &mut self.used_before);
                     }
                     if !recursive {
                         self.used_before.remove(&name.text);
+                        self.unique_locals.remove(&name.text);
+                        self.param_info.remove(&name.text);
+                        self.var_param_root.remove(&name.text);
                         self.scopes.push(vec![name.text.clone()]);
+                        if pats.is_empty() && is_fresh_unique_term(body) {
+                            self.unique_locals.insert(name.text.clone());
+                        }
                     }
                 }
             }
@@ -34496,6 +34940,13 @@ impl<'a> FipWalk<'a> {
                             }
                             _ => None,
                         };
+                        if let Some(vp) = unwrap_var_term(&args[0]) {
+                            if vp.quals.is_empty() {
+                                if let Some(&root_idx) = self.var_param_root.get(&vp.name.text) {
+                                    self.direct_reused_params.insert(root_idx);
+                                }
+                            }
+                        }
                         let mut seq = Vec::new();
                         if let Some(var) = aliased_arg {
                             seq.push(FipNode::ForbiddenAlloc {
@@ -34527,7 +34978,39 @@ impl<'a> FipWalk<'a> {
                         return FipNode::Seq(seq);
                     }
                 }
-                let mut seq: Vec<FipNode> = args.iter().map(|a| self.walk_term(a)).collect();
+                let call_args: Vec<CallArgKind> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, a)| {
+                        classify_call_arg(
+                            a,
+                            idx,
+                            f,
+                            args,
+                            self.self_mod,
+                            self.self_name,
+                            &self.scopes,
+                            &self.used_before,
+                            &self.later_used,
+                            &self.unique_locals,
+                            &self.param_info,
+                            &self.var_param_root,
+                        )
+                    })
+                    .collect();
+                let arg_roots: Vec<Option<usize>> = args
+                    .iter()
+                    .map(|a| {
+                        unwrap_var_term(a).and_then(|vp| {
+                            if vp.quals.is_empty() {
+                                self.var_param_root.get(&vp.name.text).copied()
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .collect();
+                let mut seq = self.walk_args_with_siblings(f, args);
                 match &**f {
                     ast::Term::Con(p) => {
                         let cname = *p.parts().last().unwrap_or(&"");
@@ -34566,6 +35049,8 @@ impl<'a> FipWalk<'a> {
                                 span,
                                 is_self: true,
                                 is_local_var: false,
+                                args: call_args,
+                                arg_roots,
                             });
                         } else if self.is_local(name) {
                             seq.push(FipNode::Call {
@@ -34574,6 +35059,8 @@ impl<'a> FipWalk<'a> {
                                 span,
                                 is_self: false,
                                 is_local_var: true,
+                                args: call_args,
+                                arg_roots,
                             });
                         } else if !is_zero_alloc_builtin(name) {
                             seq.push(FipNode::Call {
@@ -34582,6 +35069,8 @@ impl<'a> FipWalk<'a> {
                                 span,
                                 is_self: false,
                                 is_local_var: false,
+                                args: call_args,
+                                arg_roots,
                             });
                         }
                     }
@@ -34593,6 +35082,8 @@ impl<'a> FipWalk<'a> {
                             span: other.span(),
                             is_self: false,
                             is_local_var: true,
+                            args: call_args,
+                            arg_roots,
                         });
                     }
                 }
@@ -34613,29 +35104,48 @@ impl<'a> FipWalk<'a> {
                 }
                 let depth = self.scopes.len();
                 let saved_used = self.used_before.clone();
-                seq.extend(self.walk_decls(decls, recursive));
+                let saved_uniq = self.unique_locals.clone();
+                let saved_pi = self.param_info.clone();
+                let saved_pr = self.var_param_root.clone();
+                let mut body_uses = HashSet::new();
+                collect_var_uses(body, &mut body_uses);
+                seq.extend(self.walk_decls(decls, recursive, &body_uses));
                 seq.push(self.walk_term(body));
                 self.scopes.truncate(depth);
                 self.used_before = saved_used;
+                self.unique_locals = saved_uniq;
+                self.param_info = saved_pi;
+                self.var_param_root = saved_pr;
                 FipNode::Seq(seq)
             }
             ast::Term::If { cond, then, els, .. } => {
                 let c = self.walk_term(cond);
                 let saved_used = self.used_before.clone();
+                let saved_uniq = self.unique_locals.clone();
+                let saved_pi = self.param_info.clone();
+                let saved_pr = self.var_param_root.clone();
                 let b1 = self.walk_term(then);
                 self.used_before = saved_used.clone();
+                self.unique_locals = saved_uniq.clone();
+                self.param_info = saved_pi.clone();
+                self.var_param_root = saved_pr.clone();
                 let b2 = self.walk_term(els);
                 self.used_before = saved_used;
+                self.unique_locals = saved_uniq;
+                self.param_info = saved_pi;
+                self.var_param_root = saved_pr;
                 FipNode::Seq(vec![
                     c,
                     FipNode::Branch(vec![
                         FipBranch {
                             earned_credits: Vec::new(),
+                            reused_root_param: None,
                             aliased_scrutinee: None,
                             body: b1,
                         },
                         FipBranch {
                             earned_credits: Vec::new(),
+                            reused_root_param: None,
                             aliased_scrutinee: None,
                             body: b2,
                         },
@@ -34649,6 +35159,9 @@ impl<'a> FipWalk<'a> {
                     }
                     _ => None,
                 };
+                let scrut_root_param = scrut_var
+                    .as_ref()
+                    .and_then(|v| self.var_param_root.get(v).copied());
                 let scrut_was_used = scrut_var
                     .as_ref()
                     .is_some_and(|v| self.used_before.contains(v));
@@ -34657,14 +35170,37 @@ impl<'a> FipWalk<'a> {
                 let sc_node = if scrut_var.is_some() {
                     FipNode::Zero
                 } else {
-                    self.walk_term(scrut)
+                    let mut alt_uses = HashSet::new();
+                    for a in alts {
+                        if let ast::Alt::Arm(a) = a {
+                            let mut u = HashSet::new();
+                            if let Some(g) = &a.guard {
+                                collect_var_uses(g, &mut u);
+                            }
+                            collect_var_uses(&a.body, &mut u);
+                            let mut bound = Vec::new();
+                            collect_pat_names(&a.pat, &mut bound);
+                            for n in &bound {
+                                u.remove(n);
+                            }
+                            alt_uses.extend(u);
+                        }
+                    }
+                    self.later_used.push(alt_uses);
+                    let n = self.walk_term(scrut);
+                    self.later_used.pop();
+                    n
                 };
                 let saved_used = self.used_before.clone();
+                let saved_uniq = self.unique_locals.clone();
+                let saved_pi = self.param_info.clone();
+                let saved_pr = self.var_param_root.clone();
                 let mut branches = Vec::new();
                 for a in alts {
                     let ast::Alt::Arm(a) = a else {
                         branches.push(FipBranch {
                             earned_credits: Vec::new(),
+                            reused_root_param: None,
                             aliased_scrutinee: None,
                             body: FipNode::Zero,
                         });
@@ -34672,6 +35208,9 @@ impl<'a> FipWalk<'a> {
                     };
                     let depth = self.scopes.len();
                     self.used_before = saved_used.clone();
+                    self.unique_locals = saved_uniq.clone();
+                    self.param_info = saved_pi.clone();
+                    self.var_param_root = saved_pr.clone();
                     let mut earned = Vec::new();
                     let mut aliased = None;
                     let can_reuse_root = match &scrut_var {
@@ -34687,6 +35226,7 @@ impl<'a> FipWalk<'a> {
                         }
                         None => false,
                     };
+                    let mut reused_root_param = None;
                     if can_reuse_root {
                         collect_pat_credits(
                             &a.pat,
@@ -34695,8 +35235,21 @@ impl<'a> FipWalk<'a> {
                             self.foreign,
                             &mut earned,
                         );
+                        if !earned.is_empty() {
+                            if let Some(rp) = scrut_root_param {
+                                reused_root_param = Some(rp);
+                                self.direct_reused_params.insert(rp);
+                            }
+                        }
                     }
+                    let mut pnames = Vec::new();
+                    collect_pat_names(&a.pat, &mut pnames);
                     self.push_pat(&a.pat);
+                    if let Some(rp) = scrut_root_param {
+                        for pn in pnames {
+                            self.var_param_root.insert(pn, rp);
+                        }
+                    }
                     let mut arm = Vec::new();
                     if let Some(g) = &a.guard {
                         arm.push(self.walk_term(g));
@@ -34705,11 +35258,15 @@ impl<'a> FipWalk<'a> {
                     self.scopes.truncate(depth);
                     branches.push(FipBranch {
                         earned_credits: earned,
+                        reused_root_param,
                         aliased_scrutinee: aliased,
                         body: FipNode::Seq(arm),
                     });
                 }
                 self.used_before = saved_used;
+                self.unique_locals = saved_uniq;
+                self.param_info = saved_pi;
+                self.var_param_root = saved_pr;
                 if let Some(v) = scrut_var {
                     self.used_before.insert(v);
                 }
@@ -34758,6 +35315,8 @@ impl<'a> FipWalk<'a> {
                             span: op.span,
                             is_self: false,
                             is_local_var: false,
+                            args: Vec::new(),
+                            arg_roots: Vec::new(),
                         });
                     }
                 }
@@ -34839,7 +35398,7 @@ impl<'a> FipWalk<'a> {
                             self.push_pat(pat);
                         }
                         ast::DoStmt::Let { decls, .. } => {
-                            seq.extend(self.walk_decls(decls, false));
+                            seq.extend(self.walk_decls(decls, false, &HashSet::new()));
                         }
                         ast::DoStmt::Expr { term, .. } | ast::DoStmt::Splice { body: term, .. } => {
                             seq.push(self.walk_term(term))
@@ -34878,34 +35437,63 @@ fn build_fip_node(
     self_mod: &str,
     self_name: &str,
     eqs: &[&ast::Equation],
+    param_mults: &[Mult],
     foreign: &ForeignMarks,
-) -> FipNode {
+) -> (FipNode, Vec<usize>) {
     let mut branches = Vec::new();
+    let mut direct_reused = std::collections::BTreeSet::new();
     for e in eqs {
         let mut w = FipWalk {
             self_mod,
             self_name,
             scopes: Vec::new(),
             used_before: HashSet::new(),
+            later_used: Vec::new(),
+            unique_locals: HashSet::new(),
+            param_info: HashMap::new(),
+            var_param_root: HashMap::new(),
+            direct_reused_params: std::collections::BTreeSet::new(),
             foreign,
         };
         let mut earned = Vec::new();
-        for p in &e.pats {
+        for (idx, p) in e.pats.iter().enumerate() {
+            let before = earned.len();
             collect_pat_credits(p, &e.body, e.guard.as_ref(), foreign, &mut earned);
+            if earned.len() > before {
+                direct_reused.insert(idx);
+            }
+            let is_linear = param_mults
+                .get(idx)
+                .is_some_and(|m| matches!(m, Mult::One | Mult::Aff));
+            let mut names = Vec::new();
+            collect_pat_names(p, &mut names);
             w.push_pat(p);
+            for n in names {
+                if matches!(p, ast::Pat::Var(..)) {
+                    w.param_info.insert(n.clone(), (idx, is_linear));
+                }
+                w.var_param_root.insert(n, idx);
+            }
         }
-        let mut seq = w.walk_decls(&e.locals, true);
+        let mut body_uses = HashSet::new();
+        if let Some(g) = &e.guard {
+            collect_var_uses(g, &mut body_uses);
+        }
+        collect_var_uses(&e.body, &mut body_uses);
+        let mut seq = w.walk_decls(&e.locals, true, &body_uses);
         if let Some(g) = &e.guard {
             seq.push(w.walk_term(g));
         }
         seq.push(w.walk_term(&e.body));
+        direct_reused.extend(w.direct_reused_params);
         branches.push(FipBranch {
             earned_credits: earned,
+            reused_root_param: None,
             aliased_scrutinee: None,
             body: FipNode::Seq(seq),
         });
     }
-    FipNode::Branch(branches)
+    (FipNode::Branch(branches), direct_reused.into_iter().collect())
 }
 
 // ------------------------------ the verification ------------------------------
@@ -36630,6 +37218,7 @@ impl Checker {
         name: &str,
         eqs: &[&ast::Equation],
         doms: &[Ty],
+        param_mults: &[Mult],
         logical: bool,
         def_span: ast::Span,
     ) -> Result<()> {
@@ -36641,7 +37230,7 @@ impl Checker {
         let display = format!("{module}.{name}");
         let exported = self.surface_value(module, name);
         let marks = self.foreign_marks();
-        let mut facts = collect_body_facts(module, name, eqs, &marks, &self.cur_constructor_allocations, &|head, site| self.termination_vocab(module, head, Some(site)));
+        let mut facts = collect_body_facts(module, name, eqs, param_mults, &marks, &self.cur_constructor_allocations, &|head, site| self.termination_vocab(module, head, Some(site)));
         facts.runtime_decides = std::mem::take(&mut self.cur_runtime_decides);
 
         // Opaque types of the signature (the `#[no-raw-ptr]` rule).
@@ -37298,12 +37887,14 @@ fn lookup_callee_facts<'a>(
 }
 
 /// Extract the static per-call allocation bound implied by a callee's verified
-/// safety assertions (`#[no-alloc]`/`#[alloc("in-place")]` -> 0, `#[alloc("once")]` -> 1,
-/// `#[alloc("bounded(k)")]` -> k).
+/// non-in-place safety assertions (`#[no-alloc]` -> 0, `#[alloc("once")]` -> 1,
+/// `#[alloc("bounded(k)")]` -> k). `#[alloc("in-place")]` is checked separately
+/// because it is only allocation-free when every reused argument is uniquely owned
+/// (issue #328).
 fn callee_alloc_bound(facts: &[String]) -> Option<u64> {
     let mut best: Option<u64> = None;
     for f in facts {
-        let b = if f == "no-alloc" || f == "alloc=in-place" {
+        let b = if f == "no-alloc" {
             Some(0)
         } else if f == "alloc=once" {
             Some(1)
@@ -37317,6 +37908,151 @@ fn callee_alloc_bound(facts: &[String]) -> Option<u64> {
         }
     }
     best
+}
+
+fn callee_is_in_place(facts: &[String]) -> bool {
+    facts.iter().any(|f| f == "alloc=in-place")
+}
+
+/// Parse the companion `alloc=in-place-params(0,2)` fact listing which parameter
+/// indices an `#[alloc("in-place")]` function reuses (directly or transitively).
+/// Returns `None` if no parameter fact is present (conservative: all args).
+fn callee_in_place_reused_params(facts: &[String]) -> Option<Vec<usize>> {
+    for f in facts {
+        if let Some(rest) = f
+            .strip_prefix("alloc=in-place-params(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            if rest.is_empty() {
+                return Some(Vec::new());
+            }
+            let mut out = Vec::new();
+            for part in rest.split(',') {
+                if let Ok(idx) = part.trim().parse::<usize>() {
+                    out.push(idx);
+                }
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn collect_in_place_call_roots(
+    node: &FipNode,
+    caller_mod: &str,
+    known_facts: &HashMap<String, Vec<String>>,
+    reused_map: &HashMap<String, std::collections::BTreeSet<usize>>,
+    out: &mut std::collections::BTreeSet<usize>,
+) {
+    match node {
+        FipNode::Zero | FipNode::Alloc { .. } | FipNode::ForbiddenAlloc { .. } => {}
+        FipNode::Call {
+            callee,
+            quals,
+            is_self,
+            is_local_var,
+            arg_roots,
+            ..
+        } => {
+            if *is_self || *is_local_var {
+                return;
+            }
+            let key = resolve_callee_fact_key(caller_mod, callee, quals, known_facts);
+            if let Some(k) = key {
+                if let Some(params) = reused_map.get(&k) {
+                    for &p in params {
+                        if let Some(Some(root)) = arg_roots.get(p) {
+                            out.insert(*root);
+                        }
+                    }
+                }
+            }
+        }
+        FipNode::Seq(items) => {
+            for item in items {
+                collect_in_place_call_roots(item, caller_mod, known_facts, reused_map, out);
+            }
+        }
+        FipNode::Branch(branches) => {
+            for b in branches {
+                collect_in_place_call_roots(&b.body, caller_mod, known_facts, reused_map, out);
+            }
+        }
+    }
+}
+
+fn resolve_callee_fact_key(
+    caller_mod: &str,
+    callee: &str,
+    quals: &[String],
+    known_facts: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    if !quals.is_empty() {
+        let q = format!("{}.{callee}", quals.join("/"));
+        if known_facts.contains_key(&q) {
+            return Some(q);
+        }
+    }
+    let local_q = format!("{caller_mod}.{callee}");
+    if known_facts.contains_key(&local_q) {
+        return Some(local_q);
+    }
+    let suffix = format!(".{callee}");
+    let mut found: Option<String> = None;
+    for k in known_facts.keys() {
+        if k.ends_with(&suffix) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(k.clone());
+        }
+    }
+    found
+}
+
+fn format_in_place_params_fact(params: &std::collections::BTreeSet<usize>) -> String {
+    let inner: Vec<String> = params.iter().map(|i| i.to_string()).collect();
+    format!("alloc=in-place-params({})", inner.join(","))
+}
+
+fn check_in_place_arg_for_bounded(
+    arg: &CallArgKind,
+    arg_idx: usize,
+    callee: &str,
+    cap: u64,
+    display: &str,
+    span: ast::Span,
+) -> Result<()> {
+    match arg {
+        CallArgKind::FreshUnique
+        | CallArgKind::UniqueLocal(_)
+        | CallArgKind::Param { is_linear: true, .. } => Ok(()),
+        CallArgKind::Param { name, is_linear: false, .. } => Err(Error::at(
+            span,
+            format!(
+                "`#[alloc \"bounded({cap})\"]` on {display} asserts bounded allocation (JPL rule 3): argument {arg_idx} (`{name}`) passed to `#[alloc(\"in-place\")]` callee `{callee}` may be shared (unrestricted parameter); pass a freshly constructed or `%1`/`%aff` linear value instead"
+            ),
+        )),
+        CallArgKind::Aliased(name) => Err(Error::at(
+            span,
+            format!(
+                "`#[alloc \"bounded({cap})\"]` on {display} asserts bounded allocation (JPL rule 3): argument {arg_idx} (`{name}`) passed to `#[alloc(\"in-place\")]` callee `{callee}` is shared/aliased so reuse cannot be guaranteed"
+            ),
+        )),
+        CallArgKind::CallResult { callee: inner, .. } => Err(Error::at(
+            span,
+            format!(
+                "`#[alloc \"bounded({cap})\"]` on {display} asserts bounded allocation (JPL rule 3): argument {arg_idx} (result of `{inner}`) passed to `#[alloc(\"in-place\")]` callee `{callee}` may be shared so reuse cannot be guaranteed"
+            ),
+        )),
+        CallArgKind::SharedOrBorrowed(name) => Err(Error::at(
+            span,
+            format!(
+                "`#[alloc \"bounded({cap})\"]` on {display} asserts bounded allocation (JPL rule 3): argument {arg_idx} (`{name}`) passed to `#[alloc(\"in-place\")]` callee `{callee}` may be shared or borrowed so reuse cannot be guaranteed"
+            ),
+        )),
+    }
 }
 
 /// Evaluate the worst-case allocation site count along any single non-recursive
@@ -37368,6 +38104,7 @@ fn eval_alloc_bound(
             span,
             is_self,
             is_local_var,
+            args,
         } => {
             if *is_self {
                 // Self-recursion is checked at the enclosing definition level
@@ -37386,6 +38123,35 @@ fn eval_alloc_bound(
             if let Some(facts) = lookup_callee_facts(caller_mod, callee, quals, known_facts) {
                 if let Some(k) = callee_alloc_bound(facts) {
                     return Ok((k, (k > 0).then_some(*span)));
+                }
+                if callee_is_in_place(facts) {
+                    let reused = callee_in_place_reused_params(facts);
+                    match reused {
+                        Some(ref params) if params.is_empty() => {
+                            return Ok((0, None));
+                        }
+                        Some(ref params) => {
+                            for &p in params {
+                                if let Some(arg) = args.get(p) {
+                                    check_in_place_arg_for_bounded(arg, p, callee, cap, display, *span)?;
+                                } else {
+                                    return Err(Error::at(
+                                        *span,
+                                        format!(
+                                            "`#[alloc \"bounded({cap})\"]` on {display} asserts bounded allocation (JPL rule 3): partial call to `#[alloc(\"in-place\")]` callee `{callee}` cannot prove reused argument {p} is unique"
+                                        ),
+                                    ));
+                                }
+                            }
+                            return Ok((0, None));
+                        }
+                        None => {
+                            for (p, arg) in args.iter().enumerate() {
+                                check_in_place_arg_for_bounded(arg, p, callee, cap, display, *span)?;
+                            }
+                            return Ok((0, None));
+                        }
+                    }
                 }
             }
             if is_zero_alloc_builtin(callee) {
@@ -37435,12 +38201,59 @@ fn intersect_credits(sets: &[Vec<usize>]) -> Vec<usize> {
     out
 }
 
+fn check_in_place_arg_for_fip(
+    arg: &CallArgKind,
+    arg_idx: usize,
+    callee: &str,
+    caller_mod: &str,
+    display: &str,
+    span: ast::Span,
+    known_facts: &HashMap<String, Vec<String>>,
+) -> Result<()> {
+    match arg {
+        CallArgKind::FreshUnique | CallArgKind::UniqueLocal(_) | CallArgKind::Param { .. } => Ok(()),
+        CallArgKind::CallResult {
+            callee: inner,
+            quals,
+            is_self,
+        } => {
+            if *is_self {
+                return Ok(());
+            }
+            if let Some(facts) = lookup_callee_facts(caller_mod, inner, quals, known_facts) {
+                if callee_is_in_place(facts) {
+                    return Ok(());
+                }
+            }
+            Err(Error::at(
+                span,
+                format!(
+                    "`#[alloc(\"in-place\")]` on {display} asserts in-place execution: argument {arg_idx} (result of `{inner}`) passed to in-place callee `{callee}` may be shared or aliased"
+                ),
+            ))
+        }
+        CallArgKind::Aliased(name) => Err(Error::at(
+            span,
+            format!(
+                "`#[alloc(\"in-place\")]` on {display} asserts in-place execution: argument {arg_idx} (`{name}`) passed to in-place callee `{callee}` is aliased (also referenced elsewhere on this path), so in-place reuse cannot be guaranteed"
+            ),
+        )),
+        CallArgKind::SharedOrBorrowed(name) => Err(Error::at(
+            span,
+            format!(
+                "`#[alloc(\"in-place\")]` on {display} asserts in-place execution: argument {arg_idx} (`{name}`) passed to in-place callee `{callee}` is shared or borrowed, so in-place reuse cannot be guaranteed"
+            ),
+        )),
+    }
+}
+
 /// Verify a `#[alloc("in-place")]` node against the branch's available
-/// Perceus reuse-credit multiset.
+/// Perceus reuse-credit multiset and argument uniqueness at `in-place` call sites.
 #[crate::grows_stack]
 fn verify_fip_node(
     node: &FipNode,
     credits: &mut Vec<usize>,
+    self_key: &str,
     caller_mod: &str,
     display: &str,
     aliased_note: Option<&str>,
@@ -37488,8 +38301,27 @@ fn verify_fip_node(
             span,
             is_self,
             is_local_var,
+            args,
+            ..
         } => {
             if *is_self {
+                if let Some(facts) = known_facts.get(self_key) {
+                    if let Some(params) = callee_in_place_reused_params(facts) {
+                        for p in params {
+                            if let Some(arg) = args.get(p) {
+                                check_in_place_arg_for_fip(
+                                    arg,
+                                    p,
+                                    callee,
+                                    caller_mod,
+                                    display,
+                                    *span,
+                                    known_facts,
+                                )?;
+                            }
+                        }
+                    }
+                }
                 return Ok(());
             }
             if *is_local_var {
@@ -37501,7 +38333,40 @@ fn verify_fip_node(
                 ));
             }
             if let Some(facts) = lookup_callee_facts(caller_mod, callee, quals, known_facts) {
-                if facts.iter().any(|f| f == "no-alloc" || f == "alloc=in-place") {
+                if facts.iter().any(|f| f == "no-alloc") {
+                    return Ok(());
+                }
+                if callee_is_in_place(facts) {
+                    match callee_in_place_reused_params(facts) {
+                        Some(params) => {
+                            for p in params {
+                                if let Some(arg) = args.get(p) {
+                                    check_in_place_arg_for_fip(
+                                        arg,
+                                        p,
+                                        callee,
+                                        caller_mod,
+                                        display,
+                                        *span,
+                                        known_facts,
+                                    )?;
+                                }
+                            }
+                        }
+                        None => {
+                            for (p, arg) in args.iter().enumerate() {
+                                check_in_place_arg_for_fip(
+                                    arg,
+                                    p,
+                                    callee,
+                                    caller_mod,
+                                    display,
+                                    *span,
+                                    known_facts,
+                                )?;
+                            }
+                        }
+                    }
                     return Ok(());
                 }
             }
@@ -37517,7 +38382,7 @@ fn verify_fip_node(
         }
         FipNode::Seq(items) => {
             for item in items {
-                verify_fip_node(item, credits, caller_mod, display, aliased_note, known_facts)?;
+                verify_fip_node(item, credits, self_key, caller_mod, display, aliased_note, known_facts)?;
             }
             Ok(())
         }
@@ -37533,6 +38398,7 @@ fn verify_fip_node(
                 verify_fip_node(
                     &b.body,
                     &mut branch_credits,
+                    self_key,
                     caller_mod,
                     display,
                     note,
@@ -37567,6 +38433,54 @@ pub(crate) fn verify_safety_groups(
     }
     for rec in records {
         known_facts.insert(rec.key.clone(), rec.fact_strings.clone());
+    }
+    // Fixed-point computation of reused parameter indices for `#[alloc("in-place")]`
+    // definitions so callers verify uniqueness on every reused argument (issue #328).
+    let mut reused_map: HashMap<String, std::collections::BTreeSet<usize>> = HashMap::new();
+    for iface in ifaces {
+        for a in &iface.assertions {
+            if callee_is_in_place(&a.facts) {
+                if let Some(params) = callee_in_place_reused_params(&a.facts) {
+                    reused_map.insert(
+                        format!("{}.{}", iface.module, a.name),
+                        params.into_iter().collect(),
+                    );
+                }
+            }
+        }
+    }
+    for rec in records {
+        if rec.attrs.is_alloc_in_place() {
+            let init: std::collections::BTreeSet<usize> =
+                rec.facts.direct_reused_params.iter().copied().collect();
+            reused_map.insert(rec.key.clone(), init);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for rec in records {
+            if !rec.attrs.is_alloc_in_place() {
+                continue;
+            }
+            if let Some(node) = &rec.facts.fip_node {
+                let mut next = reused_map.get(&rec.key).cloned().unwrap_or_default();
+                let before = next.len();
+                collect_in_place_call_roots(node, &rec.module, &known_facts, &reused_map, &mut next);
+                if next.len() != before {
+                    reused_map.insert(rec.key.clone(), next);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (k, params) in &reused_map {
+        let entry = known_facts.entry(k.clone()).or_default();
+        if !entry.iter().any(|f| f.starts_with("alloc=in-place-params(")) {
+            entry.push(format_in_place_params_fact(params));
+        }
     }
     let mut report = SafetyReport::default();
     let mut jpl_defs = 0u64;
@@ -37941,6 +38855,7 @@ pub(crate) fn verify_safety_groups(
                 verify_fip_node(
                     node,
                     &mut credits,
+                    &rec.key,
                     &rec.module,
                     &rec.display,
                     None,
