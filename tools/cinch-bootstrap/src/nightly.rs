@@ -91,6 +91,14 @@ pub fn verify_frontend(reference: &Path, binary: &Path) -> Result<(), String> {
     if refused.code() != Some(4) || !diag_text.contains("unknown-name") {
         return Err("published binary did not produce the expected named refusal".into());
     }
+    let help = checked_cmd(&[binary.to_string_lossy().into_owned(), "--help".into()], Some(root), Some(defpath))?;
+    if !help.contains("Usage:") {
+        return Err("published binary --help did not print usage".into());
+    }
+    let version = checked_cmd(&[binary.to_string_lossy().into_owned(), "--version".into()], Some(root), Some(defpath))?;
+    if !version.starts_with("cinch ") {
+        return Err("published binary --version did not print version".into());
+    }
     Ok(())
 }
 

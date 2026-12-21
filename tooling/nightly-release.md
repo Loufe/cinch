@@ -42,9 +42,11 @@ them. The build metadata records the source revision and binary hash.
 
 ## Usage
 
-Check a source file, or emit LLVM IR:
+Check a source file, emit LLVM IR, or print help and version:
 
 ```sh
+cinch --help
+cinch --version
 cinch --check Main.cinch check
 cinch --emit-ir-only Main.cinch program.ll
 ```
@@ -52,8 +54,8 @@ cinch --emit-ir-only Main.cinch program.ll
 If running a manually downloaded binary directly, substitute
 `./cinch-x86_64-linux` or `./cinch-aarch64-darwin`. The current Stage 3
 command line takes explicit output paths. A named refusal exits with code 4
-and writes `check.diagnostics`. Invoking it without arguments exits with
-code 1. Linking generated programs additionally needs a compatible Clang
+and writes `check.diagnostics`. Invoking it without arguments prints usage and
+exits with code 1. Linking generated programs additionally needs a compatible Clang
 toolchain (LLVM 20 is the version used by CI).
 
 Every release passes the bootstrap fixed point, stage smoke programs,

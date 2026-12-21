@@ -19,6 +19,7 @@
 
 import algebra/semigroup
 import cinch/document (Json, JObj, JStr, parse-json)
+import cinch/epoch (compiler-epoch)
 import cinch/driver (read-argv)
 import cinch/report (render-diagnostic)
 import cinch/parallel (CompileStrategy, Latency, Throughput, Release, CompileTuning, tuning-with-proof-cache, parse-compile-strategy, parse-nat-word, apply-worker-budget)
@@ -506,76 +507,181 @@ strip-lss-stats-flag ws = case ws of
     else if w == "--lss-stats" then strip-lss-stats-flag rest
     else w : strip-lss-stats-flag rest
 
+bad-args-with: String -> [IO r] Int
+bad-args-with msg = do
+  _ <- ioWrite (string-to-bytes msg)
+  pipeline-bad-args
+
+bad-args-msg: String
+bad-args-msg = "cinch: invalid arguments (run 'cinch --help' for usage)\n"
+
+short-epoch: String
+short-epoch =
+  if string-length compiler-epoch > 12 then string-slice compiler-epoch 0 12 else compiler-epoch
+
+cli-version-text: String
+cli-version-text = "cinch " <> short-epoch <> " (" <> host-profile.triple <> ")\n"
+
+cli-usage-text: String
+cli-usage-text =
+  "Usage:\n"
+  <> "  cinch [OPTIONS] MODE ...\n"
+  <> "  cinch [OPTIONS] SUBCOMMAND ...\n\n"
+  <> "Run 'cinch --help' for all modes, subcommands, and options.\n"
+
+cli-help-text: String
+cli-help-text =
+  "cinch - the Cinch compiler\n\n"
+  <> "Usage:\n"
+  <> "  cinch [OPTIONS] MODE ...\n"
+  <> "  cinch [OPTIONS] SUBCOMMAND ...\n\n"
+  <> "Modes:\n"
+  <> "  --check SOURCE OUT                     Typecheck SOURCE; write diagnostics to OUT.diagnostics\n"
+  <> "  --check-types SOURCE OUT               Typecheck SOURCE without emitting interfaces or manifests\n"
+  <> "  --emit-ir-only SOURCE OUT.ll           Check SOURCE and emit LLVM IR to OUT.ll\n"
+  <> "  --emit-ir SOURCE OUT.ll                Emit LLVM IR (requires --interfaces and --objects)\n"
+  <> "  --emit-interfaces SOURCE PREFIX        Emit interface package PREFIX.cpk\n"
+  <> "  --compile-only SOURCE IR EXE REPORT    Compile and link without running\n"
+  <> "  --emit-core SOURCE OUT                 Emit dense Core representation\n"
+  <> "  --emit-bodies SOURCE OUT               Emit dense typed Core body document\n\n"
+  <> "Subcommands:\n"
+  <> "  build RUNTIME PREFIX SOURCE            Build native executable (with --interfaces/--objects)\n"
+  <> "  run RUNTIME PREFIX SOURCE [ARGS...]    Build and run executable (with --interfaces/--objects)\n"
+  <> "  test [OPTIONS...] ...                  Run built-in test runner ('cinch test --help')\n"
+  <> "  bench [OPTIONS...] ...                 Run built-in benchmark runner ('cinch bench --help')\n"
+  <> "  verify-codegen FILE                    Verify codegen output for FILE\n"
+  <> "  mutate [OPTIONS...] FILE               Run mutation testing ('cinch mutate --help')\n"
+  <> "  lsp                                    Start language server\n"
+  <> "  proof-state                            Inspect proof state\n"
+  <> "  model                                  Run state-machine model checker\n"
+  <> "  serve                                  Start incremental build server\n"
+  <> "  stage4                                 Run stage4 CLI commands\n"
+  <> "  help [SUBCOMMAND]                      Show this help message\n"
+  <> "  version                                Show compiler version\n\n"
+  <> "Common options:\n"
+  <> "  -h, --help                             Show this help message\n"
+  <> "  -V, --version                          Show compiler version\n"
+  <> "  --interfaces MANIFEST                  Interface manifest or .cpk package\n"
+  <> "  --objects CONFIG                       Compiled library object configuration\n"
+  <> "  --target TRIPLE                        Select compilation target triple\n"
+  <> "  -j, --jobs N                           Set worker thread count\n"
+  <> "  --inline                               Inline small units at call sites\n"
+  <> "  --rc-debug                             Emit checked out-of-line RC calls\n"
+  <> "  --no-reclaim                           Disable RC reclamation\n"
+  <> "  --release                              Enable release optimizations and strip tests\n"
+  <> "  --latency                              Optimize for compilation latency\n"
+  <> "  --throughput                           Optimize for output throughput\n"
+  <> "  --jpl                                  Enable strict JPL verification profile\n"
+  <> "  --deny-todo                            Treat proof TODOs as errors\n\n"
+  <> "Examples:\n"
+  <> "  cinch --check Main.cinch check\n"
+  <> "  cinch --emit-ir-only Main.cinch program.ll\n"
+
+mutate-usage-text: String
+mutate-usage-text = "usage: cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] [--runtime PATH] [--clang PATH] <file.cinch>\n"
+
 run-words: List String -> [IO r, MVar] Int
-run-words raw-ws =
-  let print-lss-stats = has-lss-stats-flag raw-ws in
-  let ws = strip-lss-stats-flag raw-ws in
-  case split-cli ws [] None of
-  None -> pipeline-bad-args
-  Some (flag-words, check-plat, sub) -> case parse-args pipeline-specs flag-words of
-    Err _ -> pipeline-bad-args
-    Ok parsed -> case args-values parsed of
-      _ : _ -> pipeline-bad-args
-      [] ->
-        let init = case check-plat of
-              None -> default-cli-options
-              Some plat -> CliOptions
-                { roots = None, mode = CompileAndRun, mode-selected = False, manifest = None
-                , object-config = None, platform = CheckPlatform plat, portable = False
-                , required = [], features = None, strategy = None, workers = None
-                , rc-debug = False, reclaim = True, inlining = False
-                , prim-verify = "default", jpl = False, proof-cache = None, replay-only = False, deny-todo = False } in
-        case apply-options (args-options parsed) init of
-          None -> pipeline-bad-args
-          Some opts ->
-            let wanted = resolve-platform opts in
-            do
-              cached-proofs <- preload-proof-cache opts.proof-cache
-              let tuning = tuning-with-proof-cache cached-proofs (resolve-tuning opts)
-              _ <- apply-worker-budget (tuning.workers)
-              case sub of
-                SubLink is-run rest -> case (opts.roots, opts.mode-selected, opts.manifest, opts.object-config) of
-                  (None, False, Some contracts, Some provider) ->
-                    link-words tuning is-run opts.inlining opts.rc-debug opts.reclaim wanted contracts provider rest
-                  _ -> pipeline-bad-args
-                SubTest rest -> case (opts.roots, opts.mode-selected) of
-                  (None, False) ->
-                    let test-tuning = case opts.strategy of
-                          None -> CompileTuning Latency tuning.workers tuning.prim-verify tuning.jpl tuning.proof-cache tuning.replay-only tuning.deny-todo tuning.word-size tuning.target-profile
-                          Some _ -> tuning in
-                    test-words test-tuning opts.inlining opts.rc-debug opts.reclaim wanted opts.manifest opts.object-config rest
-                  _ -> pipeline-bad-args
-                SubBench rest -> case (opts.roots, opts.mode-selected) of
-                  (None, False) ->
-                    let bench-tuning = case opts.strategy of
-                          None -> CompileTuning Throughput tuning.workers tuning.prim-verify tuning.jpl tuning.proof-cache tuning.replay-only tuning.deny-todo tuning.word-size tuning.target-profile
-                          Some _ -> tuning in
-                    bench-words bench-tuning True opts.rc-debug opts.reclaim wanted opts.manifest opts.object-config rest
-                  _ -> pipeline-bad-args
-                SubVerifyCodegen rest ->
-                  verify-codegen-words tuning wanted opts.manifest opts.object-config rest
-                SubMutate rest ->
-                  mutate-words tuning wanted opts.manifest opts.object-config rest
-                SubLsp rest ->
-                  run-lsp opts.manifest rest
-                SubProofState rest ->
-                  run-proof-state-cli opts.manifest rest
-                SubModel rest ->
-                  run-model-cli opts.manifest rest
-                SubStage4 rest -> do
-                  res <- run-stage4-cli rest
-                  case res of
-                    (ok, out) -> do
-                      _ <- if out /= "" then ioWrite (string-to-bytes out) else ()
-                      if ok then 0 else 1
-                SubNone words -> case (opts.roots, opts.mode, opts.rc-debug, opts.reclaim, opts.manifest, opts.object-config, words) of
-                  (None, _, _, _, _, _, _) ->
-                    run-selected tuning opts.mode opts.manifest opts.object-config wanted opts.rc-debug opts.reclaim opts.inlining print-lss-stats words
-                  (Some path, ObjectOnly, False, True, Some contracts, Some provider, [source, ir, object, abi]) ->
-                    case wanted of
-                      Err message -> report-target-refusal (path-from-string ir) message
-                      Ok profile -> compile-requested-library-object-tuned tuning opts.inlining profile path contracts provider source (path-from-string ir) (path-from-string object) (path-from-string abi)
-                  _ -> pipeline-bad-args
+run-words raw-ws = case raw-ws of
+  [] -> bad-args-with cli-usage-text
+  ["--help"] -> do
+    _ <- ioWrite (string-to-bytes cli-help-text)
+    0
+  ["-h"] -> do
+    _ <- ioWrite (string-to-bytes cli-help-text)
+    0
+  ["help"] -> do
+    _ <- ioWrite (string-to-bytes cli-help-text)
+    0
+  ["help", "test"] -> do
+    _ <- ioWrite (string-to-bytes test-help-text)
+    0
+  ["help", "bench"] -> do
+    _ <- ioWrite (string-to-bytes bench-help-text)
+    0
+  ["help", "mutate"] -> do
+    _ <- ioWrite (string-to-bytes mutate-usage-text)
+    0
+  ["help", _] -> do
+    _ <- ioWrite (string-to-bytes cli-help-text)
+    0
+  ["--version"] -> do
+    _ <- ioWrite (string-to-bytes cli-version-text)
+    0
+  ["-V"] -> do
+    _ <- ioWrite (string-to-bytes cli-version-text)
+    0
+  ["version"] -> do
+    _ <- ioWrite (string-to-bytes cli-version-text)
+    0
+  _ ->
+    let print-lss-stats = has-lss-stats-flag raw-ws in
+    let ws = strip-lss-stats-flag raw-ws in
+    case split-cli ws [] None of
+    None -> bad-args-with bad-args-msg
+    Some (flag-words, check-plat, sub) -> case parse-args pipeline-specs flag-words of
+      Err _ -> bad-args-with bad-args-msg
+      Ok parsed -> case args-values parsed of
+        _ : _ -> bad-args-with bad-args-msg
+        [] ->
+          let init = case check-plat of
+                None -> default-cli-options
+                Some plat -> CliOptions
+                  { roots = None, mode = CompileAndRun, mode-selected = False, manifest = None
+                  , object-config = None, platform = CheckPlatform plat, portable = False
+                  , required = [], features = None, strategy = None, workers = None
+                  , rc-debug = False, reclaim = True, inlining = False
+                  , prim-verify = "default", jpl = False, proof-cache = None, replay-only = False, deny-todo = False } in
+          case apply-options (args-options parsed) init of
+            None -> bad-args-with bad-args-msg
+            Some opts ->
+              let wanted = resolve-platform opts in
+              do
+                cached-proofs <- preload-proof-cache opts.proof-cache
+                let tuning = tuning-with-proof-cache cached-proofs (resolve-tuning opts)
+                _ <- apply-worker-budget (tuning.workers)
+                case sub of
+                  SubLink is-run rest -> case (opts.roots, opts.mode-selected, opts.manifest, opts.object-config) of
+                    (None, False, Some contracts, Some provider) ->
+                      link-words tuning is-run opts.inlining opts.rc-debug opts.reclaim wanted contracts provider rest
+                    _ -> bad-args-with bad-args-msg
+                  SubTest rest -> case (opts.roots, opts.mode-selected) of
+                    (None, False) ->
+                      let test-tuning = case opts.strategy of
+                            None -> CompileTuning Latency tuning.workers tuning.prim-verify tuning.jpl tuning.proof-cache tuning.replay-only tuning.deny-todo tuning.word-size tuning.target-profile
+                            Some _ -> tuning in
+                      test-words test-tuning opts.inlining opts.rc-debug opts.reclaim wanted opts.manifest opts.object-config rest
+                    _ -> bad-args-with bad-args-msg
+                  SubBench rest -> case (opts.roots, opts.mode-selected) of
+                    (None, False) ->
+                      let bench-tuning = case opts.strategy of
+                            None -> CompileTuning Throughput tuning.workers tuning.prim-verify tuning.jpl tuning.proof-cache tuning.replay-only tuning.deny-todo tuning.word-size tuning.target-profile
+                            Some _ -> tuning in
+                      bench-words bench-tuning True opts.rc-debug opts.reclaim wanted opts.manifest opts.object-config rest
+                    _ -> bad-args-with bad-args-msg
+                  SubVerifyCodegen rest ->
+                    verify-codegen-words tuning wanted opts.manifest opts.object-config rest
+                  SubMutate rest ->
+                    mutate-words tuning wanted opts.manifest opts.object-config rest
+                  SubLsp rest ->
+                    run-lsp opts.manifest rest
+                  SubProofState rest ->
+                    run-proof-state-cli opts.manifest rest
+                  SubModel rest ->
+                    run-model-cli opts.manifest rest
+                  SubStage4 rest -> do
+                    res <- run-stage4-cli rest
+                    case res of
+                      (ok, out) -> do
+                        _ <- if out /= "" then ioWrite (string-to-bytes out) else ()
+                        if ok then 0 else 1
+                  SubNone words -> case (opts.roots, opts.mode, opts.rc-debug, opts.reclaim, opts.manifest, opts.object-config, words) of
+                    (None, _, _, _, _, _, _) ->
+                      run-selected tuning opts.mode opts.manifest opts.object-config wanted opts.rc-debug opts.reclaim opts.inlining print-lss-stats words
+                    (Some path, ObjectOnly, False, True, Some contracts, Some provider, [source, ir, object, abi]) ->
+                      case wanted of
+                        Err message -> report-target-refusal (path-from-string ir) message
+                        Ok profile -> compile-requested-library-object-tuned tuning opts.inlining profile path contracts provider source (path-from-string ir) (path-from-string object) (path-from-string abi)
+                    _ -> bad-args-with bad-args-msg
 
 test-help-text: String
 test-help-text =
@@ -856,45 +962,45 @@ run-selected tuning mode manifest object-config wanted debug reclaim inlining ls
       case wanted of
         Err message -> report-target-refusal (path-from-string ir) message
         Ok profile -> compile-source-library-object-at-tuned tuning inlining profile contracts provider source (path-from-string ir) (path-from-string object) (path-from-string abi)
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   ServeObject -> case (debug, reclaim, manifest, object-config, ws) of
     (False, True, Some contracts, Some provider, []) ->
       case wanted of
-        Err _ -> pipeline-bad-args
+        Err _ -> bad-args-with bad-args-msg
         Ok profile -> serve-object-worker-tuned tuning inlining profile contracts provider
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   IrOnly -> case ws of
     [source, ir] -> run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source ir ir ir
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   ServeIr -> case ws of
     [source, ir] -> run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source ir ir ir
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   ServeStream -> case ws of
     [source, ir] -> run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source ir ir ir
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   EmitOnly -> case ws of
     [source, ir] -> run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source ir ir ir
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   EmitWithInterfaces -> case ws of
     [source, ir] -> run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source ir ir ir
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   InterfacesOnly -> case ws of
     [source, prefix] -> run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source prefix prefix prefix
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   TypesOnly -> case ws of
     [source, diagnostics] -> run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source diagnostics diagnostics diagnostics
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   CheckOnly -> case ws of
     [source, diagnostics] -> run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source diagnostics diagnostics diagnostics
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   BodiesOnly -> case (debug, ws) of
     (False, [source, out]) -> run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source out out out
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   EmitCore -> case (debug, ws) of
     (False, [source, out]) -> run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source out out out
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   _ -> case four-words ws of
-    None -> pipeline-bad-args
+    None -> bad-args-with bad-args-msg
     Some (source, ir, exe, report) -> run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source ir exe report
 
 run-source: CompileTuning -> PipelineMode -> Option String -> Option String -> Result String TargetProfile -> Bool -> Bool -> Bool -> Bool -> String -> String -> String -> String -> [IO r, MVar] Int
@@ -909,11 +1015,11 @@ run-source tuning mode manifest object-config wanted debug reclaim inlining lss-
       if lss-stats then compile-object-lss-stats-tuned tuning inlining debug reclaim wanted mode file configuration source (path-from-string ir)
       else compile-object-profile-mode-tuned tuning inlining debug reclaim wanted mode file configuration source (path-from-string ir)
     (EmitWithInterfaces, Some file) -> compile-object-profile-mode-tuned tuning inlining debug reclaim wanted mode file configuration source (path-from-string ir)
-    _ -> pipeline-bad-args
+    _ -> bad-args-with bad-args-msg
   None -> case mode of
-    ServeIr -> pipeline-bad-args
-    ServeStream -> pipeline-bad-args
-    _ -> if debug && emits-code mode then pipeline-bad-args else case manifest of
+    ServeIr -> bad-args-with bad-args-msg
+    ServeStream -> bad-args-with bad-args-msg
+    _ -> if debug && emits-code mode then bad-args-with bad-args-msg else case manifest of
       None ->
         if lss-stats && (mode == IrOnly || mode == EmitOnly) then
           compile-source-lss-stats-tuned tuning inlining reclaim wanted source (path-from-string ir)
