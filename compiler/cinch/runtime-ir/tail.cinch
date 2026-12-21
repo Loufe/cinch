@@ -25,7 +25,7 @@ import cinch/ownership (term-uses-id, arm-has-reuse-alloc)
 import cinch/document
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
 import cinch/runtime-ir/plan (ChainDispatch, HeaderDispatch, ImmediateDispatch, NoArm, RuntimeContext, TagArm, WordArm, Writer, allocate-loop-arguments, argument-words, arguments, arity, arm-plan, base, call, case-dispatch, cat, class-bindings, constructor, continue-if, count-boxed-ctor-arms, data-declaration, definition-parameters, definition-rigids, definition-uses-ev, definition-value-dependencies, emit-lines, entry, ev-specialized-name, exposed-worker, flat-pattern-fields, fresh, given-bindings, given-roots, given-types, head, insn-parts, insn2, insn3, insn4, insn5, insn6, is-value-type, join, line, line-label, list-at-least-two, list-is-singleton, load-loop-arguments, local, loop-metadata, padding-words, program-arch, program-borrow-modes, program-has-view-proxies, proof-stage-arities, recursive-call, refuse, resolve-view-proxy, row-guarded, runtime-givens, runtime-parameters, scheme-supported, source-scheme-classes, specialized-name, start-tail-worker, store-loop-arguments, symbol, tail-worker-name, take-parameter-root, value-llvm, value-llvms, value-parameters, wide-type, with-representations, word-aliases-unused, word-class, word-type, WorkerBinding, worker-binding, worker-definition, worker-linkage, worker-open, writer-program, ww-plan, term-can-yield, term-uses-ev)
-import cinch/runtime-ir/llvm (all-i64-llvms, best-discriminating-pos, class-vector, constructor-context, constructor-tag-for, count-op, data-descriptor, description-escaped, drop-unused-reset-fields, dup-used-reset-fields, fields-are-dead, final-result, fvals-as-borrowed, group-strings-by-byte, group-strings-by-len, load-reset-fields, local-function-value, nat-switch-entries, niche-word-literal, regular-constructor, request-data, runtime-source-bindings, scoped-partial-name, shape-description, single-ctor-fields, storage-fields, string-bytes, typed-words, val-code, value-live-in-body, wide-code, word-codes)
+import cinch/runtime-ir/llvm (arm-has-heap-reuse-alloc, all-i64-llvms, best-discriminating-pos, class-vector, constructor-context, constructor-tag-for, count-op, data-descriptor, description-escaped, drop-unused-reset-fields, dup-used-reset-fields, fields-are-dead, final-result, fvals-as-borrowed, group-strings-by-byte, group-strings-by-len, load-reset-fields, local-function-value, nat-switch-entries, niche-word-literal, regular-constructor, request-data, runtime-source-bindings, scoped-partial-name, shape-description, single-ctor-fields, storage-fields, string-bytes, typed-words, val-code, value-live-in-body, wide-code, word-codes)
 import cinch/runtime-ir/ownership (term-fields, borrowed-local-word, call-spine, collect-string-arms, collect-tag-groups, constructor-call-context, drop-locals, emit-niche-encode, emit-niche-pack, erased-constructor-call, is-bare-value-local, is-string-type, reset-partition-fields, stamp-reuse-header, store-reuse-words, tag-group-switch-entries, term-types, typed-arguments, typed-call, typed-call-kind, typed-values, wide-refusal, writer-type-is-non-nullary-unique, typed-self-tail-call)
 import cinch/runtime-ir/array (TrmcStep, allocate-trmc-slots, allocate-typed-loop-args, args-have-frame-borrowed, call-fastcc, capture-roots, capture-types, capture-values, captured-bindings, cpr-agg-type, cpr-emit-insert, cpr-plan, def-isa-mask, definition-has-non-word, definition-result-llvm, definition-sret-result, ev-bound-pairs, ev-opening-rigid-pairs, ev-root-pairs, ev-subst-clauses, function-hints, function-is-multiversion, llvm-hint, load-typed-loop-args, niche-owner-ctor, parameter-roots, parameter-value, pattern-types, runtime-source-captures, runtime-source-result, self-binding, self-loop-call-args, self-tail-present, store-typed-loop-args, tail-group-singleton, take-types, trmc-step-parts, trmc-worker-eligible, typed-call-fastcc, unboxed-owner, value-field-types, value-param-llvms, value-signature, value-sret-info, value-types, worker-open-isa, worker-uses-arena, ww-bind-params, ww-param-llvms)
 import cinch/runtime-ir/value-loop (advance-value-loop, return-indirect, start-value-loop)
@@ -1145,7 +1145,7 @@ tail-sink-trmc-branch definitions locals flat roots context w ty value pointer o
     TrmcTail self-name self-classes arity loop mask root-slot hole-slot None ->
       if not (value-live-in-body locals value branch) && trmc-step-ok w self-name self-classes arity old-arity branch then
         emit-trmc-reset-reuse definitions locals roots self-name self-classes arity loop mask root-slot hole-slot w ty value pointer (writer-type-is-non-nullary-unique w ty) old-arity old-desc fvals missed branch
-      else if not (value-live-in-body locals value branch) && arm-has-reuse-alloc old-arity branch then
+      else if not (value-live-in-body locals value branch) && arm-has-heap-reuse-alloc w old-arity branch then
         (case (emit-reset-reuse (expr-hooks ())) definitions locals w ty value pointer (writer-type-is-non-nullary-unique w ty) old-desc fvals old-arity branch of
           (done, res) -> tail-finish-ret context (drop-locals roots done) res)
       else if trmc-can-sink-reset-reuse w self-name self-classes arity locals flat value old-arity branch then
@@ -1422,10 +1422,13 @@ tail-binding: List CoreDefinition -> List Local -> List Local -> TailContext -> 
 tail-binding definitions locals roots context w failed bound ty word body =
   let scoped = bound : locals in
   let owned = (Discard ty word) : roots in
-  let (one, cleanup) = fresh w "tailcleanup" in
-  let emitted = tail-result definitions scoped owned context one cleanup body
-      released = count-op False ty word (line-label emitted cleanup)
-  in insn2 released "  br label %" failed
+  if failed == "" then
+    tail-result definitions scoped owned context w "" body
+  else
+    let (one, cleanup) = fresh w "tailcleanup" in
+    let emitted = tail-result definitions scoped owned context one cleanup body
+        released = count-op False ty word (line-label emitted cleanup)
+    in insn2 released "  br label %" failed
 tail-emit-default: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> Option (CorePattern, CoreTerm) -> Writer
 tail-emit-default definitions locals roots context w ty value drop-scrut fallback def-opt =
   let entered = line-label w fallback in

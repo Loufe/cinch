@@ -33,7 +33,7 @@ import data/array-list (arraylist-push)
 import cinch/ownership (field-needs-storage, frame-let-mode)
 import cinch/document
 import data/hash-map (hash-map-insert, hash-map-lookup)
-import cinch/runtime-ir/plan (GlobalOutput, RuntimeContext, WorkerQueue, Writer, active-niche-layout, arg-word-classes, arguments, arity, base, call, cat, char-word, constructor, continue-if, data-declaration, decision-word-type, definition-all-parameters, definition-parameters, demand-key, entry, erased-decision-fields, field-owner, fresh, fresh-serial, global-parts, head, immediate-literal, insn-parts, insn2, insn3, insn5, insn6, is-value-type, line, line-label, list-null, named, number, pattern-type, program-wasm, program-wasm32, raw-integer, refuse, runtime-source-set-trace, runtime-source-slots, scheme-supported, source-scheme-classes, symbol, term-can-yield, term-uses-ev, type-arg-list, type-value-size-align, value-llvm, wide-scalar, wide-type, word-class, word-type, worker-definition, worker-linkage, writer-program)
+import cinch/runtime-ir/plan (GlobalOutput, RuntimeContext, WorkerQueue, Writer, active-niche-layout, arg-word-classes, arguments, arity, base, call, cat, char-word, constructor, continue-if, data-declaration, decision-word-type, definition-all-parameters, definition-parameters, demand-key, entry, erased-decision-fields, field-owner, fresh, fresh-serial, global-parts, head, immediate-literal, insn-parts, insn2, insn3, insn5, insn6, inttoptr-word, is-value-type, line, line-label, list-null, named, number, pattern-type, program-wasm, program-wasm32, raw-integer, refuse, runtime-source-set-trace, runtime-source-slots, scheme-supported, source-scheme-classes, symbol, term-can-yield, term-uses-ev, type-arg-list, type-value-size-align, value-llvm, wide-scalar, wide-type, word-class, word-type, worker-definition, worker-linkage, writer-program)
 import cinch/runtime-ir/llvm (static-pointer-operand, static-operand, static-aggregate, StaticAddress, StaticBits, actual-pairs, check-niche-range, check-not-sentinels, class-vector, closure-word-classes, combine-scoped-count, constructor-tag-for, constructor-tag-inline, continue-if-cmp, count-op, description-escaped, descriptor-symbol, description-field, emit-gep-offset, emit-niche-unpack-field, erased-region-parameters, external-binding, field-slot-words, fields-are-dead, gep-i64-slot, is-single-ctor-data, load-word, local-function-value, local-in-recursive-functions, niche-ctor-lookup, niche-nullary-sentinels, niche-word-literal, ordinary-call-type, pattern-binds, pattern-is-dead, payload-words, program-foreign-binding, program-ptr-bytes, request-shape-for, rewrap-scoped-let-chain, runtime-number, runtime-source-bindings, runtime-source-closure, runtime-source-constant, scoped-argument-uses, scoped-call-saturated, scoped-callable-arity, scoped-function-alias, scoped-let-chain-tail, scoped-next-local, scoped-partial-alias-step, scoped-partial-name, scoped-prefix-lets, scoped-prefix-values, shape-description, static-block, static-constructor, static-header, static-prefix-words, store-fields, store-typed, string-bytes, term-uses, type-param-count, typed-payload, typed-words, unsupported, val-size-words, wide-literal, with-descriptor, word-codes)
 import cinch/runtime-ir/ownership (borrowed-local-word, deferred-let, foreign-marshal-one, foreign-null-message, inline-immediates-width-cond, inline-runtime, is-immortal-borrow-arg, program-imported-borrows)
 import cinch/runtime-ir/array (program-consumed-params, runtime-source-enter, runtime-source-reset)
@@ -53,18 +53,18 @@ data ExprHooks = ExprHooks {
 }
 fresh-scoped: Writer -> String -> (Writer, String)
 fresh-scoped w prefix = case w of
-  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode sites) inlining) blk ->
+  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode sites) inlining) blk ptrs ibounds ->
     let worker = ge-i64 (string-compare prefix ".") 0 && lt-i64 (string-compare prefix "/") 0 in
     if scope == "" then fresh-serial w (if worker then prefix else cat ["@", prefix])
-    else (Writer (next + 1) globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode sites) inlining) blk,
+    else (Writer (next + 1) globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode sites) inlining) blk ptrs ibounds,
       if worker then cat [scope, prefix, nat-to-string next] else cat ["@\"", scope, ".", prefix, nat-to-string next, "\""])
 request-demand: Demand -> Writer -> Writer
 request-demand demand w = case w of
-  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode sites) inlining) blk ->
+  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode sites) inlining) blk ptrs ibounds ->
     let key = demand-key demand in case hash-map-lookup key keys of
       Some found -> w
       None -> let queue = WorkerQueue (arraylist-push pending (runtime-source-demand demand w)) (hash-map-insert key () keys) dictionaries scope serial unit-mode sites in
-        Writer next globals code errors layouts (RuntimeContext datas bounds rigids queue inlining) blk
+        Writer next globals code errors layouts (RuntimeContext datas bounds rigids queue inlining) blk ptrs ibounds
 demand-worker: String -> List Nat -> Writer -> Writer
 demand-worker name classes w = request-demand (Demand name classes) w
 runtime-source-owner: Writer -> Option CoreDefinition
@@ -99,9 +99,9 @@ runtime-source-demand demand writer = case writer.globals.source-trace of
       SourceDemand demand (source-worker (symbol key) kind public original saved patterns bounds rigids trace)
 runtime-source-worker: SourceWorker -> Writer -> Writer
 runtime-source-worker worker writer = case writer of
-  Writer next (GlobalOutput output defined shared trace) code errors layouts context block -> case trace of
+  Writer next (GlobalOutput output defined shared trace) code errors layouts context block ptrs ibounds -> case trace of
     None -> writer
-    Some actual -> Writer next (GlobalOutput output defined shared (Some (source-emission-worker worker actual))) code errors layouts context block
+    Some actual -> Writer next (GlobalOutput output defined shared (Some (source-emission-worker worker actual))) code errors layouts context block ptrs ibounds
 shaped-allocation: Writer -> String -> String -> Nat -> BlockShape -> Writer
 shaped-allocation w pointer bytes kind description =
   let entry = if kind == 1 then "@cinch_alloc_ctor" else "@cinch_alloc_shaped"
@@ -168,8 +168,8 @@ register-site sp w = case w.context.queue of
 
 with-call-sites: (Nat, String, List String) -> Writer -> Writer
 with-call-sites sites w = case w of
-  Writer next globals code errors layouts (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) plan) block ->
-    Writer next globals code errors layouts (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode sites) plan) block
+  Writer next globals code errors layouts (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) plan) block ptrs ibounds ->
+    Writer next globals code errors layouts (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode sites) plan) block ptrs ibounds
 
 -- Both queue drivers finish a demand here, before any parallel merge.
 finish-call-sites: Writer -> Writer
@@ -822,8 +822,8 @@ match-pattern-with-tag hoisted body-opt pattern value failed w = if not (word-ty
       (done, bindings) -> (done, (Borrowed id ty value) : bindings)
     CPTuple sp ty fields ->
       if fields-are-dead body-opt fields then (w, [])
-      else let (ready, pointer) = fresh w "%ptr" in
-        match-fields-for body-opt fields pointer 0 failed (insn5 ready "  " pointer " = inttoptr i64 " value " to ptr")
+      else let (ready, pointer) = inttoptr-word w value in
+        match-fields-for body-opt fields pointer 0 failed ready
     CPConstructor sp ty name actuals sc fields ->
       if decision-word-type (shared-pattern-carrier ty) && (name == "b.Yes" || name == "b.No") && erased-decision-fields fields then
         (case hoisted of
@@ -850,8 +850,7 @@ match-pattern-with-tag hoisted body-opt pattern value failed w = if not (word-ty
                          continue-if-cmp loaded "i64" "eq" actual (nat-to-string tag) failed) in
                    if fields-are-dead body-opt fields then (checked, [])
                    else
-                     let (ready, pointer) = fresh checked "%ptr" in
-                     let pointed = insn5 ready "  " pointer " = inttoptr i64 " value " to ptr" in
+                     let (pointed, pointer) = inttoptr-word checked value in
                      (case layout of
                        TransparentData field bytes align | bytes < 8 -> match-transparent fields pointer bytes align failed pointed
                        other -> match-fields-for body-opt fields pointer 0 failed pointed))
@@ -867,8 +866,7 @@ match-pattern-with-tag hoisted body-opt pattern value failed w = if not (word-ty
                 let checked = continue-if-cmp loaded "i64" "eq" actual (nat-to-string tag) failed in
                 if fields-are-dead body-opt fields then (checked, [])
                 else
-                  let (ready, pointer) = fresh checked "%ptr" in
-                  let pointed = insn5 ready "  " pointer " = inttoptr i64 " value " to ptr" in
+                  let (pointed, pointer) = inttoptr-word checked value in
                   match-fields-for body-opt fields pointer 0 failed pointed
               other -> (refuse w sp "constructor pattern has no defining runtime declaration", []))
             None -> (refuse w sp "constructor pattern has no defining runtime declaration", []))

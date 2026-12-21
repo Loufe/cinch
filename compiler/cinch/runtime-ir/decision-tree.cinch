@@ -20,7 +20,7 @@ import text/show (int-to-string, nat-to-string)
 
 import cinch/core/grind/simplex (erased-pattern)
 import cinch/core/ops (CoreClause)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CPAs, CPChar, CPConstructor, CPDone, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CorePattern, CoreTerm, NicheCtor, NicheNanF64, NicheNullary, NichePacked, NichePayload, NichePtr, NicheShifted, PackedField, TransparentData, UnboxedData, ValueData, ValueField, core-data-constructors, core-data-layout)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CCase, CCast, CDischarge, CForget, CGuard, CIf, CLet, CPAs, CPChar, CPConstructor, CPDone, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CProved, CRefine, CRefineProof, CRequire, CWith, CorePattern, CoreTerm, NicheCtor, NicheNanF64, NicheNullary, NichePacked, NichePayload, NichePtr, NicheShifted, PackedField, TransparentData, UnboxedData, ValueData, ValueField, core-data-constructors, core-data-layout)
 import cinch/elaboration (checked-scheme)
 import cinch/object (object-constructor-layout)
 import cinch/type (scheme-params, shared-pattern-carrier)
@@ -29,7 +29,7 @@ import cinch/type/syntax (UType)
 import cinch/runtime-ir/cache (Borrowed, Local, SymbolEquality)
 import cinch/runtime-ir/alloc (decimal, emit-load-at, materialize-value-ptr, read-slot, request-demand, string-pattern, symbol-literal)
 import cinch/runtime-ir/llvm (check-niche-range, check-not-sentinels, constructor-tag-for-ptr, constructor-tag-inline, continue-if-cmp, count-op, emit-niche-unpack-field, emit-phi-join, external-binding, field-slot-words, is-single-ctor-data, niche-ctor-lookup, niche-nullary-sentinels, niche-word-literal, pattern-is-dead, prepare-match, runtime-number, wide-literal)
-import cinch/runtime-ir/plan (Writer, active-niche-layout, arg-word-classes, base, call, cat, char-word, constructor, continue-if, data-declaration, decision-word-type, erased-decision-fields, fresh, immediate-literal, insn-parts, insn2, insn5, insn6, line, line-label, named, number, pattern-type, raw-integer, row-guarded, source-scheme-classes, type-arg-list, value-llvm, wide-scalar, word-type, writer-program)
+import cinch/runtime-ir/plan (Writer, active-niche-layout, arg-word-classes, base, call, cat, char-word, constructor, continue-if, data-declaration, decision-word-type, erased-decision-fields, fresh, immediate-literal, insn-parts, insn2, insn5, insn6, inttoptr-word, line, line-label, named, number, pattern-type, raw-integer, row-guarded, source-scheme-classes, type-arg-list, value-llvm, wide-scalar, word-type, writer-program)
 
 export dtree-compile-expr, dtree-compile-tail, dtree-compile-clauses, tuple-root-types
 
@@ -926,10 +926,9 @@ ensure-occ-ptr w tab cache occ-id = case lookup-str occ-id (cache.ec-ptrs) of
   Some ptr -> (w, cache, ptr)
   None -> case ensure-occ-val w tab cache occ-id of
     (w1, c1, val) ->
-      let (w2, ptr) = fresh w1 "%ptr"
-          w3 = insn5 w2 "  " ptr " = inttoptr i64 " val " to ptr"
+      let (w2, ptr) = inttoptr-word w1 val
           c2 = EmitCache (c1.ec-vals) ((occ-id, ptr) : c1.ec-ptrs) (c1.ec-tags)
-      in (w3, c2, ptr)
+      in (w2, c2, ptr)
 
 #[diverges]
 ensure-occ-val: Writer -> OccTable -> EmitCache -> Nat -> (Writer, EmitCache, String)
@@ -1042,15 +1041,13 @@ emit-binary-test w pat value failed = case pat of
             None ->
               if is-single-ctor-data d then w
               else
-                let (w1, ptr) = fresh w "%ptr"
-                    w2 = insn5 w1 "  " ptr " = inttoptr i64 " value " to ptr"
+                let (w2, ptr) = inttoptr-word w value
                 in case constructor-tag-for-ptr w2 ty ptr of
                   (loaded, actual) -> continue-if-cmp loaded "i64" "eq" actual (nat-to-string tag) failed
         None -> w
       None -> case ctor-tag-str w pat of
         Some tag-str ->
-          let (w1, ptr) = fresh w "%ptr"
-              w2 = insn5 w1 "  " ptr " = inttoptr i64 " value " to ptr"
+          let (w2, ptr) = inttoptr-word w value
           in case constructor-tag-for-ptr w2 ty ptr of
             (loaded, actual) -> continue-if-cmp loaded "i64" "eq" actual tag-str failed
         None -> w
@@ -1154,6 +1151,77 @@ count-dag-refs nid dag refs = case hash-map-lookup nid refs of
         DTSwitchImm _ branches def-id -> count-dag-refs def-id dag (count-branch-refs branches dag r1)
         DTTestPat _ _ _ ok-id fail-id -> count-dag-refs fail-id dag (count-dag-refs ok-id dag r1)
 
+-- Count how many emitted DTLeaf sites reference each arm index.
+-- Each unique reachable shareable node is visited once so single-site arms
+-- (even inside a shared node block) can be inlined directly without a trampoline.
+alts-may-use-fail-label: CoreTerm -> Bool
+alts-may-use-fail-label alts = case alts of
+  CAlternative _ _ body rest -> term-may-use-fail-label body || alts-may-use-fail-label rest
+  other -> False
+
+term-may-use-fail-label: CoreTerm -> Bool
+term-may-use-fail-label term = case term of
+  CGuard _ _ _ _ -> True
+  CLet _ _ _ _ _ _ body -> term-may-use-fail-label body
+  CWith _ _ _ _ body -> term-may-use-fail-label body
+  CIf _ _ _ yes no -> term-may-use-fail-label yes || term-may-use-fail-label no
+  CCase _ _ _ alts -> alts-may-use-fail-label alts
+  CProved _ _ _ body -> term-may-use-fail-label body
+  CRefine _ _ _ body -> term-may-use-fail-label body
+  CRefineProof _ _ _ body -> term-may-use-fail-label body
+  CForget _ _ body -> term-may-use-fail-label body
+  CCast _ _ body -> term-may-use-fail-label body
+  CRequire _ _ body -> term-may-use-fail-label body
+  CDischarge _ _ _ _ body -> term-may-use-fail-label body
+  other -> False
+
+arm-ref-count-of: Nat -> HashMap Nat Nat -> Nat
+arm-ref-count-of idx counts = case hash-map-lookup idx counts of
+  Some c -> c
+  None -> 0
+
+#[diverges]
+count-branch-arm-refs: List SwitchBranch -> DTreeDag -> HashMap Nat Nat -> (HashMap Nat Nat, HashMap Nat Nat) -> (HashMap Nat Nat, HashMap Nat Nat)
+count-branch-arm-refs bs dag node-refs st = case bs of
+  [] -> st
+  b : rest -> count-branch-arm-refs rest dag node-refs (count-arm-refs (b.sb-node) dag node-refs st)
+
+#[diverges]
+count-arm-refs: Nat -> DTreeDag -> HashMap Nat Nat -> (HashMap Nat Nat, HashMap Nat Nat) -> (HashMap Nat Nat, HashMap Nat Nat)
+count-arm-refs nid dag node-refs (visited, acounts) = case hash-map-lookup nid (dag.dag-nodes) of
+  None -> (visited, acounts)
+  Some node ->
+    if is-shareable-node node && is-some (hash-map-lookup nid visited) then (visited, acounts)
+    else
+      let v1 = if is-shareable-node node then hash-map-insert nid 1 visited else visited
+      in case node of
+        DTFail -> (v1, acounts)
+        DTLeaf idx _ ->
+          let cur = arm-ref-count-of idx acounts
+          in (v1, hash-map-insert idx (cur + 1) acounts)
+        DTGuard _ _ fb -> count-arm-refs fb dag node-refs (v1, acounts)
+        DTSwitchBoxed _ _ _ _ branches def-opt ->
+          let st2 = count-branch-arm-refs branches dag node-refs (v1, acounts)
+          in case def-opt of
+            Some def-id -> count-arm-refs def-id dag node-refs st2
+            None -> st2
+        DTSwitchBool _ tt ft ->
+          count-arm-refs ft dag node-refs (count-arm-refs tt dag node-refs (v1, acounts))
+        DTSwitchNiche2 _ _ _ hit-id miss-id ->
+          count-arm-refs miss-id dag node-refs (count-arm-refs hit-id dag node-refs (v1, acounts))
+        DTSwitchImm _ branches def-id ->
+          count-arm-refs def-id dag node-refs (count-branch-arm-refs branches dag node-refs (v1, acounts))
+        DTTestPat _ _ _ ok-id fail-id ->
+          count-arm-refs fail-id dag node-refs (count-arm-refs ok-id dag node-refs (v1, acounts))
+
+emit-leaf-body: (List Local -> Writer -> String -> CoreTerm -> (Writer, Option (String, String))) -> List Local -> Writer -> CoreTerm -> (Writer, Option (String, String))
+emit-leaf-body emit-leaf arm-locals w body =
+  if term-may-use-fail-label body then
+    let (w1, leaf-fail) = fresh w "dtunreach"
+    in case emit-leaf arm-locals w1 leaf-fail body of
+      (w2, phi-opt) -> (line (line-label w2 leaf-fail) "  unreachable", phi-opt)
+  else emit-leaf arm-locals w "" body
+
 intersect-assoc: List (Nat, String) -> List (List (Nat, String)) -> List (Nat, String)
 intersect-assoc base rest =
   filter (\(k, v) -> all (\m -> case lookup-str k m of Some v2 -> v2 == v; None -> False) rest) base
@@ -1211,8 +1279,8 @@ format-switch-entries items = case items of
     cat ["\n  i64 ", b.sb-key, ", label %", lbl, format-switch-entries rest]
 
 #[diverges]
-emit-dtree-ref: (List Local -> Writer -> String -> CoreTerm -> (Writer, Option (String, String))) -> List Local -> String -> List PreparedArm -> OccTable -> DTreeDag -> HashMap Nat Nat -> EmitCache -> EmitAcc -> Nat -> EmitAcc
-emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs cache acc nid =
+emit-dtree-ref: (List Local -> Writer -> String -> CoreTerm -> (Writer, Option (String, String))) -> List Local -> String -> List PreparedArm -> OccTable -> DTreeDag -> HashMap Nat Nat -> HashMap Nat Nat -> EmitCache -> EmitAcc -> Nat -> EmitAcc
+emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs cache acc nid =
   case hash-map-lookup nid (dag.dag-nodes) of
     None -> EmitAcc (line (acc.ea-writer) "  unreachable") (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)
     Some node ->
@@ -1222,11 +1290,11 @@ emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs cache acc nid =
             w1 = insn2 w "  br label %" (node-label arm-base nid)
             edge = NodeIncoming nid pred-blk cache
         in EmitAcc w1 (acc.ea-incomings) (edge : acc.ea-node-edges) (acc.ea-phis)
-      else emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs cache acc node
+      else emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs arm-refs cache acc node
 
 #[diverges]
-emit-dtree-body: (List Local -> Writer -> String -> CoreTerm -> (Writer, Option (String, String))) -> List Local -> String -> List PreparedArm -> OccTable -> DTreeDag -> HashMap Nat Nat -> EmitCache -> EmitAcc -> DTree -> EmitAcc
-emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs cache acc node =
+emit-dtree-body: (List Local -> Writer -> String -> CoreTerm -> (Writer, Option (String, String))) -> List Local -> String -> List PreparedArm -> OccTable -> DTreeDag -> HashMap Nat Nat -> HashMap Nat Nat -> EmitCache -> EmitAcc -> DTree -> EmitAcc
+emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs arm-refs cache acc node =
   let w = acc.ea-writer in
   case node of
     DTFail ->
@@ -1237,12 +1305,20 @@ emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs cache acc node 
         let needed = needed-arm-vars arm
         in case materialize-binds w tab cache needed binds of
           (w1, _, regs) ->
-            let pred-blk = w1.block
-                w2 = insn2 w1 "  br label %" (arm-label arm-base idx)
-                inc = ArmIncoming idx pred-blk regs
-            in EmitAcc w2 (inc : acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)
+            if arm-ref-count-of idx arm-refs == 1 then
+              let bound-locals = map (\(id, ty) -> Borrowed id ty (lookup-reg-in id regs)) needed
+                  arm-locals = bound-locals <> leaf-locals
+              in case emit-leaf-body emit-leaf arm-locals w1 (arm.pa-body) of
+                (w2, phi-opt) ->
+                  let phis1 = case phi-opt of Some p -> p : acc.ea-phis; None -> acc.ea-phis
+                  in EmitAcc w2 (acc.ea-incomings) (acc.ea-node-edges) phis1
+            else
+              let pred-blk = w1.block
+                  w2 = insn2 w1 "  br label %" (arm-label arm-base idx)
+                  inc = ArmIncoming idx pred-blk regs
+              in EmitAcc w2 (inc : acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)
     DTGuard idx binds fallback-id -> case find-arm idx arms of
-      None -> emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs cache acc fallback-id
+      None -> emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs cache acc fallback-id
       Some arm ->
         let needed = needed-arm-vars arm
         in case materialize-binds w tab cache needed binds of
@@ -1254,7 +1330,7 @@ emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs cache acc node 
               (w3, phi-opt) ->
                 let phis1 = case phi-opt of Some p -> p : acc.ea-phis; None -> acc.ea-phis
                     w4 = line-label w3 fail-lbl
-                in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc w4 (acc.ea-incomings) (acc.ea-node-edges) phis1) fallback-id
+                in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc w4 (acc.ea-incomings) (acc.ea-node-edges) phis1) fallback-id
     DTSwitchBool occ tt-id ft-id ->
       case ensure-occ-val w tab cache occ of
         (w1, c1, val) ->
@@ -1262,8 +1338,8 @@ emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs cache acc node 
               (w3, tlbl) = fresh w2 "dtbt"
               (w4, flbl) = fresh w3 "dtbf"
               w5 = insn6 (insn5 w4 "  " cmp " = icmp eq i64 " val ", 1") "  br i1 " cmp ", label %" tlbl ", label %" flbl
-              acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label w5 tlbl) (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) tt-id
-          in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label (acc1.ea-writer) flbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) ft-id
+              acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label w5 tlbl) (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) tt-id
+          in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label (acc1.ea-writer) flbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) ft-id
     DTSwitchNiche2 occ nc-hit ctors hit-id miss-id ->
       case ensure-occ-val w tab cache occ of
         (w1, c1, val) -> case nc-hit of
@@ -1272,17 +1348,17 @@ emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs cache acc node 
                 (w3, hlbl) = fresh w2 "dtnh"
                 (w4, mlbl) = fresh w3 "dtnm"
                 w5 = insn6 (insn6 w4 "  " cmp " = icmp eq i64 " val ", " (niche-word-literal False sentinel)) "  br i1 " cmp ", label %" hlbl ", label %" mlbl
-                acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label w5 hlbl) (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) hit-id
-            in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label (acc1.ea-writer) mlbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) miss-id
+                acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label w5 hlbl) (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) hit-id
+            in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label (acc1.ea-writer) mlbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) miss-id
           other ->
             let (w2, mlbl) = fresh w1 "dtnm"
                 w3 = emit-niche-ctor-test w2 ctors nc-hit val mlbl
-                acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc w3 (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) hit-id
-            in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label (acc1.ea-writer) mlbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) miss-id
+                acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc w3 (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) hit-id
+            in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label (acc1.ea-writer) mlbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) miss-id
     DTSwitchBoxed occ ty _ exhaustive branches def-opt ->
       case (exhaustive, branches, def-opt) of
         (True, [b0], _) ->
-          emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs cache acc (b0.sb-node)
+          emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs cache acc (b0.sb-node)
         other ->
           case ensure-occ-tag w tab cache occ ty of
             (w1, c1, tag-reg) ->
@@ -1292,28 +1368,28 @@ emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs cache acc node 
                       (w3, l0) = fresh w2 "dtc"
                       (w4, l1) = fresh w3 "dtc"
                       w5 = insn6 (insn6 w4 "  " cmp " = icmp eq i64 " tag-reg ", " (b0.sb-key)) "  br i1 " cmp ", label %" l0 ", label %" l1
-                      acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label w5 l0) (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) (b0.sb-node)
-                  in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label (acc1.ea-writer) l1) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) (b1.sb-node)
+                      acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label w5 l0) (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) (b0.sb-node)
+                  in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label (acc1.ea-writer) l1) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) (b1.sb-node)
                 (False, [b0], Some def-id) ->
                   let (w2, cmp) = fresh w1 "%v"
                       (w3, l0) = fresh w2 "dtc"
                       (w4, def-lbl) = fresh w3 "dtdef"
                       w5 = insn6 (insn6 w4 "  " cmp " = icmp eq i64 " tag-reg ", " (b0.sb-key)) "  br i1 " cmp ", label %" l0 ", label %" def-lbl
-                      acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label w5 l0) (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) (b0.sb-node)
-                  in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label (acc1.ea-writer) def-lbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) def-id
+                      acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label w5 l0) (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) (b0.sb-node)
+                  in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label (acc1.ea-writer) def-lbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) def-id
                 other2 ->
                   let (w2, def-lbl) = fresh w1 "dtdef"
                   in case alloc-case-labels w2 branches of
                     (w3, labeled) ->
                       let w4 = insn-parts w3 ["  switch i64 ", tag-reg, ", label %", def-lbl, " [", format-switch-entries labeled, "\n]"]
-                          acc1 = emit-switch-cases emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc w4 (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) labeled
+                          acc1 = emit-switch-cases emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc w4 (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) labeled
                           w-def = line-label (acc1.ea-writer) def-lbl
                       in case def-opt of
                         None -> EmitAcc (line w-def "  unreachable") (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)
-                        Some def-id -> emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc w-def (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) def-id
+                        Some def-id -> emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc w-def (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) def-id
     DTSwitchImm occ branches def-id ->
       case branches of
-        [] -> emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs cache acc def-id
+        [] -> emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs cache acc def-id
         [b0] ->
           case ensure-occ-val w tab cache occ of
             (w1, c1, val) ->
@@ -1321,8 +1397,8 @@ emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs cache acc node 
                   (w3, l0) = fresh w2 "dtc"
                   (w4, def-lbl) = fresh w3 "dtdef"
                   w5 = insn6 (insn6 w4 "  " cmp " = icmp eq i64 " val ", " (b0.sb-key)) "  br i1 " cmp ", label %" l0 ", label %" def-lbl
-                  acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label w5 l0) (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) (b0.sb-node)
-              in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label (acc1.ea-writer) def-lbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) def-id
+                  acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label w5 l0) (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) (b0.sb-node)
+              in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label (acc1.ea-writer) def-lbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) def-id
         many ->
           case ensure-occ-val w tab cache occ of
             (w1, c1, val) ->
@@ -1330,27 +1406,27 @@ emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs cache acc node 
               in case alloc-case-labels w2 many of
                 (w3, labeled) ->
                   let w4 = insn-parts w3 ["  switch i64 ", val, ", label %", def-lbl, " [", format-switch-entries labeled, "\n]"]
-                      acc1 = emit-switch-cases emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc w4 (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) labeled
-                  in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label (acc1.ea-writer) def-lbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) def-id
+                      acc1 = emit-switch-cases emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc w4 (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) labeled
+                  in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label (acc1.ea-writer) def-lbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) def-id
     DTTestPat occ pat _ ok-id fail-id ->
       case ensure-occ-val w tab cache occ of
         (w1, c1, val) ->
           let (w2, fail-lbl) = fresh w1 "dtfail"
               w3 = emit-binary-test w2 pat val fail-lbl
-              acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc w3 (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) ok-id
-          in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs c1 (EmitAcc (line-label (acc1.ea-writer) fail-lbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) fail-id
+              acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc w3 (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) ok-id
+          in emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs c1 (EmitAcc (line-label (acc1.ea-writer) fail-lbl) (acc1.ea-incomings) (acc1.ea-node-edges) (acc1.ea-phis)) fail-id
 
 #[diverges]
-emit-switch-cases: (List Local -> Writer -> String -> CoreTerm -> (Writer, Option (String, String))) -> List Local -> String -> List PreparedArm -> OccTable -> DTreeDag -> HashMap Nat Nat -> EmitCache -> EmitAcc -> List (String, SwitchBranch) -> EmitAcc
-emit-switch-cases emit-leaf leaf-locals arm-base arms tab dag refs cache acc items = case items of
+emit-switch-cases: (List Local -> Writer -> String -> CoreTerm -> (Writer, Option (String, String))) -> List Local -> String -> List PreparedArm -> OccTable -> DTreeDag -> HashMap Nat Nat -> HashMap Nat Nat -> EmitCache -> EmitAcc -> List (String, SwitchBranch) -> EmitAcc
+emit-switch-cases emit-leaf leaf-locals arm-base arms tab dag refs arm-refs cache acc items = case items of
   [] -> acc
   (lbl, b) : rest ->
-    let acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs cache (EmitAcc (line-label (acc.ea-writer) lbl) (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) (b.sb-node)
-    in emit-switch-cases emit-leaf leaf-locals arm-base arms tab dag refs cache acc1 rest
+    let acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms tab dag refs arm-refs cache (EmitAcc (line-label (acc.ea-writer) lbl) (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) (b.sb-node)
+    in emit-switch-cases emit-leaf leaf-locals arm-base arms tab dag refs arm-refs cache acc1 rest
 
 #[diverges]
-emit-shared-nodes: (List Local -> Writer -> String -> CoreTerm -> (Writer, Option (String, String))) -> List Local -> String -> List PreparedArm -> OccTable -> DTreeDag -> HashMap Nat Nat -> Nat -> EmitAcc -> EmitAcc
-emit-shared-nodes emit-leaf leaf-locals arm-base arms tab dag refs rem acc =
+emit-shared-nodes: (List Local -> Writer -> String -> CoreTerm -> (Writer, Option (String, String))) -> List Local -> String -> List PreparedArm -> OccTable -> DTreeDag -> HashMap Nat Nat -> HashMap Nat Nat -> Nat -> EmitAcc -> EmitAcc
+emit-shared-nodes emit-leaf leaf-locals arm-base arms tab dag refs arm-refs rem acc =
   if rem == 0 then acc
   else
     let nid = rem - 1
@@ -1362,9 +1438,9 @@ emit-shared-nodes emit-leaf leaf-locals arm-base arms tab dag refs rem acc =
               _ : _ ->
                 let shared-cache = intersect-caches edges
                     w1 = line-label (acc.ea-writer) (node-label arm-base nid)
-                in emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs shared-cache (EmitAcc w1 (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) node
+                in emit-dtree-body emit-leaf leaf-locals arm-base arms tab dag refs arm-refs shared-cache (EmitAcc w1 (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)) node
           other -> acc
-    in emit-shared-nodes emit-leaf leaf-locals arm-base arms tab dag refs nid next-acc
+    in emit-shared-nodes emit-leaf leaf-locals arm-base arms tab dag refs arm-refs nid next-acc
 
 emit-shared-leaves: (List Local -> Writer -> String -> CoreTerm -> (Writer, Option (String, String))) -> List Local -> String -> List PreparedArm -> EmitAcc -> EmitAcc
 emit-shared-leaves emit-leaf leaf-locals arm-base rem acc = case rem of
@@ -1375,15 +1451,14 @@ emit-shared-leaves emit-leaf leaf-locals arm-base rem acc = case rem of
       [] -> emit-shared-leaves emit-leaf leaf-locals arm-base rest acc
       _ : _ ->
         let needed = needed-arm-vars arm
-            (w1, leaf-fail) = fresh (line-label (acc.ea-writer) (arm-label arm-base (arm.pa-idx))) "dtunreach"
-        in case bind-arm-locals w1 needed edges of
-          (w2, bound-locals) ->
+            w0 = line-label (acc.ea-writer) (arm-label arm-base (arm.pa-idx))
+        in case bind-arm-locals w0 needed edges of
+          (w1, bound-locals) ->
             let arm-locals = bound-locals <> leaf-locals
-            in case emit-leaf arm-locals w2 leaf-fail (arm.pa-body) of
-              (w3, phi-opt) ->
-                let w4 = line (line-label w3 leaf-fail) "  unreachable"
-                    phis1 = case phi-opt of Some p -> p : acc.ea-phis; None -> acc.ea-phis
-                in emit-shared-leaves emit-leaf leaf-locals arm-base rest (EmitAcc w4 (acc.ea-incomings) (acc.ea-node-edges) phis1)
+            in case emit-leaf-body emit-leaf arm-locals w1 (arm.pa-body) of
+              (w2, phi-opt) ->
+                let phis1 = case phi-opt of Some p -> p : acc.ea-phis; None -> acc.ea-phis
+                in emit-shared-leaves emit-leaf leaf-locals arm-base rest (EmitAcc w2 (acc.ea-incomings) (acc.ea-node-edges) phis1)
 
 -- ---------------------------------------------------------------------------
 -- Entry points for match.cinch (expr) & tail.cinch (tail & clauses)
@@ -1466,6 +1541,7 @@ dtree-compile-expr eval-arm locals w hoisted-tag roots leaf-locals result-ty alt
         None -> None
         Some (root-id, final-tab, final-dag, _) ->
           let refs = count-dag-refs root-id final-dag hash-map-empty
+              (_, arm-refs) = count-arm-refs root-id final-dag refs (hash-map-empty, hash-map-empty)
               (w2, arm-base) = fresh w1 "dt"
               (w3, joined) = fresh w2 "casejoin"
               init-cache = init-emit-cache hoisted-tag (number-roots roots 0)
@@ -1476,8 +1552,8 @@ dtree-compile-expr eval-arm locals w hoisted-tag roots leaf-locals result-ty alt
                         jumped = insn2 done "  br label %" joined
                     in (jumped, Some (word, pred-blk))
               acc0 = EmitAcc w3 [] [] []
-              acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms final-tab final-dag refs init-cache acc0 root-id
-              acc2 = emit-shared-nodes emit-leaf leaf-locals arm-base arms final-tab final-dag refs (final-dag.dag-next) acc1
+              acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms final-tab final-dag refs arm-refs init-cache acc0 root-id
+              acc2 = emit-shared-nodes emit-leaf leaf-locals arm-base arms final-tab final-dag refs arm-refs (final-dag.dag-next) acc1
               acc3 = emit-shared-leaves emit-leaf leaf-locals arm-base arms acc2
           in Some (emit-phi-join (acc3.ea-writer) joined result-ty (acc3.ea-phis))
 
@@ -1492,12 +1568,13 @@ dtree-compile-tail eval-tail locals w hoisted-tag roots leaf-locals alternatives
         None -> None
         Some (root-id, final-tab, final-dag, _) ->
           let refs = count-dag-refs root-id final-dag hash-map-empty
+              (_, arm-refs) = count-arm-refs root-id final-dag refs (hash-map-empty, hash-map-empty)
               (w2, arm-base) = fresh w1 "dt"
               init-cache = init-emit-cache hoisted-tag (number-roots roots 0)
               emit-leaf = \arm-ls w0 fail-lbl body -> (eval-tail arm-ls w0 fail-lbl body, None)
               acc0 = EmitAcc w2 [] [] []
-              acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms final-tab final-dag refs init-cache acc0 root-id
-              acc2 = emit-shared-nodes emit-leaf leaf-locals arm-base arms final-tab final-dag refs (final-dag.dag-next) acc1
+              acc1 = emit-dtree-ref emit-leaf leaf-locals arm-base arms final-tab final-dag refs arm-refs init-cache acc0 root-id
+              acc2 = emit-shared-nodes emit-leaf leaf-locals arm-base arms final-tab final-dag refs arm-refs (final-dag.dag-next) acc1
               acc3 = emit-shared-leaves emit-leaf leaf-locals arm-base arms acc2
           in Some (acc3.ea-writer)
 
@@ -1550,11 +1627,12 @@ dtree-compile-clauses eval-tail prefix w offset clauses =
         None -> None
         Some (root-id, final-tab, final-dag, _) ->
           let refs = count-dag-refs root-id final-dag hash-map-empty
+              (_, arm-refs) = count-arm-refs root-id final-dag refs (hash-map-empty, hash-map-empty)
               (w2, arm-base) = fresh w1 "dt"
               init-cache = EmitCache root-vals [] []
               emit-leaf = \arm-ls w0 fail-lbl body -> (eval-tail arm-ls w0 fail-lbl body, None)
               acc0 = EmitAcc w2 [] [] []
-              acc1 = emit-dtree-ref emit-leaf prefix arm-base arms final-tab final-dag refs init-cache acc0 root-id
-              acc2 = emit-shared-nodes emit-leaf prefix arm-base arms final-tab final-dag refs (final-dag.dag-next) acc1
+              acc1 = emit-dtree-ref emit-leaf prefix arm-base arms final-tab final-dag refs arm-refs init-cache acc0 root-id
+              acc2 = emit-shared-nodes emit-leaf prefix arm-base arms final-tab final-dag refs arm-refs (final-dag.dag-next) acc1
               acc3 = emit-shared-leaves emit-leaf prefix arm-base arms acc2
           in Some (acc3.ea-writer)
