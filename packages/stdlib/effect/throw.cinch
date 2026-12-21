@@ -9,30 +9,30 @@
 --     canonical label hashes and compose cleanly with nested `catch` prompts.
 import data/core (Result, Ok, Err, List, Nil)
 import data/string (String)
-export Witness, WithWitnesses, witnessed, strip-witnesses, witnesses
-export SerSink (..), ErasedAttachment (..), AttachmentValue, TraceMask (..)
-export Throw, Throwable, throwable-tag, throwable-attachment, caught-cause, metadata-segment, throw, try-result, try-throw, Trace (..), TraceSegment (..), Caught (..), caught-error, caught-trace, ErrorReport (..), error-report-message, error-report-trace, error-report-payload, empty-trace
+export Witness, WithWitnesses, witnessed, strip, witnesses
+export SerSink (..), ErasedAttachment (..), AttachmentValue, Mask (..)
+export Throw, Throwable, tag, attachment, cause, metadata, throw, try-result, try-throw, Trace (..), Segment (..), Caught (..), error, caught-trace, ErrorReport (..), message, error-report-trace, payload, empty
 
 signature Throwable a
-  throwable-attachment: a -> ErasedAttachment
+  attachment: a -> ErasedAttachment
 
 -- A more specific instance can supply a typed constructor and its writer.
 -- Keep the original value even when there is no codec for this type.
 resolve instance ThrowableDefault: Throwable a
-  | fallback: a ~ a => throwable-attachment value = OpaqueAttachment (\visit -> visit value)
+  | fallback: a ~ a => attachment value = OpaqueAttachment (\visit -> visit value)
 
-throwable-tag: forall a. Throwable a => a -> String
-throwable-tag value = case strip-witnesses (throwable-attachment value) of
+tag: forall a. Throwable a => a -> String
+tag value = case strip (attachment value) of
   MkAttachment key _ _ -> key
   OpaqueAttachment _ -> "error"
   RedactedAttachment -> "<redacted>"
   WitnessedAttachment _ _ -> "error"
 
-caught-cause: forall a. Throwable a => a -> Trace -> TraceSegment
-caught-cause error trace = Cause (throwable-attachment error) trace
+cause: forall a. Throwable a => a -> Trace -> Segment
+cause error trace = Cause (attachment error) trace
 
-metadata-segment: forall a. Throwable a => a -> TraceSegment
-metadata-segment value = Metadata (throwable-attachment value)
+metadata: forall a. Throwable a => a -> Segment
+metadata value = Metadata (attachment value)
 
 effect Throw (e: Type)
   throw: forall a. Throwable e => e -> [Throw e] a
@@ -80,9 +80,9 @@ open data Witness (scope = world)
 data WithWitnesses a
   | WithWitnesses: a -> List Witness -> WithWitnesses a
 
-strip-witnesses: ErasedAttachment -> ErasedAttachment
-strip-witnesses entry = case entry of
-  WitnessedAttachment inner _ -> strip-witnesses inner
+strip: ErasedAttachment -> ErasedAttachment
+strip entry = case entry of
+  WitnessedAttachment inner _ -> strip inner
   _ -> entry
 
 witnesses: ErasedAttachment -> List Witness
@@ -91,39 +91,39 @@ witnesses entry = case entry of
   _ -> Nil
 
 instance WithEvidence: Throwable a => Throwable (WithWitnesses a)
-  throwable-attachment payload = case payload of
-    WithWitnesses value ws -> case throwable-attachment value of
+  attachment payload = case payload of
+    WithWitnesses value ws -> case attachment value of
       RedactedAttachment -> RedactedAttachment
       entry -> WitnessedAttachment entry ws
 
 witnessed: forall a. (a -> List Witness) -> a -> WithWitnesses a
 witnessed pack value = WithWitnesses value (pack value)
 
-data TraceMask
-  | TraceMask
+data Mask
+  | Mask
 
-instance Throwable_TraceMask: Throwable TraceMask
-  throwable-attachment _ = RedactedAttachment
+instance Throwable_TraceMask: Throwable Mask
+  attachment _ = RedactedAttachment
 
 -- | One captured trace segment. The trace value threaded into `catch`
 -- binds a list of these; an empty trace has no frames.
-data TraceSegment
-  | MkTraceSegment: String -> I64 -> I64 -> TraceSegment
+data Segment
+  | MkTraceSegment: String -> I64 -> I64 -> Segment
   -- Period in frames and number of omitted whole cycles. Both ends remain.
-  | RepeatedFrames: I64 -> I64 -> TraceSegment
+  | RepeatedFrames: I64 -> I64 -> Segment
   -- Location of the using statement whose cleanup ran during unwind.
-  | CleanupReceipt: String -> I64 -> I64 -> TraceSegment
-  | Metadata: ErasedAttachment -> TraceSegment
-  | Cause: ErasedAttachment -> Trace -> TraceSegment
+  | CleanupReceipt: String -> I64 -> I64 -> Segment
+  | Metadata: ErasedAttachment -> Segment
+  | Cause: ErasedAttachment -> Trace -> Segment
 
 data Trace
-  | MkTrace: List TraceSegment -> Trace
+  | MkTrace: List Segment -> Trace
 
 data Caught e
   | MkCaught: e -> Trace -> Caught e
 
-caught-error: forall e. Caught e -> e
-caught-error c = case c of MkCaught e _ -> e
+error: forall e. Caught e -> e
+error c = case c of MkCaught e _ -> e
 
 caught-trace: forall e. Caught e -> Trace
 caught-trace c = case c of MkCaught _ tr -> tr
@@ -131,14 +131,14 @@ caught-trace c = case c of MkCaught _ tr -> tr
 data ErrorReport repr
   | MkErrorReport: String -> Trace -> repr -> ErrorReport repr
 
-error-report-message: forall repr. ErrorReport repr -> String
-error-report-message report = case report of MkErrorReport message _ _ -> message
+message: forall repr. ErrorReport repr -> String
+message report = case report of MkErrorReport message _ _ -> message
 
 error-report-trace: forall repr. ErrorReport repr -> Trace
 error-report-trace report = case report of MkErrorReport _ trace _ -> trace
 
-error-report-payload: forall repr. ErrorReport repr -> repr
-error-report-payload report = case report of MkErrorReport _ _ payload -> payload
+payload: forall repr. ErrorReport repr -> repr
+payload report = case report of MkErrorReport _ _ payload -> payload
 
-empty-trace: Trace
-empty-trace = MkTrace Nil
+empty: Trace
+empty = MkTrace Nil
