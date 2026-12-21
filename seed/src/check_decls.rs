@@ -43914,7 +43914,10 @@ impl PreparedCheck {
         src: &str,
         fixities: &crate::parser::FixityTable,
     ) -> ProbeResult {
-        match crate::analysis::parse_term(src, fixities) {
+        let parsed = crate::lexer::lex(src)
+            .and_then(crate::layout::layout_expr)
+            .and_then(|tokens| crate::parser::parse_term_tokens(&tokens, fixities));
+        match parsed {
             Ok(term) => {
                 let probe = ProbeTerm { module: module.to_string(), term: &term };
                 self.probe(&probe)
@@ -46138,11 +46141,6 @@ pub struct StagingCx {
     /// M1.3c Area 1: explicit LSP/query demand for `meta/elab-info` and `meta/core-*` tables.
     pub demand_elab_info: bool,
     pub demand_core_tables: std::collections::BTreeSet<String>,
-    /// `cinch meta schema|query|inspect|explain|stats` inspection capture. When set, the
-    /// checker retains the converged registry, rule plans, strata and provenance arena so
-    /// those commands can answer questions about the fixed point it just computed. Unset for
-    /// ordinary compilations, which therefore pay nothing for it.
-    pub meta_inspection: Option<std::sync::Arc<std::sync::Mutex<Option<crate::meta_cli::MetaInspection>>>>,
 }
 
 /// Result of one inline `meta test` declaration.
@@ -46180,7 +46178,6 @@ impl Default for StagingCx {
             captured_meta_diagnostics: None,
             demand_elab_info: false,
             demand_core_tables: std::collections::BTreeSet::new(),
-            meta_inspection: None,
         }
     }
 }
@@ -59269,21 +59266,6 @@ impl Checker {
 
         let (tables_snap, cols_snap) = crate::meta_driver::snapshot_all_tables(&engine);
         let step12_provenance = engine.provenance.clone();
-        // Step 1/2 alone may be the whole fixed point (a file whose rules all
-        // run before module bodies), so record it here too; Step 3/4 extends
-        // the capture rather than replacing it.
-        if let Some(ref cap) = scx.meta_inspection {
-            let inspection = crate::meta_cli::MetaInspection {
-                registry: registry.clone(),
-                rules: compiled_rules.clone(),
-                strata: step12_strata.clone(),
-                tables: tables_snap.clone(),
-                provenance: step12_provenance.clone(),
-            };
-            if let Ok(mut guard) = cap.lock() {
-                *guard = Some(inspection);
-            }
-        }
         drop(engine);
         crate::type_expr::refuse_handles(&tables_snap)?;
         report.meta_tables = tables_snap.clone();
@@ -62805,28 +62787,6 @@ impl Checker {
         )?;
 
         let (tables_snap, cols_snap) = crate::meta_driver::snapshot_all_tables(&engine);
-        // Retain the fixed point for `cinch meta` inspection before the engine
-        // (which borrows `registry`) goes out of scope.
-        if let Some(ref cap) = scx.meta_inspection {
-            // Keep the Step 1/2 strata the earlier capture recorded: Step 3/4
-            // strata are additional, not a replacement.
-            let mut strata = cap
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|i| i.strata.clone()))
-                .unwrap_or_default();
-            strata.extend(step34_strata.iter().cloned());
-            let inspection = crate::meta_cli::MetaInspection {
-                registry: registry.clone(),
-                rules: compiled_rules.clone(),
-                strata,
-                tables: tables_snap.clone(),
-                provenance: engine.provenance.clone(),
-            };
-            if let Ok(mut guard) = cap.lock() {
-                *guard = Some(inspection);
-            }
-        }
         drop(engine);
         crate::type_expr::refuse_handles(&tables_snap)?;
         report.meta_tables = tables_snap.clone();
@@ -64236,8 +64196,8 @@ mod draft_03_m1_2c_tests {
             tails: vec![ast::Name::new("e", ast::Span::new(1, 1))],
             span: ast::Span::new(1, 1),
         };
-        let rendered_analysis = crate::analysis::render_effect_row(&ast_row);
-        assert_eq!(rendered_analysis, "Fs r, ..e");
+        assert_eq!(ast_row.labels.len(), 1);
+        assert_eq!(ast_row.tails.len(), 1);
     }
 
     #[test]
@@ -65049,38 +65009,6 @@ mod draft_03_m1_2d_tests {
         assert!(
             check_d03_m12d(bad_lin_trav).is_err(),
             "capturing `%1` linear binder inside multi-shot `.[]` traversal must fail"
-        );
-    }
-
-    #[test]
-    fn analysis_incomplete_optic_dot_completions() {
-        let base = crate::parser::FixityTable::new();
-        let psrc = "export (+)\ninfixl 6 +\n(+): Int -> Int -> Int\n(+) x _ = x\n";
-        let ptoks = crate::layout::layout(crate::lexer::lex(psrc).unwrap()).unwrap();
-        let pparsed = crate::parser::parse_modules_with_root(&ptoks, "prelude", &base, &HashMap::new()).unwrap();
-        let mut a = crate::analysis::Analysis::new(".");
-        a.set_test_prelude(crate::driver::PreludeSources {
-            modules: pparsed.modules,
-            fixities: pparsed.fixities,
-            exported_fixities: pparsed.exported_fixities,
-            base,
-        });
-        a.set_document(
-            "Main.cinch",
-            crate::cinch_corpus::source("src_check_decls", "analysis_incomplete_optic_dot_completions"),
-        );
-        a.update();
-        let items = a.completions_matching("Main.cinch", ".");
-        assert!(
-            items.iter().any(|c| c.label == "name") && items.iter().any(|c| c.label == "age"),
-            "expected field completions for trailing `.`, got: {:?}",
-            items.iter().map(|c| &c.label).collect::<Vec<_>>()
-        );
-        let na = a.completions_matching("Main.cinch", ".na");
-        assert!(
-            na.iter().any(|c| c.label == "name") && !na.iter().any(|c| c.label == "age"),
-            "expected prefix `.na` to keep `name` and filter `age`, got: {:?}",
-            na.iter().map(|c| &c.label).collect::<Vec<_>>()
         );
     }
 

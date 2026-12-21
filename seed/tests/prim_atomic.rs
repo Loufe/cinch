@@ -83,7 +83,7 @@ fn prim_atomic_mem_contract_audit_and_tcb_allowlist_pass() {
     );
 
     // 2. CLI `cinch verify-prims --audit-unsafe packages/stdlib/prim/atomic.cinch` exits 0.
-    let cinch_bin = env!("CARGO_BIN_EXE_cinch");
+    let cinch_bin = common::stage3_cli::stage3_compiler();
     let cli_out = Command::new(cinch_bin)
         .arg("verify-prims")
         .arg("--audit-unsafe")

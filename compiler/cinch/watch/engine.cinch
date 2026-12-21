@@ -1,0 +1,121 @@
+-- | cinch/watch/engine: reusable filesystem snapshot, glob/suffix filtering,
+-- and content-deduplicated change detection for `cinch watch` and `cinch hotpatch`.
+
+import algebra/semigroup ((<>))
+import cinch/interface (sha256-hex)
+import data/bool (not)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/list (List, any, reverse)
+import data/option (Option, None, Some)
+import data/path (Path, path-from-string, path-join, path-to-string)
+import effect/fs (FileKind, FileIsDirectory, FileIsFile, file-meta-kind, fs-list, fs-metadata, fs-read)
+import text/scan (string-contains, string-ends-with, string-starts-with)
+
+export WatchFilter (..), WatchDelta (..)
+export default-watch-filter, snapshot-tree, diff-snapshots, matches-watch-filter
+
+data WatchFilter = {
+  wf-suffixes: List String,
+  wf-globs: List String,
+  wf-ignores: List String,
+  wf-default-ignores: Bool,
+}
+
+data WatchDelta = {
+  wd-changed: List String,
+  wd-removed: List String,
+}
+
+default-watch-filter: WatchFilter
+default-watch-filter = WatchFilter ["cinch", "toml"] [] [] True
+
+is-default-ignored: String -> Bool
+is-default-ignored name =
+  name == ".git" || name == ".jj" || name == "target" || name == "build"
+    || name == "node_modules" || string-ends-with ".swp" name
+    || string-ends-with "~" name || string-starts-with ".#" name
+
+matches-suffixes: List String -> String -> Bool
+matches-suffixes suffixes path = case suffixes of
+  [] -> True
+  _ -> any (\ext -> string-ends-with ("." <> ext) path || string-ends-with ext path) suffixes
+
+matches-watch-filter: WatchFilter -> String -> Bool
+matches-watch-filter flt path =
+  if flt.wf-default-ignores && any is-default-ignored (split-slashes path) then False
+  else if any (\ig -> string-contains ig path) flt.wf-ignores then False
+  else matches-suffixes flt.wf-suffixes path
+
+split-slashes: String -> List String
+split-slashes s = split-slash-chars (unpack s) [] []
+
+split-slash-chars: List Char -> List Char -> List String -> List String
+split-slash-chars cs cur acc = case cs of
+  [] -> reverse (pack (reverse cur) : acc)
+  c : rest ->
+    if c == '/' then split-slash-chars rest [] (pack (reverse cur) : acc)
+    else split-slash-chars rest (c : cur) acc
+
+-- | Recursively snapshot matching files under `root` mapped to their SHA-256 hex digest.
+#[diverges]
+snapshot-tree: WatchFilter -> String -> [IO] HashMap String String
+snapshot-tree flt root = snapshot-dir flt (path-from-string root) "" hash-map-empty
+
+#[diverges]
+snapshot-dir: WatchFilter -> Path -> String -> HashMap String String -> [IO] HashMap String String
+snapshot-dir flt dir rel acc = case fs-list dir of
+  Err _ -> acc
+  Ok names -> snapshot-entries flt dir rel names acc
+
+#[diverges]
+snapshot-entry: WatchFilter -> Path -> String -> String -> HashMap String String -> [IO] HashMap String String
+snapshot-entry flt dir rel nm acc =
+  if flt.wf-default-ignores && is-default-ignored nm then acc
+  else
+    let full = path-join dir (path-from-string nm) in
+    let child-rel = if rel == "" then nm else rel <> "/" <> nm in
+    case fs-metadata full of
+      Err _ -> acc
+      Ok metadata -> snapshot-entry-kind flt full child-rel (file-meta-kind metadata) acc
+
+#[diverges]
+snapshot-entry-kind: WatchFilter -> Path -> String -> FileKind -> HashMap String String -> [IO] HashMap String String
+snapshot-entry-kind flt full child-rel kind acc = case kind of
+  FileIsDirectory -> snapshot-dir flt full child-rel acc
+  FileIsFile ->
+    if not (matches-watch-filter flt child-rel) then acc
+    else case fs-read full of
+      Err _ -> acc
+      Ok bs -> hash-map-insert (path-to-string full) (sha256-hex bs) acc
+  _ -> acc
+
+#[diverges]
+snapshot-entries: WatchFilter -> Path -> String -> List String -> HashMap String String -> [IO] HashMap String String
+snapshot-entries flt dir rel names acc = case names of
+  [] -> acc
+  nm : rest -> do
+    next <- snapshot-entry flt dir rel nm acc
+    snapshot-entries flt dir rel rest next
+
+-- | Compute changed and removed paths between two snapshots.
+diff-snapshots: HashMap String String -> HashMap String String -> WatchDelta
+diff-snapshots prev curr =
+  let curr-entries = hash-map-to-list curr
+      prev-entries = hash-map-to-list prev
+      changed = find-changed prev curr-entries []
+      removed = find-removed curr prev-entries []
+  in WatchDelta changed removed
+
+find-changed: HashMap String String -> List (String, String) -> List String -> List String
+find-changed prev entries acc = case entries of
+  [] -> reverse acc
+  (path, digest) : rest -> case hash-map-lookup path prev of
+    Some old | old == digest -> find-changed prev rest acc
+    _ -> find-changed prev rest (path : acc)
+
+find-removed: HashMap String String -> List (String, String) -> List String -> List String
+find-removed curr entries acc = case entries of
+  [] -> reverse acc
+  (path, _) : rest -> case hash-map-lookup path curr of
+    Some _ -> find-removed curr rest acc
+    None -> find-removed curr rest (path : acc)

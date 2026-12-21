@@ -216,7 +216,7 @@ fn verify_codegen_proves_real_networking_prelude_modules() {
                         command
                     }
                     None => {
-                        let mut command = Command::new(env!("CARGO_BIN_EXE_cinch"));
+                        let mut command = Command::new(common::stage3_cli::stage3_compiler());
                         command.arg("verify-codegen");
                         command
                     }
@@ -287,7 +287,7 @@ fn verify_codegen_catches_pod_and_dma_llvm_tampering() {
                 String::from_utf8_lossy(&out.stderr));
             if let Some(receipts) = std::env::var_os("CINCH_TEST_INVOCATIONS") {
                 std::fs::create_dir_all(&receipts).expect("create invocation receipts");
-                use cinch::lsp::Json;
+                use cinch::json_util::Json;
                 let source = std::fs::read_to_string(&entry).expect("read verification source");
                 let receipt = Json::obj(vec![
                     ("invocation", Json::obj(vec![

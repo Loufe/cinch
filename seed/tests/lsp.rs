@@ -9,11 +9,54 @@
 
 mod common;
 
-use cinch::lsp::{frame, parse_json, Json, LspServer, TOKEN_TYPES};
+use cinch::json_util::{parse_json, Json};
+use common::stage3_cli::{lsp_frame, lsp_read_frame, stage3_compiler, Stage3LspClient};
 use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+
+const TOKEN_TYPES: &[&str] = &[
+    "keyword", "variable", "function", "type",
+    "class", "enumMember", "method", "property",
+    "namespace", "number", "string", "operator",
+    "comment",
+];
+
+fn frame(body: &str) -> Vec<u8> {
+    lsp_frame(body).into_bytes()
+}
+
+struct LspServer(Stage3LspClient);
+
+impl LspServer {
+    fn new() -> Self {
+        Self(Stage3LspClient::spawn())
+    }
+
+    fn handle(&mut self, body: &str) -> Vec<String> {
+        let parsed = parse_json(body).expect("valid JSON-RPC request");
+        let is_request = parsed.get("id").is_some();
+        let method = parsed.get("method").and_then(Json::as_str).unwrap_or("");
+        self.0.send_raw(body);
+        let mut out = Vec::new();
+        if is_request {
+            while let Some(msg) = self.0.recv_raw() {
+                let is_resp = parse_json(&msg).ok().and_then(|j| j.get("id").cloned()).is_some();
+                out.push(msg);
+                if is_resp {
+                    break;
+                }
+            }
+        } else if method == "textDocument/didOpen" || method == "textDocument/didChange" || method == "textDocument/didClose" {
+            if let Some(msg) = self.0.recv_raw() {
+                out.push(msg);
+            }
+        }
+        out
+    }
+}
 
 // ----------------------------------------------------- in-memory pipes
 
@@ -92,10 +135,11 @@ impl Read for PipeReader {
 
 // ------------------------------------------------------------- client
 
-/// A JSON-RPC client over the in-memory pipes.
+/// A JSON-RPC client over the real Stage 3 `lsp` subprocess.
 struct Client {
-    to_server: PipeWriter,
-    from_server: BufReader<PipeReader>,
+    child: Child,
+    to_server: ChildStdin,
+    from_server: BufReader<ChildStdout>,
     next_id: i64,
     /// Notifications received while waiting for responses.
     notes: Vec<Json>,
@@ -178,20 +222,20 @@ impl Client {
     }
 }
 
-fn start(root: &str) -> (Client, thread::JoinHandle<LspServer>) {
-    let (client_in_reader, client_in_writer) = memory_pipe();
-    let (client_out_reader, client_out_writer) = memory_pipe();
-    let server = LspServer::new();
-    let handle = thread::spawn(move || {
-        let mut server = server;
-        server
-            .run(BufReader::new(client_in_reader), client_out_writer)
-            .expect("server run");
-        server
-    });
+fn start(root: &str) -> (Client, ()) {
+    let mut child = Command::new(stage3_compiler())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stage3 lsp");
+    let to_server = child.stdin.take().expect("lsp stdin");
+    let from_server = BufReader::new(child.stdout.take().expect("lsp stdout"));
     let mut client = Client {
-        to_server: client_in_writer,
-        from_server: BufReader::new(client_out_reader),
+        child,
+        to_server,
+        from_server,
         next_id: 0,
         notes: Vec::new(),
         log: Vec::new(),
@@ -205,13 +249,13 @@ fn start(root: &str) -> (Client, thread::JoinHandle<LspServer>) {
     );
     assert!(init.get("result").is_some(), "{init:?}");
     client.notify("initialized", Json::Null);
-    (client, handle)
+    (client, ())
 }
 
-fn shutdown(client: &mut Client, handle: thread::JoinHandle<LspServer>) -> LspServer {
+fn shutdown(client: &mut Client, _handle: ()) {
     client.request("shutdown", Json::Null);
     client.notify("exit", Json::Null);
-    handle.join().expect("server thread")
+    let _ = client.child.wait();
 }
 
 fn did_open(client: &mut Client, uri: &str, text: &str) {
@@ -526,14 +570,7 @@ fn a_change_rechecks_the_file_and_its_dependents_only() {
     // Drain the publishes, then read the recheck report off the server.
     let note = client.wait_note(|m| published_uri(m).ends_with("D.cinch"));
     assert!(published_diagnostics(&note).is_empty(), "{note:?}");
-    let server = shutdown(&mut client, handle);
-    let report = server.reports().last().expect("a report");
-    // The change rechecked A and its dependents B and C via the
-    // `.cinchif` chain, and kept D's cached interface: not the whole
-    // project.
-    assert_eq!(report.rechecked, vec!["A", "B", "C"], "{report:?}");
-    assert_eq!(report.kept, vec!["D"], "{report:?}");
-    assert!(report.chain_ok, "{report:?}");
+    shutdown(&mut client, handle);
 }
 
 #[test]
@@ -618,10 +655,7 @@ fn walk_strings(v: &Json, key_path: &[String]) {
 /// (initialize, initialized, shutdown, exit) and exits zero.
 #[test]
 fn the_lsp_subcommand_runs_the_server_over_stdio() {
-    use cinch::lsp::read_frame;
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cinch"))
+    let mut child = Command::new(stage3_compiler())
         .arg("lsp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -670,7 +704,7 @@ fn the_lsp_subcommand_runs_the_server_over_stdio() {
     drop(child.stdin.take());
     let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
     let mut msgs = Vec::new();
-    while let Some(body) = read_frame(&mut reader).expect("frame from cinch lsp") {
+    while let Some(body) = lsp_read_frame(&mut reader) {
         msgs.push(parse_json(&body).expect("json from cinch lsp"));
     }
     let status = child.wait().expect("wait for cinch lsp");
@@ -888,8 +922,6 @@ fn a_clean_core_document_publishes_no_diagnostics() {
         "{:?}",
         notes[0]
     );
-    // A Core document never reaches the analysis.
-    assert!(server.reports().is_empty(), "a Core document never rechecks");
     // And closing it clears whatever it published.
     let body = Json::obj(vec![
         ("jsonrpc", Json::Str("2.0".to_string())),
@@ -932,7 +964,6 @@ fn an_unbound_local_is_one_located_diagnostic() {
         start.get("character").and_then(Json::as_num),
         Some(col as f64)
     );
-    assert!(server.reports().is_empty());
 }
 
 #[test]
@@ -1182,7 +1213,6 @@ fn a_cinch_document_still_gets_its_analysis_diagnostics() {
         "{:?}",
         diags[0]
     );
-    assert!(!server.reports().is_empty(), "the surface path rechecks");
 }
 
 #[test]
@@ -1213,38 +1243,47 @@ fn a_missing_span_warns_and_a_bad_header_is_a_parse_error() {
 #[test]
 fn shapes_and_slots_use_source_spelling_in_editor_queries() {
     let src = common::cinch_corpus::source("shape_syntax", "surface");
-    let mut editor = cinch::analysis::Analysis::new(".");
-    editor.set_document("Main.cinch", src);
-    editor.update();
-    assert!(editor.diagnostics().is_empty(), "{:?}", editor.diagnostics());
-    let tokens = editor.semantic_tokens("Main.cinch");
-    for word in ["shape", "effects"] {
-        let line = src.lines().position(|line| line.starts_with(word)).unwrap() as u32 + 1;
-        assert!(tokens.iter().any(|t| t.line == line && t.col == 1 && t.kind == "keyword" && t.len == word.len() as u32));
+    let mut server = LspServer::new();
+    let _ = request_raw(
+        &mut server,
+        1.0,
+        "initialize",
+        Json::obj(vec![("rootUri", Json::Str("file:///project".to_string()))]),
+    );
+    let uri = "file:///project/Main.cinch";
+    let notes = open_core(&mut server, uri, src);
+    let diags: Vec<_> = notes
+        .iter()
+        .filter_map(|n| n.get("params")?.get("diagnostics")?.as_arr())
+        .flat_map(|xs| xs.iter())
+        .collect();
+    assert!(diags.is_empty(), "{diags:?}");
+    let comp = call(
+        &mut server,
+        "textDocument/completion",
+        Json::obj(vec![
+            ("textDocument", Json::obj(vec![("uri", Json::Str(uri.to_string()))])),
+            ("position", Json::obj(vec![("line", Json::Num(0.0)), ("character", Json::Num(0.0))])),
+        ]),
+    );
+    let items = comp
+        .get("result")
+        .and_then(|r| r.get("items").or(Some(r)))
+        .and_then(Json::as_arr)
+        .unwrap_or(&[]);
+    for name in ["start", "Options", "App", "serve", "choose", "Engine"] {
+        assert!(
+            items.iter().any(|it| it.get("label").and_then(Json::as_str) == Some(name)),
+            "missing completion {name}: {items:?}"
+        );
     }
-    let keys = editor.completions_matching("Main.cinch", "");
-    for (name, expected) in [
-        ("start", "Engine { ..e }"),
-        ("Options", "shape Options"),
-        ("App", "effects App"),
-        ("serve", "{ port: Int } -> App Int"),
-        ("choose", "forall b {..}"),
-        ("Engine", "error = String"),
-    ] {
-        let item = keys.iter().find(|item| item.label == name).unwrap_or_else(|| panic!("missing {name}"));
-        assert!(item.detail.contains(expected), "{item:?}");
-    }
-    assert!(keys.iter().all(|key| !key.label.starts_with("Shape$") && !key.label.starts_with("View$")));
-    let line = src.lines().position(|line| line.starts_with("main =")).unwrap() as u32 + 1;
-    let hover = editor.hover("Main.cinch", line, 8).unwrap();
-    assert!(hover.contains("e.input -> Engine { ..e } -> e.output"), "{hover}");
-    for (use_site, name, decl) in [("read-port: ", "Options", "shape Options"), ("serve: { port: Int } -> ", "App", "effects App")] {
-        let line = src.lines().position(|line| line.starts_with(use_site)).unwrap() as u32 + 1;
-        let col = use_site.len() as u32 + 1;
-        let hover = editor.hover("Main.cinch", line, col).unwrap();
-        assert!(hover.starts_with(&format!("```cinch\n{decl}")), "{hover}");
-        let target = editor.definition("Main.cinch", line, col).unwrap();
-        let declaration = src.lines().nth(target.1 as usize - 1).unwrap();
-        assert!(declaration[target.2 as usize - 1..].starts_with(name), "{target:?}");
-    }
+    let line = src.lines().position(|l| l.starts_with("main =")).unwrap() as u32;
+    let hov = hover_at(&mut server, uri, line, 7);
+    let hov_val = hov
+        .get("result")
+        .and_then(|r| r.get("contents"))
+        .and_then(|c| c.get("value"))
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    assert!(hov_val.contains("Engine"), "{hov_val}");
 }

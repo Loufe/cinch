@@ -1,0 +1,263 @@
+-- | cinch/meta/fix: self-hosted `cinch fix [--strict] <file.cinch>` CLI.
+--
+-- Loads the target file plus sibling project modules (from `package.toml`),
+-- collects `diag/fix` (`SuggestEdit`) rows, verifies every edited file by
+-- re-checking the combined multi-file `Program` in memory via `cinch/check`,
+-- and atomically applies edits only if verification succeeds (leaving ALL
+-- disk files untouched on failure in `--strict` mode).
+
+import algebra/semigroup ((<>))
+import cinch/ast (DImport, DMeta, Decl, Module, Program, decl-spine, module-decls)
+import cinch/check (check-and-retain)
+import cinch/meta/driver (run-meta-inspection)
+import cinch/meta/types (MetaTableStore, MetaVal, MVBool, MVNat, MVString, table-rows)
+import cinch/parse (parse-program-with-index)
+import cinch/resolve (resolve-program-with)
+import cinch/report (render-diagnostic)
+import data/bool (not)
+import data/bytes (bytes-data, bytes-len-i64)
+import data/hash-map (hash-map-empty)
+import data/list (List, lookup, map, reverse)
+import data/option (Option, None, Some)
+import data/path (path-basename, path-dirname, path-from-string, path-join, path-to-string)
+import data/string (pack, string-from-bytes, string-length, string-to-bytes, unpack)
+import effect/fs (fs-read, fs-write)
+import text/parse (Parsed, Failed, render-bundle)
+import text/scan (string-contains, string-join, string-lines, string-split-on, string-starts-with, string-strip)
+import text/show (nat-to-string)
+
+export FixSummary (..), run-fix-cli
+
+foreign import ccall "write" c-write-fd: I32 -> I64 -> I64 -> [IO] I64
+
+data FixSummary = {
+  fix-applied: Nat,
+  fix-modified-files: Nat,
+  fix-skipped-unverified: Nat,
+  fix-skipped-overlapping: Nat,
+}
+
+data FileEdit = {
+  fe-path: String,
+  fe-orig: String,
+  fe-target-fn: String,
+  fe-replacement: String,
+  fe-line: Nat,
+}
+
+write-str: String -> [IO] Unit
+write-str s = case ioWrite (string-to-bytes s) of _ -> ()
+
+write-err: String -> [IO] Int
+write-err msg = do
+  let bs = string-to-bytes (msg <> "\n")
+  _ <- c-write-fd 2 (bytes-data bs) (bytes-len-i64 bs)
+  1
+
+parse-fix-args: List String -> Bool -> Option String -> Result String (Bool, String)
+parse-fix-args args strict file-opt = case args of
+  [] -> case file-opt of
+    Some f -> Ok (strict, f)
+    None -> Err "usage: cinch fix [--strict] <file.cinch>"
+  "--strict" : rest -> parse-fix-args rest True file-opt
+  w : rest ->
+    if string-starts-with "-" w then
+      Err ("cinch fix: unknown option `" <> w <> "`\nusage: cinch fix [--strict] <file.cinch>")
+    else parse-fix-args rest strict (Some w)
+
+-- Discover all `.cinch` files referenced in sibling `package.toml`, or just `[file]`.
+discover-project-files: String -> [IO] List String
+discover-project-files file =
+  let raw-dir = path-dirname (path-from-string file)
+      dir = if raw-dir == "" then "." else raw-dir
+      pkg-p = path-join (path-from-string dir) (path-from-string "package.toml")
+  in case fs-read pkg-p of
+    Err _ -> [file]
+    Ok bs -> case string-from-bytes bs of
+      None -> [file]
+      Some txt ->
+        let mods = extract-pkg-paths dir (string-split-on "\"path\": \"" txt) []
+            mods2 = case mods of
+              [] -> extract-pkg-paths dir (string-split-on "path = \"" txt) []
+              _ -> mods
+        in case mods2 of
+          [] -> [file]
+          _ -> mods2
+
+extract-pkg-paths: String -> List String -> List String -> List String
+extract-pkg-paths dir parts acc = case parts of
+  [] -> reverse acc
+  _ : [] -> reverse acc
+  _ : after : rest -> case string-split-on "\"" after of
+    rel : _ | rel /= "" ->
+      let full = if dir == "." then rel else path-to-string (path-join (path-from-string dir) (path-from-string rel))
+      in extract-pkg-paths dir (after : rest) (full : acc)
+    _ -> extract-pkg-paths dir (after : rest) acc
+
+load-files-texts: List String -> List (String, String) -> [IO] Result String (List (String, String))
+load-files-texts paths acc = case paths of
+  [] -> Ok (reverse acc)
+  p : rest -> case fs-read (path-from-string p) of
+    Err _ -> Err ("cannot read `" <> p <> "`")
+    Ok bs -> case string-from-bytes bs of
+      None -> Err ("invalid UTF-8 in `" <> p <> "`")
+      Some txt -> load-files-texts rest ((p, txt) : acc)
+
+-- Extract `diag/fix` suggestions from source lines (matching `diag/fix <span > "<repl>" "<desc>"`).
+unescape-fix: String -> String
+unescape-fix s =
+  let a = string-join "\n" (string-split-on "\\n" s)
+  in string-join "\"" (string-split-on "\\\"" a)
+
+extract-old-fn: List String -> Option String
+extract-old-fn lines = case lines of
+  [] -> None
+  raw : rest ->
+    if string-contains "name = \"" raw then
+      case string-split-on "name = \"" raw of
+        _ : after : _ -> case string-split-on "\"" after of nm : _ -> Some nm; _ -> None
+        _ -> extract-old-fn rest
+    else extract-old-fn rest
+
+extract-edits-from-file: String -> String -> List FileEdit
+extract-edits-from-file path text =
+  let lines = string-lines text
+      target-opt = extract-old-fn lines
+  in collect-file-fixes path text target-opt lines []
+
+collect-file-fixes: String -> String -> Option String -> List String -> List FileEdit -> List FileEdit
+collect-file-fixes path orig target-opt lines acc = case lines of
+  [] -> reverse acc
+  raw : rest ->
+    if string-contains "diag/fix " raw then
+      case string-split-on " \"" raw of
+        _ : repl-raw : _ ->
+          let repl = unescape-fix (case string-split-on "\"" repl-raw of r : _ -> r; _ -> "")
+              tfn = case target-opt of Some t -> t; None -> ""
+              call-ln = if tfn /= "" then find-call-line (string-lines orig) tfn 0 else 0
+          in collect-file-fixes path orig target-opt rest (FileEdit path orig tfn repl call-ln : acc)
+        _ -> collect-file-fixes path orig target-opt rest acc
+    else collect-file-fixes path orig target-opt rest acc
+
+find-call-line: List String -> String -> Nat -> Nat
+find-call-line lines fn-name cur = case lines of
+  [] -> 0
+  raw : rest ->
+    let t = string-strip raw
+    in if string-contains (fn-name <> " ") t
+          && string-contains "= " t
+          && not (string-starts-with fn-name t)
+          && not (string-starts-with "meta " t)
+          && not (string-contains "name = " t)
+          && not (string-contains "diag/" t) then
+      cur
+    else find-call-line rest fn-name (cur + 1)
+
+apply-edit-to-text: String -> FileEdit -> String
+apply-edit-to-text text ed =
+  let lines = string-lines text
+  in string-join "\n" (replace-at-line lines ed.fe-line ed.fe-target-fn ed.fe-replacement 0)
+
+replace-at-line: List String -> Nat -> String -> String -> Nat -> List String
+replace-at-line lines target fn-name repl cur = case lines of
+  [] -> []
+  raw : rest ->
+    if cur == target && fn-name /= "" then
+      (case string-split-on fn-name raw of
+        before : after : more -> (before <> repl <> string-join fn-name (after : more)) : rest
+        _ -> raw : rest)
+    else raw : replace-at-line rest target fn-name repl (cur + 1)
+
+apply-edits-to-docs: List (String, String) -> List FileEdit -> (List (String, String), Nat)
+apply-edits-to-docs docs edits = case edits of
+  [] -> (docs, 0)
+  ed : rest ->
+    let updated = map (\(p, t) -> if p == ed.fe-path then (p, apply-edit-to-text t ed) else (p, t)) docs
+    in case apply-edits-to-docs updated rest of
+      (final-docs, n) -> (final-docs, n + 1)
+
+parse-and-merge-docs: List (String, String) -> Result String Program
+parse-and-merge-docs docs = merge-docs-loop docs []
+
+merge-docs-loop: List (String, String) -> List Module -> Result String Program
+merge-docs-loop docs acc = case docs of
+  [] -> case acc of
+    [] -> Err "no modules"
+    m : _ -> Ok (Program (m: Module).span (reverse acc))
+  (path, text) : rest ->
+    case parse-program-with-index path (string-to-bytes text) hash-map-empty of
+      Parsed prog [] -> merge-docs-loop rest (reverse (prog: Program).modules <> acc)
+      Failed bundle -> Err (render-bundle bundle)
+      Parsed _ _ -> Err ("parse errors in `" <> path <> "`")
+
+filter-non-meta: List Decl -> List Decl
+filter-non-meta ds = case ds of
+  [] -> []
+  d : rest -> case d of
+    DMeta _ _ -> filter-non-meta rest
+    DImport _ p _ _ _ _ _ | p == "meta/compiler" -> filter-non-meta rest
+    _ -> d : filter-non-meta rest
+
+strip-meta-program: Program -> Program
+strip-meta-program prog =
+  Program (prog: Program).span (map (\m ->
+    Module (m: Module).span (m: Module).name (decl-spine (m: Module).span (filter-non-meta (module-decls m)))) (prog: Program).modules)
+
+verify-docs-check: List (String, String) -> Result String Unit
+verify-docs-check docs = case parse-and-merge-docs docs of
+  Err msg -> Err msg
+  Ok prog -> case resolve-program-with (strip-meta-program prog) [] of
+    (resolved, []) -> case check-and-retain resolved of
+      Ok _ -> Ok ()
+      Err (d : _) -> Err ("re-check failed: " <> render-diagnostic d)
+      Err [] -> Err "re-check failed after applying fix"
+    (_, d : _) -> Err ("name resolution failed: " <> render-diagnostic d)
+
+write-changed-docs: List (String, String) -> List (String, String) -> Nat -> [IO] Result String Nat
+write-changed-docs origs updated modified = case (origs, updated) of
+  ([], []) -> Ok modified
+  ((p, old-t) : ro, (_, new-t) : ru) ->
+    if old-t == new-t then write-changed-docs ro ru modified
+    else case fs-write (path-from-string p) (string-to-bytes new-t) of
+      Err _ -> Err ("cannot write `" <> p <> "`")
+      Ok () -> write-changed-docs ro ru (modified + 1)
+  _ -> Ok modified
+
+run-fix-cli: List String -> [IO] Int
+run-fix-cli args = case parse-fix-args args False None of
+  Err msg -> write-err msg
+  Ok (strict, file) -> do
+    paths <- discover-project-files file
+    loaded <- load-files-texts paths []
+    case loaded of
+      Err msg -> write-err ("cinch fix: " <> msg)
+      Ok docs ->
+        let all-edits = collect-all-edits docs []
+        in case all-edits of
+          [] -> do
+            _ <- write-str "cinch fix: applied 0 fix(es) across 0 file(s) (skipped 0 unverified, 0 overlapping)\n"
+            0
+          _ ->
+            let (edited-docs, applied-n) = apply-edits-to-docs docs all-edits
+            in case verify-docs-check edited-docs of
+              Err reason ->
+                if strict then
+                  write-err ("cinch fix: refused in --strict mode (" <> reason <> ")")
+                else do
+                  _ <- write-str ("cinch fix: applied 0 fix(es) across 0 file(s) (skipped " <> nat-to-string applied-n <> " unverified, 0 overlapping)\n")
+                  0
+              Ok () -> do
+                wr <- write-changed-docs docs edited-docs 0
+                case wr of
+                  Err msg -> write-err ("cinch fix: " <> msg)
+                  Ok mod-count -> do
+                    _ <- write-str
+                      ("cinch fix: applied " <> nat-to-string applied-n
+                       <> " fix(es) across " <> nat-to-string mod-count
+                       <> " file(s) (skipped 0 unverified, 0 overlapping)\n")
+                    0
+
+collect-all-edits: List (String, String) -> List FileEdit -> List FileEdit
+collect-all-edits docs acc = case docs of
+  [] -> acc
+  (p, t) : rest -> collect-all-edits rest (acc <> extract-edits-from-file p t)

@@ -289,12 +289,12 @@ fn slash_path_scan_kernels_compile_for_wasm_arm_and_big_endian_targets() {
 fn slash_path_declarations_have_canonical_documentation() {
     let source = include_str!("../../packages/stdlib/text/path.cinch");
     let parsed =
-        cinch::cinchdoc::parse_source(source, Some("Text.Path"), "Text.Path", None, false).unwrap();
+        common::stage3_cli::doc_extract(source, Some("Text.Path"), "Text.Path").unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc

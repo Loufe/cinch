@@ -126,14 +126,14 @@ parse-serve-request line = case parse-json "<serve-object>" (string-to-bytes lin
       _ -> Err "malformed serve-object request"
   _ -> Err "invalid JSON in serve-object request"
 
-read-layer-delta: forall r. String -> [IO r] Result String Json
+read-layer-delta: String -> [IO] Result String Json
 read-layer-delta file = case fs-read (path-from-string file) of
   Err _ -> Err ("cannot read layer delta: " <> file)
   Ok bytes -> case parse-json file bytes of
     Parsed doc [] -> Ok doc
     _ -> Err ("invalid JSON in layer delta: " <> file)
 
-load-single-layer: forall r. LayerRef -> [IO r] Result String CachedLayer
+load-single-layer: LayerRef -> [IO] Result String CachedLayer
 load-single-layer ref = case read-package-documents (ref.ref-cpk) of
   Err msg -> Err ("cannot read layer package: " <> msg)
   Ok [single] ->
@@ -151,10 +151,9 @@ load-single-layer ref = case read-package-documents (ref.ref-cpk) of
 -- Populate the cache outside the per-request arena. Layer documents
 -- and their parsed field syntax have the same worker lifetime.
 data WorkerCache = { layers: HashMap String CachedLayer, contracts: ContractCache }
-load-request-layers: forall r.
-  List LayerRef ->
+load-request-layers: List LayerRef ->
   WorkerCache ->
-  [IO r] Result String (List CachedLayer, WorkerCache)
+  [IO] Result String (List CachedLayer, WorkerCache)
 load-request-layers refs cache = case refs of
   [] -> Ok ([], cache)
   ref : rest -> case (if ref.ref-pending then None else hash-map-lookup (ref.ref-key) (cache.layers)) of
@@ -210,14 +209,14 @@ request-indexes prior layers previous = case layers of
           Err message -> Err message
           Ok (final, suffix) -> Ok (final, LayerPrefix (layer.layer-key) next : suffix)
 
-await-delta: forall r. String -> [IO r] Result String Json
+await-delta: String -> [IO] Result String Json
 await-delta file = do
   _ <- ioWrite (string-to-bytes "{\"await\":true}\n")
   case read-stdin-line (string-to-bytes "\n") (string-to-bytes "\r") of
     InputLine "resume" -> read-layer-delta file
     _ -> Err "dependency did not publish its ABI"
 
-finish-provider: forall r. RuntimeObject -> List CachedLayer -> [IO r] Result String RuntimeObject
+finish-provider: RuntimeObject -> List CachedLayer -> [IO] Result String RuntimeObject
 finish-provider provider layers = case layers of
   [] -> Ok provider
   layer : rest -> do
@@ -230,7 +229,7 @@ finish-provider provider layers = case layers of
 
 -- Validate the whole requested set before consulting the object indexes.
 -- Keep reusable state outside the phase arena and leave it before returning.
-run-served-module: forall r. ServeObjectBase -> ContractCache -> ServeObjectRequest -> List CachedLayer -> List LayerPrefix -> [IO r] (Int, List LayerPrefix)
+run-served-module: ServeObjectBase -> ContractCache -> ServeObjectRequest -> List CachedLayer -> List LayerPrefix -> [IO] (Int, List LayerPrefix)
 run-served-module base contracts req layers previous =
   let ir = path-from-string (req.req-ir) in
   case (case req.req-output of
@@ -259,7 +258,7 @@ run-served-module base contracts req layers previous =
             arena-leave arena
             (status, path)
 
-emit-served-module: forall r. ServeObjectBase -> ContractCache -> ServeObjectRequest -> ValidatedInterfaces -> LayerIndexes -> [IO r] Int
+emit-served-module: ServeObjectBase -> ContractCache -> ServeObjectRequest -> ValidatedInterfaces -> LayerIndexes -> [IO] Int
 emit-served-module base contracts req admitted (LayerIndexes provider index scopes fixities pending) =
   let ir = path-from-string (req.req-ir)
       name = req.req-name
@@ -296,7 +295,7 @@ emit-served-module base contracts req admitted (LayerIndexes provider index scop
             Parsed program errors -> write-failure ir (render-bundle (Bundle name bytes errors)) pipeline-parse-failed
 
 #[diverges]
-serve-object-loop: forall r. Bytes -> Bytes -> ServeObjectBase -> WorkerCache -> List LayerPrefix -> [IO r] Int
+serve-object-loop: Bytes -> Bytes -> ServeObjectBase -> WorkerCache -> List LayerPrefix -> [IO] Int
 serve-object-loop newline cr base cache previous = case read-stdin-line newline cr of
   EndOfInput -> pipeline-ok
   InvalidEncoding -> case ioWrite (string-to-bytes ("{\"status\":" <> int-to-string pipeline-bad-args <> "}\n")) of
@@ -316,7 +315,7 @@ serve-object-loop newline cr base cache previous = case read-stdin-line newline 
             _ <- ioWrite (string-to-bytes ("{\"status\":" <> int-to-string status <> "}\n"))
             serve-object-loop newline cr base next-cache path
 
-serve-object-worker-tuned: forall r. CompileTuning -> Bool -> TargetProfile -> String -> String -> [IO r] Int
+serve-object-worker-tuned: CompileTuning -> Bool -> TargetProfile -> String -> String -> [IO] Int
 serve-object-worker-tuned tuning inlining profile manifest configuration =
   case load-object-client True (read-interface-inputs manifest) (read-runtime-object-config configuration) of
     Err msg -> case ioWrite (string-to-bytes ("error: " <> msg <> "\n")) of _ -> pipeline-interface-failed

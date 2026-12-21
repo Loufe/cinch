@@ -615,13 +615,29 @@ fn prelude_verified_rewrites_and_verify_codegen_cli() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let file_path = tmp.path().join("tv_cli.cinch");
     std::fs::write(&file_path, src).unwrap();
-    let rc_host = cinch::prim_verify::cli_verify_codegen(&[file_path.to_string_lossy().to_string()]);
-    assert_eq!(rc_host, 0, "cinch verify-codegen should exit 0 on valid scalar program");
-    let rc_wasm = cinch::prim_verify::cli_verify_codegen(&[
-        file_path.to_string_lossy().to_string(),
-        "--target=wasm32-unknown-unknown".to_string(),
-    ]);
-    assert_eq!(rc_wasm, 0, "cinch verify-codegen --target=wasm32-unknown-unknown should exit 0");
+    let out_host = std::process::Command::new(common::stage3_cli::stage3_compiler())
+        .arg("verify-codegen")
+        .arg(&file_path)
+        .output()
+        .expect("run stage3 verify-codegen");
+    assert_eq!(
+        out_host.status.code(),
+        Some(0),
+        "cinch verify-codegen should exit 0 on valid scalar program: {}",
+        String::from_utf8_lossy(&out_host.stderr)
+    );
+    let out_wasm = std::process::Command::new(common::stage3_cli::stage3_compiler())
+        .arg("verify-codegen")
+        .arg(&file_path)
+        .arg("--target=wasm32-unknown-unknown")
+        .output()
+        .expect("run stage3 verify-codegen wasm32");
+    assert_eq!(
+        out_wasm.status.code(),
+        Some(0),
+        "cinch verify-codegen --target=wasm32-unknown-unknown should exit 0: {}",
+        String::from_utf8_lossy(&out_wasm.stderr)
+    );
 }
 
 #[test]

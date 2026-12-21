@@ -1,0 +1,489 @@
+-- | cinch/pkg/licenses: SBOM generation (SPDX 2.3 / CycloneDX 1.5) and
+-- license-audit CLI (`cinch pkg licenses`, `cinch pkg sbom`).
+--
+-- Consumes optional `schema = 2` `package.toml` fields:
+--   license = "<SPDX expression>"
+--   license-file = "<normalized package-relative path>"
+--   [license-policy]
+--   allow = ["Apache-2.0 WITH LLVM-exception", "MIT"]
+--   deny = ["GPL-3.0-only"]
+--   require-license = true
+
+import algebra/semigroup ((<>))
+import cinch/document (Json, JArr, JArrEnd, JBool, JNull, JNum, JObj, JObjEnd, JStr, ordered-json-bytes)
+import cinch/interface (sha256-hex)
+import data/bool (not)
+import data/list (List, append-list, elem, length, map, reverse)
+import data/option (Option, None, Some)
+import data/path (path-dirname, path-from-string, path-join, path-to-string)
+import data/string (pack, string-from-bytes, string-to-bytes, unpack)
+import effect/fs (FileIsDirectory, FileIsFile, file-meta-kind, fs-list, fs-metadata, fs-read, fs-write)
+import text/scan (string-contains, string-drop, string-ends-with, string-join, string-lines, string-split-on, string-starts-with, string-strip)
+
+export run-licenses-cli, run-sbom-cli, format-manifest-license-lines
+
+data PackageLicenseRecord = {
+  plr-name: String,
+  plr-version: String,
+  plr-manifest: String,
+  plr-license: Option String,
+  plr-license-file: Option String,
+  plr-license-file-valid: Bool,
+  plr-license-file-sha256: Option String,
+  plr-is-root: Bool,
+}
+
+data LicensePolicy = {
+  lp-allow: List String,
+  lp-deny: List String,
+  lp-require-license: Bool,
+  lp-active: Bool,
+}
+
+data LicenseFlags = {
+  lf-project: String,
+  lf-json: Bool,
+  lf-check: Bool,
+  lf-allow: List String,
+  lf-deny: List String,
+}
+
+data SbomFlags = {
+  sf-project: String,
+  sf-format: String,
+  sf-out: Option String,
+}
+
+write-str: String -> [IO] Unit
+write-str s = case ioWrite (string-to-bytes s) of _ -> ()
+
+unquote: String -> String
+unquote raw =
+  let t = string-strip raw in
+  case unpack t of
+    c : rest ->
+      if c == '"' then take-until-quote rest []
+      else if c == '\'' then take-until-squote rest []
+      else t
+    [] -> t
+
+take-until-quote: List Char -> List Char -> String
+take-until-quote cs acc = case cs of
+  [] -> pack (reverse acc)
+  c0 : rest ->
+    if c0 == '\\' then case rest of
+      c : more -> take-until-quote more (c : acc)
+      [] -> pack (reverse acc)
+    else if c0 == '"' then pack (reverse acc)
+    else take-until-quote rest (c0 : acc)
+
+take-until-squote: List Char -> List Char -> String
+take-until-squote cs acc = case cs of
+  [] -> pack (reverse acc)
+  c : rest ->
+    if c == '\'' then pack (reverse acc)
+    else take-until-squote rest (c : acc)
+
+split-kv: String -> Option (String, String)
+split-kv line =
+  let t = string-strip line in
+  if t == "" || string-starts-with "#" t then None
+  else case string-split-on "=" t of
+    k : v : rest ->
+      let val = if rest == [] then v else string-join "=" (v : rest)
+      in Some (string-strip k, string-strip val)
+    _ -> None
+
+parse-toml-string-list: String -> List String
+parse-toml-string-list raw =
+  let t = string-strip raw in
+  if string-starts-with "[" t && string-ends-with "]" t then
+    let inner = strip-last-bracket (string-drop 1 t)
+        parts = string-split-on "," inner
+    in parse-str-items parts []
+  else []
+
+strip-last-bracket: String -> String
+strip-last-bracket s = case reverse (unpack s) of
+  c : rest ->
+    if c == ']' then pack (reverse rest)
+    else pack (reverse (c : rest))
+  [] -> ""
+
+parse-str-items: List String -> List String -> List String
+parse-str-items xs acc = case xs of
+  [] -> reverse acc
+  item : rest ->
+    let v = string-strip (unquote item) in
+    if v == "" then parse-str-items rest acc
+    else parse-str-items rest (v : acc)
+
+split-csv: String -> List String
+split-csv raw = parse-str-items (string-split-on "," raw) []
+
+-- | Validate that `license-file` is a normalized relative path without `..`, `.`,
+-- leading `/`, or backslashes.
+is-valid-license-file: String -> Bool
+is-valid-license-file p =
+  if p == "" || string-starts-with "/" p || string-contains "\\" p then False
+  else check-rel-segments (string-split-on "/" p)
+
+check-rel-segments: List String -> Bool
+check-rel-segments segs = case segs of
+  [] -> True
+  s : rest ->
+    if s == "" || s == "." || s == ".." then False
+    else check-rel-segments rest
+
+parse-top-level-str: List String -> String -> Option String
+parse-top-level-str lines key = case lines of
+  [] -> None
+  ln : rest ->
+    let t = string-strip ln in
+    if string-starts-with "[" t then None
+    else case split-kv t of
+      Some (k, v) ->
+        if k == key then Some (unquote v)
+        else parse-top-level-str rest key
+      None -> parse-top-level-str rest key
+
+parse-policy-section: List String -> Bool -> LicensePolicy -> LicensePolicy
+parse-policy-section lines in-pol pol = case lines of
+  [] -> pol
+  ln : rest ->
+    let t = string-strip ln in
+    if string-starts-with "[" t then
+      let now-in = t == "[license-policy]"
+          next = if now-in then LicensePolicy pol.lp-allow pol.lp-deny pol.lp-require-license True else pol
+      in parse-policy-section rest now-in next
+    else if not in-pol then
+      parse-policy-section rest False pol
+    else case split-kv t of
+      Some ("allow", v) ->
+        parse-policy-section rest True (LicensePolicy (append-list pol.lp-allow (parse-toml-string-list v)) pol.lp-deny pol.lp-require-license True)
+      Some ("deny", v) ->
+        parse-policy-section rest True (LicensePolicy pol.lp-allow (append-list pol.lp-deny (parse-toml-string-list v)) pol.lp-require-license True)
+      Some ("require-license", v) ->
+        let req = string-strip v == "true"
+        in parse-policy-section rest True (LicensePolicy pol.lp-allow pol.lp-deny req True)
+      _ -> parse-policy-section rest True pol
+
+-- | Render optional `license` and `license-file` lines for `cinch pkg info`.
+format-manifest-license-lines: String -> String
+format-manifest-license-lines txt =
+  let lines = string-lines txt
+      lic-line = case parse-top-level-str lines "license" of
+        Some l -> "license: " <> l <> "\n"
+        None -> ""
+      lf-line = case parse-top-level-str lines "license-file" of
+        Some f -> "license-file: " <> f <> "\n"
+        None -> ""
+  in lic-line <> lf-line
+
+inspect-manifest: String -> Bool -> [IO] Option PackageLicenseRecord
+inspect-manifest manifest-path is-root =
+  case fs-read (path-from-string manifest-path) of
+    Err _ -> None
+    Ok bs -> case string-from-bytes bs of
+      None -> None
+      Some txt ->
+        let lines = string-lines txt
+            name = case parse-top-level-str lines "name" of Some n -> n; None -> manifest-path
+            ver = case parse-top-level-str lines "version" of Some v -> v; None -> "0.0.0"
+            lic = parse-top-level-str lines "license"
+            lf = parse-top-level-str lines "license-file"
+        in inspect-license-file manifest-path is-root name ver lic lf
+
+inspect-license-file: String -> Bool -> String -> String -> Option String -> Option String -> [IO] Option PackageLicenseRecord
+inspect-license-file manifest-path is-root name ver lic lf = case lf of
+  None -> Some (PackageLicenseRecord name ver manifest-path lic None True None is-root)
+  Some rel ->
+    if not (is-valid-license-file rel) then
+      Some (PackageLicenseRecord name ver manifest-path lic (Some rel) False None is-root)
+    else
+      let dir = path-dirname (path-from-string manifest-path)
+          full = path-join (path-from-string dir) (path-from-string rel)
+      in case fs-read full of
+        Ok bytes -> Some (PackageLicenseRecord name ver manifest-path lic (Some rel) True (Some (sha256-hex bytes)) is-root)
+        Err _ -> Some (PackageLicenseRecord name ver manifest-path lic (Some rel) True None is-root)
+
+#[diverges]
+collect-vendor-manifests: String -> List String -> [IO] List String
+collect-vendor-manifests root acc = case fs-metadata (path-from-string root) of
+  Err _ -> acc
+  Ok metadata -> case file-meta-kind metadata of
+    FileIsFile ->
+      if string-ends-with "/package.toml" root || root == "package.toml" then root : acc
+      else acc
+    FileIsDirectory -> case fs-list (path-from-string root) of
+      Err _ -> acc
+      Ok names -> fold-vendor-entries root names acc
+    _ -> acc
+
+#[diverges]
+fold-vendor-entries: String -> List String -> List String -> [IO] List String
+fold-vendor-entries dir names acc = case names of
+  [] -> acc
+  nm : rest ->
+    if nm == ".git" || nm == ".jj" || nm == "target" || nm == "build" then
+      fold-vendor-entries dir rest acc
+    else
+      let child = path-to-string (path-join (path-from-string dir) (path-from-string nm)) in
+      do
+        next <- collect-vendor-manifests child acc
+        fold-vendor-entries dir rest next
+
+parse-workspace-members: List String -> Bool -> List String -> List String
+parse-workspace-members lines in-ws acc = case lines of
+  [] -> reverse acc
+  ln : rest ->
+    let t = string-strip ln in
+    if string-starts-with "[" t then
+      parse-workspace-members rest (t == "[workspace]") acc
+    else if not in-ws then
+      parse-workspace-members rest False acc
+    else case split-kv t of
+      Some ("members", v) -> append-list (reverse acc) (parse-toml-string-list v)
+      _ -> parse-workspace-members rest True acc
+
+load-manifest-list: List String -> Bool -> List PackageLicenseRecord -> [IO] List PackageLicenseRecord
+load-manifest-list paths is-root acc = case paths of
+  [] -> reverse acc
+  p : rest -> do
+    rec <- inspect-manifest p is-root
+    case rec of
+      None -> load-manifest-list rest is-root acc
+      Some r -> load-manifest-list rest is-root (r : acc)
+
+discover-project-packages: String -> [IO] (List PackageLicenseRecord, LicensePolicy)
+discover-project-packages project = do
+  let root-manifest = path-to-string (path-join (path-from-string project) (path-from-string "package.toml"))
+      ws-manifest = path-to-string (path-join (path-from-string project) (path-from-string "packages.toml"))
+      vendor-dir = path-to-string (path-join (path-from-string project) (path-from-string "vendor"))
+  root-rec <- inspect-manifest root-manifest True
+  pol <- read-root-policy root-manifest
+  ws-paths <- read-workspace-manifest-paths project ws-manifest
+  ws-recs <- load-manifest-list ws-paths True []
+  vendor-paths <- collect-vendor-manifests vendor-dir []
+  vendor-recs <- load-manifest-list (reverse vendor-paths) False []
+  let roots = case root-rec of Some r -> r : ws-recs; None -> ws-recs
+  (append-list roots vendor-recs, pol)
+
+read-root-policy: String -> [IO] LicensePolicy
+read-root-policy manifest = case fs-read (path-from-string manifest) of
+  Err _ -> LicensePolicy [] [] False False
+  Ok bs -> case string-from-bytes bs of
+    None -> LicensePolicy [] [] False False
+    Some txt -> parse-policy-section (string-lines txt) False (LicensePolicy [] [] False False)
+
+read-workspace-manifest-paths: String -> String -> [IO] List String
+read-workspace-manifest-paths project ws-manifest = case fs-read (path-from-string ws-manifest) of
+  Err _ -> []
+  Ok bs -> case string-from-bytes bs of
+    None -> []
+    Some txt ->
+      let members = parse-workspace-members (string-lines txt) False []
+      in map (\m -> path-to-string (path-join (path-join (path-from-string project) (path-from-string m)) (path-from-string "package.toml"))) members
+
+evaluate-record: LicensePolicy -> PackageLicenseRecord -> List String
+evaluate-record pol rec =
+  let label = rec.plr-name <> "@" <> rec.plr-version
+      v1 = case rec.plr-license-file of
+        None -> []
+        Some lf ->
+          if not rec.plr-license-file-valid then
+            [label <> ": invalid license-file path `" <> lf <> "` (must be normalized relative path without `..` or leading `/`)"]
+          else case rec.plr-license-file-sha256 of
+            None -> [label <> ": missing license-file `" <> lf <> "`"]
+            Some _ -> []
+      v2 = case rec.plr-license of
+        None ->
+          if pol.lp-require-license then [label <> ": missing license field"]
+          else []
+        Some lic ->
+          let denied = if elem lic pol.lp-deny then [label <> ": license `" <> lic <> "` is denied by policy"] else []
+              not-allowed = case pol.lp-allow of
+                [] -> []
+                allowed ->
+                  if elem lic allowed then []
+                  else [label <> ": license `" <> lic <> "` is not in allowlist"]
+          in append-list denied not-allowed
+  in append-list v1 v2
+
+evaluate-policy: LicensePolicy -> List PackageLicenseRecord -> List String
+evaluate-policy pol recs = case recs of
+  [] -> []
+  r : rest -> append-list (evaluate-record pol r) (evaluate-policy pol rest)
+
+jarr-of: List Json -> Json
+jarr-of xs = case xs of
+  [] -> JArrEnd
+  x : rest -> JArr x (jarr-of rest)
+
+jopt-str: Option String -> Json
+jopt-str opt = case opt of
+  None -> JNull
+  Some s -> JStr s
+
+json-to-str: Json -> String
+json-to-str doc = case string-from-bytes (ordered-json-bytes doc) of
+  Some s -> s
+  None -> "{}"
+
+record-json: PackageLicenseRecord -> Json
+record-json r =
+  JObj "name" (JStr r.plr-name)
+    (JObj "version" (JStr r.plr-version)
+      (JObj "manifest" (JStr r.plr-manifest)
+        (JObj "license" (jopt-str r.plr-license)
+          (JObj "license_file" (jopt-str r.plr-license-file)
+            (JObj "license_file_valid" (JBool r.plr-license-file-valid)
+              (JObj "license_file_sha256" (jopt-str r.plr-license-file-sha256)
+                (JObj "is_root" (JBool r.plr-is-root) JObjEnd)))))))
+
+render-licenses-json: String -> List PackageLicenseRecord -> List String -> String
+render-licenses-json project recs violations =
+  let ok = case violations of [] -> True; _ -> False
+      pol = JObj "ok" (JBool ok) (JObj "violations" (jarr-of (map JStr violations)) JObjEnd)
+      doc = JObj "schema" (JNum 1)
+        (JObj "project" (JStr project)
+          (JObj "packages" (jarr-of (map record-json recs))
+            (JObj "policy" pol JObjEnd)))
+  in json-to-str doc <> "\n"
+
+render-licenses-text: List PackageLicenseRecord -> List String -> String
+render-licenses-text recs violations =
+  let rows = case recs of
+        [] -> ["(no packages found)"]
+        _ -> map (\r ->
+          let lic = case r.plr-license of Some l -> l; None -> "UNKNOWN"
+              lf = case r.plr-license-file of
+                None -> ""
+                Some f -> if not r.plr-license-file-valid then " [invalid license-file: " <> f <> "]"
+                          else case r.plr-license-file-sha256 of
+                            None -> " [missing license-file: " <> f <> "]"
+                            Some h -> " [" <> f <> " sha256=" <> h <> "]"
+          in r.plr-name <> " " <> r.plr-version <> "  " <> lic <> lf) recs
+      tail = case violations of
+        [] -> ""
+        vs -> "\npolicy violations:\n" <> string-join "\n" (map (\v -> "  - " <> v) vs) <> "\n"
+  in string-join "\n" rows <> "\n" <> tail
+
+spdx-id: String -> String
+spdx-id raw = "SPDXRef-" <> pack (map (\c -> if c == '/' || c == '@' || c == '.' || c == ' ' then '-' else c) (unpack raw))
+
+spdx-package-json: PackageLicenseRecord -> Json
+spdx-package-json r =
+  let expr = case r.plr-license of Some l -> l; None -> "NOASSERTION"
+      sid = spdx-id (r.plr-name <> "-" <> r.plr-version)
+  in JObj "name" (JStr r.plr-name)
+       (JObj "SPDXID" (JStr sid)
+         (JObj "versionInfo" (JStr r.plr-version)
+           (JObj "downloadLocation" (JStr "NOASSERTION")
+             (JObj "licenseConcluded" (JStr expr)
+               (JObj "licenseDeclared" (JStr expr)
+                 (JObj "filesAnalyzed" (JBool False) JObjEnd))))))
+
+spdx-rel-json: PackageLicenseRecord -> Json
+spdx-rel-json r =
+  let sid = spdx-id (r.plr-name <> "-" <> r.plr-version)
+      rtype = if r.plr-is-root then "DESCRIBES" else "DEPENDS_ON"
+  in JObj "spdxElementId" (JStr "SPDXRef-DOCUMENT")
+       (JObj "relationshipType" (JStr rtype)
+         (JObj "relatedSpdxElement" (JStr sid) JObjEnd))
+
+render-spdx-json: String -> List PackageLicenseRecord -> String
+render-spdx-json project recs =
+  let doc = JObj "spdxVersion" (JStr "SPDX-2.3")
+        (JObj "dataLicense" (JStr "CC0-1.0")
+          (JObj "SPDXID" (JStr "SPDXRef-DOCUMENT")
+            (JObj "name" (JStr project)
+              (JObj "documentNamespace" (JStr ("https://cinch.invalid/spdx/" <> project))
+                (JObj "packages" (jarr-of (map spdx-package-json recs))
+                  (JObj "relationships" (jarr-of (map spdx-rel-json recs)) JObjEnd))))))
+  in json-to-str doc <> "\n"
+
+cyclonedx-component-json: PackageLicenseRecord -> Json
+cyclonedx-component-json r =
+  let lics = case r.plr-license of
+        None -> JArrEnd
+        Some expr -> JArr (JObj "expression" (JStr expr) JObjEnd) JArrEnd
+  in JObj "type" (JStr "library")
+       (JObj "name" (JStr r.plr-name)
+         (JObj "version" (JStr r.plr-version)
+           (JObj "bom-ref" (JStr (r.plr-name <> "@" <> r.plr-version))
+             (JObj "licenses" lics JObjEnd))))
+
+render-cyclonedx-json: List PackageLicenseRecord -> String
+render-cyclonedx-json recs =
+  let doc = JObj "bomFormat" (JStr "CycloneDX")
+        (JObj "specVersion" (JStr "1.5")
+          (JObj "version" (JNum 1)
+            (JObj "components" (jarr-of (map cyclonedx-component-json recs)) JObjEnd)))
+  in json-to-str doc <> "\n"
+
+parse-license-flags: List String -> LicenseFlags -> LicenseFlags
+parse-license-flags args fl = case args of
+  [] -> fl
+  "--project" : dir : rest -> parse-license-flags rest (LicenseFlags dir fl.lf-json fl.lf-check fl.lf-allow fl.lf-deny)
+  "--json" : rest -> parse-license-flags rest (LicenseFlags fl.lf-project True fl.lf-check fl.lf-allow fl.lf-deny)
+  "--check" : rest -> parse-license-flags rest (LicenseFlags fl.lf-project fl.lf-json True fl.lf-allow fl.lf-deny)
+  "--allow" : v : rest -> parse-license-flags rest (LicenseFlags fl.lf-project fl.lf-json fl.lf-check (append-list fl.lf-allow (split-csv v)) fl.lf-deny)
+  "--deny" : v : rest -> parse-license-flags rest (LicenseFlags fl.lf-project fl.lf-json fl.lf-check fl.lf-allow (append-list fl.lf-deny (split-csv v)))
+  _ : rest -> parse-license-flags rest fl
+
+parse-sbom-flags: List String -> SbomFlags -> SbomFlags
+parse-sbom-flags args sf = case args of
+  [] -> sf
+  "--project" : dir : rest -> parse-sbom-flags rest (SbomFlags dir sf.sf-format sf.sf-out)
+  "--format" : fmt : rest -> parse-sbom-flags rest (SbomFlags sf.sf-project fmt sf.sf-out)
+  "-o" : out : rest -> parse-sbom-flags rest (SbomFlags sf.sf-project sf.sf-format (Some out))
+  "--out" : out : rest -> parse-sbom-flags rest (SbomFlags sf.sf-project sf.sf-format (Some out))
+  _ : rest -> parse-sbom-flags rest sf
+
+emit-licenses-report: String -> Int -> [IO] Int
+emit-licenses-report rendered exit-code = do
+  _ <- write-str rendered
+  exit-code
+
+-- | Entry point for `cinch pkg licenses [--project DIR] [--json] [--check] [--allow "..."] [--deny "..."]`.
+run-licenses-cli: List String -> [IO] Int
+run-licenses-cli args = do
+  let fl = parse-license-flags args (LicenseFlags "." False False [] [])
+  discovered <- discover-project-packages fl.lf-project
+  case discovered of
+    (recs, root-pol) ->
+      let merged-allow = append-list root-pol.lp-allow fl.lf-allow
+          merged-deny = append-list root-pol.lp-deny fl.lf-deny
+          active = root-pol.lp-active || fl.lf-check || length merged-allow > 0 || length merged-deny > 0
+          pol = LicensePolicy merged-allow merged-deny root-pol.lp-require-license active
+          violations = evaluate-policy pol recs
+          rendered = if fl.lf-json then render-licenses-json fl.lf-project recs violations else render-licenses-text recs violations
+          has-viol = case violations of [] -> False; _ -> True
+          exit-code = if active && has-viol then 1 else 0
+      in emit-licenses-report rendered exit-code
+
+emit-sbom: Option String -> String -> [IO] Int
+emit-sbom out-opt text = case out-opt of
+  None -> do
+    _ <- write-str text
+    0
+  Some path -> case fs-write (path-from-string path) (string-to-bytes text) of
+    Ok () -> 0
+    Err _ -> do
+      _ <- write-str ("cinch pkg sbom: cannot write `" <> path <> "`\n")
+      1
+
+-- | Entry point for `cinch pkg sbom [--project DIR] [--format spdx|cyclonedx] [-o PATH]`.
+run-sbom-cli: List String -> [IO] Int
+run-sbom-cli args = do
+  let sf = parse-sbom-flags args (SbomFlags "." "spdx" None)
+  discovered <- discover-project-packages sf.sf-project
+  case discovered of
+    (recs, _) ->
+      case sf.sf-format of
+        "spdx" -> emit-sbom sf.sf-out (render-spdx-json sf.sf-project recs)
+        "cyclonedx" -> emit-sbom sf.sf-out (render-cyclonedx-json recs)
+        other -> do
+          _ <- write-str ("cinch pkg sbom: unknown format `" <> other <> "` (expected `spdx` or `cyclonedx`)\n")
+          2

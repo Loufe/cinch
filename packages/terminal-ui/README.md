@@ -51,8 +51,8 @@ module Main where
     |> style-border-fg (color-hex-or "#CBA6F7")
     |> style-padding-xy 2 1
 
-  main :: Unit ->{IO r, Diverge} Int
-  main u =
+  main: [IO] Int
+  main =
     let app = app-new
           (0 :: Nat, cmd-set-title "Counter")
           (\msg n -> case msg of Inc -> (n + 1, cmd-none); Quit -> (n, cmd-quit))

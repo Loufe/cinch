@@ -199,7 +199,7 @@ fn http_client_manifest_and_docs() {
             include_str!("../../packages/stdlib/net/http/client/compat.cinch"),
         ),
     ] {
-        let parsed = cinch::cinchdoc::parse_source(src, Some(name), name, None, false).unwrap();
+        let parsed = common::stage3_cli::doc_extract(src, Some(name), name).unwrap();
         assert!(
             parsed.orphans.is_empty(),
             "{name}: orphaned docs: {:?}",

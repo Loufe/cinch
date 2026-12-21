@@ -184,10 +184,10 @@ fn rust_string_join_fresh_embedded_epoch_passes_o0_deep_lists() {
 #[test]
 fn string_join_added_declarations_have_canonical_documentation() {
     let parsed =
-        cinch::cinchdoc::parse_source(STRING, Some("data/string"), "data/string", None, false)
+        common::stage3_cli::doc_extract(STRING, Some("data/string"), "data/string")
             .unwrap();
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for name in ["string-clone", "join-size", "join-copy", "string-join"] {
         let declaration = declarations.iter().find(|d| d.name == name).unwrap();
         let doc = declaration.doc.as_ref().unwrap();

@@ -205,17 +205,11 @@ fn ascii85_overlap_kernel_handles_empty_adjacent_and_high_addresses() {
 /// New public carriers and private progress loops have canonical module-owned documentation.
 #[test]
 fn ascii85_buffer_declarations_have_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        include_str!("../../packages/stdlib/text/ascii85.cinch"),
-        Some("Text.Ascii85"),
-        "Text.Ascii85",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(include_str!("../../packages/stdlib/text/ascii85.cinch"), Some("Text.Ascii85"), "Text.Ascii85")
     .unwrap();
     assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for item in declarations {
         let doc = item
             .doc

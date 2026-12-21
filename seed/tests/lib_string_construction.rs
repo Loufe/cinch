@@ -244,10 +244,10 @@ fn rust_string_construction_fresh_embedded_epoch_passes_o0_deep_cases() {
 #[test]
 fn rust_string_construction_changed_declarations_have_canonical_docs() {
     let parsed =
-        cinch::cinchdoc::parse_source(STRING, Some("data/string"), "data/string", None, false)
+        common::stage3_cli::doc_extract(STRING, Some("data/string"), "data/string")
             .unwrap();
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for name in [
         "string-concat-all",
         "concat-size",

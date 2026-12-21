@@ -535,7 +535,7 @@ impl MachineReport {
     }
 
     pub fn to_json(&self) -> String {
-        use crate::lsp::Json;
+        use crate::json_util::Json;
         let actions: Vec<Json> = self
             .actions
             .iter()

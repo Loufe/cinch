@@ -17,9 +17,9 @@ fn instance_factories_preserve_scope_coherence_and_actual_method_semantics() {
     let (_, interfaces, _) = cinch::check::check_program_multi(&family.modules, &provider.modules, &std::collections::HashMap::new(), &context).unwrap();
     let rows = interfaces.iter().map(|interface| {
         let path = dir.join(format!("{}.cinchif", interface.module)); std::fs::write(&path, interface.to_json()).unwrap();
-        cinch::lsp::Json::Arr(vec![cinch::lsp::Json::Str(interface.module.clone()), cinch::lsp::Json::Str(interface.iface_hash()), cinch::lsp::Json::Str(path.display().to_string())])
+        cinch::json_util::Json::Arr(vec![cinch::json_util::Json::Str(interface.module.clone()), cinch::json_util::Json::Str(interface.iface_hash()), cinch::json_util::Json::Str(path.display().to_string())])
     }).collect();
-    std::fs::write(dir.join("interfaces.json"), cinch::lsp::Json::obj(vec![("schema", cinch::lsp::Json::Num(1.0)), ("interfaces", cinch::lsp::Json::Arr(rows))]).to_text()).unwrap();
+    std::fs::write(dir.join("interfaces.json"), cinch::json_util::Json::obj(vec![("schema", cinch::json_util::Json::Num(1.0)), ("interfaces", cinch::json_util::Json::Arr(rows))]).to_text()).unwrap();
     let exe = common::build(&dir, "Main.cinch", "instance-resolution").expect("build the Cinch checked-instance runner");
     for size in [0, 1, 17, 129, 4096] {
         std::fs::write(dir.join("nonce.txt"), vec![b'x'; size]).unwrap();

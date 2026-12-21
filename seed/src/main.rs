@@ -11,67 +11,14 @@ cinch: bootstrap compiler for the safe language design
 
 usage:
   cinch check <file.cinch> [--rebuild]         typecheck only
-  cinch fix <file.cinch> [--strict]            verify and apply meta suggest_edit quickfixes
   cinch emit-ir <file.cinch> [--per-module] [-o <out.ll|out-dir>] [--rebuild]
   cinch emit-object <library.cinch> [-o <out.o>] [--object-roots <roots.json>] [--rebuild]
   cinch base-artifact [--out <dir>]  build (or find) the content-keyed base library
                                    artifact for the host and print its directory
-  cinch build [--fast] <file.cinch> [-o <out>] [--native-object <path>] [--rebuild]
-                                   build executable (--fast uses direct SoA/RAGreedy + in-process linker)
-  cinch run [--fast] <file.cinch> [args...] [--rebuild]
-                                   compile and run (--fast uses MAP_JIT / fast native); exit code is the program's
-  cinch stage4 <build|run|serve|dir> ... run the direct SoA + RAGreedy + Metal/Vulkan native engine
-  cinch --serve [ping|shutdown] [--socket <path>]
-                                   resident frontend daemon keeping base/interfaces hot in RAM
-  cinch cxx <bindings.json> --out-dir <dir>  generate C++ bindings
-  cinch cxx build <bindings.json> --out-dir <dir> [--godot-cpp <dir>]
-                                   build native exports and classes
-  cinch lsp                        run the language server over stdio
-  cinch core emit <file.cinch> [--stage=<name>] [--target <triple>] [-o <out.core>]
-                                   write the Core dump codegen consumes
-  cinch core verify <file.core>    parse and re-check a Core dump
-  cinch core diff <a.core> <b.core>
-                                   report the first structural divergence
-  cinch verify-prims <file.cinch...> [--policy=dev|jpl] [--checker=kernel|compiled]
-                                   formally verify inline LLVM prim bodies
-  cinch model inspect <file.cinch> [Machine] [--json] [--model-fail-on-capped]
-                                   inspect state machines, domains, POR/symmetry, and contracts
-  cinch model trace <file.cinch> <Machine> [--state N | --deadlock | --where <pred>]
-                                   find shortest BFS trace with per-step field diffs
-  cinch model dot <file.cinch> <Machine> [-o <out.dot>]
-                                   export explored state transition graph as Graphviz DOT
-  cinch hotpatch inspect|verify|bundle|watch|rollback ...
-                                   inspect, verify, bundle, watch, and roll back live-patchable modules
-                                   (alias: `cinch upgrade`)
-  cinch watch check|build|run|serve|query ...
-                                   Watchman-class file watcher and compiler reload-on-save
-  cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] <file.cinch>
-                                   run compiler-driven mutation testing over proofs, models, and tests
-  cinch doc extract <file.cinch> [--iface <cinchif>] [--legacy] [--out <json>]
-  cinch doc render <file.cinch> [--iface <cinchif>] [--legacy] [--plain] [--out <markdown>]
-  cinch doc html <root> [--out-dir <dir>] [--iface-dir <dir>] [--legacy] [--title <text>]
-  cinch doc search <query> [--dir <root>] [--index <json>] [--legacy] [--limit <n>] [--json]
-  cinch doc lookup <symbol> [--dir <root>] [--legacy] [--json]
-  cinch doc index <root> [--legacy] [--out <json>]
-  cinch doc test <root...> [--compiler <cinch>] [--legacy] [--match <text>]
-  cinch doc markdown [<file.md>] [--out <html>]  highlight cinch fences on stdin or a file
-  cinch doc highlight <file.cinch> [--out <html>]
-  cinch repl                       interactive session in the current project
-  cinch meta schema [--json] <file.cinch>
-                                   every meta/*, compiler/* and user table/lattice
-                                   with fields, types, keys and indices
-  cinch meta query '<do-expr>' [--format table|json|csv] <file.cinch>
-                                   read-only one-line query over the converged tables
-  cinch meta inspect <scope/Table> [--filter key=val] <file.cinch>
-                                   pretty-print a converged table or lattice
-  cinch meta explain <Table> <key-or-row> <file.cinch>
-                                   derivation proof tree for one row or lattice cell
-  cinch meta stats [--explain-plan <rule>] <file.cinch>
-                                   per-stratum iteration counts, row counts and join order
-  cinch meta graph [--dot|--json|--strata] <file.cinch>
-                                   table dependency graph, SCC strata and rule edges
-  cinch meta diff <old.cpk> <new.cpk>   semantic diff of two CINCHPK1 artifacts
-  cinch meta test <file.cinch>     run inline `meta test` declarations
+  cinch build <file.cinch> [-o <out>] [--native-object <path>] [--rebuild]
+                                   build executable
+  cinch run <file.cinch> [args...] [--rebuild]
+                                   compile and run; exit code is the program's
   cinch jit <file.cinch>           JIT-compile and run (requires the jit feature)
   cinch jit --native-stage <stage-dir> [--runtime <library>] [--serve] <file.cinch> [-- <args>...]
                                    use a staged native compiler and prebuilt base
@@ -79,97 +26,11 @@ usage:
                                    load an installed package object and its
                                    dependency objects, then call one zero-arity
                                    unit (requires the jit feature)
-  cinch pkg add NAME@VERSION | PATH_DIR | URL --git-rev REV
-                                   install a registry, path, or git package
-  cinch pkg add --path DIR | --git URL --git-rev REV
-                                   install a local or git source explicitly
-  cinch pkg install [--locked]     install the project package.toml / packages.toml dependencies
 
-flags:
-  -o <path>   the output path (emit-ir, emit-object and build)
-  --object-roots <path>  concrete library variants demanded by a consumer
-  --interface-package-only   omit optional unfoldings from the packed object
-  --interface-package-private <module>  keep one object-only module in the packed ABI
-  --package-object <path>  link an installed package object in check/emit-ir/build/run
-  --dependency-checking interface|source  use package interfaces by default; source is an explicit comparison mode
-  --package-module <module>  emit-object: build a package object defining <module> (repeatable)
-  --shared              build a native shared library (without main)
-  --native-object <path> link a native object/archive (repeatable)
-  --opt-level <0|1|2|3>  clang's optimization level for build, run and
-              emit-object (default 0 for build and run, 2 for emit-object)
-  --max-simplifier-iterations <n>  the Core simplifier's pass cap over the
-              specialized program (default 4; 0 disables the simplifier)
-  --no-direct-dict-calls  keep a static dictionary projection plus its
-              `__apply` call instead of a direct call to the method unit
-  --no-saturate-partial  keep a partial application applied once as a
-              closure plus an `__apply` instead of one saturated call
-  --no-late-known-ctor  keep a constructor that is built from computed
-              arguments and taken apart at once (a tuple of calls matched
-              where it is made) instead of binding its fields directly
-  --no-inline  turn off the simplifier's inliner, which copies a small
-              callee's body to its site (on by default); driving still
-              unfolds calls, and `#[inline(never)]` stops both
-  --no-contify  keep a tail-only local continuation a closure rather than
-              a join point
-  --no-specialise-arguments  keep a call passing a known unit, closure or
-              record of functions on the general callee
-  --inline-model <threshold|benefit>  which site test the inliner uses: GHC's
-              weighted-size-against-a-threshold, or Flambda 2's benefit
-              against size (the default)
-  --emit-interface-optimisations  include unfoldings in the checked .cpk
-              package (emit-object does so by default)
-  --interface-optimisations <package>  read the package's unfoldings and
-              inline those units at this
-              program's call sites; the units are not emitted here, so link
-              the object the artifacts describe
-  --no-stack-alloc  keep every allocation on the heap instead of building
-              a non-escaping block in its activation's frame (the pass is
-              on by default; with it off the IR is the pre-pass IR)
-  --stack-frame-limit <bytes>  the most frame bytes one unit may reserve
-              (default 16384); the rest of its allocations stay on the heap
-  --escape-report  print the escape census after frame allocation: one row
-              per class (frame-allocated, and every reason an allocation
-              stayed on the heap) with its count, percentage and the payload
-              bytes those allocations carry (CINCH_ESCAPE_REPORT=1 does the
-              same; design/stack-allocation.md section 8)
-  --no-reclaim  build the leak-everything baseline instead of the counted
-              one: no ownership operation is emitted, so every block the
-              program allocates stays live until exit (the same profile
-              CINCH_RECLAIM=0 selects, as a flag; design/reclamation.md)
-  --prim-verify <default|strict|lax|off>  formal verification strictness for
-              `prim ... justify verify*` bodies (`CINCH_PRIM_VERIFY=...`):
-              `lax` relaxes policy/missing-solver prereqs into honest
-              `assumed` receipts while still failing on counterexamples;
-              `off` skips provers altogether
-  --lax-prim-verify  shorthand for `--prim-verify lax`
-  --jpl       enforce the JPL strict safety & verification profile
-  --deny-todo hard-reject unfinished `by todo` / `Proof.todo` proof holes
-  --model-fail-on-capped  fail checking whenever any `machine` exploration hits
-              `max_states` (`CINCH_MODEL_FAIL_ON_CAPPED=1`)
-  --dump-core <stage>  also write build/<entry>.core at that pipeline point:
-              checked (solved and elaborated are aliases), owned, or lowered
-              (the default stage, and the exact code generation input); a
-              non-default stage writes build/<entry>.<stage>.core, and
-              `check` dumps the point it reaches, marked in @stage
-  --rebuild   recompute a package-store entry that fails verification
-              instead of failing the compile with the reason
-  --target <triple>  the target to compile for: aarch64-apple-darwin,
-              x86_64-apple-darwin, x86_64-unknown-linux-gnu,
-              aarch64-unknown-linux-gnu, or wasm32-unknown-unknown (check
-              and emit-ir work for all of them here; build needs the
-              target's runtime archive, which for wasm32 is
-              cargo build --target wasm32-unknown-unknown in seed/runtime)
-  --runtime-archive <path>  the cinchruntime archive built for a foreign
-              --target, which a cross build links
-  --target-version <version>  the platform version package conditions see
-  --print-link-plan  report every contribution to the final link
-  --allow-raw-link NAME  consent to one package's raw link words
-  --          everything after it is a program argument (run), so an
-              argument that looks like a flag can still be passed
-
-`run` forwards every word after the entry file to the program's own
-command line, which the program reads with `process-args`
-(effect/process).
+Non-bootstrap CLI tooling (`doc`, `pkg`, `cxx`, `repl`, `lsp`, `watch`,
+`hotpatch`/`upgrade`, `meta`, `fix`, `core`, `verify-prims`, `verify-codegen`,
+`model`, `mutate`, `test`, `proof-state`, `--serve`, `stage4`) lives in the
+self-hosted Stage 3 compiler (`build/modules/cinch` / `build/bootstrap/stage3/cinch`).
 ";
 
 fn main() {
@@ -189,190 +50,11 @@ fn main() {
     }
     let (mode, rest): (Mode, &[String]) = match args.first().map(|s| s.as_str()) {
         Some("check") => (Mode::Check, &args[1..]),
-        Some("fix") => {
-            let mut strict = false;
-            let mut file_arg: Option<&str> = None;
-            for a in &args[1..] {
-                match a.as_str() {
-                    "--strict" => strict = true,
-                    s if s.starts_with('-') => {
-                        eprintln!("cinch fix: unknown option `{s}`");
-                        eprintln!("usage: cinch fix [--strict] <file.cinch>");
-                        exit(2);
-                    }
-                    _ => file_arg = Some(a),
-                }
-            }
-            let Some(file) = file_arg else {
-                eprintln!("usage: cinch fix [--strict] <file.cinch>");
-                exit(2);
-            };
-            match cinch::driver::run_fix_for_file(std::path::Path::new(file), strict) {
-                Ok(summary) => {
-                    println!(
-                        "cinch fix: applied {} fix(es) across {} file(s) (skipped {} unverified, {} overlapping)",
-                        summary.applied,
-                        summary.modified_files.len(),
-                        summary.skipped_unverified,
-                        summary.skipped_overlapping,
-                    );
-                    exit(0);
-                }
-                Err(e) => {
-                    eprintln!("cinch fix: {e}");
-                    exit(1);
-                }
-            }
-        }
         Some("emit-ir") => (Mode::EmitIr, &args[1..]),
         Some("emit-object") => (Mode::EmitObject, &args[1..]),
-        Some("build") => {
-            if args[1..].iter().any(|a| a == "--fast") {
-                run_fast_native_cli("build", &args[1..]);
-            }
-            (Mode::Build, &args[1..])
-        }
-        Some("run") => {
-            if args[1..].iter().take_while(|a| a.as_str() != "--").any(|a| a == "--fast") {
-                run_fast_native_cli("run", &args[1..]);
-            }
-            (Mode::Run, &args[1..])
-        }
-        Some("core") => exit(cinch::driver::core_cli(&args[1..])),
+        Some("build") => (Mode::Build, &args[1..]),
+        Some("run") => (Mode::Run, &args[1..]),
         Some("base-artifact") => exit(cinch::base_artifact::cli(&args[1..])),
-        Some("verify-prims") => exit(cinch::prim_verify::cli(&args[1..])),
-        Some("verify-codegen") => exit(cinch::prim_verify::cli_verify_codegen(&args[1..])),
-        Some("model") => exit(cinch::model_cli::cli(&args[1..])),
-        Some("hotpatch") | Some("upgrade") => exit(cinch::hotpatch_cli::cli(&args[1..])),
-        Some("watch") => exit(cinch::watch_cli::cli(&args[1..])),
-        Some("mutate") => exit(cinch::mutate::cli(&args[1..])),
-        Some("cxx") => exit(cinch::cxx::cli(&args[1..])),
-        Some("doc") => exit(cinch::cinchdoc::cli(&args[1..])),
-        Some("repl") => {
-            if let Err(error) = cinch::repl::run() {
-                eprintln!("cinch repl: {error}");
-                exit(1);
-            }
-            exit(0);
-        }
-        Some("pkg") => exit(cinch::pkg::cli(&args[1..])),
-        Some("--serve") | Some("serve") => exit(cinch::serve_daemon::cli(&args[1..])),
-        Some("stage4") => {
-            let Some(bin) = find_fast_native_binary() else {
-                eprintln!(
-                    "cinch stage4: native engine binary not found (build tools/cinch-stage4/target/release/cinch-stage4 or set CINCH_STAGE4_BIN)"
-                );
-                exit(1);
-            };
-            let status = std::process::Command::new(&bin)
-                .args(&args[1..])
-                .status();
-            match status {
-                Ok(st) => exit(st.code().unwrap_or(1)),
-                Err(e) => {
-                    eprintln!("cinch stage4: failed to launch {}: {e}", bin.display());
-                    exit(1);
-                }
-            }
-        }
-        Some("test") | Some("meta") => {
-            if args.first().map(|s| s.as_str()) == Some("test")
-                && args[1..].iter().any(|a| a == "--fast")
-            {
-                run_fast_native_cli("test", &args[1..]);
-            }
-            if args.first().map(|s| s.as_str()) == Some("meta") {
-                match args.get(1).map(|s| s.as_str()) {
-                    Some("graph") => {
-                        let mut fmt = cinch::driver::MetaGraphFormat::Text;
-                        let mut file_arg: Option<&str> = None;
-                        for a in &args[2..] {
-                            match a.as_str() {
-                                "--dot" => fmt = cinch::driver::MetaGraphFormat::Dot,
-                                "--json" => fmt = cinch::driver::MetaGraphFormat::Json,
-                                "--strata" => fmt = cinch::driver::MetaGraphFormat::Strata,
-                                s if s.starts_with('-') => {
-                                    eprintln!("cinch meta graph: unknown option `{s}`");
-                                    eprintln!("usage: cinch meta graph [--dot|--json|--strata] <file.cinch>");
-                                    exit(2);
-                                }
-                                _ => file_arg = Some(a),
-                            }
-                        }
-                        let Some(file) = file_arg else {
-                            eprintln!("usage: cinch meta graph [--dot|--json|--strata] <file.cinch>");
-                            exit(2);
-                        };
-                        match cinch::driver::run_meta_graph_for_file_fmt(std::path::Path::new(file), fmt) {
-                            Ok(rendered) => {
-                                println!("{rendered}");
-                                exit(0);
-                            }
-                            Err(e) => {
-                                eprintln!("cinch meta graph: {e}");
-                                exit(1);
-                            }
-                        }
-                    }
-                    Some("schema") | Some("query") | Some("inspect") | Some("explain")
-                    | Some("stats") | Some("diff") => exit(cinch::meta_cli::cli(&args[1..])),
-                    Some("test") => {}
-                    _ => {
-                        eprintln!(
-                            "usage: cinch meta <schema|query|inspect|explain|stats|graph|diff|test> ..."
-                        );
-                        exit(2);
-                    }
-                }
-            }
-            let sub = if args.first().map(|s| s.as_str()) == Some("meta") {
-                &args[2..]
-            } else {
-                &args[1..]
-            };
-            let mut file_arg: Option<&str> = None;
-            let mut idx = 0usize;
-            while idx < sub.len() {
-                match sub[idx].as_str() {
-                    "--meta" => {}
-                    other if !other.starts_with('-') => file_arg = Some(other),
-                    _ => {}
-                }
-                idx += 1;
-            }
-            let Some(file) = file_arg else {
-                eprintln!("usage: cinch test [--meta] <file.cinch> | cinch meta test <file.cinch>");
-                exit(2);
-            };
-            match cinch::driver::run_meta_tests_for_file(std::path::Path::new(file), None) {
-                Ok(results) => {
-                    let mut failed = 0usize;
-                    for r in &results {
-                        if r.passed {
-                            println!("meta test {}.{}: ok", r.module, r.name);
-                        } else {
-                            failed += 1;
-                            eprintln!(
-                                "meta test {}.{}: FAILED{}",
-                                r.module,
-                                r.name,
-                                r.message.as_deref().map(|m| format!(": {m}")).unwrap_or_default()
-                            );
-                        }
-                    }
-                    if results.is_empty() {
-                        println!("meta test: 0 tests found in {file}");
-                    } else {
-                        println!("meta test: {} passed, {} failed", results.len() - failed, failed);
-                    }
-                    exit(if failed > 0 { 1 } else { 0 });
-                }
-                Err(error) => {
-                    eprintln!("cinch meta test: {error}");
-                    exit(1);
-                }
-            }
-        }
         Some("jit") => {
             #[cfg(all(feature = "jit", any(target_os = "macos", target_os = "linux")))]
             if args.get(1).is_some_and(|word| word == "--native-stage") {
@@ -478,98 +160,6 @@ fn main() {
                 eprintln!("cinch: this build was compiled without the jit feature");
                 exit(2);
             }
-        }
-        Some("proof-state") => {
-            let mut file_arg: Option<String> = None;
-            let mut want_json = false;
-            let mut filter_line: Option<usize> = None;
-            let mut idx = 1usize;
-            while idx < args.len() {
-                match args[idx].as_str() {
-                    "--json" => want_json = true,
-                    "--line" => {
-                        idx += 1;
-                        if let Some(v) = args.get(idx).and_then(|s| s.parse::<usize>().ok()) {
-                            filter_line = Some(v);
-                        }
-                    }
-                    other if !other.starts_with('-') => file_arg = Some(other.to_string()),
-                    _ => {}
-                }
-                idx += 1;
-            }
-            let Some(path) = file_arg else {
-                eprintln!("usage: cinch proof-state <file.cinch> [--line N] [--json]");
-                exit(2);
-            };
-            let source = match std::fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("cinch proof-state: cannot read `{path}`: {e}");
-                    exit(1);
-                }
-            };
-            let p = std::path::Path::new(&path);
-            let root = p.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let key = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&path)
-                .to_string();
-            let mut analysis = cinch::analysis::Analysis::new(root);
-            analysis.set_document(&key, &source);
-            let report = analysis.update();
-            let mut goals: Vec<(usize, usize, String, String)> = Vec::new();
-            for d in &report.diagnostics {
-                let line = d.line as usize;
-                let col = d.col as usize;
-                if filter_line.is_some_and(|fl| fl != line) {
-                    continue;
-                }
-                let sev = match d.severity {
-                    cinch::analysis::Severity::Error => "failed",
-                    cinch::analysis::Severity::Warning => "todo",
-                    cinch::analysis::Severity::Information => "info",
-                };
-                goals.push((line, col, sev.to_string(), d.message.clone()));
-            }
-            if want_json {
-                println!("{{");
-                println!("  \"file\": {:?},", path);
-                println!("  \"ok\": {},", goals.iter().all(|(_, _, s, _)| s != "failed"));
-                println!("  \"obligations\": [");
-                for (i, (line, col, status, msg)) in goals.iter().enumerate() {
-                    let comma = if i + 1 < goals.len() { "," } else { "" };
-                    println!(
-                        "    {{\"line\": {line}, \"col\": {col}, \"status\": {:?}, \"message\": {:?}}}{comma}",
-                        status, msg
-                    );
-                }
-                println!("  ]");
-                println!("}}");
-            } else if goals.is_empty() {
-                println!("proof-state {path}: all proofs verified (0 open goals)");
-            } else {
-                println!("proof-state {path}: {} obligation(s):", goals.len());
-                for (line, col, status, msg) in &goals {
-                    println!("  {path}:{line}:{col} [{status}] {msg}");
-                }
-            }
-            exit(if goals.iter().any(|(_, _, s, _)| s == "failed") { 1 } else { 0 });
-        }
-        Some("lsp") => {
-            // The language server over stdio (LSP's standard transport):
-            // the same `LspServer` the REPL analysis layer and the
-            // tooling driver share, driven by framed JSON-RPC on
-            // stdin/stdout.
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            let mut server = cinch::lsp::LspServer::new();
-            if let Err(e) = server.run(std::io::BufReader::new(stdin.lock()), stdout.lock()) {
-                eprintln!("cinch: {e}");
-                exit(1);
-            }
-            exit(0);
         }
         _ => {
             eprint!("{USAGE}");
@@ -956,23 +546,6 @@ fn main() {
         eprint!("{USAGE}");
         exit(2);
     };
-    if mode == Mode::Check {
-        if let Some(res) =
-            cinch::serve_daemon::try_check_via_configured_daemon(std::path::Path::new(file), &opts)
-        {
-            match res {
-                Ok(code) => {
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
-                    exit(code);
-                }
-                Err(e) => {
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
-                    eprintln!("cinch: {e}");
-                    exit(1);
-                }
-            }
-        }
-    }
     match driver_opts(
         mode,
         std::path::Path::new(file),
@@ -986,54 +559,6 @@ fn main() {
         Err(e) => {
             let _ = std::io::Write::flush(&mut std::io::stdout());
             eprintln!("cinch: {e}");
-            exit(1);
-        }
-    }
-}
-
-fn find_fast_native_binary() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("CINCH_STAGE4_BIN") {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let mut candidates = vec![
-        PathBuf::from("tools/cinch-stage4/target/release/cinch-stage4"),
-        PathBuf::from("build/cinch-stage4"),
-    ];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("cinch-stage4"));
-        }
-    }
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-fn run_fast_native_cli(subcmd: &str, raw_args: &[String]) -> ! {
-    let Some(bin) = find_fast_native_binary() else {
-        eprintln!(
-            "cinch {subcmd} --fast: native engine binary not found (build tools/cinch-stage4/target/release/cinch-stage4 or set CINCH_STAGE4_BIN)"
-        );
-        exit(1);
-    };
-    let mut fwd = Vec::with_capacity(raw_args.len() + 1);
-    fwd.push(subcmd.to_string());
-    let mut after_sep = false;
-    for a in raw_args {
-        if !after_sep && a == "--" {
-            after_sep = true;
-            fwd.push(a.clone());
-        } else if !after_sep && a == "--fast" {
-            continue;
-        } else {
-            fwd.push(a.clone());
-        }
-    }
-    match std::process::Command::new(&bin).args(&fwd).status() {
-        Ok(st) => exit(st.code().unwrap_or(1)),
-        Err(e) => {
-            eprintln!("cinch {subcmd} --fast: failed to launch {}: {e}", bin.display());
             exit(1);
         }
     }

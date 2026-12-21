@@ -339,17 +339,11 @@ fn byte_view_index_byte_full_adapter_compiles_for_wasm_arm_and_big_endian() {
 /// The added exact-byte query has canonical owned documentation and an owner-sealed public type.
 #[test]
 fn byte_view_index_byte_has_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        VIEW,
-        Some("Data.Bytes.View"),
-        "Data.Bytes.View",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(VIEW, Some("Data.Bytes.View"), "Data.Bytes.View")
     .unwrap();
     assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     let declaration = declarations
         .iter()
         .find(|item| item.name == "byte-view-index-byte")

@@ -280,18 +280,12 @@ fn hexadecimal_declarations_have_canonical_documentation() {
     // A headerless module's file preamble has no declaration to attach to.
     let (preamble, declarations) = source.split_once("\n\n").unwrap();
     assert!(preamble.starts_with("-- | "));
-    let parsed = cinch::cinchdoc::parse_source(
-        declarations,
-        Some("text/hex"),
-        "text/hex.cinch",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(declarations, Some("text/hex"), "text/hex.cinch")
     .unwrap();
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for item in declarations {
         let doc = item
             .doc

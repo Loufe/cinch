@@ -1,0 +1,384 @@
+-- | cinch/pkg/lock: `.cinchlock` read/write/update, SHA-256 package
+-- integrity verification, and SLSA Build L1 in-toto DSSE provenance
+-- verification matching `seed/src/pkg.rs`.
+
+import algebra/semigroup ((<>))
+import cinch/document (Json, JArr, JArrEnd, JNum, JObj, JObjEnd, JStr, ordered-json-bytes, parse-json)
+import cinch/interface (sha256-hex)
+import cinch/pkg/manifest (PackageManifest, compute-package-identity, parse-package-manifest, pkg-source-paths)
+import data/bytes (bytes-get, bytes-len, bytes-new)
+import data/char (char-code, char-from-code)
+import data/list (List, append-list, list-length, map, reverse)
+import data/nat (nat-from-int, saturating-sub)
+import data/option (Option, None, Some)
+import data/path (path-from-string, path-join, path-to-string)
+import data/string (pack, string-from-bytes, string-to-bytes, unpack)
+import effect/fs (fs-read, fs-write)
+import text/parse (Parsed)
+import text/scan (string-contains, string-strip)
+import text/show (nat-to-string)
+
+export LockEntry (..), VerifyReport (..)
+export read-lock-entries, write-lock-entries, upsert-lock-entry
+export base64-encode-str, base64-decode-str
+export write-slsa-provenance, verify-lock, verify-lock-slsa
+
+data LockEntry = {
+  le-name: String,
+  le-version: String,
+  le-package-id: String,
+  le-source-kind: String,
+  le-source-ref: String,
+  le-source-rev: Option String,
+  le-source-dir: String,
+  le-prov-path: Option String,
+  le-prov-digest: Option String,
+}
+
+data VerifyReport = {
+  vr-packages: Nat,
+  vr-levels: List String,
+}
+
+slsa-predicate-type: String
+slsa-predicate-type = "https://slsa.dev/provenance/v1"
+
+-- ---------------------------------------------------------- JSON helpers
+
+jget: String -> Json -> Option Json
+jget key doc = case doc of
+  JObj k v rest -> if k == key then Some v else jget key rest
+  _ -> None
+
+jstr: String -> Json -> Option String
+jstr key doc = case jget key doc of
+  Some (JStr s) -> Some s
+  _ -> None
+
+parse-lock-entry: Json -> Result String LockEntry
+parse-lock-entry row =
+  case (jstr "name" row, jstr "version" row, jstr "package_id" row, jstr "source_dir" row) of
+    (Some nm, Some ver, Some pid, Some sdir) ->
+      let (skind, sref, srev) = case jget "source" row of
+            Some s ->
+              let k = case jstr "kind" s of Some x -> x; None -> "local"
+                  r = case jstr "url" s of
+                        Some u -> u
+                        None -> case jstr "path" s of Some p -> p; None -> sdir
+                  rv = jstr "rev" s
+              in (k, r, rv)
+            None -> ("local", sdir, None)
+          (pp, pd) = case jget "provenance" row of
+            Some pv -> (jstr "path" pv, jstr "digest" pv)
+            None -> (None, None)
+      in Ok (LockEntry nm ver pid skind sref srev sdir pp pd)
+    _ -> Err "malformed lock entry (requires name, version, package_id, source_dir)"
+
+parse-lock-array: Json -> List LockEntry -> Result String (List LockEntry)
+parse-lock-array arr acc = case arr of
+  JArrEnd -> Ok (reverse acc)
+  JArr row rest -> case parse-lock-entry row of
+    Err e -> Err e
+    Ok entry -> parse-lock-array rest (entry : acc)
+  _ -> Err ".cinchlock packages must be an array"
+
+lock-entry-to-json: LockEntry -> Json
+lock-entry-to-json e =
+  let src-obj = case e.le-source-rev of
+        Some rev -> JObj "kind" (JStr e.le-source-kind) (JObj "rev" (JStr rev) (JObj "url" (JStr e.le-source-ref) JObjEnd))
+        None -> JObj "kind" (JStr e.le-source-kind) (JObj "path" (JStr e.le-source-ref) JObjEnd)
+      base = JObj "name" (JStr e.le-name)
+               (JObj "package_id" (JStr e.le-package-id)
+                 (JObj "source" src-obj
+                   (JObj "source_dir" (JStr e.le-source-dir)
+                     (JObj "version" (JStr e.le-version) JObjEnd))))
+  in case (e.le-prov-path, e.le-prov-digest) of
+    (Some pp, Some pd) ->
+      let prov = JObj "digest" (JStr pd) (JObj "path" (JStr pp) JObjEnd) in
+      JObj "name" (JStr e.le-name)
+        (JObj "package_id" (JStr e.le-package-id)
+          (JObj "provenance" prov
+            (JObj "source" src-obj
+              (JObj "source_dir" (JStr e.le-source-dir)
+                (JObj "version" (JStr e.le-version) JObjEnd)))))
+    _ -> base
+
+lock-entries-to-json: List LockEntry -> Json
+lock-entries-to-json xs = case xs of
+  [] -> JArrEnd
+  e : rest -> JArr (lock-entry-to-json e) (lock-entries-to-json rest)
+
+lock-path-of: String -> String
+lock-path-of project =
+  path-to-string (path-join (path-from-string project) (path-from-string ".cinchlock"))
+
+read-lock-entries: String -> [IO] Result String (List LockEntry)
+read-lock-entries project =
+  let lp = lock-path-of project in
+  case fs-read (path-from-string lp) of
+    Err _ -> Err ("missing lockfile `" <> lp <> "`")
+    Ok bs -> case parse-json lp bs of
+      Parsed doc [] -> case jget "packages" doc of
+        Some arr -> parse-lock-array arr []
+        None -> Err ".cinchlock has no packages array"
+      _ -> Err (lp <> ": invalid JSON")
+
+write-lock-entries: String -> List LockEntry -> [IO] Result String Unit
+write-lock-entries project entries =
+  let lp = lock-path-of project
+      doc = JObj "packages" (lock-entries-to-json entries) (JObj "schema" (JNum 1) JObjEnd)
+      bs = ordered-json-bytes doc
+  in case fs-write (path-from-string lp) bs of
+    Err _ -> Err ("cannot write `" <> lp <> "`")
+    Ok () -> Ok ()
+
+remove-lock-named: String -> List LockEntry -> List LockEntry
+remove-lock-named nm xs = case xs of
+  [] -> []
+  e : rest -> if e.le-name == nm then remove-lock-named nm rest else e : remove-lock-named nm rest
+
+upsert-lock-entry: String -> LockEntry -> [IO] Result String Unit
+upsert-lock-entry project entry = do
+  eres <- read-lock-entries project
+  let existing = case eres of Ok xs -> xs; Err _ -> []
+      next = append-list (remove-lock-named entry.le-name existing) [entry]
+  write-lock-entries project next
+
+-- ------------------------------------------------------- base64 codec
+
+b64-alpha: String
+b64-alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+b64-char: Nat -> Char
+b64-char idx = b64-char-at (unpack b64-alpha) idx
+
+b64-char-at: List Char -> Nat -> Char
+b64-char-at cs idx = case (idx, cs) of
+  (0, c : _) -> c
+  (n, _ : rest) -> b64-char-at rest (saturating-sub n 1)
+  (_, []) -> '='
+
+b64-val: Char -> Option Nat
+b64-val c =
+  let k = char-code c in
+  if k >= 65 && k <= 90 then Some (saturating-sub k 65)
+  else if k >= 97 && k <= 122 then Some (saturating-sub k 71)
+  else if k >= 48 && k <= 57 then Some (k + 4)
+  else if k == 43 then Some 62
+  else if k == 47 then Some 63
+  else None
+
+nat-shr: Nat -> Nat -> Nat
+nat-shr x bits =
+  if bits == 0 then x
+  else nat-shr (x / 2) (saturating-sub bits 1)
+
+nat-mod: Nat -> Nat -> Nat
+nat-mod x m = if m == 0 then 0 else saturating-sub x ((x / m) * m)
+
+b64-enc-bytes: Bytes -> Nat -> List Char -> String
+b64-enc-bytes bs idx acc =
+  let len = bytes-len bs in
+  if idx >= len then pack (reverse acc)
+  else if idx < bytes-len bs then
+    let b0 = bytes-get bs idx
+        has1 = idx + 1 < bytes-len bs
+        has2 = idx + 2 < bytes-len bs
+        b1 = if idx + 1 < bytes-len bs then bytes-get bs (idx + 1) else 0
+        b2 = if idx + 2 < bytes-len bs then bytes-get bs (idx + 2) else 0
+        triple = b0 * 65536 + b1 * 256 + b2
+        c0 = b64-char (nat-mod (nat-shr triple 18) 64)
+        c1 = b64-char (nat-mod (nat-shr triple 12) 64)
+        c2 = if has1 then b64-char (nat-mod (nat-shr triple 6) 64) else '='
+        c3 = if has2 then b64-char (nat-mod triple 64) else '='
+    in b64-enc-bytes bs (idx + 3) (c3 : c2 : c1 : c0 : acc)
+  else pack (reverse acc)
+
+base64-encode-str: String -> String
+base64-encode-str s = b64-enc-bytes (string-to-bytes s) 0 []
+
+b64-dec-chars: List Char -> List Nat -> Result String String
+b64-dec-chars cs acc = case cs of
+  [] -> chars-from-nats (reverse acc) []
+  a : b : c : d : rest ->
+    case (b64-val a, b64-val b) of
+      (Some v0, Some v1) ->
+        let b0 = nat-mod (v0 * 4 + v1 / 16) 256
+            acc1 = b0 : acc
+        in if c == '=' then b64-dec-chars rest acc1
+           else case b64-val c of
+             None -> Err "invalid base64 character"
+             Some v2 ->
+               let b1 = nat-mod (nat-mod v1 16 * 16 + v2 / 4) 256
+                   acc2 = b1 : acc1
+               in if d == '=' then b64-dec-chars rest acc2
+                  else case b64-val d of
+                    None -> Err "invalid base64 character"
+                    Some v3 ->
+                      let b2 = nat-mod (nat-mod v2 4 * 64 + v3) 256 in
+                      b64-dec-chars rest (b2 : acc2)
+      _ -> Err "invalid base64 character"
+  _ -> Err "invalid base64 length"
+
+chars-from-nats: List Nat -> List Char -> Result String String
+chars-from-nats ns acc = case ns of
+  [] -> Ok (pack (reverse acc))
+  n : rest -> case char-from-code n of
+    Some c -> chars-from-nats rest (c : acc)
+    None -> Err "decoded base64 is not valid UTF-8"
+
+base64-decode-str: String -> Result String String
+base64-decode-str raw =
+  let cleaned = filter-ws (unpack (string-strip raw)) [] in
+  b64-dec-chars cleaned []
+
+filter-ws: List Char -> List Char -> List Char
+filter-ws cs acc = case cs of
+  [] -> reverse acc
+  c : rest ->
+    if c == ' ' || c == '\n' || c == '\r' || c == '\t' then filter-ws rest acc
+    else filter-ws rest (c : acc)
+
+-- --------------------------------------------------- SLSA L1 provenance
+
+write-slsa-provenance: String -> String -> String -> String -> [IO] Result String (String, String)
+write-slsa-provenance source-dir name version package-id =
+  let digest-hex = if string-contains ":" package-id then
+                     case string-drop-colon (unpack package-id) of Some h -> h; None -> package-id
+                   else package-id
+      stmt = JObj "_type" (JStr "https://in-toto.io/Statement/v1")
+               (JObj "predicate"
+                 (JObj "buildDefinition"
+                   (JObj "buildType" (JStr "https://cinch.dev/package/v1") JObjEnd)
+                   (JObj "runDetails"
+                     (JObj "builder"
+                       (JObj "id" (JStr "https://cinch.dev/local-cli/v1") JObjEnd)
+                       JObjEnd)
+                     JObjEnd))
+                 (JObj "predicateType" (JStr slsa-predicate-type)
+                   (JObj "subject"
+                     (JArr
+                       (JObj "digest" (JObj "sha256" (JStr digest-hex) JObjEnd)
+                         (JObj "name" (JStr (name <> "@" <> version)) JObjEnd))
+                       JArrEnd)
+                     JObjEnd)))
+      stmt-str = case string-from-bytes (ordered-json-bytes stmt) of Some s -> s; None -> "{}"
+      envelope = JObj "payload" (JStr (base64-encode-str stmt-str))
+                   (JObj "payloadType" (JStr "application/vnd.in-toto+json")
+                     (JObj "signatures" JArrEnd JObjEnd))
+      env-bs = ordered-json-bytes envelope
+      prov-path = path-to-string (path-join (path-from-string source-dir) (path-from-string "provenance.jsonl"))
+  in case fs-write (path-from-string prov-path) env-bs of
+    Err _ -> Err ("cannot write provenance `" <> prov-path <> "`")
+    Ok () -> Ok (prov-path, "sha256:" <> sha256-hex env-bs)
+
+string-drop-colon: List Char -> Option String
+string-drop-colon cs = case cs of
+  [] -> None
+  c : rest -> if c == ':' then Some (pack rest) else string-drop-colon rest
+
+-- ---------------------------------------------------- verify & SLSA
+
+read-files-list: String -> List String -> List (String, Bytes) -> [IO] Result String (List (String, Bytes))
+read-files-list dir rels acc = case rels of
+  [] -> Ok acc
+  rel : rest ->
+    let full = path-to-string (path-join (path-from-string dir) (path-from-string rel)) in
+    case fs-read (path-from-string full) of
+      Err _ -> Err ("missing package file `" <> full <> "`")
+      Ok bs -> read-files-list dir rest ((rel, bs) : acc)
+
+verify-one-entry: String -> LockEntry -> [IO] Result String Unit
+verify-one-entry project e =
+  let src-dir = path-to-string (path-join (path-from-string project) (path-from-string e.le-source-dir))
+      mpath = path-to-string (path-join (path-from-string src-dir) (path-from-string "package.toml"))
+  in case fs-read (path-from-string mpath) of
+    Err _ -> Err ("cannot read `" <> mpath <> "`")
+    Ok mbs -> case string-from-bytes mbs of
+      None -> Err ("invalid UTF-8 in `" <> mpath <> "`")
+      Some mtxt -> case parse-package-manifest mtxt of
+        Err err -> Err err
+        Ok mf ->
+          if mf.pkg-name /= e.le-name || mf.pkg-version /= e.le-version then
+            Err (e.le-name <> "@" <> e.le-version <> ": package.toml identity does not match the lock entry")
+          else do
+            fres <- read-files-list src-dir (pkg-source-paths mf) []
+            case fres of
+              Err err -> Err err
+              Ok files ->
+                let actual-id = compute-package-identity mf files in
+                if actual-id /= e.le-package-id then
+                  Err (e.le-name <> "@" <> e.le-version <> ": package identity mismatch: lock says " <> e.le-package-id <> ", files are " <> actual-id)
+                else Ok ()
+
+verify-entries-loop: String -> List LockEntry -> Nat -> [IO] Result String Nat
+verify-entries-loop project entries count = case entries of
+  [] -> Ok count
+  e : rest -> do
+    r <- verify-one-entry project e
+    case r of
+      Err err -> Err err
+      Ok () -> verify-entries-loop project rest (count + 1)
+
+verify-lock: String -> [IO] Result String VerifyReport
+verify-lock project = do
+  eres <- read-lock-entries project
+  case eres of
+    Err err -> Err err
+    Ok entries -> do
+      cres <- verify-entries-loop project entries 0
+      case cres of
+        Err err -> Err err
+        Ok n -> Ok (VerifyReport n [])
+
+verify-one-slsa: String -> LockEntry -> [IO] Result String String
+verify-one-slsa project e = case (e.le-prov-path, e.le-prov-digest) of
+  (Some pp, Some pd) ->
+    let full = path-to-string (path-join (path-from-string project) (path-from-string pp)) in
+    case fs-read (path-from-string full) of
+      Err _ -> Err ("cannot read provenance `" <> full <> "`")
+      Ok pbs ->
+        let actual-digest = "sha256:" <> sha256-hex pbs in
+        if actual-digest /= pd then
+          Err (full <> ": provenance digest mismatch: lock says " <> pd <> ", file is " <> actual-digest)
+        else case parse-json full pbs of
+          Parsed env [] -> case jstr "payload" env of
+            None -> Err (full <> ": provenance envelope has no payload")
+            Some b64 -> case base64-decode-str b64 of
+              Err err -> Err (full <> ": " <> err)
+              Ok inner -> case parse-json full (string-to-bytes inner) of
+                Parsed stmt [] ->
+                  let pt = case jstr "predicateType" stmt of Some s -> s; None -> ""
+                      expected-hex = case string-drop-colon (unpack e.le-package-id) of Some h -> h; None -> e.le-package-id
+                  in if not (string-contains "slsa.dev/provenance" pt) then
+                       Err (full <> ": unexpected predicateType `" <> pt <> "`")
+                     else if not (string-contains expected-hex inner) then
+                       Err (full <> ": provenance subject digest does not match " <> e.le-package-id)
+                     else Ok (e.le-name <> "@" <> e.le-version <> " SLSA Build L1")
+                _ -> Err (full <> ": invalid provenance statement JSON")
+          _ -> Err (full <> ": invalid provenance envelope JSON")
+  _ -> Err (e.le-name <> " has no recorded provenance")
+
+verify-slsa-loop: String -> List LockEntry -> List String -> [IO] Result String (List String)
+verify-slsa-loop project entries acc = case entries of
+  [] -> Ok (reverse acc)
+  e : rest -> do
+    r <- verify-one-slsa project e
+    case r of
+      Err err -> Err err
+      Ok lvl -> verify-slsa-loop project rest (lvl : acc)
+
+verify-lock-slsa: String -> [IO] Result String VerifyReport
+verify-lock-slsa project = do
+  vr <- verify-lock project
+  case vr of
+    Err err -> Err err
+    Ok rep -> do
+      eres <- read-lock-entries project
+      case eres of
+        Err err -> Err err
+        Ok entries -> do
+          lres <- verify-slsa-loop project entries []
+          case lres of
+            Err err -> Err err
+            Ok levels -> Ok (VerifyReport rep.vr-packages levels)

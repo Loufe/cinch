@@ -5,7 +5,7 @@ import cinch/ast
 import cinch/type/syntax (IntrinsicOrigin, KProp, KRegion, KRow, KType, Kind, Quant, Store, UApp, UBound, UCompare, UCon, UEnd, UForall, UFun, UFunEff, UIndex, UMeta, UPi, UProofFun, UQual, URefine, URigid, URow, URowJoin, UType, add-error, index-of-type, store-error-count, value-carrier)
 import cinch/type/pretty (enter-level, restore-level)
 import cinch/type/subst (borrow-type-parts, include-effects, kind-equal, normalize, refinement-view, store-errors, type-kind, unify)
-import cinch/type (Scheme, add-diagnostics, map-requirements, map-scheme-types, mono, open-qualified, qualified, scheme-body, scheme-params, scheme-requirements, store-clear-errors, store-collect-goals, store-current-decl, store-pattern-warnings, store-proof-goals, store-raw-goals, store-with-goals, store-with-pattern-warnings, substitute-bound, with-current-decl, with-families-and-promoted)
+import cinch/type (Scheme, add-diagnostics, map-requirements, map-scheme-types, mono, open-qualified, qualified, scheme-body, scheme-params, scheme-requirements, store-clear-errors, store-collect-goals, store-current-decl, store-pattern-warnings, store-proof-goals, store-raw-goals, store-with-goals, store-with-pattern-warnings, substitute-bound, thunk-type, with-current-decl, with-families-and-promoted)
 import cinch/promote
 import cinch/index
 import cinch/total
@@ -15,7 +15,7 @@ import cinch/guarded
 import cinch/proof-goals (GoalFailed, GoalHole, StepFailed, TacticStepOutcome, SiteProofHole, SiteProofFailure, ProofGoalSnapshot)
 import data/nat (nat-to-int)
 import text/scan (string-starts-with)
-import cinch/core/syntax (CApply, CApplyEff, CDischarge, CLocal, CPVar, CPWild, CPrimitive, CProofTodo, CRequire, CSpawn, CUnit, CUse, CoreData, CoreEffect, CoreOperation, CorePattern, CoreTerm, core-effect-closed, core-effects, term-children)
+import cinch/core/syntax (CApply, CApplyEff, CDischarge, CLocal, CPVar, CPWild, CPrimitive, CProofTodo, CRequire, CSpawn, CUnit, CUse, CoreData, CoreEffect, CoreOperation, CorePattern, CoreTerm, core-effect-closed, core-effects, core-type, term-children)
 import cinch/core/ops (CoreClause, CoreDefinition, ProofScope, TotalCoreSources, alternative-covers-using, core-definition-has-proof-todo, normalize-term-types, normalized-fallthrough-writes, scheme-concludes-prop, task-parts)
 import cinch/core/obligations (make-proof-scope, with-checked-body-bindings)
 import cinch/core/contract-ops (reflexive-equality)
@@ -61,7 +61,7 @@ import cinch/infer/singleton (MatrixComplete, MatrixIncomplete, MixedFieldBinder
 import cinch/infer/record (bisim-delay-body, pat-args-list, reduce-bisim-utype, unwind-proof-app)
 import cinch/infer/pattern (body-covers, guarded-field-names, patterns-names, refl-failure, snapshot-proof-goal, take-types)
 import cinch/infer/bisim (first-guard-error)
-import cinch/infer/expr (check-required, erased-argument-checked)
+import cinch/infer/expr (check-required, erased-argument-checked, infer)
 import cinch/infer/proof (bind-requirements, context-add-identity, identity-scheme, imported-kinds, normalize-patterns)
 import cinch/infer/body (NominalIndex, add-binding, context-add-total, decl-has-hint, indexed-clauses, typed-class)
 import cinch/infer/alloc (bind-value-parameters, check-native-binding-contracts, checked-member-annotation, class-member-names, expand-default-clauses, inherited-default-clauses, instance-member-errors, is-multishot-op, member-annotation)
@@ -209,7 +209,22 @@ bind-annotation-values annotations env = case annotations of
     None -> bind-annotation-values rest env
 check-definition-with-annotations: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> Span -> String -> List (List Pat, Expr) -> List (String, UType) -> Store -> (Option CoreDefinition, Store)
 check-definition-with-annotations classes kinds families env sp name cs annotations st = case lookup-binding name env of
-  None -> (None, add-error sp (string-concat "no signature for " name) st)
+  None ->
+    if name == "m.repl$2dprobe.__cinch_repl_probe__" then
+      case cs of
+        ([], body) : _ ->
+          let level = st.level
+              prev-decl = store-current-decl st
+          in case infer classes kinds families env [] body (enter-level (with-current-decl name st)) of
+            (core-body, checked) ->
+              let inferred-ty = normalize checked (core-type core-body)
+                  eff = normalize checked (core-effects core-body)
+                  probe-ty = case eff of
+                    URow UEnd -> inferred-ty
+                    _ -> thunk-type eff inferred-ty
+              in (Some (CoreDefinition sp name (mono probe-ty) [] [] [] [CoreClause sp [] core-body]), with-current-decl prev-decl (restore-level level checked))
+        _ -> (None, add-error sp (string-concat "no signature for " name) st)
+    else (None, add-error sp (string-concat "no signature for " name) st)
   Some (MkIntrinsicBinding source sc symbol) -> (None, add-error sp "runtime intrinsic cannot also have a source definition" st)
   Some b -> if checked-role b == "operation" then (None, add-error sp "effect operation cannot also have a source definition" st) else if checked-role b == "instance" || checked-role b == "implicit-instance" then (None, add-error sp "instance dictionary cannot also have an ordinary source definition" st) else
     let level = st.level
@@ -254,8 +269,14 @@ check-body-declaration classes kinds families env seen clauses d st = case d of
       (definition, ss) -> case definition of
         None -> (hash-map-insert name 0 seen, None, ss)
         Some core -> case resolve-inventory-definition classes (env-inventory env) core ss of
-          (resolved, checked) -> let completed = default-task-failure-clauses (resolved.clauses) checked in
-            (hash-map-insert name 0 seen, Some (seal-definition-with-effects (env-body-context env) (env-guarded-bindings env) (kinds.effects) ((env-proof-core-scope env).core-sources) completed resolved), completed)
+          (resolved, checked) ->
+            let completed = default-task-failure-clauses (resolved.clauses) checked
+                final-def =
+                  if name == "m.repl$2dprobe.__cinch_repl_probe__" then
+                    let norm-sc = map-scheme-types (normalize completed) (resolved.scheme) in
+                    CoreDefinition (resolved.s) (resolved.name) norm-sc (resolved.openings) (resolved.givens) (resolved.private-types) (resolved.clauses)
+                  else resolved
+            in (hash-map-insert name 0 seen, Some (seal-definition-with-effects (env-body-context env) (env-guarded-bindings env) (kinds.effects) ((env-proof-core-scope env).core-sources) completed final-def), completed)
   DSig s name ty -> (seen, None, if indexed name clauses then st else add-error s (string-concat "missing defining equation for " (diagnostic-member-name name)) st)
   other -> (seen, None, st)
 -- Every equation of each defined name, in declaration order (what
@@ -383,15 +404,16 @@ source-body-registration-index bodies index = case bodies of
 -- existing full checked value registrations; another body is not a header.
 source-consume-body-registrations: HashMap String BodyBinding -> List CheckedBinding -> Store -> (List CheckedBinding, Store)
 source-consume-body-registrations pending bindings st =
-  if hash-map-is-empty pending then (bindings, st) else case bindings of
+  let pending1 = hash-map-delete "m.repl$2dprobe.__cinch_repl_probe__" pending in
+  if hash-map-is-empty pending1 then (bindings, st) else case bindings of
     [] -> ([], add-error zero "checked Source total has no actual defining registration" st)
-    binding : rest -> case hash-map-lookup (checked-name binding) pending of
-      None -> case source-consume-body-registrations pending rest st of
+    binding : rest -> case hash-map-lookup (checked-name binding) pending1 of
+      None -> case source-consume-body-registrations pending1 rest st of
         (remaining, checked) -> (binding : remaining, checked)
       Some body -> case binding of
         MkCheckedBinding name scheme role ->
           if binding-matches name role (map-scheme-types (normalize st) scheme) body then
-            source-consume-body-registrations (hash-map-delete name pending) rest st
+            source-consume-body-registrations (hash-map-delete name pending1) rest st
           else (bindings, add-error zero "checked Source total disagrees with its actual defining registration" st)
         other -> (bindings, add-error zero "checked Source total cannot replace another actual body or foreign declaration" st)
 source-guarded-argument: Nat -> Nat -> List CorePattern -> Option Json

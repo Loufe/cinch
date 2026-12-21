@@ -25,8 +25,7 @@ impl Fixture {
             &self.directory, "Main.cinch", None, &cinch::core::TargetProfile::native())
     }
     fn mutate(&self, extra: &[&str]) -> Output {
-        let compiler = std::env::var_os("CINCH_TEST_COMPILER").map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_cinch")));
+        let compiler = common::stage3_cli::stage3_compiler();
         Command::new(compiler).current_dir(&self.directory)
             .args(["mutate", "--verify", "--json"]).args(extra)
             .arg(self.directory.join("Main.cinch")).output().expect("execute actual selected mutation compiler")

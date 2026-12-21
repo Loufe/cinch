@@ -2,7 +2,7 @@
 mod common;
 #[path = "common/compiler_sources.rs"]
 mod compiler_sources;
-use cinch::lsp::{parse_json, Json};
+use cinch::json_util::{parse_json, Json};
 use std::path::Path;
 use std::process::Command;
 
@@ -125,7 +125,7 @@ uint32_t make_u32(void) { return UINT32_C(4000000000); }
     let c_object = root.join("fixture.o");
     let status = Command::new("clang").args(["-O2", "-c"]).arg(&fixture).arg("-o").arg(&c_object).status().unwrap();
     assert!(status.success());
-    let object = cinch::lsp::parse_json(&std::fs::read_to_string(objects).unwrap()).unwrap();
+    let object = cinch::json_util::parse_json(&std::fs::read_to_string(objects).unwrap()).unwrap();
     let object = object.get("object").and_then(Json::as_str).unwrap();
     let eq = common::cinch_corpus::source("bootstrap_library_object", "foreign_roundtrip");
     let check_and_run = |name: &str, source: &str, selected_manifest: &Path| {

@@ -1087,21 +1087,36 @@ fn test_nix_and_workflow_cover_all_compiler_prelude_sources_and_prebuilt_distinc
     assert!(workflow_text.contains("compiler/cinch/**"));
     let nix_covers_all_prelude = nix_text.contains("(src + \"/packages/stdlib\")");
     let workflow_covers_all_prelude = workflow_text.contains("\"packages/stdlib/**\"");
+    let nix_covers_terminal_ui = nix_text.contains("(src + \"/packages/terminal-ui\")");
+    let workflow_covers_terminal_ui = workflow_text.contains("\"packages/terminal-ui/**\"");
     let ctx = BootstrapContext::from_env();
     for name in ctx.collect_compiler_sources(None).unwrap().keys() {
         if name.starts_with("cinch/") || name == "Main.cinch" || !name.ends_with(".cinch") {
             continue;
         }
-        let rel = format!("packages/stdlib/{name}");
-        assert!(root.join(&rel).is_file(), "missing prelude file {rel}");
-        assert!(
-            nix_covers_all_prelude || nix_text.contains(&format!("/{rel}\"")),
-            "{rel} missing from tooling/nix/default.nix"
-        );
-        assert!(
-            workflow_covers_all_prelude || workflow_text.contains(&format!("\"{rel}\"")),
-            "{rel} missing from .github/workflows/ladder-cache.yml"
-        );
+        let stdlib_rel = format!("packages/stdlib/{name}");
+        let tui_rel = format!("packages/terminal-ui/src/{name}");
+        if root.join(&stdlib_rel).is_file() {
+            assert!(
+                nix_covers_all_prelude || nix_text.contains(&format!("/{stdlib_rel}\"")),
+                "{stdlib_rel} missing from tooling/nix/default.nix"
+            );
+            assert!(
+                workflow_covers_all_prelude || workflow_text.contains(&format!("\"{stdlib_rel}\"")),
+                "{stdlib_rel} missing from .github/workflows/ladder-cache.yml"
+            );
+        } else if root.join(&tui_rel).is_file() {
+            assert!(
+                nix_covers_terminal_ui || nix_text.contains(&format!("/{tui_rel}\"")),
+                "{tui_rel} missing from tooling/nix/default.nix"
+            );
+            assert!(
+                workflow_covers_terminal_ui || workflow_text.contains(&format!("\"{tui_rel}\"")),
+                "{tui_rel} missing from .github/workflows/ladder-cache.yml"
+            );
+        } else {
+            panic!("missing prelude file {stdlib_rel} (also checked {tui_rel})");
+        }
     }
 
     assert!(nix_text.contains("${seedLock.source_sha256}/cinch"));

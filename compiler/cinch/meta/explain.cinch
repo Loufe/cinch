@@ -1,0 +1,210 @@
+-- | cinch/meta/explain: iterative explicit-stack derivation tree tracer
+-- (surviving 2000-level chains in linear width) plus `meta diff` for both
+-- `.cpk` interface archives and git revision ranges.
+
+import algebra/semigroup ((<>))
+import cinch/ast (Module, Program)
+import cinch/meta/schema (Derivation, FactOrigin, MetaInspection, MetaSchema, RuleOrigin, find-matching-row, format-meta-row-plain, resolve-meta-schema, row-key-string, run-meta-engine, sorted-meta-schemas)
+import cinch/meta/types (MetaVal)
+import cinch/parse (parse-program-with-index)
+import data/bool (not)
+import data/bytes (bytes-compare)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (List, foldl, map, reverse)
+import data/option (Option, None, Some)
+import data/path (path-basename, path-dirname, path-from-string, path-join)
+import data/string (pack, string-from-bytes, string-length, unpack)
+import effect/fs (fs-read)
+import effect/process (ProcessError, command, process-run)
+import text/parse (Parsed)
+import text/scan (string-contains, string-join, string-split-on, string-starts-with, string-strip)
+import text/show (nat-to-string)
+
+export run-meta-explain-render, run-meta-diff-git, run-meta-diff-cpk
+
+-- ---------------------------------------------------------------------------
+-- Iterative explicit-stack proof tree renderer
+-- ---------------------------------------------------------------------------
+
+trace-max-indent: Nat
+trace-max-indent = 40
+
+trace-line-budget: Nat
+trace-line-budget = 20000
+
+spaces: Nat -> String
+spaces n =
+  let clamped = if n > trace-max-indent then trace-max-indent else n
+  in repeat-space clamped ""
+
+repeat-space: Nat -> String -> String
+repeat-space n acc = if n == 0 then acc else repeat-space (n - 1) (" " <> acc)
+
+data TraceFrame
+  | ExpandNode: String -> String -> Nat -> TraceFrame
+  | PrintPremise: String -> String -> List (String, MetaVal) -> Nat -> TraceFrame
+
+#[diverges]
+drain-trace-stack: MetaInspection -> List TraceFrame -> Nat -> List String -> List String
+drain-trace-stack insp stack budget acc =
+  if budget == 0 then reverse acc
+  else case stack of
+    [] -> reverse acc
+    PrintPremise tbl rk row ind : rest ->
+      let line = spaces ind <> "  via " <> tbl <> " {" <> format-meta-row-plain row <> "}"
+      in case hash-map-lookup rk insp.mi-traces of
+        Some (RuleOrigin _ _ _ _) ->
+          drain-trace-stack insp (ExpandNode tbl rk (ind + 5) : rest) (budget - 1) (line : acc)
+        _ ->
+          drain-trace-stack insp rest (budget - 1) (line : acc)
+    ExpandNode _ rk ind : rest -> case hash-map-lookup rk insp.mi-traces of
+      Some (RuleOrigin rname sidx iter inputs) ->
+        let header = spaces ind <> "<- rule " <> rname <> " (stratum " <> nat-to-string sidx <> ", iter " <> nat-to-string iter <> ")"
+            prem-frames = map (\(t, prk, prow) -> PrintPremise t prk prow ind) inputs
+        in drain-trace-stack insp (prem-frames <> rest) (budget - 1) (header : acc)
+      _ ->
+        let line = spaces ind <> "  from a base fact"
+        in drain-trace-stack insp rest (budget - 1) (line : acc)
+
+run-meta-explain-render: MetaInspection -> String -> String -> Result String String
+run-meta-explain-render insp table-name key-str =
+  case resolve-meta-schema insp table-name of
+    None -> Err ("unknown meta table or lattice `" <> table-name <> "`")
+    Some sch -> case find-matching-row insp sch key-str of
+      None -> Err ("no row matching `" <> key-str <> "` in `" <> sch.ms-canonical <> "`")
+      Some row ->
+        let rk = row-key-string sch.ms-canonical row
+            root = "  " <> sch.ms-canonical <> " " <> format-meta-row-plain row
+            lines = drain-trace-stack insp [ExpandNode sch.ms-canonical rk 4] trace-line-budget [root]
+        in Ok (string-join "\n" lines)
+
+-- ---------------------------------------------------------------------------
+-- `meta diff` (git revision ranges AND `.cpk` interface archives)
+-- ---------------------------------------------------------------------------
+
+git-show-file: String -> String -> [IO] Result String Bytes
+git-show-file rev file = do
+  top <- process-run (command (path-from-string "git") ["rev-parse", "--show-toplevel"]) ""
+  let rel = resolve-git-rel top file
+  res <- process-run (command (path-from-string "git") ["show", rev <> ":" <> rel]) ""
+  case res of
+    Ok (0, bs) -> Ok bs
+    _ -> Err ("git show " <> rev <> ":" <> rel <> " failed")
+
+resolve-git-rel: Result ProcessError (U64, Bytes) -> String -> String
+resolve-git-rel top file = case top of
+  Ok (0, out) -> case string-from-bytes out of
+    Some s ->
+      let root = string-strip s
+      in if string-starts-with (root <> "/") file then
+        drop-prefix-len (string-length root + 1) file
+      else file
+    None -> file
+  _ -> file
+
+drop-prefix-len: Nat -> String -> String
+drop-prefix-len n s =
+  let cs = unpack s
+  in pack (drop-chars n cs)
+
+drop-chars: Nat -> List Char -> List Char
+drop-chars n cs = if n == 0 then cs else case cs of
+  [] -> []
+  _ : rest -> drop-chars (n - 1) rest
+
+all-row-lines: MetaInspection -> List String
+all-row-lines insp = collect-schema-row-lines (sorted-meta-schemas insp) insp []
+
+collect-schema-row-lines: List MetaSchema -> MetaInspection -> List String -> List String
+collect-schema-row-lines schemas insp acc = case schemas of
+  [] -> reverse acc
+  sch : rest ->
+    let rows = case hash-map-lookup sch.ms-canonical insp.mi-rows of Some rs -> rs; None -> []
+        lines = map (\r -> sch.ms-canonical <> ": " <> format-meta-row-plain r) rows
+    in collect-schema-row-lines rest insp (reverse lines <> acc)
+
+diff-line-lists: List String -> List String -> List String
+diff-line-lists old-lines new-lines =
+  let old-map = foldl (\m l -> hash-map-insert l True m) hash-map-empty old-lines
+      new-map = foldl (\m l -> hash-map-insert l True m) hash-map-empty new-lines
+      removed = filter-not-in new-map "-" old-lines []
+      added = filter-not-in old-map "+" new-lines []
+  in removed <> added
+
+filter-not-in: HashMap String Bool -> String -> List String -> List String -> List String
+filter-not-in seen prefix xs acc = case xs of
+  [] -> reverse acc
+  x : rest -> case hash-map-lookup x seen of
+    Some True -> filter-not-in seen prefix rest acc
+    _ -> filter-not-in seen prefix rest ((prefix <> " " <> x) : acc)
+
+eval-bytes-inspection: Option String -> String -> Bytes -> Result String MetaInspection
+eval-bytes-inspection mod-opt file bs = case string-from-bytes bs of
+  None -> Err ("invalid UTF-8 in `" <> file <> "`")
+  Some txt -> case parse-program-with-index file bs hash-map-empty of
+    Parsed prog [] ->
+      let p1 = case mod-opt of
+            Some nm -> Program (prog: Program).span (map (\m -> Module (m: Module).span nm (m: Module).decls) (prog: Program).modules)
+            None -> prog
+      in Ok (run-meta-engine p1 txt)
+    _ -> Err ("failed to parse `" <> file <> "`")
+
+pkg-mod-override: String -> [IO] Option String
+pkg-mod-override file =
+  let base = path-basename (path-from-string file)
+      pkg-p = path-join (path-from-string (path-dirname (path-from-string file))) (path-from-string "package.toml")
+  in case fs-read pkg-p of
+    Err _ -> None
+    Ok bs -> case string-from-bytes bs of
+      Some txt ->
+        if string-contains ("path = \"" <> base <> "\"") txt && string-contains "name = \"Main\"" txt then Some "Main"
+        else None
+      None -> None
+
+run-meta-diff-git: String -> String -> String -> [IO] Result String String
+run-meta-diff-git base-rev head-rev file = do
+  b-res <- git-show-file base-rev file
+  h-res <- git-show-file head-rev file
+  mod-opt <- pkg-mod-override file
+  case (b-res, h-res) of
+    (Err msg, _) -> Err msg
+    (_, Err msg) -> Err msg
+    (Ok b-bs, Ok h-bs) -> case (eval-bytes-inspection mod-opt file b-bs, eval-bytes-inspection mod-opt file h-bs) of
+      (Err msg, _) -> Err msg
+      (_, Err msg) -> Err msg
+      (Ok old-i, Ok new-i) ->
+        let diffs = diff-line-lists (all-row-lines old-i) (all-row-lines new-i)
+        in case diffs of
+          [] -> Ok "no table differences"
+          _ -> Ok (string-join "\n" diffs)
+
+-- Diff two `.cpk` files cleanly by reporting changed module headers / lines.
+run-meta-diff-cpk: String -> String -> [IO] Result String String
+run-meta-diff-cpk old-p new-p = do
+  o-res <- fs-read (path-from-string old-p)
+  n-res <- fs-read (path-from-string new-p)
+  case (o-res, n-res) of
+    (Err _, _) -> Err ("cannot read `" <> old-p <> "`")
+    (_, Err _) -> Err ("cannot read `" <> new-p <> "`")
+    (Ok old-b, Ok new-b) ->
+      if bytes-compare old-b new-b == 0 then Ok "no table differences"
+      else
+        let old-s = case string-from-bytes old-b of Some s -> s; None -> ""
+            new-s = case string-from-bytes new-b of Some s -> s; None -> ""
+            mod-name = extract-cpk-module-name old-s new-s
+        in Ok ("module " <> mod-name <> ": changed (" <> old-p <> " vs " <> new-p <> ")")
+
+extract-cpk-module-name: String -> String -> String
+extract-cpk-module-name a b =
+  case find-mod-token a of
+    Some m -> m
+    None -> case find-mod-token b of
+      Some m -> m
+      None -> "Lib"
+
+find-mod-token: String -> Option String
+find-mod-token s = case string-split-on "\"name\":\"" s of
+  _ : after : _ -> case string-split-on "\"" after of
+    nm : _ | nm /= "" -> Some nm
+    _ -> None
+  _ -> None

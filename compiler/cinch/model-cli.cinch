@@ -44,6 +44,16 @@ import text/show (nat-to-string)
 
 export run-model-cli
 
+model-exe-bases: [IO] List String
+model-exe-bases =
+  case process-run (command (path-from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
+    Ok (0, bs) -> case string-from-bytes bs of
+      Some raw ->
+        let exe = string-strip raw in
+        if exe == "" then [] else ancestor-base-candidates (parent-dir exe) 8 []
+      None -> []
+    _ -> []
+
 -- ------------------------------------------------------------------ usage
 
 model-usage: String
@@ -61,11 +71,11 @@ zero-span = Span 0 0 0 0
 
 -- ------------------------------------------------------------- stdio & env
 
-write-stdout: forall r. String -> [IO r] Unit
+write-stdout: String -> [IO] Unit
 write-stdout text = case ioWrite (string-to-bytes text) of _ -> ()
 
 #[diverges]
-write-fd-loop: forall r. I64 -> Bytes -> I64 -> [IO r] Unit
+write-fd-loop: I64 -> Bytes -> I64 -> [IO] Unit
 write-fd-loop fd buf i =
   let len = nat-to-i64 (bytes-len buf) in
   case i < len of
@@ -75,10 +85,10 @@ write-fd-loop fd buf i =
       Ok 0 -> ()
       Ok n -> write-fd-loop fd buf (wrapping-add-i64 i n)
 
-write-stderr: forall r. String -> [IO r] Unit
+write-stderr: String -> [IO] Unit
 write-stderr text = write-fd-loop 2 (string-to-bytes text) 0
 
-env-model-fail-on-capped: forall r. Unit -> [IO r] Bool
+env-model-fail-on-capped: Unit -> [IO] Bool
 env-model-fail-on-capped u =
   case process-run (command (path-from-string "printenv") ["CINCH_MODEL_FAIL_ON_CAPPED"]) "" of
     Ok (0, out-bytes) -> case string-from-bytes out-bytes of
@@ -120,7 +130,7 @@ replace-dots-with-slashes s =
   pack (replace-dot-chars (unpack s))
 
 #[diverges]
-find-pkg-root: forall r. String -> Nat -> [IO r] Option String
+find-pkg-root: String -> Nat -> [IO] Option String
 find-pkg-root dir depth =
   if depth == 0 then None
   else
@@ -140,7 +150,7 @@ find-pkg-root dir depth =
 
 -- -------------------------------------------------- base.cpk auto-discovery
 
-try-load-first-interfaces: forall r. List String -> [IO r] List LoadedInterface
+try-load-first-interfaces: List String -> [IO] List LoadedInterface
 try-load-first-interfaces candidates = case candidates of
   [] -> []
   p : rest -> case read-interfaces p of
@@ -161,20 +171,22 @@ ancestor-base-candidates dir depth acc =
       if up == dir then reverse next-acc
       else ancestor-base-candidates up (saturating-sub depth 1) next-acc
 
-load-model-interfaces: forall r. Option String -> String -> [IO r] Result String (List LoadedInterface)
+load-model-interfaces: Option String -> String -> [IO] Result String (List LoadedInterface)
 load-model-interfaces manifest-opt entry-file = case manifest-opt of
   Some path -> case read-interfaces path of
     Ok loaded -> Ok loaded
     Err msg -> Err ("failed to load interfaces `" <> path <> "`: " <> msg)
-  None ->
-    let dir = parent-dir entry-file in
-    let candidates =
+  None -> do
+    exe-cands <- model-exe-bases
+    let dir = parent-dir entry-file
+        candidates =
           [ "build/bootstrap/stage3/base.cpk"
           , "build/bootstrap/stage2/base.cpk"
           , "build/bootstrap/stage1/base.cpk"
           , "base.cpk"
-          ] <> ancestor-base-candidates dir 8 [] in
-    Ok (try-load-first-interfaces candidates)
+          ] <> exe-cands <> ancestor-base-candidates dir 8 []
+    loaded <- try-load-first-interfaces candidates
+    Ok loaded
 
 -- ------------------------------------------------ source & import loading
 
@@ -203,7 +215,7 @@ extract-import-names lines acc = case lines of
       else extract-import-names rest (mod-name : acc)
     else extract-import-names rest acc
 
-first-existing-file: forall r. List String -> [IO r] Option (String, String)
+first-existing-file: List String -> [IO] Option (String, String)
 first-existing-file candidates = case candidates of
   [] -> None
   p : rest -> case fs-read (path-from-string p) of
@@ -212,7 +224,7 @@ first-existing-file candidates = case candidates of
       None -> first-existing-file rest
     Err _ -> first-existing-file rest
 
-resolve-imported-paths: forall r. String -> Option String -> List LoadedInterface -> List String -> List String -> [IO r] List String
+resolve-imported-paths: String -> Option String -> List LoadedInterface -> List String -> List String -> [IO] List String
 resolve-imported-paths root pkg-root ifaces mods acc = case mods of
   [] -> reverse acc
   m : rest ->
@@ -229,8 +241,8 @@ resolve-imported-paths root pkg-root ifaces mods acc = case mods of
         None -> resolve-imported-paths root pkg-root ifaces rest acc
 
 #[diverges]
-load-file-closure: forall r. String -> Option String -> List LoadedInterface
-  -> List String -> HashMap String Bool -> List (String, String) -> [IO r] Result String (List (String, String))
+load-file-closure: String -> Option String -> List LoadedInterface
+  -> List String -> HashMap String Bool -> List (String, String) -> [IO] Result String (List (String, String))
 load-file-closure root pkg-root ifaces queue visited ordered = case queue of
   [] -> Ok ordered
   path : rest -> case hash-map-lookup path visited of
@@ -309,8 +321,8 @@ extract-trace-pred ds = case ds of
   _ : rest -> extract-trace-pred rest
   [] -> Err "could not parse --where predicate"
 
-load-and-inspect: forall r. Option String -> String -> Option (String, String)
-  -> [IO r] Result String (List McMachineReport, Option (Nat, String))
+load-and-inspect: Option String -> String -> Option (String, String)
+  -> [IO] Result String (List McMachineReport, Option (Nat, String))
 load-and-inspect manifest-opt file where-opt =
   case load-model-interfaces manifest-opt file of
     Err msg -> Err msg
@@ -628,7 +640,7 @@ extract-interfaces-opt cur args acc = case args of
       extract-interfaces-opt (Some (string-drop 13 w)) rest acc
     else extract-interfaces-opt cur rest (w : acc)
 
-print-capped-errors: forall r. List McMachineReport -> [IO r] Unit
+print-capped-errors: List McMachineReport -> [IO] Unit
 print-capped-errors ms = case ms of
   [] -> ()
   m : rest -> do
@@ -638,7 +650,7 @@ print-capped-errors ms = case ms of
        <> "`, explored " <> nat-to-string (list-length (m.rep-states)) <> " states)\n")
     print-capped-errors rest
 
-print-summaries: forall r. List McMachineReport -> Bool -> [IO r] Unit
+print-summaries: List McMachineReport -> Bool -> [IO] Unit
 print-summaries reps first = case reps of
   [] -> ()
   r : rest -> do
@@ -660,7 +672,7 @@ parse-inspect-args args file filter as-json fail-cap help = case args of
       (Some _, None) -> parse-inspect-args rest file (Some w) as-json fail-cap help
       (Some _, Some _) -> Err (2, "cinch model inspect: unexpected argument `" <> w <> "`")
 
-cli-inspect: forall r. Option String -> List String -> [IO r] Int
+cli-inspect: Option String -> List String -> [IO] Int
 cli-inspect manifest-opt args =
   case parse-inspect-args args None None False False False of
     Err (code, msg) -> do
@@ -728,7 +740,7 @@ parse-trace-args args file mname state-id want-dead pred-src help = case args of
       (Some _, None) -> parse-trace-args rest file (Some w) state-id want-dead pred-src help
       (Some _, Some _) -> Err (2, "cinch model trace: unexpected argument `" <> w <> "`")
 
-cli-trace: forall r. Option String -> List String -> [IO r] Int
+cli-trace: Option String -> List String -> [IO] Int
 cli-trace manifest-opt args =
   case parse-trace-args args None None None False None False of
     Err (code, msg) -> do
@@ -775,7 +787,7 @@ cli-trace manifest-opt args =
       write-stderr "cinch model trace: expected <file.cinch> <MachineName>\n"
       2
 
-print-trace-to-goal: forall r. McMachineReport -> Nat -> [IO r] Int
+print-trace-to-goal: McMachineReport -> Nat -> [IO] Int
 print-trace-to-goal report goal = case format-trace-to report goal of
   Some trace -> do
     write-stdout ("Shortest trace in `" <> report.rep-name <> "` to state #" <> nat-to-string goal <> ":\n" <> trace <> "\n")
@@ -799,7 +811,7 @@ parse-dot-args args file mname out-path help = case args of
       (Some _, None) -> parse-dot-args rest file (Some w) out-path help
       (Some _, Some _) -> Err (2, "cinch model dot: unexpected argument `" <> w <> "`")
 
-cli-dot: forall r. Option String -> List String -> [IO r] Int
+cli-dot: Option String -> List String -> [IO] Int
 cli-dot manifest-opt args =
   case parse-dot-args args None None None False of
     Err (code, msg) -> do
@@ -834,7 +846,7 @@ cli-dot manifest-opt args =
 
 -- ------------------------------------------------------------- entry point
 
-run-model-cli: forall r. Option String -> List String -> [IO r] Int
+run-model-cli: Option String -> List String -> [IO] Int
 run-model-cli manifest-opt raw-args =
   case extract-interfaces-opt manifest-opt raw-args [] of
     Err msg -> do

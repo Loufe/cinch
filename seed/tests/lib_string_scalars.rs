@@ -226,10 +226,10 @@ fn rust_sealed_string_fresh_embedded_all_scalar_epoch() {
 #[test]
 fn sealed_string_scalar_declarations_have_canonical_documentation() {
     let parsed =
-        cinch::cinchdoc::parse_source(STRING, Some("data/string"), "data/string", None, false)
+        common::stage3_cli::doc_extract(STRING, Some("data/string"), "data/string")
             .unwrap();
     let mut ds = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut ds);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut ds);
     for name in [
         "string-length",
         "string-utf8-first",

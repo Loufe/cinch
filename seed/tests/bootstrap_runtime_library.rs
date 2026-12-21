@@ -34,12 +34,12 @@ fn checked_library_roots_emit_linkable_owned_and_specialized_workers() {
         std::fs::write(dir.join(format!("input-{index}.source")), source).unwrap();
         // Roots are the checked Core identities, after source-module scope
         // elaboration. Source spelling alone is not a global identity.
-        let mut selected = cinch::lsp::parse_json(roots).unwrap();
-        let cinch::lsp::Json::Arr(ref mut rows) = selected else { panic!("roots array") };
+        let mut selected = cinch::json_util::parse_json(roots).unwrap();
+        let cinch::json_util::Json::Arr(ref mut rows) = selected else { panic!("roots array") };
         for row in rows {
-            let cinch::lsp::Json::Arr(fields) = row else { panic!("root row") };
-            let cinch::lsp::Json::Str(name) = &fields[0] else { panic!("root name") };
-            fields[0] = cinch::lsp::Json::Str(global(if index == 1 { "Other" } else { "Library" }, name));
+            let cinch::json_util::Json::Arr(fields) = row else { panic!("root row") };
+            let cinch::json_util::Json::Str(name) = &fields[0] else { panic!("root name") };
+            fields[0] = cinch::json_util::Json::Str(global(if index == 1 { "Other" } else { "Library" }, name));
         }
         std::fs::write(dir.join(format!("input-{index}.roots")), selected.to_text()).unwrap();
     }

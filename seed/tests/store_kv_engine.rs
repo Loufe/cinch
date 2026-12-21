@@ -29,7 +29,7 @@ mod common;
 use cinch::check::StageMode;
 use cinch::core::TargetProfile;
 use cinch::driver::{DriverOptions, Mode, Package};
-use cinch::lsp::{parse_json, Json};
+use cinch::json_util::{parse_json, Json};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -215,7 +215,7 @@ fn kv_mesh_machine_m11_formal_model_verifies_uncapped_with_zero_violations() {
     );
 
     // 2. CLI `cinch model inspect --json` under `CINCH_MODEL_FAIL_ON_CAPPED=1` (< 3s).
-    let bin = env!("CARGO_BIN_EXE_cinch");
+    let bin = common::stage3_cli::stage3_compiler();
     let spec_path = dir.join("store/kv/spec.cinch");
     let spec_str = spec_path.to_string_lossy().to_string();
 

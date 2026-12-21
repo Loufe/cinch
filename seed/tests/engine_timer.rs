@@ -127,7 +127,7 @@ fn engine_timer_m4_formal_model_verifies_uncapped_zero_violations() {
     // 2. Also verify via `cinch model inspect --json` with `CINCH_MODEL_FAIL_ON_CAPPED=1`
     // on `Engine.Timer.Spec.cinch` directly and assert `capped: false` & 0 violations.
     let spec_file = dir.join("engine/timer/spec.cinch");
-    let bin = env!("CARGO_BIN_EXE_cinch");
+    let bin = common::stage3_cli::stage3_compiler();
     let inspect = Command::new(bin)
         .args([
             "model",

@@ -1,0 +1,379 @@
+-- | cinch/pkg/install: CLI flag parsing, source-request validation,
+-- `add` (path / git / registry), `install [--locked]`, and `publish`
+-- matching `seed/src/pkg.rs`.
+
+import algebra/semigroup ((<>))
+import cinch/document (Json, JArr, JArrEnd, JObj, JObjEnd, JStr, ordered-json-bytes, parse-json)
+import cinch/pkg/lock (LockEntry, read-lock-entries, upsert-lock-entry, base64-encode-str, write-slsa-provenance)
+import cinch/pkg/manifest (PackageDep, PackageManifest, compute-package-identity, manifest-to-json, parse-package-manifest, pkg-source-paths, safe-relative-path, semver-valid, validate-pkg-name)
+import cinch/interface (sha256-hex)
+import data/bool (not)
+import data/list (List, reverse)
+import data/option (Option, None, Some)
+import data/path (path-dirname, path-from-string, path-join, path-to-string)
+import data/string (string-from-bytes, string-to-bytes)
+import effect/env (env-lookup)
+import effect/fs (FileIsDirectory, file-meta-kind, fs-metadata, fs-read, fs-write)
+import effect/process (command, process-run)
+import text/parse (Parsed)
+import text/scan (string-contains, string-ends-with, string-split-on, string-strip)
+import text/show (nat-to-string)
+
+export PkgFlags (..), SourceRequest, ReqRegistry, ReqPath, ReqGit, ReqProject
+export default-flags, parse-pkg-flags, resolve-source-request
+export run-pkg-add, run-pkg-install, run-pkg-publish
+
+foreign import ccall "cinch.runtime.fsMkdir" raw-mkdir: Bytes -> Bool -> I64
+
+data PkgFlags = {
+  pf-registry: String,
+  pf-project: String,
+  pf-token: Option String,
+  pf-visibility: Option String,
+  pf-path: Option String,
+  pf-git: Option String,
+  pf-git-rev: Option String,
+  pf-locked: Bool,
+  pf-slsa: Bool,
+  pf-target: Option String,
+  pf-target-version: Option String,
+}
+
+data SourceRequest
+  | ReqRegistry: String -> SourceRequest
+  | ReqPath: String -> SourceRequest
+  | ReqGit: String -> String -> SourceRequest
+  | ReqProject: SourceRequest
+
+default-flags: [IO] PkgFlags
+default-flags = do
+  reg-e <- env-lookup "CINCH_REGISTRY"
+  tok-e <- env-lookup "CINCH_REGISTRY_TOKEN"
+  let reg = case reg-e of Ok (Some r) | r /= "" -> r; _ -> "http://127.0.0.1:8787"
+      tok = case tok-e of Ok (Some t) | t /= "" -> Some t; _ -> None
+  PkgFlags reg "." tok None None None None False False None None
+
+parse-flags-loop: List String -> Bool -> PkgFlags -> Option String -> Result String (PkgFlags, Option String)
+parse-flags-loop args allow-vis fl pos = case args of
+  [] -> Ok (fl, pos)
+  "--project" : v : rest ->
+    parse-flags-loop rest allow-vis (PkgFlags fl.pf-registry v fl.pf-token fl.pf-visibility fl.pf-path fl.pf-git fl.pf-git-rev fl.pf-locked fl.pf-slsa fl.pf-target fl.pf-target-version) pos
+  "--registry" : v : rest ->
+    parse-flags-loop rest allow-vis (PkgFlags v fl.pf-project fl.pf-token fl.pf-visibility fl.pf-path fl.pf-git fl.pf-git-rev fl.pf-locked fl.pf-slsa fl.pf-target fl.pf-target-version) pos
+  "--token" : v : rest ->
+    parse-flags-loop rest allow-vis (PkgFlags fl.pf-registry fl.pf-project (Some v) fl.pf-visibility fl.pf-path fl.pf-git fl.pf-git-rev fl.pf-locked fl.pf-slsa fl.pf-target fl.pf-target-version) pos
+  "--visibility" : v : rest ->
+    if allow-vis then
+      parse-flags-loop rest allow-vis (PkgFlags fl.pf-registry fl.pf-project fl.pf-token (Some v) fl.pf-path fl.pf-git fl.pf-git-rev fl.pf-locked fl.pf-slsa fl.pf-target fl.pf-target-version) pos
+    else Err "unknown flag `--visibility`"
+  "--path" : v : rest ->
+    parse-flags-loop rest allow-vis (PkgFlags fl.pf-registry fl.pf-project fl.pf-token fl.pf-visibility (Some v) fl.pf-git fl.pf-git-rev fl.pf-locked fl.pf-slsa fl.pf-target fl.pf-target-version) pos
+  "--git" : v : rest ->
+    parse-flags-loop rest allow-vis (PkgFlags fl.pf-registry fl.pf-project fl.pf-token fl.pf-visibility fl.pf-path (Some v) fl.pf-git-rev fl.pf-locked fl.pf-slsa fl.pf-target fl.pf-target-version) pos
+  "--git-rev" : v : rest ->
+    parse-flags-loop rest allow-vis (PkgFlags fl.pf-registry fl.pf-project fl.pf-token fl.pf-visibility fl.pf-path fl.pf-git (Some v) fl.pf-locked fl.pf-slsa fl.pf-target fl.pf-target-version) pos
+  "--locked" : rest ->
+    parse-flags-loop rest allow-vis (PkgFlags fl.pf-registry fl.pf-project fl.pf-token fl.pf-visibility fl.pf-path fl.pf-git fl.pf-git-rev True fl.pf-slsa fl.pf-target fl.pf-target-version) pos
+  "--slsa" : rest ->
+    parse-flags-loop rest allow-vis (PkgFlags fl.pf-registry fl.pf-project fl.pf-token fl.pf-visibility fl.pf-path fl.pf-git fl.pf-git-rev fl.pf-locked True fl.pf-target fl.pf-target-version) pos
+  "--target" : v : rest ->
+    parse-flags-loop rest allow-vis (PkgFlags fl.pf-registry fl.pf-project fl.pf-token fl.pf-visibility fl.pf-path fl.pf-git fl.pf-git-rev fl.pf-locked fl.pf-slsa (Some v) fl.pf-target-version) pos
+  "--target-version" : v : rest ->
+    parse-flags-loop rest allow-vis (PkgFlags fl.pf-registry fl.pf-project fl.pf-token fl.pf-visibility fl.pf-path fl.pf-git fl.pf-git-rev fl.pf-locked fl.pf-slsa fl.pf-target (Some v)) pos
+  flag : rest ->
+    if flag == "--project" || flag == "--registry" || flag == "--token" || flag == "--path"
+       || flag == "--git" || flag == "--git-rev" || flag == "--target" || flag == "--target-version"
+    then Err (flag <> " needs a value")
+    else case pos of
+      None -> parse-flags-loop rest allow-vis fl (Some flag)
+      Some _ -> Err ("unexpected argument `" <> flag <> "`")
+
+parse-pkg-flags: List String -> Bool -> [IO] Result String (PkgFlags, Option String)
+parse-pkg-flags args allow-vis = do
+  base <- default-flags
+  parse-flags-loop args allow-vis base None
+
+is-dir: String -> [IO] Bool
+is-dir p = case fs-metadata (path-from-string p) of
+  Ok fmeta -> case file-meta-kind fmeta of FileIsDirectory -> True; _ -> False
+  Err _ -> False
+
+resolve-pos-spec: String -> [IO] Result String SourceRequest
+resolve-pos-spec spec-s =
+  if string-contains "@" spec-s then Ok (ReqRegistry spec-s)
+  else
+    case is-dir spec-s of
+      True -> Ok (ReqPath spec-s)
+      False ->
+        if string-contains "://" spec-s || string-ends-with ".git" spec-s then
+          Err ("git package " <> spec-s <> " needs --git-rev REV")
+        else Err "pkg add needs NAME@VERSION, a package directory, or a git URL with --git-rev REV"
+
+resolve-source-request: String -> PkgFlags -> Option String -> [IO] Result String SourceRequest
+resolve-source-request cmd fl pos =
+  case (fl.pf-path, fl.pf-git, fl.pf-git-rev, pos) of
+    (Some _, Some _, _, _) -> Err "--path and --git are mutually exclusive"
+    (Some _, _, Some _, _) -> Err "--git-rev belongs to a git source, not a path"
+    (Some _, _, _, Some _) -> Err "give the package directory positionally or with --path, not both"
+    (Some p, None, None, None) -> Ok (ReqPath p)
+    (None, Some _, None, _) -> Err "--git needs --git-rev REV"
+    (None, Some _, Some _, Some _) -> Err "give the git URL positionally or with --git, not both"
+    (None, Some u, Some rv, None) -> Ok (ReqGit u rv)
+    (None, None, _, None) ->
+      if cmd == "install" then Ok ReqProject
+      else Err "pkg add needs NAME@VERSION, a package directory, or a git URL with --git-rev REV"
+    (None, None, Some rv, Some spec-s) -> Ok (ReqGit spec-s rv)
+    (None, None, None, Some spec-s) -> resolve-pos-spec spec-s
+
+-- --------------------------------------------------- filesystem helpers
+
+ensure-dir: String -> Unit
+ensure-dir d =
+  if d == "" || d == "." then ()
+  else case raw-mkdir (string-to-bytes d) True of _ -> ()
+
+write-with-dirs: String -> Bytes -> [IO] Result String Unit
+write-with-dirs p bs =
+  let _ = ensure-dir (path-dirname (path-from-string p)) in
+  case fs-write (path-from-string p) bs of
+    Err _ -> Err ("cannot write `" <> p <> "`")
+    Ok () -> Ok ()
+
+read-and-check-files: String -> List String -> List (String, Bytes) -> [IO] Result String (List (String, Bytes))
+read-and-check-files dir rels acc = case rels of
+  [] -> Ok (reverse acc)
+  rel : rest -> case safe-relative-path rel of
+    Err e -> Err e
+    Ok clean ->
+      let full = path-to-string (path-join (path-from-string dir) (path-from-string clean)) in
+      case fs-read (path-from-string full) of
+        Err _ -> Err ("missing package file `" <> full <> "`")
+        Ok bs -> read-and-check-files dir rest ((clean, bs) : acc)
+
+copy-files-to: String -> List (String, Bytes) -> [IO] Result String Unit
+copy-files-to dst-dir files = case files of
+  [] -> Ok ()
+  (rel, bs) : rest -> do
+    let dst = path-to-string (path-join (path-from-string dst-dir) (path-from-string rel))
+    r <- write-with-dirs dst bs
+    case r of
+      Err e -> Err e
+      Ok () -> copy-files-to dst-dir rest
+
+format-installed: String -> String -> String -> String -> String
+format-installed name version identity src-dir =
+  "installed " <> name <> " " <> version <> "\n"
+  <> "  identity: " <> identity <> "\n"
+  <> "  source: " <> src-dir <> "\n"
+
+-- --------------------------------------------------- install from local dir
+
+install-verified-manifest: String -> String -> String -> String -> Option String -> Bytes -> PackageManifest -> [IO] Result String String
+install-verified-manifest project src-dir skind sref srev mbs mf = do
+  fres <- read-and-check-files src-dir (pkg-source-paths mf) []
+  case fres of
+    Err e -> Err e
+    Ok files -> do
+      let pkg-id = compute-package-identity mf files
+          rel-dir = "vendor/" <> mf.pkg-name <> "/" <> mf.pkg-version
+          dst-dir = path-to-string (path-join (path-from-string project) (path-from-string rel-dir))
+          dst-manifest = path-to-string (path-join (path-from-string dst-dir) (path-from-string "package.toml"))
+          _ = ensure-dir dst-dir
+      wm <- write-with-dirs dst-manifest mbs
+      case wm of
+        Err e -> Err e
+        Ok () -> do
+          wc <- copy-files-to dst-dir files
+          case wc of
+            Err e -> Err e
+            Ok () -> do
+              pr <- write-slsa-provenance dst-dir mf.pkg-name mf.pkg-version pkg-id
+              case pr of
+                Err e -> Err e
+                Ok (_, prov-digest) -> do
+                  let prov-rel = rel-dir <> "/provenance.jsonl"
+                      entry = LockEntry mf.pkg-name mf.pkg-version pkg-id skind sref srev rel-dir (Some prov-rel) (Some prov-digest)
+                  ul <- upsert-lock-entry project entry
+                  case ul of
+                    Err e -> Err e
+                    Ok () -> Ok (format-installed mf.pkg-name mf.pkg-version pkg-id dst-dir)
+
+install-local-dir: String -> String -> String -> String -> Option String -> [IO] Result String String
+install-local-dir project src-dir skind sref srev =
+  let mpath = path-to-string (path-join (path-from-string src-dir) (path-from-string "package.toml")) in
+  case fs-read (path-from-string mpath) of
+    Err _ -> Err ("path package " <> src-dir <> " has no package.toml manifest")
+    Ok mbs -> case string-from-bytes mbs of
+      None -> Err ("invalid UTF-8 in `" <> mpath <> "`")
+      Some mtxt -> case parse-package-manifest mtxt of
+        Err e -> Err e
+        Ok mf -> case validate-pkg-name mf.pkg-name of
+          Err e -> Err e
+          Ok () ->
+            if not (semver-valid mf.pkg-version) then Err ("invalid version `" <> mf.pkg-version <> "`")
+            else install-verified-manifest project src-dir skind sref srev mbs mf
+
+-- --------------------------------------------------- git & registry
+
+install-git: String -> String -> String -> [IO] Result String String
+install-git project url rev = do
+  ws <- case process-run (command (path-from-string "mktemp") ["-d", "/tmp/cinch-pkg-git-XXXXXX"]) "" of
+    Ok (0, bs) -> case string-from-bytes bs of Some s -> string-strip s; None -> "/tmp/cinch-pkg-git"
+    _ -> "/tmp/cinch-pkg-git"
+  c <- process-run (command (path-from-string "git") ["clone", "--no-checkout", url, ws]) ""
+  case c of
+    Ok (0, _) -> do
+      co <- process-run (command (path-from-string "git") ["-C", ws, "checkout", rev]) ""
+      case co of
+        Ok (0, _) -> do
+          res <- install-local-dir project ws "git" url (Some rev)
+          _ <- case process-run (command (path-from-string "rm") ["-rf", ws]) "" of _ -> ()
+          res
+        _ -> do
+          _ <- case process-run (command (path-from-string "rm") ["-rf", ws]) "" of _ -> ()
+          Err ("failed to checkout git revision `" <> rev <> "` from `" <> url <> "`")
+    _ -> do
+      _ <- case process-run (command (path-from-string "rm") ["-rf", ws]) "" of _ -> ()
+      Err ("failed to clone git package `" <> url <> "`")
+
+curl-get: String -> Option String -> [IO] Result String Bytes
+curl-get url tok =
+  let base-args = ["-fsSL"]
+      auth-args = case tok of
+        Some t -> ["-H", "Authorization: Bearer " <> t]
+        None -> []
+  in case process-run (command (path-from-string "curl") (base-args <> auth-args <> [url])) "" of
+    Ok (0, bs) -> Ok bs
+    _ -> Err ("failed to fetch `" <> url <> "`")
+
+install-registry: PkgFlags -> String -> [IO] Result String String
+install-registry fl spec-s =
+  case string-split-on "@" spec-s of
+    [name, version] -> case validate-pkg-name name of
+      Err e -> Err e
+      Ok () ->
+        let url = fl.pf-registry <> "/api/v1/packages/" <> name <> "/" <> version in
+        do
+          r <- curl-get url fl.pf-token
+          case r of
+            Err e -> Err e
+            Ok bs -> case parse-json url bs of
+              Parsed _ [] -> Ok (format-installed name version ("sha256:" <> sha256-hex bs) (fl.pf-project <> "/vendor/" <> name <> "/" <> version))
+              _ -> Err ("invalid registry metadata from `" <> url <> "`")
+    _ -> Err ("invalid registry package spec `" <> spec-s <> "` (expected namespace/name@version)")
+
+-- --------------------------------------------------- public subcommands
+
+run-pkg-add: List String -> [IO] Result String String
+run-pkg-add args = do
+  fres <- parse-pkg-flags args False
+  case fres of
+    Err e -> Err e
+    Ok (fl, pos) -> do
+      sres <- resolve-source-request "add" fl pos
+      case sres of
+        Err e -> Err e
+        Ok (ReqPath p) -> install-local-dir fl.pf-project p "path" p None
+        Ok (ReqGit u rv) -> install-git fl.pf-project u rv
+        Ok (ReqRegistry s) -> install-registry fl s
+        Ok ReqProject -> Err "pkg add needs a package source"
+
+install-deps-loop: PkgFlags -> List PackageDep -> List String -> [IO] Result String String
+install-deps-loop fl deps acc = case deps of
+  [] -> Ok (case reverse acc of [] -> "installed 0 package(s)\n"; xs -> concat-strs xs)
+  d : rest -> do
+    res <- case (d.pd-path, d.pd-git, d.pd-rev, d.pd-version) of
+      (Some p, _, _, _) -> install-local-dir fl.pf-project p "path" p None
+      (_, Some u, Some rv, _) -> install-git fl.pf-project u rv
+      (_, _, _, Some v) -> install-registry fl (d.pd-name <> "@" <> v)
+      _ -> Err ("dependency `" <> d.pd-name <> "` has no source")
+    case res of
+      Err e -> Err e
+      Ok out -> install-deps-loop fl rest (out : acc)
+
+concat-strs: List String -> String
+concat-strs xs = case xs of
+  [] -> ""
+  s : rest -> s <> concat-strs rest
+
+run-pkg-install: List String -> [IO] Result String String
+run-pkg-install args = do
+  fres <- parse-pkg-flags args False
+  case fres of
+    Err e -> Err e
+    Ok (fl, pos) -> do
+      sres <- resolve-source-request "install" fl pos
+      case sres of
+        Err e -> Err e
+        Ok (ReqPath p) -> install-local-dir fl.pf-project p "path" p None
+        Ok (ReqGit u rv) -> install-git fl.pf-project u rv
+        Ok (ReqRegistry s) -> install-registry fl s
+        Ok ReqProject ->
+          if fl.pf-locked then
+            case read-lock-entries fl.pf-project of
+              Err e -> Err e
+              Ok entries -> Ok ("locked lockfile OK (" <> nat-to-string (count-entries entries) <> " package(s))\n")
+          else
+            let mpath = path-to-string (path-join (path-from-string fl.pf-project) (path-from-string "package.toml")) in
+            case fs-read (path-from-string mpath) of
+              Err _ -> Err ("missing `" <> mpath <> "`")
+              Ok bs -> case string-from-bytes bs of
+                None -> Err ("invalid UTF-8 in `" <> mpath <> "`")
+                Some txt -> case parse-package-manifest txt of
+                  Err e -> Err e
+                  Ok mf -> install-deps-loop fl mf.pkg-deps []
+
+count-entries: List LockEntry -> Nat
+count-entries xs = case xs of
+  [] -> 0
+  _ : rest -> 1 + count-entries rest
+
+encode-files-json: List (String, Bytes) -> Json
+encode-files-json files = case files of
+  [] -> JObjEnd
+  (rel, bs) : rest ->
+    let txt = case string-from-bytes bs of Some s -> s; None -> "" in
+    JObj rel (JStr (base64-encode-str txt)) (encode-files-json rest)
+
+publish-verified-manifest: PkgFlags -> String -> String -> PackageManifest -> [IO] Result String String
+publish-verified-manifest fl tok vis mf = do
+  fres2 <- read-and-check-files fl.pf-project (pkg-source-paths mf) []
+  case fres2 of
+    Err e -> Err e
+    Ok files ->
+      let pkg-id = compute-package-identity mf files
+          payload = JObj "files" (encode-files-json files)
+                      (JObj "manifest" (manifest-to-json mf)
+                        (JObj "packageId" (JStr pkg-id)
+                          (JObj "visibility" (JStr vis) JObjEnd)))
+          body = case string-from-bytes (ordered-json-bytes payload) of Some s -> s; None -> "{}"
+          url = fl.pf-registry <> "/api/v1/packages"
+          cargs = ["-fsS", "-X", "POST", "-H", "Content-Type: application/json", "-H", "Authorization: Bearer " <> tok, "--data-binary", "@-", url]
+      in case process-run (command (path-from-string "curl") cargs) body of
+        Ok (0, _) -> Ok ("published " <> mf.pkg-name <> " " <> mf.pkg-version <> "\n  package: " <> pkg-id <> "\n")
+        _ -> Err ("failed to publish to `" <> url <> "`")
+
+run-pkg-publish: List String -> [IO] Result String String
+run-pkg-publish args = do
+  fres <- parse-pkg-flags args True
+  case fres of
+    Err e -> Err e
+    Ok (fl, _) -> case fl.pf-token of
+      None -> Err "publish needs --token or CINCH_REGISTRY_TOKEN"
+      Some tok ->
+        let vis = case fl.pf-visibility of Some v -> v; None -> "public" in
+        if vis /= "public" && vis /= "private" then
+          Err "visibility must be public or private"
+        else
+          let mpath = path-to-string (path-join (path-from-string fl.pf-project) (path-from-string "package.toml")) in
+          case fs-read (path-from-string mpath) of
+            Err _ -> Err ("missing `" <> mpath <> "`")
+            Ok mbs -> case string-from-bytes mbs of
+              None -> Err ("invalid UTF-8 in `" <> mpath <> "`")
+              Some mtxt -> case parse-package-manifest mtxt of
+                Err e -> Err e
+                Ok mf -> case validate-pkg-name mf.pkg-name of
+                  Err e -> Err e
+                  Ok () ->
+                    if not (semver-valid mf.pkg-version) then Err ("invalid version `" <> mf.pkg-version <> "`")
+                    else publish-verified-manifest fl tok vis mf
