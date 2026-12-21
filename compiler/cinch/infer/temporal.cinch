@@ -4,7 +4,7 @@ import data/bool as bool
 import data/string as string
 import cinch/ast as ast
 import cinch/core/scheme (scheme-equivalent)
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/kinds (kind-declarations)
 import cinch/type/syntax (KFun, KRegion, KRow, KType, Kind, Store, UFunEff, UType, add-error, store-error-count)
 import cinch/type/pretty (empty-store)
@@ -817,7 +817,7 @@ conditional-definitions identity declarations = case declarations of
   [] -> []
   (DFun sp name clauses) : rest -> (DFun sp (source-method-symbol identity name) clauses) : (conditional-definitions identity rest)
   other : rest -> conditional-definitions identity rest
-type-expr-spec-shape: Nat -> HashMap String RecordShape -> ast/Expr -> Option SpecShape
+type-expr-spec-shape: Nat -> HashMap String RecordShape -> TypeExpr -> Option SpecShape
 type-expr-spec-shape word-bits records te = case te of
   TName _ nm ->
     if nm == "Bool" then Some (SSScalar SBool False)
@@ -839,14 +839,14 @@ type-expr-spec-shape word-bits records te = case te of
       None -> None)
   other -> None
 
-ctor-arrow-field-types: ast/Expr -> list/List ast/Expr
+ctor-arrow-field-types: TypeExpr -> list/List TypeExpr
 ctor-arrow-field-types ty = case ty of
   TFun _ a b -> a : (ctor-arrow-field-types b)
   TFunEff _ a _ b -> a : (ctor-arrow-field-types b)
   TUsageArrow _ _ inner -> ctor-arrow-field-types inner
   other -> []
 
-pair-record-field-shapes: Nat -> HashMap String RecordShape -> list/List String -> list/List ast/Expr -> Option (list/List (String, SpecShape))
+pair-record-field-shapes: Nat -> HashMap String RecordShape -> list/List String -> list/List TypeExpr -> Option (list/List (String, SpecShape))
 pair-record-field-shapes word-bits records names tys = case (names, tys) of
   ([], []) -> Some []
   (nm : nrest, ty : trest) -> case type-expr-spec-shape word-bits records ty of
@@ -861,7 +861,7 @@ collect-spec-record-defs word-bits kinds ds =
   let records = context-records kinds in
   collect-spec-record-defs-loop word-bits records ds
 
-record-fields-to-shapes: Nat -> HashMap String RecordShape -> list/List (String, ast/Expr) -> Option (list/List (String, SpecShape))
+record-fields-to-shapes: Nat -> HashMap String RecordShape -> list/List (String, TypeExpr) -> Option (list/List (String, SpecShape))
 record-fields-to-shapes word-bits records fs = case fs of
   [] -> Some []
   (nm, ty) : rest -> case type-expr-spec-shape word-bits records ty of
@@ -891,21 +891,21 @@ proof-declarations declarations = case declarations of
   [] -> []
   (DProof sp body) : rest -> (DProof sp body) : (proof-declarations rest)
   other : rest -> proof-declarations rest
-attach-proof-equations: HashMap String ast/Expr -> list/List Decl -> list/List Decl
+attach-proof-equations: HashMap String TypeExpr -> list/List Decl -> list/List Decl
 attach-proof-equations signatures declarations = case declarations of
   [] -> []
   (DFun at name clauses) : rest ->
     (case hash-map-lookup name signatures of Some _ -> DProof at (DFun at name clauses); None -> DFun at name clauses)
       : attach-proof-equations signatures rest
   first : rest -> first : attach-proof-equations signatures rest
-collect-codata-later-from-fields: HashMap String Bool -> list/List (String, ast/Expr) -> HashMap String Bool -> HashMap String Bool
+collect-codata-later-from-fields: HashMap String Bool -> list/List (String, TypeExpr) -> HashMap String Bool -> HashMap String Bool
 collect-codata-later-from-fields codata-names fields acc = case fields of
   [] -> acc
   (label, ty) : rest ->
     let next = if later-codata-observation-type codata-names ty then hash-map-insert label True acc else acc in
     collect-codata-later-from-fields codata-names rest next
 
-later-codata-observation-type: HashMap String Bool -> ast/Expr -> Bool
+later-codata-observation-type: HashMap String Bool -> TypeExpr -> Bool
 later-codata-observation-type codata-names ty = case ty of
   TFun _ _ body -> later-codata-observation-type codata-names body
   TFunEff _ _ (TRow _ (TArgsEnd _) []) body -> later-codata-observation-type codata-names body
@@ -913,7 +913,7 @@ later-codata-observation-type codata-names ty = case ty of
   TApp _ (TName _ head) (TArg _ _ (TArg _ carrier (TArgsEnd _))) | head == "Later" -> type-head-in codata-names carrier
   other -> False
 
-type-head-in: HashMap String Bool -> ast/Expr -> Bool
+type-head-in: HashMap String Bool -> TypeExpr -> Bool
 type-head-in names ty = case ty of
   TName _ name -> (case hash-map-lookup name names of Some True -> True; other -> False)
   TApp _ head _ -> type-head-in names head
@@ -1122,7 +1122,7 @@ record-codata-cycle: list/List String -> Nat -> HashMap String (Nat, Bool) -> Ha
 record-codata-cycle members cycle-id index = case members of
   [] -> index
   name : rest -> record-codata-cycle rest cycle-id (hash-map-insert name (cycle-id, True) index)
-observation-storage-fields: Span -> list/List (String, ast/Expr) -> list/List (String, ast/Expr)
+observation-storage-fields: Span -> list/List (String, TypeExpr) -> list/List (String, TypeExpr)
 observation-storage-fields sp fields = case fields of
   [] -> []
   (name, ty) : rest -> (name, TFun sp (TName sp "Unit") ty) : (observation-storage-fields sp rest)
@@ -1133,20 +1133,20 @@ record-definitions-present ds = any (\decl -> case decl of
   DExternal sp name category syntax metadata ->
     category == "type" && (case field "kind" metadata of JStr kind -> kind == "record" || kind == "codata"; other -> False)
   other -> False) ds
-record-result: Span -> String -> list/List TypeParam -> ast/Expr
+record-result: Span -> String -> list/List TypeParam -> TypeExpr
 record-result sp name params = case params of
   [] -> TName sp name
   other -> TApp sp (TName sp name) (type-arg-spine sp (record-parameter-types params))
-record-parameter-types: list/List TypeParam -> list/List ast/Expr
+record-parameter-types: list/List TypeParam -> list/List TypeExpr
 record-parameter-types params = map (\param -> TName ((param: TypeParam).span) ((param: TypeParam).name)) params
-record-constructor: Span -> list/List (String, ast/Expr) -> ast/Expr -> ast/Expr
+record-constructor: Span -> list/List (String, TypeExpr) -> TypeExpr -> TypeExpr
 record-constructor sp fields result = foldr (\(name, ty) acc -> TFun sp ty acc) result fields
-has-record-evidence: list/List (String, ast/Expr) -> Bool
+has-record-evidence: list/List (String, TypeExpr) -> Bool
 has-record-evidence fields = case fields of
   [] -> False
   (name, TEvidenceField sp label ty) : rest -> True
   first : rest -> has-record-evidence rest
-dependent-record-constructor: Span -> list/List (String, ast/Expr) -> ast/Expr -> ast/Expr
+dependent-record-constructor: Span -> list/List (String, TypeExpr) -> TypeExpr -> TypeExpr
 dependent-record-constructor sp fields result = case fields of
   [] -> result
   (name, ty) : rest ->

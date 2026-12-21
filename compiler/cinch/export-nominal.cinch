@@ -14,7 +14,7 @@ import cinch/load (LoadedInterface, contract-nominals, nominal-owner)
 import cinch/nominal (kernel-type-name, interface-global, global-data-core-list, nominal-entry-valid)
 import cinch/instance (CoreClass)
 import cinch/document
-import cinch/ast (Decl, DSource, DRefine, DSig, DMethod, DFun, DData, DOpaque, DTypeFamily, DClass, DInstance, DForeign, DPrim, decls-of, Expr, TName, TIndex, TNegate, TInfix, TFun, TApp, TArg, TArgsEnd, TypeParam, decl-name, type-expr-span)
+import cinch/ast (Decl, DSource, DRefine, DSig, DMethod, DFun, DData, DOpaque, DTypeFamily, DClass, DInstance, DForeign, DPrim, decls-of, TypeExpr, TName, TIndex, TNegate, TInfix, TFun, TApp, TArg, TArgsEnd, TypeParam, decl-name, type-expr-span)
 import cinch/contracts (declaration-references)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/list (any, concat-map, elem, foldl, foldr, map)
@@ -318,7 +318,7 @@ primitive-observer-decl: String -> Decl -> Bool
 primitive-observer-decl name declaration = case declaration of
   DForeign sp direction abi symbol actual ty -> name == actual && direction == "import" && abi == "ccall" && (symbol == "cinch.runtime.bytesLen" || symbol == "cinch.runtime.bytesLenI64")
   other -> False
-template-text: list/List Decl -> list/List String -> Expr -> Result String String
+template-text: list/List Decl -> list/List String -> TypeExpr -> Result String String
 template-text declarations locals syntax = case syntax of
   TName sp name -> if elem name locals || kernel-type-name name || elem name ["Type", "Prop", "Region", "Effect", "Row", "True", "False", "NonZero", "NotNull", "NotNaN", "Finite"] then Ok name else export-global name
   TIndex sp literal -> Ok literal
@@ -370,14 +370,14 @@ template-text declarations locals syntax = case syntax of
         Err error -> Err error)
     else Err "refinement application needs its retained defining contract"
   other -> Err "refinement template has no portable checked representation"
-template-predicate: list/List Decl -> list/List String -> Expr -> Result String String
+template-predicate: list/List Decl -> list/List String -> TypeExpr -> Result String String
 template-predicate declarations locals syntax = case syntax of
   TInfix sp op first second -> case (template-text declarations locals first, template-text declarations locals second) of
     (Ok a, Ok b) -> Ok (concat-all [a, " ", op, " ", b])
     (Err error, other) -> Err error
     (other, Err error) -> Err error
   other -> template-text declarations locals syntax
-template-kind: list/List Decl -> list/List String -> Bool -> Expr -> Result String String
+template-kind: list/List Decl -> list/List String -> Bool -> TypeExpr -> Result String String
 template-kind declarations locals grouped syntax = case syntax of
   TFun sp first second -> case (template-kind declarations locals True first, template-kind declarations locals False second) of
     (Ok a, Ok b) -> Ok (if grouped then concat-all ["(", a, " -> ", b, ")"] else concat-all [a, " -> ", b])
@@ -428,7 +428,7 @@ find-source-opaque declarations remaining name = case remaining of
     Ok identity -> if name == actual || name == identity then Some (opaque-nominal declarations (DOpaque sp actual params kind)) else find-source-opaque declarations rest name
     Err error -> Some (Err error)
   other : rest -> find-source-opaque declarations rest name
-type-family-param-kind: Option Expr -> String
+type-family-param-kind: Option TypeExpr -> String
 type-family-param-kind mk = case mk of
   None -> "Type"
   Some (TName _ name) ->
@@ -504,9 +504,9 @@ reference-entries declaration = case declaration of
     None -> []
 -- One entry per distinct constructor name, first occurrence winning: the
 -- walk this replaces stopped at the first matching constructor.
-constructor-reference-entries: list/List (String, Expr) -> list/List (String, list/List String)
+constructor-reference-entries: list/List (String, TypeExpr) -> list/List (String, list/List String)
 constructor-reference-entries constructors = constructor-reference-entries-from constructors []
-constructor-reference-entries-from: list/List (String, Expr) -> list/List (String, list/List String) -> list/List (String, list/List String)
+constructor-reference-entries-from: list/List (String, TypeExpr) -> list/List (String, list/List String) -> list/List (String, list/List String)
 constructor-reference-entries-from constructors seen = case constructors of
   [] -> []
   (actual, syntax) : rest ->
@@ -520,7 +520,7 @@ entry-present name entries = any (\(first, refs) -> name == first) entries
 data DeclarationReferences = {
   references: HashMap String (list/List String),
   refinements: HashMap String Decl,
-  signatures: HashMap String (Nat, Expr),
+  signatures: HashMap String (Nat, TypeExpr),
   opaques: HashMap String Decl,
   type-families: HashMap String Decl,
   imported-nominals: HashMap String Json,
@@ -567,7 +567,7 @@ first-declaration: String -> Decl -> HashMap String Decl -> HashMap String Decl
 first-declaration name declaration index = case hash-map-lookup name index of
   Some first -> index
   None -> hash-map-insert name declaration index
-index-signature: Decl -> Nat -> HashMap String (Nat, Expr) -> HashMap String (Nat, Expr)
+index-signature: Decl -> Nat -> HashMap String (Nat, TypeExpr) -> HashMap String (Nat, TypeExpr)
 index-signature declaration position signatures = case declaration of
   DSig sp name ty -> case hash-map-lookup name signatures of
     Some first -> signatures
@@ -592,13 +592,13 @@ reference-names-of name index = case hash-map-lookup name index of Some refs -> 
 binding-reference-names: String -> DeclarationReferences -> list/List String
 binding-reference-names name index = case index of
   DeclarationReferences references refinements signatures opaques type-families imported -> reference-names-of name references
-binding-source-type: DeclarationReferences -> String -> Option Expr
+binding-source-type: DeclarationReferences -> String -> Option TypeExpr
 binding-source-type index name = case index of
   DeclarationReferences references refinements signatures opaques type-families imported ->
     case earliest-signature signatures (name : (string/concat "m." name) : (reference-names-of name references)) None of
       Some (position, ty) -> Some ty
       None -> None
-earliest-signature: HashMap String (Nat, Expr) -> list/List String -> Option (Nat, Expr) -> Option (Nat, Expr)
+earliest-signature: HashMap String (Nat, TypeExpr) -> list/List String -> Option (Nat, TypeExpr) -> Option (Nat, TypeExpr)
 earliest-signature signatures names best = foldl (\acc name -> case hash-map-lookup name signatures of
     None -> acc
     Some (position, ty) -> case acc of

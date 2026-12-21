@@ -2,7 +2,7 @@
 import data/list as list
 import data/string as string
 import cinch/ast as ast
-import cinch/ast hiding (Expr)
+import cinch/ast
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import cinch/type/syntax (KFun, KRegion, KType, Kind, Quant, UApp, UArg, UBound, UCon, UEnd, UFun, UPi, URow, UTuple, UType, borrow-constructor-kind)
 import cinch/type/pretty (empty-store)
@@ -100,7 +100,7 @@ parameter-words: list/List Quant -> String
 parameter-words rows = join (list/map (\first -> concat-all [if (first: Quant).only then "{" else "(", first.name, ": ", kind-text (first.kind), if first.only then "}" else ")"]) rows) " "
 
 -- | Remove only the generated outer binder group, never a field's own unsupported forall.
-field-syntax: list/List Quant -> String -> Result String ast/Expr
+field-syntax: list/List Quant -> String -> Result String TypeExpr
 field-syntax params spelling = case parse-scheme "ownership-field" (to-bytes (string/concat (parameter-prefix params) spelling)) of
   Parsed syntax [] -> (case params of
     [] -> Ok syntax
@@ -110,7 +110,7 @@ field-syntax params spelling = case parse-scheme "ownership-field" (to-bytes (st
   other -> Err "invalid ownership field syntax"
 
 -- | Verify the generated lexical binder group exactly, including roles, names, arity and implicitness.
-binding-syntax-matches: list/List Quant -> ast/Expr -> Bool
+binding-syntax-matches: list/List Quant -> TypeExpr -> Bool
 binding-syntax-matches params syntax = case (params, syntax) of
   ([], TQuantifiersEnd sp) -> True
   (first : rest, TQuantifier sp name automatic (TName at role) more) -> name == first.name
@@ -123,7 +123,7 @@ has-dot-chars cs = any (\c -> code c == 46) cs
 has-dot: String -> Bool
 has-dot name = has-dot-chars (unpack name)
 
-usage-app-args: (seq: OptionSequencing) => list/List Quant -> ast/Expr -> Option (list/List (UType, Kind))
+usage-app-args: (seq: OptionSequencing) => list/List Quant -> TypeExpr -> Option (list/List (UType, Kind))
 usage-app-args params args = case args of
   TArgsEnd sp -> Some []
   TArg sp first rest -> case first of
@@ -156,7 +156,7 @@ usage-container name = if cell-type-name name || array-type-name name then Some 
   else None
 
 -- | Decode only closed first-order fields with actual kernel or nominal carrier kinds.
-field-type: (seq: OptionSequencing) => list/List Quant -> ast/Expr -> Option UType
+field-type: (seq: OptionSequencing) => list/List Quant -> TypeExpr -> Option UType
 field-type params syntax = case syntax of
   TName sp name -> (case parameter name params of
     Some bound -> if kind-equal bound.kind KType then Some (UBound bound.id bound.name KType) else None
@@ -184,7 +184,7 @@ field-type params syntax = case syntax of
   other -> None
 
 -- | Decode every tuple member; an unsupported member never becomes an empty successful shape.
-field-types: (seq: OptionSequencing) => list/List Quant -> ast/Expr -> Option UType
+field-types: (seq: OptionSequencing) => list/List Quant -> TypeExpr -> Option UType
 field-types params fields = case fields of
   TArgsEnd sp -> Some UEnd
   TArg sp first rest -> do
@@ -194,14 +194,14 @@ field-types params fields = case fields of
   other -> None
 
 -- | Require a constructor result to apply its actual owner to exactly the defining parameters.
-result-matches: String -> list/List Quant -> ast/Expr -> Bool
+result-matches: String -> list/List Quant -> TypeExpr -> Bool
 result-matches owner params syntax = case (syntax, params) of
   (TName sp name, []) -> name == owner
   (TApp sp (TName at name) arguments, first : rest) -> name == owner && result-arguments params arguments
   other -> False
 
 -- | Refuse changed argument order, role witnesses and constructor-local result indices.
-result-arguments: list/List Quant -> ast/Expr -> Bool
+result-arguments: list/List Quant -> TypeExpr -> Bool
 result-arguments params arguments = case (params, arguments) of
   ([], TArgsEnd sp) -> True
   (first : rest, TArg sp (TName at name) more) -> name == first.name && result-arguments rest more

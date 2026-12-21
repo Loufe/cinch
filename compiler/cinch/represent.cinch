@@ -25,7 +25,7 @@ import data/list as list
 import cinch/ast as ast
 import data/bool as bool
 import cinch/nominal (GlobalSymbol)
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDischarge, CErasedApply, CForget, CGuard, CIf, CLambda, CLet, CLocal, CMethod, CPAs, CPChar, CPConstructor, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRefine, CRefineProof, CRequire, CTuple, CUse, CWith, CorePattern, CoreTerm, core-type, map-evidences, map-givens)
 import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types)
 import cinch/type/syntax (KType, Quant, UApp, UArg, UCon, UError, UForall, UFun, UFunEff, UPi, UProofFun, UQCons, UQEnd, UQual, UQuals, URigid, USigma, UTuple, UType, UUsageArrow, UVia, mapped)
@@ -57,8 +57,8 @@ data ReprCtorSpec = {
   ctor-short: String,
   ctor-orig-id: String,
   ctor-tag: Nat,
-  ctor-orig-fields: list/List ast/Expr,
-  ctor-carrier-fields: list/List ast/Expr,
+  ctor-orig-fields: list/List TypeExpr,
+  ctor-carrier-fields: list/List TypeExpr,
   ctor-rec-flags: list/List Bool,
   ctor-builder-id: String,
   ctor-view-id: String,
@@ -86,11 +86,11 @@ data ReprSpec = {
   repr-span: Span,
   repr-id: String,
   repr-implicit: Bool,
-  repr-target-ast: ast/Expr,
+  repr-target-ast: TypeExpr,
   repr-target-head: String,
-  repr-target-args: list/List ast/Expr,
+  repr-target-args: list/List TypeExpr,
   repr-target-key: String,
-  repr-carrier-ast: ast/Expr,
+  repr-carrier-ast: TypeExpr,
   repr-view-adt-id: String,
   repr-view-fn-id: String,
   repr-proxy-step-id: String,
@@ -171,7 +171,7 @@ mk-repr-sym inst suffix = inst <> suffix
 
 -- Canonical type key for AST types matching `cinch/type.repr-type-key`.
 #[diverges]
-repr-ast-type-key: ast/Expr -> String
+repr-ast-type-key: TypeExpr -> String
 repr-ast-type-key ty = case ty of
   TVia _ inner _ -> repr-ast-type-key inner
   TName _ name -> name
@@ -179,7 +179,7 @@ repr-ast-type-key ty = case ty of
   other -> ""
 
 #[diverges]
-repr-ast-app-key: String -> list/List ast/Expr -> String
+repr-ast-app-key: String -> list/List TypeExpr -> String
 repr-ast-app-key acc args = case args of
   [] -> acc
   a : rest -> repr-ast-app-key ("(" <> acc <> " " <> repr-ast-type-key a <> ")") rest
@@ -189,14 +189,14 @@ is-represent-instance-decl d = case d of
   DInstance _ _ _ _ head _ -> is-repr-head head
   other -> False
 
-is-repr-head: ast/Expr -> Bool
+is-repr-head: TypeExpr -> Bool
 is-repr-head ty = case ty of
   TForall _ _ body -> is-repr-head body
   TUsing _ _ body -> is-repr-head body
   TApp _ (TName _ name) _ -> name == "b.Represent" || name == "Represent"
   other -> False
 
-extract-repr-head: ast/Expr -> Option (ast/Expr, ast/Expr)
+extract-repr-head: TypeExpr -> Option (TypeExpr, TypeExpr)
 extract-repr-head ty = case ty of
   TForall _ _ body -> extract-repr-head body
   TUsing _ _ body -> extract-repr-head body
@@ -206,7 +206,7 @@ extract-repr-head ty = case ty of
       other -> None
   other -> None
 
-split-type-head: ast/Expr -> Option (String, list/List ast/Expr)
+split-type-head: TypeExpr -> Option (String, list/List TypeExpr)
 split-type-head ty = case ty of
   TVia _ inner _ -> split-type-head inner
   TName _ name -> Some (name, [])
@@ -218,13 +218,13 @@ split-type-head ty = case ty of
 
 -- Substitute type parameters in a `TypeExpr`.
 #[diverges]
-subst-type-ast-list: list/List (String, ast/Expr) -> list/List ast/Expr -> list/List ast/Expr
+subst-type-ast-list: list/List (String, TypeExpr) -> list/List TypeExpr -> list/List TypeExpr
 subst-type-ast-list env xs = case xs of
   [] -> []
   first : rest -> subst-type-ast env first : subst-type-ast-list env rest
 
 #[diverges]
-subst-type-ast: list/List (String, ast/Expr) -> ast/Expr -> ast/Expr
+subst-type-ast: list/List (String, TypeExpr) -> TypeExpr -> TypeExpr
 subst-type-ast env ty = case ty of
   TName sp name -> case lookup-pair name env of
     Some rep -> rep
@@ -245,12 +245,12 @@ lookup-pair k xs = case xs of
   [] -> None
   (a, b) : rest -> if a == k then Some b else lookup-pair k rest
 
-zip-param-args: list/List String -> list/List ast/Expr -> list/List (String, ast/Expr)
+zip-param-args: list/List String -> list/List TypeExpr -> list/List (String, TypeExpr)
 zip-param-args ps args = case (ps, args) of
   (p : ps-rest, a : args-rest) -> (p, a) : (zip-param-args ps-rest args-rest)
   other -> []
 
-peel-ctor-fields: ast/Expr -> list/List ast/Expr
+peel-ctor-fields: TypeExpr -> list/List TypeExpr
 peel-ctor-fields ty = case ty of
   TForall _ _ body -> peel-ctor-fields body
   TUsing _ _ body -> peel-ctor-fields body
@@ -261,7 +261,7 @@ peel-ctor-fields ty = case ty of
 
 -- Extract parameter names + constructors `(short, orig-id, tag, fields-with-params)`
 -- for a local `DData`, an imported `DExternal "type"`, or an entry in `DInterface`.
-find-adt-info: String -> list/List Decl -> Option (list/List String, list/List (String, String, Nat, list/List ast/Expr))
+find-adt-info: String -> list/List Decl -> Option (list/List String, list/List (String, String, Nat, list/List TypeExpr))
 find-adt-info head ds = case ds of
   [] -> None
   (DData _ name params ctors) : rest | name == head ->
@@ -274,21 +274,21 @@ find-adt-info head ds = case ds of
       None -> find-adt-info head rest
   other : rest -> find-adt-info head rest
 
-extract-local-ctors: list/List (String, ast/Expr) -> Nat -> list/List (String, String, Nat, list/List ast/Expr)
+extract-local-ctors: list/List (String, TypeExpr) -> Nat -> list/List (String, String, Nat, list/List TypeExpr)
 extract-local-ctors ctors idx = case ctors of
   [] -> []
   (cid, cty) : rest ->
     let short = short-of (readable-symbol-name cid) in
     (short, cid, idx, peel-ctor-fields cty) : (extract-local-ctors rest (idx + 1))
 
-find-iface-adt: String -> Json -> Option (list/List String, list/List (String, String, Nat, list/List ast/Expr))
+find-iface-adt: String -> Json -> Option (list/List String, list/List (String, String, Nat, list/List TypeExpr))
 find-iface-adt head rows = case rows of
   JArr row rest -> case field "identity" row of
     JStr ident | interface-global ident == head -> extract-meta-adt row
     other -> find-iface-adt head rest
   other -> None
 
-extract-meta-adt: Json -> Option (list/List String, list/List (String, String, Nat, list/List ast/Expr))
+extract-meta-adt: Json -> Option (list/List String, list/List (String, String, Nat, list/List TypeExpr))
 extract-meta-adt metadata =
   let params = extract-meta-params (field "parameters" metadata) in
   case extract-meta-ctors (field "ctors" metadata) 0 of
@@ -303,7 +303,7 @@ extract-meta-params rows = case rows of
     other -> extract-meta-params rest
   other -> []
 
-extract-meta-ctors: Json -> Nat -> list/List (String, String, Nat, list/List ast/Expr)
+extract-meta-ctors: Json -> Nat -> list/List (String, String, Nat, list/List TypeExpr)
 extract-meta-ctors rows idx = case rows of
   JArr row rest ->
     case (field "symbol" row, resolved-text row) of
@@ -318,12 +318,12 @@ extract-meta-ctors rows idx = case rows of
   other -> []
 
 -- Replace occurrences of target type in a constructor field with carrier type.
-subst-target-with-carrier: String -> ast/Expr -> ast/Expr -> (ast/Expr, Bool)
+subst-target-with-carrier: String -> TypeExpr -> TypeExpr -> (TypeExpr, Bool)
 subst-target-with-carrier target-key carrier-ast field-ast =
   if repr-ast-type-key field-ast == target-key then (carrier-ast, True)
   else (field-ast, False)
 
-build-fun-type: Span -> list/List ast/Expr -> ast/Expr -> ast/Expr
+build-fun-type: Span -> list/List TypeExpr -> TypeExpr -> TypeExpr
 build-fun-type sp args ret = case args of
   [] -> ret
   a : rest -> TFun sp a (build-fun-type sp rest ret)
@@ -524,7 +524,7 @@ prepare-repr-loop all rem seen-impls out-ds specs errs = case rem of
             prepare-repr-loop all rest next-impls (reverse synth-ds <> out-ds) next-specs (errs <> new-errs)
       other -> prepare-repr-loop all rest seen-impls (d : out-ds) specs errs
 
-prepare-one-represent: list/List Decl -> list/List (String, String) -> Span -> Bool -> String -> ast/Expr -> list/List Decl -> (list/List Decl, Option ReprSpec, list/List (String, String), list/List Diagnostic)
+prepare-one-represent: list/List Decl -> list/List (String, String) -> Span -> Bool -> String -> TypeExpr -> list/List Decl -> (list/List Decl, Option ReprSpec, list/List (String, String), list/List Diagnostic)
 prepare-one-represent all seen-impls sp is-impl inst-id head members =
   case extract-repr-head head of
     None -> ([], None, seen-impls, [repr-err sp ("`Represent` instance `" <> readable-symbol-name inst-id <> "` must have form `Represent Target Carrier`")])
@@ -564,12 +564,12 @@ prepare-one-represent all seen-impls sp is-impl inst-id head members =
                       synth = synthesize-repr-decls rspec
                   in (synth, Some rspec, next-impls, [])
 
-extract-rec-flags: list/List (ast/Expr, Bool) -> list/List Bool
+extract-rec-flags: list/List (TypeExpr, Bool) -> list/List Bool
 extract-rec-flags xs = case xs of
   [] -> []
   (_, r) : rest -> r : (extract-rec-flags rest)
 
-build-ctor-specs: Span -> String -> String -> ast/Expr -> list/List (String, ast/Expr) -> list/List (String, String, Nat, list/List ast/Expr) -> list/List (Span, String, list/List Pat, Expr) -> list/List ReprJustifySpec -> (list/List ReprCtorSpec, list/List Diagnostic)
+build-ctor-specs: Span -> String -> String -> TypeExpr -> list/List (String, TypeExpr) -> list/List (String, String, Nat, list/List TypeExpr) -> list/List (Span, String, list/List Pat, Expr) -> list/List ReprJustifySpec -> (list/List ReprCtorSpec, list/List Diagnostic)
 build-ctor-specs sp inst-id target-key carrier-ast param-env raw-ctors builders justifies = case raw-ctors of
   [] -> ([], [])
   (short, orig-id, tag, raw-fields) : rest ->
@@ -646,7 +646,7 @@ synthesize-repr-decls rspec =
   let dict-inst = DInstance sp (rspec.repr-implicit) (rspec.repr-id) [] dict-head dict-members in
   [view-data] <> builder-decls <> [view-sig, view-fun] <> spec-decls <> [step-sig, step-fun, from-sig, from-fun, mat-sig, mat-fun, inj-sig, inj-fun, dict-inst]
 
-synthesize-builders: Span -> ast/Expr -> list/List ReprCtorSpec -> list/List Decl
+synthesize-builders: Span -> TypeExpr -> list/List ReprCtorSpec -> list/List Decl
 synthesize-builders sp carrier-ast ctors = case ctors of
   [] -> []
   c : rest ->

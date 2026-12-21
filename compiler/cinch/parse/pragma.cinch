@@ -1,6 +1,6 @@
 
 import cinch/ast as ast
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/report
 import text/lex (Token, TVar, TCon, TColon, TOp, TInt, TStr, TWord, TPunct, TAttr, TEOF, LToken, lt-virtual, lt-token, lex-source, LexedTokens)
 import text/lex/token (Span)
@@ -183,7 +183,7 @@ parse-rewrite targeted toks src fix = case expect-word-t toks "rewrite" of
                       (RewriteSyntax targeted (first : rest) bounds pattern replacement (rewrite-clause "require" fields) (RewriteTerm evidence))) tail
                     other -> PBad
         other -> PBad
-parse-rewrite-context: Span -> List LToken -> Bytes -> Ps ast/Expr
+parse-rewrite-context: Span -> List LToken -> Bytes -> Ps TypeExpr
 parse-rewrite-context sp toks src = case expect-word-t toks "using" of
   POk start rest -> parse-bounds rest src
   PBad -> POk (TBoundsEnd sp) toks
@@ -464,11 +464,11 @@ parse-type-or-alias sp toks src = case toks of
     POk d tail -> POk d tail
     PBad -> parse-type-alias sp toks src
 
-parse-type-atom-list: List LToken -> Bytes -> List ast/Expr -> Ps (List ast/Expr)
+parse-type-atom-list: List LToken -> Bytes -> List TypeExpr -> Ps (List TypeExpr)
 parse-type-atom-list toks src acc = parse-type-atom-list-f (token-budget toks src + 1) toks src acc
 
 #[decreases(fuel)]
-parse-type-atom-list-f: Nat -> List LToken -> Bytes -> List ast/Expr -> Ps (List ast/Expr)
+parse-type-atom-list-f: Nat -> List LToken -> Bytes -> List TypeExpr -> Ps (List TypeExpr)
 parse-type-atom-list-f fuel toks src acc =
   if fuel == 0 then PBad
   else case toks of
@@ -480,7 +480,7 @@ parse-type-atom-list-f fuel toks src acc =
       else POk (reverse acc) toks
     [] -> POk (reverse acc) []
 
-params-as-lhs: Span -> List TypeParam -> ast/Expr
+params-as-lhs: Span -> List TypeParam -> TypeExpr
 params-as-lhs sp params = case params of
   [] -> TArgsEnd sp
   p : rest -> TArg (p.span) (TName (p.span) (p.name)) (params-as-lhs sp rest)
@@ -497,7 +497,7 @@ parse-type-family sp toks src = case parse-ctor-name toks of
 type-family-kind-stop: Token -> Bool
 type-family-kind-stop k = is-word-t k "where" || is-punct-t k "{" || is-punct-t k "=" || clause-stop k
 
-parse-optional-return-kind: List LToken -> Bytes -> Ps (Option ast/Expr)
+parse-optional-return-kind: List LToken -> Bytes -> Ps (Option TypeExpr)
 parse-optional-return-kind toks src = case toks of
   colon : rest | is-colon-t (lt-token colon) ->
     let (kind-toks, tail) = take-region type-family-kind-stop rest in
@@ -508,7 +508,7 @@ parse-optional-return-kind toks src = case toks of
         _ -> PBad)
   other -> POk None toks
 
-parse-type-family-body: Span -> String -> List TypeParam -> Option ast/Expr -> List LToken -> Bytes -> Ps Decl
+parse-type-family-body: Span -> String -> List TypeParam -> Option TypeExpr -> List LToken -> Bytes -> Ps Decl
 parse-type-family-body sp name params rk toks src = case toks of
   t : rest | is-word-t (lt-token t) "where" -> case rest of
     open : tail | is-punct-t (lt-token open) "{" -> case parse-type-family-eqs (token-budget tail src + 1) tail src [] of
@@ -664,7 +664,7 @@ parse-opaque toks src = case toks of
     PBad -> PBad
   [] -> PBad
 
-parse-field-declaration: Bool -> (Span -> String -> List TypeParam -> List (String, ast/Expr) -> Decl) -> List LToken -> Bytes -> Ps Decl
+parse-field-declaration: Bool -> (Span -> String -> List TypeParam -> List (String, TypeExpr) -> Decl) -> List LToken -> Bytes -> Ps Decl
 parse-field-declaration evidence declaration toks src = case toks of
   t : rest -> case parse-ctor-name rest of
     POk name rest1 -> case parse-params rest1 src [] of
@@ -693,7 +693,7 @@ parse-effect toks src fix = case toks of
     else PBad
   [] -> PBad
 
-parse-effect-fields: List LToken -> Bytes -> Ps (List (String, ast/Expr))
+parse-effect-fields: List LToken -> Bytes -> Ps (List (String, TypeExpr))
 parse-effect-fields toks src = case toks of
   t : rest ->
     if is-punct-t (lt-token t) "{" then effect-fields-loop (token-budget rest src + 1) rest src []
@@ -701,7 +701,7 @@ parse-effect-fields toks src = case toks of
   [] -> PBad
 
 #[decreases(fuel)]
-effect-fields-loop: Nat -> List LToken -> Bytes -> List (String, ast/Expr) -> Ps (List (String, ast/Expr))
+effect-fields-loop: Nat -> List LToken -> Bytes -> List (String, TypeExpr) -> Ps (List (String, TypeExpr))
 effect-fields-loop fuel toks src acc =
   if fuel == 0 then PBad
   else case toks of
@@ -715,7 +715,7 @@ effect-fields-loop fuel toks src acc =
     [] -> POk (reverse acc) []
 
 #[decreases(fuel)]
-effect-field-step: Nat -> List LToken -> Bytes -> List (String, ast/Expr) -> Ps (List (String, ast/Expr))
+effect-field-step: Nat -> List LToken -> Bytes -> List (String, TypeExpr) -> Ps (List (String, TypeExpr))
 effect-field-step fuel toks src acc =
   if fuel == 0 then PBad
   else case parse-effect-field (token-budget toks src + 1) toks src of
@@ -725,7 +725,7 @@ effect-field-step fuel toks src acc =
         effect-fields-loop (fuel - 1) tail src (("", TUnmodeled sp (slice-src src sp)) : acc)
 
 #[decreases(fuel)]
-parse-effect-field: Nat -> List LToken -> Bytes -> Ps (String, ast/Expr)
+parse-effect-field: Nat -> List LToken -> Bytes -> Ps (String, TypeExpr)
 parse-effect-field fuel toks src =
   if fuel == 0 then PBad
   else case toks of
@@ -742,9 +742,9 @@ parse-effect-field fuel toks src =
 
 -- A `{ name :: Type ; ... }` block, as a list of pairs; an item the
 -- fragment cannot model becomes a `("", TUnmodeled)` pair.
-parse-fields: List LToken -> Bytes -> Ps (List (String, ast/Expr))
+parse-fields: List LToken -> Bytes -> Ps (List (String, TypeExpr))
 parse-fields toks src = parse-fields-with-evidence False toks src
-parse-fields-with-evidence: Bool -> List LToken -> Bytes -> Ps (List (String, ast/Expr))
+parse-fields-with-evidence: Bool -> List LToken -> Bytes -> Ps (List (String, TypeExpr))
 parse-fields-with-evidence evidence toks src = case toks of
   t : rest ->
     if is-punct-t (lt-token t) "{" then fields-loop (token-budget rest src + 1) evidence rest src []
@@ -754,7 +754,7 @@ parse-fields-with-evidence evidence toks src = case toks of
 -- Macro arguments carry their original tokens and spans. Use the record
 -- grammar for their field types, including erased fields and layout hints.
 #[decreases(fuel)]
-fields-loop: Nat -> Bool -> List LToken -> Bytes -> List (String, ast/Expr) -> Ps (List (String, ast/Expr))
+fields-loop: Nat -> Bool -> List LToken -> Bytes -> List (String, TypeExpr) -> Ps (List (String, TypeExpr))
 fields-loop fuel evidence toks src acc =
   if fuel == 0 then PBad
   else case toks of
@@ -768,7 +768,7 @@ fields-loop fuel evidence toks src acc =
     [] -> POk (reverse acc) []
 
 #[decreases(fuel)]
-field-step: Nat -> Bool -> List LToken -> Bytes -> List (String, ast/Expr) -> Ps (List (String, ast/Expr))
+field-step: Nat -> Bool -> List LToken -> Bytes -> List (String, TypeExpr) -> Ps (List (String, TypeExpr))
 field-step fuel evidence toks src acc =
   if fuel == 0 then PBad
   else case (if evidence then parse-record-field (token-budget toks src + 1) toks src else parse-field toks src) of
@@ -778,7 +778,7 @@ field-step fuel evidence toks src acc =
         fields-loop (fuel - 1) evidence tail src (("", TUnmodeled sp (slice-src src sp)) : acc)
 
 #[decreases(fuel)]
-parse-record-field: Nat -> List LToken -> Bytes -> Ps (String, ast/Expr)
+parse-record-field: Nat -> List LToken -> Bytes -> Ps (String, TypeExpr)
 parse-record-field fuel toks src =
   if fuel == 0 then PBad
   else case toks of
@@ -1272,7 +1272,7 @@ parse-upgrade-clauses fuel toks src fix mig-opt rb-opt rel-opt strat-opt =
       other -> PBad
 
 -- instance Name params :: Type where { members }
-is-represent-type-head: ast/Expr -> Bool
+is-represent-type-head: TypeExpr -> Bool
 is-represent-type-head t = case t of
   TForall _ _ body -> is-represent-type-head body
   TUsing _ _ body -> is-represent-type-head body
@@ -1394,7 +1394,7 @@ parse-trailing-deriving toks =
       parse-deriving-clauses rest []
     _ -> POk [] toks
 
-parse-fields-deriving: Bool -> List LToken -> Bytes -> Ps (List (String, ast/Expr), List String)
+parse-fields-deriving: Bool -> List LToken -> Bytes -> Ps (List (String, TypeExpr), List String)
 parse-fields-deriving evidence toks src = case toks of
   t : rest ->
     if is-punct-t (lt-token t) "{" then fields-deriving-loop (token-budget rest src + 1) evidence rest src [] []
@@ -1402,7 +1402,7 @@ parse-fields-deriving evidence toks src = case toks of
   [] -> PBad
 
 #[decreases(fuel)]
-fields-deriving-loop: Nat -> Bool -> List LToken -> Bytes -> List (String, ast/Expr) -> List String -> Ps (List (String, ast/Expr), List String)
+fields-deriving-loop: Nat -> Bool -> List LToken -> Bytes -> List (String, TypeExpr) -> List String -> Ps (List (String, TypeExpr), List String)
 fields-deriving-loop fuel evidence toks src acc derives =
   if fuel == 0 then PBad
   else case toks of
@@ -1421,7 +1421,7 @@ fields-deriving-loop fuel evidence toks src acc derives =
     [] -> POk (reverse acc, derives) []
 
 #[decreases(fuel)]
-fields-deriving-step: Nat -> Bool -> List LToken -> Bytes -> List (String, ast/Expr) -> List String -> Ps (List (String, ast/Expr), List String)
+fields-deriving-step: Nat -> Bool -> List LToken -> Bytes -> List (String, TypeExpr) -> List String -> Ps (List (String, TypeExpr), List String)
 fields-deriving-step fuel evidence toks src acc derives =
   if fuel == 0 then PBad
   else case (if evidence then parse-record-field (token-budget toks src + 1) toks src else parse-field toks src) of

@@ -2,7 +2,7 @@
 -- positivity checks. Only the declaration contract survives this pass.
 import data/list as list
 import cinch/ast as ast
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/ast/codec (source-identity-type)
 import cinch/document
 import cinch/parse/type (parse-scheme)
@@ -35,7 +35,7 @@ problem st sp message = Scope { ..st, errors = Diagnostic "resolve" sp message :
 label-of: TypeParam -> String
 label-of p = p.name
 
-kind-eq: Option ast/Expr -> Option ast/Expr -> Bool
+kind-eq: Option TypeExpr -> Option TypeExpr -> Bool
 kind-eq a b = case (a, b) of
   (Some x, Some y) -> json-eq (source-identity-type x) (source-identity-type y)
   (None, None) -> True
@@ -63,7 +63,7 @@ remainder st sp key missing = case lookup key st.groups of
     in (Scope { ..st, groups = groups, next = st.next + 1, hidden = st.hidden <> extra }, prefix)
 
 -- TNoKind represents a pun at a use and a required slot in a header.
-arguments: Scope -> list/List String -> ast/Expr -> list/List (String, ast/Expr) -> (Scope, list/List (String, ast/Expr))
+arguments: Scope -> list/List String -> TypeExpr -> list/List (String, TypeExpr) -> (Scope, list/List (String, TypeExpr))
 arguments st labels fields found = case fields of
   TBound sp key ty rest ->
     let next = if not (elem key labels) then problem st sp ("unknown type argument " <> key)
@@ -74,13 +74,13 @@ arguments st labels fields found = case fields of
     in arguments next labels rest ((key, actual) : found)
   _ -> (st, found)
 
-omitted: list/List (String, ast/Expr) -> TypeParam -> Bool
+omitted: list/List (String, TypeExpr) -> TypeParam -> Bool
 omitted supplied p = case lookup p.name supplied of None -> True; Some _ -> False
 
 -- One traversal handles substitution in defaults as well as nested
 -- applications. Substituted caller syntax is never visited a second time.
 #[diverges]
-walk: list/List (String, ast/Expr) -> Scope -> ast/Expr -> (Scope, ast/Expr)
+walk: list/List (String, TypeExpr) -> Scope -> TypeExpr -> (Scope, TypeExpr)
 walk env st ty = case ty of
   TNegate sp x -> single env st (TNegate sp) x
   TIndexLambda sp name body -> single env st (TIndexLambda sp name) body
@@ -120,17 +120,17 @@ walk env st ty = case ty of
   _ -> (st, ty)
 
 #[diverges]
-single: list/List (String, ast/Expr) -> Scope -> (ast/Expr -> ast/Expr) -> ast/Expr -> (Scope, ast/Expr)
+single: list/List (String, TypeExpr) -> Scope -> (TypeExpr -> TypeExpr) -> TypeExpr -> (Scope, TypeExpr)
 single env st build input = case walk env st input of
   (next, value) -> (next, build value)
 
 #[diverges]
-pair: list/List (String, ast/Expr) -> Scope -> (ast/Expr -> ast/Expr -> ast/Expr) -> ast/Expr -> ast/Expr -> (Scope, ast/Expr)
+pair: list/List (String, TypeExpr) -> Scope -> (TypeExpr -> TypeExpr -> TypeExpr) -> TypeExpr -> TypeExpr -> (Scope, TypeExpr)
 pair env st build a b = case walk env st a of
   (next, first) -> single env next (build first) b
 
 #[diverges]
-fill: Scope -> Span -> ast/Expr -> list/List (String, ast/Expr) -> Option String -> list/List ast/Expr -> list/List String -> (Scope, ast/Expr)
+fill: Scope -> Span -> TypeExpr -> list/List (String, TypeExpr) -> Option String -> list/List TypeExpr -> list/List String -> (Scope, TypeExpr)
 fill st site defaults values prefix acc missing = case defaults of
   TBound sp label fallback rest ->
     let (checked, value, absent) = case lookup label values of
@@ -149,7 +149,7 @@ fill st site defaults values prefix acc missing = case defaults of
     in (final, type-arg-spine site (reverse acc))
 
 #[diverges]
-apply-slots: Scope -> Span -> String -> ast/Expr -> Option String -> (Scope, ast/Expr)
+apply-slots: Scope -> Span -> String -> TypeExpr -> Option String -> (Scope, TypeExpr)
 apply-slots st sp head fields tail = case hash-map-lookup head st.headers of
   Some (DTypeSlots _ _ params defaults) | elem head st.visiting ->
     (problem st sp "cyclic named type default", TName sp head)
@@ -166,12 +166,12 @@ apply-slots st sp head fields tail = case hash-map-lookup head st.headers of
     (TBound _ key (TNoKind _) (TBoundsEnd _), None) -> (st, row-application sp head (Some key))
     _ -> (problem st sp (head <> " has no named type parameters"), TName sp head)
 
-row-application: Span -> String -> Option String -> ast/Expr
+row-application: Span -> String -> Option String -> TypeExpr
 row-application sp head tail =
   TApp sp (TName sp head) (type-arg-spine sp [TRow sp (TArgsEnd sp) (case tail of None -> []; Some name -> [name])])
 
 #[diverges]
-signature-type: Scope -> ast/Expr -> (Scope, ast/Expr)
+signature-type: Scope -> TypeExpr -> (Scope, TypeExpr)
 signature-type st ty =
   let fresh = Scope { ..st, signature = True, next = 0, hidden = [], groups = [] }
       (collected, positional) = walk [] fresh ty
@@ -187,7 +187,7 @@ signature-type st ty =
   in (Scope { ..st, errors = done.errors }, result)
 
 #[diverges]
-field-type: Scope -> (String, ast/Expr) -> (Scope, (String, ast/Expr))
+field-type: Scope -> (String, TypeExpr) -> (Scope, (String, TypeExpr))
 field-type st field = case field of
   (label, ty) -> case walk [] st ty of (next, value) -> (next, (label, value))
 
@@ -306,7 +306,7 @@ lower st d = case d of
   DCorec sp inner -> case lower st inner of (s, body) -> (s, DCorec sp body)
   _ -> (st, d)
 
-check-header: Scope -> list/List String -> list/List String -> ast/Expr -> Scope
+check-header: Scope -> list/List String -> list/List String -> TypeExpr -> Scope
 check-header st later prior values = case (later, values) of
   (key : more, TBound sp label ty rest) ->
     let refs = type-references ty
@@ -324,7 +324,7 @@ field key doc = case doc of
 -- Only a qualified identity is global. Bare names are slot variables
 -- or kernel types. Never resolve a producer's names in the caller's scope.
 #[diverges]
-read-type: Span -> String -> Option ast/Expr
+read-type: Span -> String -> Option TypeExpr
 read-type sp text = case parse-scheme "type slot" (to-bytes text) of
   Parsed ty [] ->
     let bindings = filter-map (\name -> case string-split-on "." name of
@@ -334,7 +334,7 @@ read-type sp text = case parse-scheme "type slot" (to-bytes text) of
   _ -> None
 
 #[diverges]
-read-slots: Span -> Json -> Option (list/List TypeParam, ast/Expr)
+read-slots: Span -> Json -> Option (list/List TypeParam, TypeExpr)
 read-slots sp rows = case rows of
   JArrEnd -> Some ([], TBoundsEnd sp)
   JArr row rest -> case (field "name" row, field "kind" row) of

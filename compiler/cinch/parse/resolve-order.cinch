@@ -3,7 +3,7 @@
 import cinch/ast as ast
 import data/list as list
 import data/bool as bool
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/resolve/scope (Scoped, global-name)
 import text/lex/token (Span)
 import text/show (nat-to-string)
@@ -15,13 +15,13 @@ import algebra/semigroup
 export Ladder, expand-ladders
 
 data Ladder = {
-  target: ast/Expr,
+  target: TypeExpr,
   variables: list/List String,
   clauses: list/List Decl,
 }
 
 -- Match a resolved signature and policy, ignoring spans and binder names.
-same-head: list/List String -> ast/Expr -> ast/Expr -> Bool
+same-head: list/List String -> TypeExpr -> TypeExpr -> Bool
 same-head vars left right = case (left, right) of
   (TName _ a, TName _ b) -> if elem a vars then is-variable b else a == b
   (TApp _ f xs, TApp _ g ys) -> same-head vars f g && same-head vars xs ys
@@ -38,11 +38,11 @@ is-variable name = case unpack name of
   c : rest -> is-ascii-lower c && bool/not (elem '.' rest) && bool/not (elem '/' rest)
   [] -> False
 
-matches: ast/Expr -> Ladder -> Bool
+matches: TypeExpr -> Ladder -> Bool
 matches requested ladder = same-head ladder.variables ladder.target requested
 
 -- Simultaneous substitution also handles a permutation of parameters.
-substitute: list/List (String, ast/Expr) -> ast/Expr -> ast/Expr
+substitute: list/List (String, TypeExpr) -> TypeExpr -> TypeExpr
 substitute env ty = case ty of
   TName _ n -> case lookup n env of Some value -> value; None -> ty
   TApp s f args -> TApp s (substitute env f) (substitute env args)
@@ -55,14 +55,14 @@ substitute env ty = case ty of
   TBound s name ty1 more -> TBound s name (substitute env ty1) (substitute env more)
   _ -> ty
 
-rebase: list/List (String, ast/Expr) -> Decl -> Decl
+rebase: list/List (String, TypeExpr) -> Decl -> Decl
 rebase env d = case d of
   DResolveClause s label edges guard body -> DResolveClause s label edges (substitute env guard) (rebase env body)
   DDecl s first rest -> DDecl s (rebase env first) (rebase env rest)
   DSig s name ty -> DSig s name (substitute env ty)
   _ -> d
 
-inherit: ast/Expr -> Ladder -> Result String (list/List Decl)
+inherit: TypeExpr -> Ladder -> Result String (list/List Decl)
 inherit target parent = case (parent.target, target) of
   (TApp _ (TName _ base) xs, TApp _ (TName _ child) ys) ->
     let from = type-args-of xs
@@ -75,7 +75,7 @@ inherit target parent = case (parent.target, target) of
        else Ok (list/map (rebase pairs) parent.clauses)
   _ -> Err "resolve instance parent must have the same signature and arity"
 
-inherited-clauses: list/List Ladder -> ast/Expr -> Option ast/Expr -> Result String (list/List Decl)
+inherited-clauses: list/List Ladder -> TypeExpr -> Option TypeExpr -> Result String (list/List Decl)
 inherited-clauses known target parent = case parent of
   None -> Ok []
   Some head -> case find (matches head) known of
@@ -119,7 +119,7 @@ order-clauses fuel pending ordered = case pending of
       None -> Err (decl-span first, "resolve instance clause order has a cycle")
       Some (d, rest) -> order-clauses (fuel - 1) rest (d : ordered)
 
-clause-instance: String -> Bool -> String -> list/List TypeParam -> ast/Expr -> Nat -> (Nat, Decl) -> Decl
+clause-instance: String -> Bool -> String -> list/List TypeParam -> TypeExpr -> Nat -> (Nat, Decl) -> Decl
 clause-instance home implicit ladder params target count entry = case entry of
   (rank, DResolveClause s label _ guard members) ->
     let (binders, head) = case guard of

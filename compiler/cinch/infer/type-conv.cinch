@@ -2,7 +2,7 @@
 import data/list as list
 import cinch/ast as ast
 import data/bool as bool
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/kinds (kind-declarations)
 import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Quant, Store, UApp, UArg, UBound, UCon, UEnd, UForall, UFun, UFunEff, UIndex, UIndexMath, UMeta, UPi, UProofFun, UPropNotNull, URefine, URigid, URow, UTuple, UType, add-error, index-of-type, later-kind, promoted-cons-name, promoted-ctor-name, promoted-nil-name, promoted-str-name, quants-of, value-carrier)
 import cinch/type/pretty (arrow-constructor-kind, display-type-text, unwrap-app-spine)
@@ -77,7 +77,7 @@ lookup-type-local name locals = case locals of
 -- elaborate to a proper carrier type in the preceding binder context.
 -- In particular, Nat -> Int is a function-valued index carrier, whereas
 -- Type -> Type classifies a type constructor.
-kind-form: ast/Expr -> Bool
+kind-form: TypeExpr -> Bool
 kind-form ty = case ty of
   TName s name -> elem name ["Type", "Prop", "Region", "Effect", "Row"]
   TFun s a b -> kind-form a && kind-form b
@@ -104,7 +104,7 @@ lookup-data-param-kinds head kinds = case context-data-param-kinds kinds of
     other -> []
 refinement-application: UType -> list/List UType -> (UType, list/List UType)
 refinement-application ty args = case ty of UApp head value -> refinement-application head (value : args); other -> (ty, args)
-is-nonzero-predicate-arg: TypeContext -> list/List (String, UType) -> ast/Expr -> Bool
+is-nonzero-predicate-arg: TypeContext -> list/List (String, UType) -> TypeExpr -> Bool
 is-nonzero-predicate-arg kinds locals arg = case arg of
   TIndex _ _ -> True
   TInfix _ _ _ _ -> True
@@ -123,7 +123,7 @@ shadowed-parameter locals params =
 nested-value-binder: list/List Quant -> Option String
 nested-value-binder qs =
   find-map (\q -> case (q: Quant).kind of KValue carrier -> Some (q.name); KProp -> Some (q.name); other -> None) qs
-later-arguments-valid: UType -> ast/Expr -> Bool
+later-arguments-valid: UType -> TypeExpr -> Bool
 later-arguments-valid head arguments = case head of
   UCon name kind -> if name == "Later" && kind-equal kind later-kind then
     (case arguments of
@@ -134,7 +134,7 @@ later-arguments-valid head arguments = case head of
       other -> False)
     else True
   other -> True
-later-head-for-args: UType -> ast/Expr -> UType
+later-head-for-args: UType -> TypeExpr -> UType
 later-head-for-args head arguments = case head of
   UCon name kind -> if name == "Later" && kind-equal kind later-kind then
     (case arguments of
@@ -150,7 +150,7 @@ no-dot-bytes bs idx =
   if idx < len bs then
     get bs idx /= 46 && no-dot-bytes bs (idx + 1)
   else True
-refinement-free-names: TypeContext -> list/List (String, UType) -> ast/Expr -> list/List String
+refinement-free-names: TypeContext -> list/List (String, UType) -> TypeExpr -> list/List String
 refinement-free-names kinds locals syntax = case syntax of
   TName s name -> if elem name ["True", "False"] || primitive name || bool/not (unqualified-name name) then [] else
     (case lookup name locals of Some value -> []; None -> case context-kind name kinds of Some kind -> []; None -> [name])
@@ -167,7 +167,7 @@ layout-find-wrapper: String -> list/List Decl -> Option String
 layout-find-wrapper wanted decls =
   find-map (\decl -> case decl of DWrapperLayout sp name repr labels -> if name == wanted then Some repr else None; other -> None) decls
 
-layout-find-record-fields: String -> list/List Decl -> Option (list/List (String, ast/Expr))
+layout-find-record-fields: String -> list/List Decl -> Option (list/List (String, TypeExpr))
 layout-find-record-fields wanted decls =
   find-map (\decl -> case decl of DRecord sp name params fields -> if name == wanted then Some fields else None; other -> None) decls
 
@@ -192,7 +192,7 @@ layout-find-imported: String -> list/List Decl -> Option (Nat, Nat, list/List (S
 layout-find-imported wanted decls =
   find-map (\decl -> case decl of DInterface sp home hash doc -> layout-find-in-json wanted home (field "layouts" (field "abi" doc)); other -> None) decls
 
-layout-is-erased-field: ast/Expr -> Bool
+layout-is-erased-field: TypeExpr -> Bool
 layout-is-erased-field ty = case ty of
   TEvidenceField _ _ _ -> True
   other -> False
@@ -207,7 +207,7 @@ layout-head-name ty = case refinement-view ty of
 
 structural-type-actuals: list/List (Nat, UType) -> Store -> UType
 structural-type-actuals pairs st = foldr (\(id, ty) acc -> UArg (normalize st ty) acc) UEnd pairs
-constructor-operand-carrier: TypeContext -> list/List (String, UType) -> ast/Expr -> Option UType
+constructor-operand-carrier: TypeContext -> list/List (String, UType) -> TypeExpr -> Option UType
 constructor-operand-carrier kinds locals syntax = case syntax of
   TName at name | name == "True" || name == "False" -> Some (primitive-type "Bool")
   TApp sp (TName at name) (TArg arg input (TArgsEnd end)) -> (case lookup name locals of
@@ -388,13 +388,13 @@ peel-n-pure-arrows n ty =
       None -> None)
     None -> None
 
-is-index-lambda-expr: ast/Expr -> Bool
+is-index-lambda-expr: TypeExpr -> Bool
 is-index-lambda-expr t = case t of TIndexLambda _ _ _ -> True; other -> False
 
-zip-domains-args: list/List (UType, Option Nat) -> list/List ast/Expr -> list/List (UType, ast/Expr)
+zip-domains-args: list/List (UType, Option Nat) -> list/List TypeExpr -> list/List (UType, TypeExpr)
 zip-domains-args doms args = zip-with (\(d, _) a -> (d, a)) doms args
 
-none-slots: list/List ast/Expr -> list/List (Option UType)
+none-slots: list/List TypeExpr -> list/List (Option UType)
 none-slots args = map (\arg -> None) args
 
 apply-index-spine: IndexTerm -> list/List (Option UType) -> Option IndexTerm
@@ -416,7 +416,7 @@ abstract-predicate-carrier carrier = case carrier of
   URigid id name level kind -> kind-equal kind KType
   UMeta id kind -> kind-equal kind KType
   other -> False
-convert-not-null: Span -> list/List (String, UType) -> ast/Expr -> Store -> (UType, Store)
+convert-not-null: Span -> list/List (String, UType) -> TypeExpr -> Store -> (UType, Store)
 convert-not-null sp locals syntax st = case syntax of
   TName at name -> (case lookup name locals of
     Some value -> (case value-carrier (type-kind value) of
@@ -431,7 +431,7 @@ convert-not-null sp locals syntax st = case syntax of
 -- decides whether the carrier is one the predicate decides (the seed's
 -- PredFn carrier rules: `Ascii` for text and char lists, `Ordered` for
 -- numeric lists). A wrong carrier is refused naming the predicate.
-convert-structural: Span -> list/List (String, UType) -> ast/Expr -> String -> (UType -> UType) -> Store -> (UType, Store)
+convert-structural: Span -> list/List (String, UType) -> TypeExpr -> String -> (UType -> UType) -> Store -> (UType, Store)
 convert-structural sp locals syntax label former st = case syntax of
   TName at name -> (case lookup name locals of
     Some value -> let predicate = former value in
@@ -451,7 +451,7 @@ add-elided-used-name: String -> list/List String -> list/List String
 add-elided-used-name n used = if n == "" || elem n used then used else n : used
 
 #[diverges]
-collect-type-expr-names: ast/Expr -> list/List String -> list/List String
+collect-type-expr-names: TypeExpr -> list/List String -> list/List String
 collect-type-expr-names ty used = case ty of
   TName _ n -> add-elided-used-name n used
   TNegate _ inner -> collect-type-expr-names inner used
@@ -487,7 +487,7 @@ fresh-elided-region used counter =
   in if elem cand used then fresh-elided-region used next
      else (cand, cand : used, next)
 
-flatten-tapp-elided: ast/Expr -> list/List ast/Expr -> (ast/Expr, list/List ast/Expr)
+flatten-tapp-elided: TypeExpr -> list/List TypeExpr -> (TypeExpr, list/List TypeExpr)
 flatten-tapp-elided ty acc = case ty of
   TApp _ h args -> flatten-tapp-elided h (type-args-of args <> acc)
   other -> (other, acc)
@@ -496,18 +496,18 @@ make-inferred-region-param: Span -> String -> TypeParam
 make-inferred-region-param sp name =
   TypeParam { span = sp, name = name, kind = Some (TName sp "Region"), is-implicit = True }
 
-append-elided-quantifiers: ast/Expr -> list/List TypeParam -> Span -> ast/Expr
+append-elided-quantifiers: TypeExpr -> list/List TypeParam -> Span -> TypeExpr
 append-elided-quantifiers binders extra sp = case binders of
   TQuantifiersEnd end-sp -> forall-param-spine end-sp extra
   TQuantifier qsp qname qimp qkind rest -> TQuantifier qsp qname qimp qkind (append-elided-quantifiers rest extra sp)
   other -> forall-param-spine sp (forall-params-of other <> extra)
 
-has-explicit-top-forall-elided: ast/Expr -> Bool
+has-explicit-top-forall-elided: TypeExpr -> Bool
 has-explicit-top-forall-elided ty = case ty of
   TForall _ _ _ -> True
   _ -> False
 
-append-top-forall-params: ast/Expr -> list/List TypeParam -> ast/Expr
+append-top-forall-params: TypeExpr -> list/List TypeParam -> TypeExpr
 append-top-forall-params ty extra = case extra of
   [] -> ty
   _ -> case ty of
@@ -515,7 +515,7 @@ append-top-forall-params ty extra = case extra of
     other -> other
 
 #[diverges]
-rewrite-elided-spine: ast/Expr -> list/List TypeParam -> list/List String -> Nat -> Store -> (ast/Expr, list/List TypeParam, list/List String, Nat, Store)
+rewrite-elided-spine: TypeExpr -> list/List TypeParam -> list/List String -> Nat -> Store -> (TypeExpr, list/List TypeParam, list/List String, Nat, Store)
 rewrite-elided-spine ty acc used counter st = case ty of
   TForall sp binders body ->
     let (body2, acc2, used2, c2, st2) = rewrite-elided-spine body acc used counter st in
@@ -540,7 +540,7 @@ rewrite-elided-spine ty acc used counter st = case ty of
   other -> rewrite-elided-type False other acc used counter st
 
 #[diverges]
-rewrite-elided-domain: ast/Expr -> list/List TypeParam -> list/List String -> Nat -> Store -> (ast/Expr, list/List TypeParam, list/List String, Nat, Store)
+rewrite-elided-domain: TypeExpr -> list/List TypeParam -> list/List String -> Nat -> Store -> (TypeExpr, list/List TypeParam, list/List String, Nat, Store)
 rewrite-elided-domain arg acc used counter st = case arg of
   TBound sp name carrier (TBoundsEnd end-sp) ->
     let (carrier2, acc2, used2, c2, st2) = rewrite-elided-type True carrier acc used counter st in
@@ -548,7 +548,7 @@ rewrite-elided-domain arg acc used counter st = case arg of
   other -> rewrite-elided-type True other acc used counter st
 
 #[diverges]
-rewrite-elided-result: ast/Expr -> list/List TypeParam -> list/List String -> Nat -> Store -> (ast/Expr, list/List TypeParam, list/List String, Nat, Store)
+rewrite-elided-result: TypeExpr -> list/List TypeParam -> list/List String -> Nat -> Store -> (TypeExpr, list/List TypeParam, list/List String, Nat, Store)
 rewrite-elided-result res acc used counter st = case res of
   TFun _ _ _ -> rewrite-elided-spine res acc used counter st
   TFunEff _ _ _ _ -> rewrite-elided-spine res acc used counter st
@@ -556,7 +556,7 @@ rewrite-elided-result res acc used counter st = case res of
   other -> rewrite-elided-type False other acc used counter st
 
 #[diverges]
-rewrite-elided-arg-list: Bool -> list/List ast/Expr -> list/List TypeParam -> list/List String -> Nat -> Store -> (list/List ast/Expr, list/List TypeParam, list/List String, Nat, Store)
+rewrite-elided-arg-list: Bool -> list/List TypeExpr -> list/List TypeParam -> list/List String -> Nat -> Store -> (list/List TypeExpr, list/List TypeParam, list/List String, Nat, Store)
 rewrite-elided-arg-list allow xs acc used counter st = case xs of
   [] -> ([], acc, used, counter, st)
   first : rest ->
@@ -565,7 +565,7 @@ rewrite-elided-arg-list allow xs acc used counter st = case xs of
     in (f2 : r2, acc2, used2, c2, st2)
 
 #[diverges]
-rewrite-elided-spine-nodes: Bool -> ast/Expr -> list/List TypeParam -> list/List String -> Nat -> Store -> (ast/Expr, list/List TypeParam, list/List String, Nat, Store)
+rewrite-elided-spine-nodes: Bool -> TypeExpr -> list/List TypeParam -> list/List String -> Nat -> Store -> (TypeExpr, list/List TypeParam, list/List String, Nat, Store)
 rewrite-elided-spine-nodes allow items acc used counter st = case items of
   TArgsEnd sp -> (TArgsEnd sp, acc, used, counter, st)
   TArg sp first rest ->
@@ -575,7 +575,7 @@ rewrite-elided-spine-nodes allow items acc used counter st = case items of
   other -> rewrite-elided-type allow other acc used counter st
 
 #[diverges]
-rewrite-elided-type: Bool -> ast/Expr -> list/List TypeParam -> list/List String -> Nat -> Store -> (ast/Expr, list/List TypeParam, list/List String, Nat, Store)
+rewrite-elided-type: Bool -> TypeExpr -> list/List TypeParam -> list/List String -> Nat -> Store -> (TypeExpr, list/List TypeParam, list/List String, Nat, Store)
 rewrite-elided-type allow ty acc used counter st = case ty of
   TRow _ _ _ -> (ty, acc, used, counter, st)
   TForall sp binders body ->
@@ -631,7 +631,7 @@ rewrite-elided-type allow ty acc used counter st = case ty of
     (TVia sp b2 inst, acc2, used2, c2, st2)
   other -> (other, acc, used, counter, st)
 
-desugar-elided-borrows-sig: list/List String -> ast/Expr -> Store -> (ast/Expr, list/List TypeParam, Store)
+desugar-elided-borrows-sig: list/List String -> TypeExpr -> Store -> (TypeExpr, list/List TypeParam, Store)
 desugar-elided-borrows-sig inherited ty st =
   let used = collect-type-expr-names ty inherited
       (rewritten, elided-rev, _, _, st2) = rewrite-elided-spine ty [] used 0 st
@@ -640,7 +640,7 @@ desugar-elided-borrows-sig inherited ty st =
        (append-top-forall-params rewritten elided, [], st2)
      else (rewritten, elided, st2)
 
-desugar-elided-borrows-nested: list/List String -> Span -> ast/Expr -> ast/Expr -> Store -> (ast/Expr, ast/Expr, Store)
+desugar-elided-borrows-nested: list/List String -> Span -> TypeExpr -> TypeExpr -> Store -> (TypeExpr, TypeExpr, Store)
 desugar-elided-borrows-nested outer-names sp binders body st =
   let used = collect-type-expr-names body (collect-type-expr-names binders outer-names)
       (body2, elided-rev, _, _, st2) = rewrite-elided-spine body [] used 0 st
@@ -648,7 +648,7 @@ desugar-elided-borrows-nested outer-names sp binders body st =
       binders2 = case elided of [] -> binders; _ -> append-elided-quantifiers binders elided sp
   in (binders2, body2, st2)
 
-desugar-elided-borrows-local: list/List String -> ast/Expr -> Store -> (ast/Expr, Store)
+desugar-elided-borrows-local: list/List String -> TypeExpr -> Store -> (TypeExpr, Store)
 desugar-elided-borrows-local outer-names ty st =
   let (rewritten, elided, st2) = desugar-elided-borrows-sig outer-names ty st in
   case elided of

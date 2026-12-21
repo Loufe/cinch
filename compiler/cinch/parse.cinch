@@ -3,7 +3,7 @@ import data/char as char
 import data/string as string
 import cinch/ast as ast
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/parse/witness (witness-source)
 import cinch/document (JStr)
 import cinch/report
@@ -550,7 +550,7 @@ header-runs table i end lo inside attached acc =
            else header-runs table next end lo True False acc
 
 -- `a.b.c` from segments collected in reverse order, flattened once.
-parse-tree-record-fields: List LToken -> Ps (List (String, ast/Expr))
+parse-tree-record-fields: List LToken -> Ps (List (String, TypeExpr))
 parse-tree-record-fields tokens = parse-fields-with-evidence True tokens (to-bytes "")
 
 parse-tree-value-fields: List LToken -> List (String, Fix) -> Ps Expr
@@ -782,7 +782,7 @@ derive-last-str xs fallback = case xs of
   [x] -> x
   _ : rest -> derive-last-str rest fallback
 
-derive-ty-app: Span -> ast/Expr -> List ast/Expr -> ast/Expr
+derive-ty-app: Span -> TypeExpr -> List TypeExpr -> TypeExpr
 derive-ty-app sp head args = case args of
   [] -> head
   _ -> TApp sp head (type-arg-spine sp args)
@@ -811,12 +811,12 @@ derive-tparams sp ps = case ps of
   [] -> []
   p : rest -> (TypeParam sp p None False) : (derive-tparams sp rest)
 
-derive-tvar-args: Span -> List String -> List ast/Expr
+derive-tvar-args: Span -> List String -> List TypeExpr
 derive-tvar-args sp ps = case ps of
   [] -> []
   p : rest -> (TName sp p) : (derive-tvar-args sp rest)
 
-derive-simple-inst: Span -> String -> List String -> List (String, ast/Expr) -> ast/Expr -> List Decl -> Decl
+derive-simple-inst: Span -> String -> List String -> List (String, TypeExpr) -> TypeExpr -> List Decl -> Decl
 derive-simple-inst sp inst-name params bounds tgt members =
   let tps = derive-tparams sp params in
   let cls = (case bounds of
@@ -824,13 +824,13 @@ derive-simple-inst sp inst-name params bounds tgt members =
     _ -> TUsing sp (type-bound-spine sp bounds) tgt) in
   DInstance sp True inst-name tps cls (decl-spine sp members)
 
-derive-is-option-type: ast/Expr -> Bool
+derive-is-option-type: TypeExpr -> Bool
 derive-is-option-type ty = case ty of
   TApp _ (TName _ h) _ -> derive-last-segment h == "Option"
   _ -> False
 
 #[decreases(fuel)]
-derive-format-type-args: Nat -> List ast/Expr -> String
+derive-format-type-args: Nat -> List TypeExpr -> String
 derive-format-type-args fuel xs =
   if fuel == 0 then "_"
   else case xs of
@@ -847,7 +847,7 @@ derive-format-type-args fuel xs =
       wrapped <> " " <> derive-format-type-args (fuel - 1) rest
 
 #[decreases(fuel)]
-derive-format-tuple-args: Nat -> List ast/Expr -> String
+derive-format-tuple-args: Nat -> List TypeExpr -> String
 derive-format-tuple-args fuel xs =
   if fuel == 0 then "_"
   else case xs of
@@ -855,11 +855,11 @@ derive-format-tuple-args fuel xs =
     [a] -> derive-format-type-text-f (fuel - 1) a
     a : rest -> derive-format-type-text-f (fuel - 1) a <> ", " <> derive-format-tuple-args (fuel - 1) rest
 
-derive-format-type-text: ast/Expr -> String
+derive-format-type-text: TypeExpr -> String
 derive-format-type-text ty = derive-format-type-text-f 1024 ty
 
 #[decreases(fuel)]
-derive-format-type-text-f: Nat -> ast/Expr -> String
+derive-format-type-text-f: Nat -> TypeExpr -> String
 derive-format-type-text-f fuel ty =
   if fuel == 0 then "_"
   else case ty of
@@ -874,7 +874,7 @@ derive-format-type-text-f fuel ty =
     _ -> "_"
 
 #[decreases(fuel)]
-derive-collect-free-tvars: Nat -> ast/Expr -> List String -> List String
+derive-collect-free-tvars: Nat -> TypeExpr -> List String -> List String
 derive-collect-free-tvars fuel ty bound =
   if fuel == 0 then []
   else case ty of
@@ -909,7 +909,7 @@ derive-forall-names: List TypeParam -> List String
 derive-forall-names ps = map (\(TypeParam _ n _ _) -> n) ps
 
 #[decreases(fuel)]
-derive-collect-free-bounds: Nat -> List (String, ast/Expr) -> List String -> List String
+derive-collect-free-bounds: Nat -> List (String, TypeExpr) -> List String -> List String
 derive-collect-free-bounds fuel bs bound =
   if fuel == 0 then []
   else case bs of
@@ -917,7 +917,7 @@ derive-collect-free-bounds fuel bs bound =
     (_, t) : rest -> derive-collect-free-tvars (fuel - 1) t bound <> derive-collect-free-bounds (fuel - 1) rest bound
 
 #[decreases(fuel)]
-derive-collect-free-list: Nat -> List ast/Expr -> List String -> List String
+derive-collect-free-list: Nat -> List TypeExpr -> List String -> List String
 derive-collect-free-list fuel tys bound =
   if fuel == 0 then []
   else case tys of
@@ -925,7 +925,7 @@ derive-collect-free-list fuel tys bound =
     t : rest -> derive-collect-free-tvars (fuel - 1) t bound <> derive-collect-free-list (fuel - 1) rest bound
 
 data DeriveField
-  | MkDeriveField: Option String -> ast/Expr -> String -> Bool -> DeriveField
+  | MkDeriveField: Option String -> TypeExpr -> String -> Bool -> DeriveField
 
 data DeriveCtor
   | MkDeriveCtor: String -> Bool -> List DeriveField -> DeriveCtor
@@ -967,20 +967,20 @@ derive-validate-params tname ps = case ps of
       Err e -> Err e
       Ok more -> Ok (pname : more)
 
-derive-check-ctor-ret: String -> List String -> ast/Expr -> Bool
+derive-check-ctor-ret: String -> List String -> TypeExpr -> Bool
 derive-check-ctor-ret tname params ret = case ret of
   TName _ h -> derive-last-segment h == tname && (case params of [] -> True; _ -> False)
   TApp _ (TName _ h) args ->
     derive-last-segment h == tname && derive-match-param-args params (type-args-of args)
   _ -> False
 
-derive-match-param-args: List String -> List ast/Expr -> Bool
+derive-match-param-args: List String -> List TypeExpr -> Bool
 derive-match-param-args ps args = case (ps, args) of
   ([], []) -> True
   (p : pr, (TName _ v) : ar) -> p == v && derive-match-param-args pr ar
   _ -> False
 
-derive-decompose-ctor: String -> List String -> String -> ast/Expr -> List DeriveField -> Result String (List DeriveField)
+derive-decompose-ctor: String -> List String -> String -> TypeExpr -> List DeriveField -> Result String (List DeriveField)
 derive-decompose-ctor tname params cname ty acc = case ty of
   TFun _ arg res ->
     let df = MkDeriveField None arg (derive-format-type-text arg) (derive-is-option-type arg) in
@@ -999,7 +999,7 @@ derive-decompose-ctor tname params cname ty acc = case ty of
     if derive-check-ctor-ret tname params ret then Ok (derive-rev-fields acc [])
     else Err ("cannot derive for GADT constructor `" <> cname <> "` whose return type differs from `" <> tname <> "`")
 
-derive-collect-data-ctors: String -> List String -> List (String, ast/Expr) -> Result String (List DeriveCtor)
+derive-collect-data-ctors: String -> List String -> List (String, TypeExpr) -> Result String (List DeriveCtor)
 derive-collect-data-ctors tname params ctors = case ctors of
   [] -> Ok []
   (cname, cty) : rest ->
@@ -1009,7 +1009,7 @@ derive-collect-data-ctors tname params ctors = case ctors of
         Err e -> Err e
         Ok more -> Ok ((MkDeriveCtor cname False fields) : more)
 
-derive-collect-record-fields: String -> List (String, ast/Expr) -> Result String (List DeriveField)
+derive-collect-record-fields: String -> List (String, TypeExpr) -> Result String (List DeriveField)
 derive-collect-record-fields rname fs = case fs of
   [] -> Ok []
   (fname, fty) : rest -> case fty of
@@ -1063,12 +1063,12 @@ derive-shape-used-params shape = case shape of
   MkDeriveShape _ params _ _ ctors _ ->
     derive-filter-used-params params (derive-used-params-ctors ctors)
 
-derive-applied-type: DeriveShape -> ast/Expr
+derive-applied-type: DeriveShape -> TypeExpr
 derive-applied-type shape = case shape of
   MkDeriveShape name params _ _ _ sp ->
     derive-ty-app sp (TName sp name) (derive-tvar-args sp params)
 
-derive-param-bounds: Span -> String -> List String -> Nat -> List (String, ast/Expr)
+derive-param-bounds: Span -> String -> List String -> Nat -> List (String, TypeExpr)
 derive-param-bounds sp cls ps idx = case ps of
   [] -> []
   p : rest ->

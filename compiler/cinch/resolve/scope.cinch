@@ -5,7 +5,7 @@ import data/string as string
 import cinch/ast as ast
 import cinch/soa/index (nat-to-u64-clamped)
 import cinch/nominal (GlobalSymbol)
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/ast/codec (lower-cons-pattern, lower-list-pattern)
 import cinch/nominal (interface-global, kernel-type-name, source-global, global-algebra-arithmetic-nonzero, global-data-core-cons, global-data-core-nil, raw-interface-global, resolved-nominals)
 import cinch/builtin (cell-effect-name, builtin-bindings)
@@ -336,7 +336,7 @@ own-class-methods home ds acc = case ds of
   (DMethod s label symbol ty) : rest -> own-class-methods home rest (add-own-symbol label symbol acc)
   other : rest -> own-class-methods home rest acc
 
-own-ctors: String -> list/List (String, ast/Expr) -> BindingRows -> BindingRows
+own-ctors: String -> list/List (String, TypeExpr) -> BindingRows -> BindingRows
 own-ctors home ctors acc = foldl (\acc2 (name, ty) -> add-own home name acc2) acc ctors
 
 
@@ -493,7 +493,7 @@ json-ctor-bindings ctors surface-index = case ctors of
         other -> more
   other -> []
 
-source-ctor-bindings: list/List (String, ast/Expr) -> HashMap String Binding -> list/List Binding
+source-ctor-bindings: list/List (String, TypeExpr) -> HashMap String Binding -> list/List Binding
 source-ctor-bindings ctors surface-index = case ctors of
   [] -> []
   (csym, _) : rest ->
@@ -930,7 +930,7 @@ full-export-constructors-in name symbol declarations visible = case declarations
       else full-export-constructors-in name symbol rest visible
     DGeneratedGroup sp owner tag inner -> full-export-constructors-in name symbol (decls-of inner <> rest) visible
     other -> full-export-constructors-in name symbol rest visible
-ctor-bindings: list/List (String, ast/Expr) -> HashMap String Binding -> list/List Binding
+ctor-bindings: list/List (String, TypeExpr) -> HashMap String Binding -> list/List Binding
 ctor-bindings ctors visible = case ctors of
   [] -> []
   (ctor, ty) : rest ->
@@ -1104,12 +1104,12 @@ type-name visible locals name = if has-name name locals then name else case visi
 -- still resolves to a value in its body.
 annotation-type-local: String -> String
 annotation-type-local name = string/concat "#type:" name
-annotation-type-locals: ast/Expr -> list/List String
+annotation-type-locals: TypeExpr -> list/List String
 annotation-type-locals ty = case ty of
   TForall sp binders body -> map annotation-type-local (bound-names binders)
   other -> []
 
-bound-names: ast/Expr -> list/List String
+bound-names: TypeExpr -> list/List String
 bound-names t = case t of
   TBound s name kind rest -> name : (bound-names rest)
   TQuantifier s name only kind rest -> name : (bound-names rest)
@@ -1118,7 +1118,7 @@ bound-names t = case t of
 -- A leading precondition can mention any named argument of this
 -- function. Names belonging to a callback's own arguments stay inside
 -- that callback and must not hide module globals in the outer context.
-argument-names: ast/Expr -> list/List String
+argument-names: TypeExpr -> list/List String
 argument-names t = case t of
   TFun s domain result -> bound-names domain <> argument-names result
   TFunEff s domain row result -> bound-names domain <> argument-names result
@@ -1131,7 +1131,7 @@ argument-names t = case t of
 -- The closed structural predicate vocabulary is syntax in a predicate
 -- position. A same-spelled refinement constructor in carrier position
 -- still resolves to its real defining module.
-rename-predicate: Visible -> list/List String -> ast/Expr -> ast/Expr
+rename-predicate: Visible -> list/List String -> TypeExpr -> TypeExpr
 rename-predicate visible locals syntax = case syntax of
   TIndexLambda s name body -> TIndexLambda s name (rename-predicate visible (name : locals) body)
   TName s name -> if name == "NonZero" then syntax else rename-type visible locals syntax
@@ -1144,7 +1144,7 @@ rename-predicate visible locals syntax = case syntax of
     TApp s (TName at name) (TArg first (rename-type visible locals ty) (TArg second (TName fsp fname) (TArgsEnd end)))
   TInfix s op first second -> TInfix s op (rename-predicate visible locals first) (rename-predicate visible locals second)
   other -> rename-type visible locals syntax
-rename-proof-bounds: Visible -> list/List String -> ast/Expr -> ast/Expr
+rename-proof-bounds: Visible -> list/List String -> TypeExpr -> TypeExpr
 rename-proof-bounds visible locals syntax = case syntax of
   TBound s name app rest -> TBound s name (rename-predicate visible locals app) (rename-proof-bounds visible (name : locals) rest)
   other -> rename-type visible locals syntax
@@ -1167,12 +1167,12 @@ scope-diagnostic visible message = case visible of
   other -> message
 
 -- Field labels do not bind variables in the other arguments.
-rename-slot-fields: Visible -> list/List String -> ast/Expr -> ast/Expr
+rename-slot-fields: Visible -> list/List String -> TypeExpr -> TypeExpr
 rename-slot-fields visible locals fields = case fields of
   TBound s label ty rest -> TBound s label (rename-type visible locals ty) (rename-slot-fields visible locals rest)
   _ -> fields
 
-rename-type: Visible -> list/List String -> ast/Expr -> ast/Expr
+rename-type: Visible -> list/List String -> TypeExpr -> TypeExpr
 rename-type visible locals t = case t of
   TNamed s name fields rest -> TNamed s (type-name visible locals name) (rename-slot-fields visible locals fields) rest
   TName s name -> if insertion-only-name visible locals name then TUnmodeled s (scope-diagnostic visible ("unknown type " <> name <> " does not resolve where this template was defined"))
@@ -1218,7 +1218,7 @@ rename-type visible locals t = case t of
 
 -- | Keep kernel cell effects separate from ordinary public datatypes of the same spelling.
 -- An actual source-effect binding retains its own identity and cannot authorize an intrinsic.
-rename-cell-effects: Visible -> list/List String -> ast/Expr -> ast/Expr
+rename-cell-effects: Visible -> list/List String -> TypeExpr -> TypeExpr
 rename-cell-effects visible locals labels = case labels of
   TArg sp (TName at name) rest -> TArg sp (if cell-effect-name name && bool/not (case visible-lookup name visible of Some binding -> string-starts-with "#effect." (binding-symbol binding); None -> False) then TName at ("#kernel." <> name) else rename-type visible locals (TName at name)) (rename-cell-effects visible locals rest)
   TArg sp label rest -> TArg sp (rename-type visible locals label) (rename-cell-effects visible locals rest)
@@ -1373,7 +1373,7 @@ branch-literal: String -> Expr -> Bool
 branch-literal expected syntax = case syntax of
   ECon sp name (EArgsEnd end) -> name == expected
   other -> False
-instance-head-names: ast/Expr -> list/List String
+instance-head-names: TypeExpr -> list/List String
 instance-head-names ty = case ty of
   TForall sp binders body -> bound-names binders <> instance-head-names body
   TUsing sp bounds body -> bound-names bounds <> instance-head-names body

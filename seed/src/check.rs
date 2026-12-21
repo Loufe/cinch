@@ -20615,7 +20615,7 @@ impl Checker {
         let carrier = self.refine_base(&carrier).unwrap_or(carrier);
         let supported = self.length_measure_carrier(&carrier);
         if !supported {
-            return Err(Error::at(argument.span(), crate::diagnostic!("length index operand needs Bytes or a list-shaped carrier, got {}", carrier)));
+            return Ok(None);
         }
         Ok(Some(carrier))
     }
@@ -23078,41 +23078,40 @@ impl Checker {
     /// whatever they are called (see `termination_vocab`).
     fn termination_vocab_home(name: &str, module: &str) -> Option<(&'static str, &'static str)> {
         const FIXED: &[(&str, &str, &str)] = &[
-            ("bytes-len", "bytes-len", "data/bytes"),
-            ("bytes-len-i64", "bytes-len-i64", "data/bytes"),
-            ("string-length", "string-length", "data/string"),
-            ("length", "length", "data/list"),
-            ("nat-from-i64", "nat-from-i64", "data/nat"),
-            ("nat-to-i64", "nat-to-i64", "data/nat"),
-            ("nat-from-int", "nat-from-int", "data/nat"),
-            ("nat-to-int", "nat-to-int", "data/nat"),
-            ("nat-add", "nat-add", "data/nat"),
-            ("nat-sub", "nat-sub", "data/nat"),
-            ("nat-mul", "nat-mul", "data/nat"),
-            ("nat-div", "nat-div", "data/nat"),
-            ("nat-rem", "nat-rem", "data/nat"),
+            ("bytes-len", "len", "data/bytes"),
+            ("bytes-len-i64", "len-i64", "data/bytes"),
+            ("string-length", "length", "data/string"),
+            ("nat-from-i64", "from-i64", "data/nat"),
+            ("nat-to-i64", "to-i64", "data/nat"),
+            ("nat-from-int", "from-int", "data/nat"),
+            ("nat-to-int", "to-int", "data/nat"),
+            ("nat-add", "add", "data/nat"),
+            ("nat-sub", "sub", "data/nat"),
+            ("nat-mul", "mul", "data/nat"),
+            ("nat-div", "div", "data/nat"),
+            ("nat-rem", "rem", "data/nat"),
             ("saturating-sub", "saturating-sub", "data/nat"),
             ("saturating-sub-bounded", "saturating-sub-bounded", "data/nat"),
-            ("int-to-i64", "int-to-i64", "data/int"),
-            ("int-add", "int-add", "data/int"),
-            ("int-sub", "int-sub", "data/int"),
-            ("len", "bytes-len", "data/bytes"),
-            ("len-i64", "bytes-len-i64", "data/bytes"),
-            ("length", "string-length", "data/string"),
-            ("byte-length", "string-byte-length", "data/string"),
-            ("byte-length-i64", "string-byte-length-i64", "data/string"),
-            ("from-i64", "nat-from-i64", "data/nat"),
-            ("to-i64", "nat-to-i64", "data/nat"),
-            ("from-int", "nat-from-int", "data/nat"),
-            ("to-int", "nat-to-int", "data/nat"),
-            ("add", "nat-add", "data/nat"),
-            ("sub", "nat-sub", "data/nat"),
-            ("mul", "nat-mul", "data/nat"),
-            ("div", "nat-div", "data/nat"),
-            ("rem", "nat-rem", "data/nat"),
-            ("to-i64", "int-to-i64", "data/int"),
-            ("add", "int-add", "data/int"),
-            ("sub", "int-sub", "data/int"),
+            ("int-to-i64", "to-i64", "data/int"),
+            ("int-add", "add", "data/int"),
+            ("int-sub", "sub", "data/int"),
+            ("len", "len", "data/bytes"),
+            ("len-i64", "len-i64", "data/bytes"),
+            ("length", "length", "data/string"),
+            ("byte-length", "byte-length", "data/string"),
+            ("byte-length-i64", "byte-length-i64", "data/string"),
+            ("from-i64", "from-i64", "data/nat"),
+            ("to-i64", "to-i64", "data/nat"),
+            ("from-int", "from-int", "data/nat"),
+            ("to-int", "to-int", "data/nat"),
+            ("add", "add", "data/nat"),
+            ("sub", "sub", "data/nat"),
+            ("mul", "mul", "data/nat"),
+            ("div", "div", "data/nat"),
+            ("rem", "rem", "data/nat"),
+            ("to-i64", "to-i64", "data/int"),
+            ("add", "add", "data/int"),
+            ("sub", "sub", "data/int"),
             ("u32-to-nat", "u32-to-nat", "data/machine"),
             ("div-u64", "div-u64", "data/machine"),
             ("div-u32", "div-u32", "data/machine"),
@@ -23141,8 +23140,7 @@ impl Checker {
             ("<", "<", "relation/ord"),
             ("<=", "<=", "relation/ord"),
             (">", ">", "relation/ord"),
-            (">=", ">=", "relation/ord"),
-        ];
+            (">=", ">=", "relation/ord"),        ];
         if name == "string-count-add" {
             return Some(("wrapping-add-i64", "data/string"));
         }

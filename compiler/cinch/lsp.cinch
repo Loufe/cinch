@@ -22,7 +22,7 @@ import data/bytes as bytes
 import data/string as string
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import algebra/semigroup
-import cinch/ast (Program, Module, Decl, Expr, TypeParam, module-decls, module-name-index, decls-of, type-args-of, type-bounds-of,
+import cinch/ast (Program, Module, Decl, TypeExpr, TypeParam, module-decls, module-name-index, decls-of, type-args-of, type-bounds-of,
                   DSig, DFun, DData, DRecord, DCodata, DEffect, DClass, DInstance, DForeign, DPrim, DOpaque, DRefine, DProp, DTypeFamily, DDataFamily, DDataInstance, DProof, DSpec, DCorec, DMachine, DContract, DMethod, DLaw,
                   TName, TIndex, TNegate, TIndexLambda, TProj, TInfix, TRefined, TApp, TFun, TFunEff, TUsageArrow, TRow, TTuple, TList, TStrLit, TSigma, TExists, TForall, TQuantifier, TQuantifiersEnd, TNoKind, TUsing, TUnmodeled)
 import cinch/contracts (interface-headers, interface-fixity-headers)
@@ -64,7 +64,7 @@ import data/option (Option, Some, None)
 import data/ordering (Ordering, LT, EQ, GT)
 import data/path (path-dirname, path-from-string, path-join, path-to-string)
 import data/result (Result, Ok, Err)
-import data/string (empty, pack, char-at, compare, concat, concat-all, from-bytes, from-u64, join, length, slice, to-bytes, unpack)
+import data/string (empty, pack, char-at, concat, concat-all, from-bytes, from-u64, join, length, slice, to-bytes, unpack)
 import effect/fs (fs-read)
 import effect/process (command, process-run)
 import prim/machine (lt-i64)
@@ -582,12 +582,12 @@ scan-by-from by-tok after-by bs =
       (sl, sc, el, ec)
 
 find-token-at-pos: list/List LToken -> list/List LToken -> Nat -> Nat -> Option (list/List LToken, LToken, list/List LToken)
-find-token-at-pos prev toks line col = case toks of
+find-token-at-pos prev toks cur-line col = case toks of
   [] -> None
   t : rest ->
     let sp = lt-span t in
-    if u64-to-nat-clamped (line sp) == line && u64-to-nat-clamped (span-col sp) == col then Some (prev, t, rest)
-    else find-token-at-pos (t : prev) rest line col
+    if u64-to-nat-clamped (line sp) == cur-line && u64-to-nat-clamped (span-col sp) == col then Some (prev, t, rest)
+    else find-token-at-pos (t : prev) rest cur-line col
 
 expand-goal-range: GoalSiteKind -> String -> Nat -> Nat -> Nat -> Nat -> (Nat, Nat, Nat, Nat)
 expand-goal-range site-kind text sl sc el ec = case site-kind of
@@ -667,7 +667,7 @@ compare-located-goal a b = case compare-str (a.loc-file) (b.loc-file) of
 -- -------------------------------------------------------- AST indexing
 
 #[diverges]
-render-type-expr: Expr -> String
+render-type-expr: TypeExpr -> String
 render-type-expr ty = case ty of
   TName _ n -> n
   TIndex _ n -> n
@@ -698,7 +698,7 @@ render-type-expr ty = case ty of
   TUnmodeled _ t -> t
   other -> "_"
 
-render-quant-spine: Expr -> String
+render-quant-spine: TypeExpr -> String
 render-quant-spine q = case q of
   TQuantifier _ name _ (TNoKind _) (TQuantifiersEnd _) -> name
   TQuantifier _ name _ (TNoKind _) rest -> concat-all [name, " ", render-quant-spine rest]
@@ -706,7 +706,7 @@ render-quant-spine q = case q of
   TQuantifier _ name _ k rest -> concat-all ["(", name, ": ", render-type-expr k, ") ", render-quant-spine rest]
   other -> ""
 
-render-bound-pairs: list/List (String, Expr) -> String
+render-bound-pairs: list/List (String, TypeExpr) -> String
 render-bound-pairs bs = case bs of
   [] -> ""
   [(n, t)] -> concat-all [n, ": ", render-type-expr t]
@@ -771,17 +771,17 @@ push-def sp mod-name name kind tok-kind sig bands acc = case unband-span-start s
   Some (file, line, col) -> if generated-name name then acc else (SymDef file mod-name name kind tok-kind line col sig) : acc
   None -> acc
 
-index-ctors: Span -> String -> list/List (String, Expr) -> list/List FileBand -> list/List SymDef -> list/List SymDef
+index-ctors: Span -> String -> list/List (String, TypeExpr) -> list/List FileBand -> list/List SymDef -> list/List SymDef
 index-ctors sp mod-name ctors bands acc = case ctors of
   [] -> acc
   (cname, cty) : rest -> index-ctors sp mod-name rest bands (push-def sp mod-name cname 4 "enumMember" (render-type-expr cty) bands acc)
 
-index-fields: Span -> String -> list/List (String, Expr) -> list/List FileBand -> list/List SymDef -> list/List SymDef
+index-fields: Span -> String -> list/List (String, TypeExpr) -> list/List FileBand -> list/List SymDef -> list/List SymDef
 index-fields sp mod-name fields bands acc = case fields of
   [] -> acc
   (fname, fty) : rest -> index-fields sp mod-name rest bands (push-def sp mod-name fname 5 "property" (render-type-expr fty) bands acc)
 
-index-ops: Span -> String -> list/List (String, Expr) -> list/List FileBand -> list/List SymDef -> list/List SymDef
+index-ops: Span -> String -> list/List (String, TypeExpr) -> list/List FileBand -> list/List SymDef -> list/List SymDef
 index-ops sp mod-name ops bands acc = case ops of
   [] -> acc
   (oname, oty) : rest -> index-ops sp mod-name rest bands (push-def sp mod-name oname 3 "function" (render-type-expr oty) bands acc)

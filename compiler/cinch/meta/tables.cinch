@@ -61,11 +61,11 @@ collect-snapshot-paths: Program -> List String
 collect-snapshot-paths prog = map (\s -> s.snap-path) (collect-snapshot-specs prog)
 
 -- | Index declared `meta table` schemas by both short name and qualified name.
-collect-table-schemas: Program -> HashMap String (List (String, ast/Expr))
+collect-table-schemas: Program -> HashMap String (List (String, TypeExpr))
 collect-table-schemas prog = foldl (\acc m -> collect-schema-decls ((m: Module).name) (module-decls m) acc) hash-map-empty (prog.modules)
 
 #[diverges]
-collect-schema-decls: String -> List Decl -> HashMap String (List (String, ast/Expr)) -> HashMap String (List (String, ast/Expr))
+collect-schema-decls: String -> List Decl -> HashMap String (List (String, TypeExpr)) -> HashMap String (List (String, TypeExpr))
 collect-schema-decls mname ds acc = case ds of
   [] -> acc
   DMeta _ (MetaTable _ name fields) : rest ->
@@ -84,7 +84,7 @@ populate-snapshots prog loaded store =
   in insert-all-snapshots schemas loaded specs store []
 
 insert-all-snapshots:
-  HashMap String (List (String, ast/Expr)) ->
+  HashMap String (List (String, TypeExpr)) ->
   HashMap String Bytes ->
   List SnapshotSpec ->
   MetaTableStore ->
@@ -96,7 +96,7 @@ insert-all-snapshots schemas loaded specs store errs = case specs of
     (next-store, next-errs) -> insert-all-snapshots schemas loaded rest next-store next-errs
 
 insert-one-snapshot:
-  HashMap String (List (String, ast/Expr)) ->
+  HashMap String (List (String, TypeExpr)) ->
   HashMap String Bytes ->
   SnapshotSpec ->
   MetaTableStore ->
@@ -116,7 +116,7 @@ insert-one-snapshot schemas loaded snap store errs =
         (store, err : errs))
 
 insert-snapshot-doc:
-  HashMap String (List (String, ast/Expr)) ->
+  HashMap String (List (String, TypeExpr)) ->
   SnapshotSpec ->
   Json ->
   MetaTableStore ->
@@ -154,7 +154,7 @@ last-seg-loop xs fb = case xs of
   _ : rest -> last-seg-loop rest fb
 
 insert-multi-table-obj:
-  HashMap String (List (String, ast/Expr)) ->
+  HashMap String (List (String, TypeExpr)) ->
   String ->
   Json ->
   MetaTableStore ->
@@ -167,7 +167,7 @@ insert-multi-table-obj schemas mname obj store = case obj of
   _ -> store
 
 insert-json-array:
-  HashMap String (List (String, ast/Expr)) ->
+  HashMap String (List (String, TypeExpr)) ->
   String ->
   String ->
   Json ->
@@ -197,7 +197,7 @@ lookup-json-field-flex name obj = case lookup-json-field name obj of
         lookup-json-field kebab obj
 
 json-obj-to-row:
-  HashMap String (List (String, ast/Expr)) ->
+  HashMap String (List (String, TypeExpr)) ->
   String ->
   String ->
   Json ->
@@ -211,7 +211,7 @@ json-obj-to-row schemas tbl mname item =
     Some cols -> build-schema-row cols mname item []
     None -> ("snapshot_module", MVModulePath mname) : generic-json-fields item []
 
-build-schema-row: List (String, ast/Expr) -> String -> Json -> List (String, MetaVal) -> List (String, MetaVal)
+build-schema-row: List (String, TypeExpr) -> String -> Json -> List (String, MetaVal) -> List (String, MetaVal)
 build-schema-row cols mname item acc = case cols of
   [] -> reverse acc
   (cname, cty) : rest ->
@@ -245,7 +245,7 @@ generic-json-list j = case j of
   _ -> []
 
 #[diverges]
-coerce-json-val: ast/Expr -> Json -> MetaVal
+coerce-json-val: TypeExpr -> Json -> MetaVal
 coerce-json-val ty j = case ty of
   TName _ n ->
     if n == "ModulePath" then case j of JStr s -> MVModulePath s; _ -> MVModulePath ""
@@ -259,7 +259,7 @@ coerce-json-val ty j = case ty of
   _ -> generic-json-val j
 
 #[diverges]
-coerce-tapp-val: ast/Expr -> ast/Expr -> Json -> MetaVal
+coerce-tapp-val: TypeExpr -> TypeExpr -> Json -> MetaVal
 coerce-tapp-val head args j = case head of
   TName _ hname ->
     if hname == "Option" then (case j of
@@ -274,12 +274,12 @@ coerce-tapp-val head args j = case head of
   _ -> generic-json-val j
 
 #[diverges]
-coerce-json-list: ast/Expr -> Json -> List MetaVal
+coerce-json-list: TypeExpr -> Json -> List MetaVal
 coerce-json-list ty j = case j of
   JArr x rest -> coerce-json-val ty x : coerce-json-list ty rest
   _ -> []
 
-default-col-val: ast/Expr -> MetaVal
+default-col-val: TypeExpr -> MetaVal
 default-col-val ty = case ty of
   TName _ n ->
     if n == "Bool" then MVBool False
@@ -391,14 +391,14 @@ collect-mod-type-owners mname ds acc = case ds of
     collect-mod-type-owners mname (decls-of inner <> rest) acc
   _ : rest -> collect-mod-type-owners mname rest acc
 
-unwrap-field-meta: ast/Expr -> Bool -> List (Span, String) -> (ast/Expr, Bool, List (Span, String))
+unwrap-field-meta: TypeExpr -> Bool -> List (Span, String) -> (TypeExpr, Bool, List (Span, String))
 unwrap-field-meta ty is-erased attrs = case ty of
   TEvidenceField _ _ inner -> unwrap-field-meta inner True attrs
   TUnpackField _ _ inner -> unwrap-field-meta inner is-erased attrs
   TAttrField sp raw inner -> unwrap-field-meta inner is-erased (attrs <> [(sp, raw)])
   _ -> (ty, is-erased, attrs)
 
-collect-record-field-base-tys: List (String, ast/Expr) -> List ast/Expr
+collect-record-field-base-tys: List (String, TypeExpr) -> List TypeExpr
 collect-record-field-base-tys fs = case fs of
   [] -> []
   (_, ty) : rest ->
@@ -406,11 +406,11 @@ collect-record-field-base-tys fs = case fs of
     if is-erased then collect-record-field-base-tys rest
     else base : collect-record-field-base-tys rest
 
-collect-data-mods: List Module -> HashMap String (List String, List ast/Expr) -> HashMap String (List String, List ast/Expr)
+collect-data-mods: List Module -> HashMap String (List String, List TypeExpr) -> HashMap String (List String, List TypeExpr)
 collect-data-mods ms acc0 = foldl (\acc m -> collect-data-decls ((m: Module).name) (module-decls m) acc) acc0 ms
 
 #[diverges]
-collect-data-decls: String -> List Decl -> HashMap String (List String, List ast/Expr) -> HashMap String (List String, List ast/Expr)
+collect-data-decls: String -> List Decl -> HashMap String (List String, List TypeExpr) -> HashMap String (List String, List TypeExpr)
 collect-data-decls mname ds acc = case ds of
   [] -> acc
   DData _ tname ps ctors : rest ->
@@ -425,12 +425,12 @@ collect-data-decls mname ds acc = case ds of
     collect-data-decls mname (decls-of inner <> rest) acc
   _ : rest -> collect-data-decls mname rest acc
 
-collect-ctors-field-types: List (String, ast/Expr) -> List ast/Expr
+collect-ctors-field-types: List (String, TypeExpr) -> List TypeExpr
 collect-ctors-field-types ctors = case ctors of
   [] -> []
   (_, ty) : rest -> ctor-arg-types-from-ty ty <> collect-ctors-field-types rest
 
-ctor-arg-types-from-ty: ast/Expr -> List ast/Expr
+ctor-arg-types-from-ty: TypeExpr -> List TypeExpr
 ctor-arg-types-from-ty ty = case ty of
   TFun _ a b -> a : ctor-arg-types-from-ty b
   TFunEff _ a _ b -> a : ctor-arg-types-from-ty b
@@ -445,7 +445,7 @@ render-applied-type tname pnames = case pnames of
   _ -> tname <> " " <> join " " pnames
 
 #[diverges]
-render-qualified-type-atom: HashMap String String -> List String -> ast/Expr -> String
+render-qualified-type-atom: HashMap String String -> List String -> TypeExpr -> String
 render-qualified-type-atom owners pnames ty = case ty of
   TName _ n ->
     if elem n pnames then n
@@ -455,7 +455,7 @@ render-qualified-type-atom owners pnames ty = case ty of
   _ -> "(" <> render-qualified-type-expr owners pnames ty <> ")"
 
 #[diverges]
-render-qualified-type-expr: HashMap String String -> List String -> ast/Expr -> String
+render-qualified-type-expr: HashMap String String -> List String -> TypeExpr -> String
 render-qualified-type-expr owners pnames ty = case ty of
   TName _ n ->
     if elem n pnames then n
@@ -480,14 +480,14 @@ render-qualified-type-expr owners pnames ty = case ty of
   TAttrField _ _ inner -> render-qualified-type-expr owners pnames inner
   _ -> render-type-expr ty
 
-type-head-text: ast/Expr -> Option String
+type-head-text: TypeExpr -> Option String
 type-head-text h = case h of
   TName _ n -> Some n
   TApp _ inner _ -> type-head-text inner
   _ -> None
 
 #[diverges]
-type-mentions-param: List String -> String -> ast/Expr -> Bool
+type-mentions-param: List String -> String -> TypeExpr -> Bool
 type-mentions-param shadowed pname ty = case ty of
   TName _ n -> n == pname && not (elem n shadowed)
   TApp _ h args -> type-mentions-param shadowed pname h || any-type-mentions-param shadowed pname (type-args-of args)
@@ -514,15 +514,15 @@ type-mentions-param shadowed pname ty = case ty of
     type-mentions-param (qnames <> shadowed) pname body
   _ -> False
 
-extract-quant-names: ast/Expr -> List String
+extract-quant-names: TypeExpr -> List String
 extract-quant-names qs = case qs of
   TQuantifier _ n _ _ rest -> n : extract-quant-names rest
   _ -> []
 
-any-type-mentions-param: List String -> String -> List ast/Expr -> Bool
+any-type-mentions-param: List String -> String -> List TypeExpr -> Bool
 any-type-mentions-param shadowed pname tys = any (type-mentions-param shadowed pname) tys
 
-is-family-app: String -> HashMap String Bool -> ast/Expr -> Bool
+is-family-app: String -> HashMap String Bool -> TypeExpr -> Bool
 is-family-app mname family-map ty = case ty of
   TApp _ head _ -> case type-head-text head of
     Some hn -> case hash-map-lookup hn family-map of
@@ -533,12 +533,12 @@ is-family-app mname family-map ty = case ty of
     None -> False
   _ -> False
 
-any-pnames-mentioned: List String -> ast/Expr -> Bool
+any-pnames-mentioned: List String -> TypeExpr -> Bool
 any-pnames-mentioned pnames ty = any (\p -> type-mentions-param [] p ty) pnames
 
 #[diverges]
 type-mentions-param-outside-family:
-  String -> HashMap String Bool -> HashMap String (List String, List ast/Expr) -> List String -> String -> ast/Expr -> Bool
+  String -> HashMap String Bool -> HashMap String (List String, List TypeExpr) -> List String -> String -> TypeExpr -> Bool
 type-mentions-param-outside-family mname family-map data-map visited pname ty =
   if is-family-app mname family-map ty then False
   else case ty of
@@ -572,12 +572,12 @@ type-mentions-param-outside-family mname family-map data-map visited pname ty =
     _ -> False
 
 any-outside-family:
-  String -> HashMap String Bool -> HashMap String (List String, List ast/Expr) -> List String -> String -> List ast/Expr -> Bool
+  String -> HashMap String Bool -> HashMap String (List String, List TypeExpr) -> List String -> String -> List TypeExpr -> Bool
 any-outside-family mname family-map data-map visited pname tys =
   any (type-mentions-param-outside-family mname family-map data-map visited pname) tys
 
 any-outside-family-for-args:
-  String -> HashMap String Bool -> HashMap String (List String, List ast/Expr) -> List String -> String -> List String -> List ast/Expr -> List ast/Expr -> Bool
+  String -> HashMap String Bool -> HashMap String (List String, List TypeExpr) -> List String -> String -> List String -> List TypeExpr -> List TypeExpr -> Bool
 any-outside-family-for-args mname family-map data-map visited pname inner-ps inner-ftys args =
   any (\(ip, a) ->
     let needed = any-outside-family mname family-map data-map visited ip inner-ftys in
@@ -610,7 +610,7 @@ split-colon-pair payload = case string-split-on ":" payload of
 populate-derive-needs:
   HashMap String String ->
   HashMap String Bool ->
-  HashMap String (List String, List ast/Expr) ->
+  HashMap String (List String, List TypeExpr) ->
   List (String, String, String) ->
   MetaTableStore ->
   MetaTableStore
@@ -629,7 +629,7 @@ populate-derive-needs class-map family-map data-map reqs store = case reqs of
     populate-derive-needs class-map family-map data-map rest s1
 
 insert-param-needs-filtered:
-  String -> HashMap String Bool -> HashMap String (List String, List ast/Expr) -> String -> String -> List String -> List ast/Expr -> Nat -> MetaTableStore -> MetaTableStore
+  String -> HashMap String Bool -> HashMap String (List String, List TypeExpr) -> String -> String -> List String -> List TypeExpr -> Nat -> MetaTableStore -> MetaTableStore
 insert-param-needs-filtered mname family-map data-map sig-sym tgt-sym pnames ftys idx store = case pnames of
   [] -> store
   pname : rest ->
@@ -646,7 +646,7 @@ insert-param-needs-filtered mname family-map data-map sig-sym tgt-sym pnames fty
     insert-param-needs-filtered mname family-map data-map sig-sym tgt-sym rest ftys (idx + 1) s1
 
 #[diverges]
-collect-direct-context-subjects: String -> HashMap String Bool -> List String -> List ast/Expr -> List String -> List String
+collect-direct-context-subjects: String -> HashMap String Bool -> List String -> List TypeExpr -> List String -> List String
 collect-direct-context-subjects mname family-map pnames tys acc = case tys of
   [] -> reverse acc
   ty : rest ->
@@ -654,7 +654,7 @@ collect-direct-context-subjects mname family-map pnames tys acc = case tys of
     collect-direct-context-subjects mname family-map pnames rest next
 
 #[diverges]
-walk-context-subjects: String -> HashMap String Bool -> List String -> ast/Expr -> List String -> List String
+walk-context-subjects: String -> HashMap String Bool -> List String -> TypeExpr -> List String -> List String
 walk-context-subjects mname family-map pnames ty acc =
   if is-family-app mname family-map ty then
     if any-pnames-mentioned pnames ty then
@@ -677,7 +677,7 @@ append-unique acc more = case more of
 
 #[diverges]
 propagate-container-context-subjects:
-  String -> HashMap String Bool -> HashMap String (List String, List ast/Expr) -> List String -> List ast/Expr -> List String -> List String
+  String -> HashMap String Bool -> HashMap String (List String, List TypeExpr) -> List String -> List TypeExpr -> List String -> List String
 propagate-container-context-subjects mname family-map data-map pnames ftys acc = case ftys of
   [] -> acc
   fty : rest ->
@@ -686,7 +686,7 @@ propagate-container-context-subjects mname family-map data-map pnames ftys acc =
 
 #[diverges]
 visit-container-for-subjects:
-  String -> HashMap String Bool -> HashMap String (List String, List ast/Expr) -> List String -> ast/Expr -> List String -> List String
+  String -> HashMap String Bool -> HashMap String (List String, List TypeExpr) -> List String -> TypeExpr -> List String -> List String
 visit-container-for-subjects mname family-map data-map pnames ty acc =
   if is-family-app mname family-map ty then acc
   else case ty of
@@ -711,7 +711,7 @@ visit-container-for-subjects mname family-map data-map pnames ty acc =
 contains-slash: String -> Bool
 contains-slash s = case string-index-of "/" s of Some _ -> True; None -> False
 
-zip-str-type: List String -> List ast/Expr -> List (String, String)
+zip-str-type: List String -> List TypeExpr -> List (String, String)
 zip-str-type ps args = zip-with (\p a -> (p, render-type-expr a)) ps args
 
 subst-subject-text: List (String, String) -> String -> String
@@ -1029,7 +1029,7 @@ normalize-ctor-name mname n =
   else mname <> "/" <> n
 
 #[diverges]
-ctor-name-of-type: String -> ast/Expr -> String
+ctor-name-of-type: String -> TypeExpr -> String
 ctor-name-of-type mname ty = case ty of
   TName _ n -> normalize-ctor-name mname n
   TApp _ f _ -> ctor-name-of-type mname f
@@ -1039,7 +1039,7 @@ ctor-name-of-type mname ty = case ty of
 
 -- Reflection keys an instance by the first argument of the signature.
 -- The other arguments are not part of head_type, even for an applied head.
-instance-target: ast/Expr -> Option ast/Expr
+instance-target: TypeExpr -> Option TypeExpr
 instance-target ty = case ty of
   TApp _ _ args -> case type-args-of args of
     first : _ -> Some first
@@ -1048,12 +1048,12 @@ instance-target ty = case ty of
   TForall _ _ body -> instance-target body
   _ -> None
 
-head-ctor-symbol: String -> ast/Expr -> String
+head-ctor-symbol: String -> TypeExpr -> String
 head-ctor-symbol mname head-ty = case instance-target head-ty of
   Some ty -> ctor-name-of-type mname ty
   None -> ""
 
-instance-constraints: String -> HashMap String String -> ast/Expr -> List MetaVal
+instance-constraints: String -> HashMap String String -> TypeExpr -> List MetaVal
 instance-constraints home classes ty = case ty of
   TUsing _ bounds body ->
     let items = case bounds of TTuple _ args -> type-args-of args; _ -> [bounds] in
@@ -1092,7 +1092,7 @@ reflect-generated-instances ms groups store = case groups of
         owners = collect-type-owners ms default-prelude-type-owners
     in foldl (\acc (home, ds) -> foldl (\st d -> reflect-instance False classes owners home d st) acc ds) store groups
 
-sig-symbol-of-head: String -> HashMap String String -> ast/Expr -> String
+sig-symbol-of-head: String -> HashMap String String -> TypeExpr -> String
 sig-symbol-of-head mname class-map head-ty = case head-ty of
   TApp _ (TName _ cname) _ -> resolve-derive-sig mname cname class-map
   TName _ cname -> resolve-derive-sig mname cname class-map
@@ -1231,7 +1231,7 @@ populate-mod-decls attr-schemas class-map type-owners tattrs mname ds store = ca
             _ -> store in
       populate-mod-decls attr-schemas class-map type-owners tattrs mname rest next
 
-insert-ctors: HashMap String String -> List String -> String -> String -> Span -> String -> List (String, ast/Expr) -> Nat -> MetaTableStore -> MetaTableStore
+insert-ctors: HashMap String String -> List String -> String -> String -> Span -> String -> List (String, TypeExpr) -> Nat -> MetaTableStore -> MetaTableStore
 insert-ctors type-owners pnames mname owner-sym sp ret-ty ctors idx store = case ctors of
   [] -> store
   (cname, cty) : rest ->
@@ -1265,7 +1265,7 @@ insert-field-attr-rows attr-schemas mname owner-sym fname items store = case ite
                ] in
     insert-field-attr-rows attr-schemas mname owner-sym fname rest (table-insert-row ("attr/" <> aname) arow store)
 
-insert-fields: HashMap String (List String) -> HashMap String String -> List String -> String -> String -> Span -> List (String, ast/Expr) -> Nat -> MetaTableStore -> MetaTableStore
+insert-fields: HashMap String (List String) -> HashMap String String -> List String -> String -> String -> Span -> List (String, TypeExpr) -> Nat -> MetaTableStore -> MetaTableStore
 insert-fields attr-schemas type-owners pnames mname owner-sym sp fields ord store = case fields of
   [] -> store
   (fname, fty) : rest ->

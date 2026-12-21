@@ -6,7 +6,7 @@ import data/string as string
 import data/list as list
 import cinch/ast as ast
 import data/bool as bool
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/ast/codec (program-unmodeled-count)
 import cinch/parse (parse-program)
 import cinch/parse/type (parse-scheme)
@@ -67,7 +67,7 @@ exports-ok ds = case ds of
       && string/length text > 0
     other -> exports-ok rest
 
-find-type: String -> list/List Decl -> Option ast/Expr
+find-type: String -> list/List Decl -> Option TypeExpr
 find-type name ds = case ds of
   list/Nil -> None
   list/Cons d rest -> case d of
@@ -147,7 +147,7 @@ modified-import-ok ds = case find-decl "Data.Other" ds of
   Some (DImport s path (list/Cons mode list/Nil) None list/Nil list/Nil list/Nil) -> same mode "replaceable"
   other -> False
 
-function-ok: ast/Expr -> Bool
+function-ok: TypeExpr -> Bool
 function-ok t = case t of
   TUsing s bounds body -> bounds-ok bounds && function-body-ok body
   other -> False
@@ -167,13 +167,13 @@ function-code ds = case find-type "f" ds of
     else 31
   other -> 30
 
-bounds-ok: ast/Expr -> Bool
+bounds-ok: TypeExpr -> Bool
 bounds-ok t = case type-bounds-of t of
   list/Cons (name, ty) (list/Cons (anon, pred) (list/Cons (anon2, final) list/Nil)) ->
     same name "io" && same anon "" && positive-ok pred && same anon2 "" && last-bound-ok final
   other -> False
 
-positive-ok: ast/Expr -> Bool
+positive-ok: TypeExpr -> Bool
 positive-ok t = case t of
   TInfix s op left right -> case left of
     TName s2 name -> case right of
@@ -182,21 +182,21 @@ positive-ok t = case t of
     other -> False
   other -> False
 
-last-bound-ok: ast/Expr -> Bool
+last-bound-ok: TypeExpr -> Bool
 last-bound-ok t = case t of
   TInfix s op left right -> case left of
     TInfix s2 plus index one -> same op "<=" && same plus "+"
     other -> False
   other -> False
 
-function-body-ok: ast/Expr -> Bool
+function-body-ok: TypeExpr -> Bool
 function-body-ok t = case t of
   TFun s argument result -> case argument of
     TBound s2 name ty end -> same name "x" && range-ok ty && refined-ok result
     other -> False
   other -> False
 
-range-ok: ast/Expr -> Bool
+range-ok: TypeExpr -> Bool
 range-ok t = case t of
   TApp s head args -> case head of
     TName s2 name -> case type-args-of args of
@@ -205,12 +205,12 @@ range-ok t = case t of
     other -> False
   other -> False
 
-index-is: ast/Expr -> String -> Bool
+index-is: TypeExpr -> String -> Bool
 index-is t expected = case t of
   TIndex s text -> same text expected
   other -> False
 
-refined-ok: ast/Expr -> Bool
+refined-ok: TypeExpr -> Bool
 refined-ok t = case t of
   TRefined s predicate carrier -> case predicate of
     TInfix s2 op range equality -> case equality of
@@ -219,7 +219,7 @@ refined-ok t = case t of
     other -> False
   other -> False
 
-indexed-ok: ast/Expr -> Bool
+indexed-ok: TypeExpr -> Bool
 indexed-ok t = case t of
   TApp s head args -> case type-args-of args of
     list/Cons size (list/Cons range list/Nil) -> case range of
@@ -233,7 +233,7 @@ indexed-ok t = case t of
     other -> False
   other -> False
 
-nested-ok: ast/Expr -> Bool
+nested-ok: TypeExpr -> Bool
 nested-ok t = case t of
   TRefined s predicate carrier -> case predicate of
     TInfix s2 and-op left right -> case left of
@@ -242,12 +242,12 @@ nested-ok t = case t of
     other -> False
   other -> False
 
-single-ok: ast/Expr -> Bool
+single-ok: TypeExpr -> Bool
 single-ok t = case t of
   TUsing s bounds body -> length-nat (type-bounds-of bounds) == 1
   other -> False
 
-test-type: String -> (ast/Expr -> Bool) -> list/List Decl -> Bool
+test-type: String -> (TypeExpr -> Bool) -> list/List Decl -> Bool
 test-type name predicate ds = case find-type name ds of
   Some t -> predicate t
   None -> False
@@ -292,12 +292,12 @@ handler-clauses-ok clauses = case clauses of
 rows-source: String
 rows-source = "module Rows where\n  open-row :: Unit ->{IO r, Cancel r | e} Unit\n  tail-row :: Unit ->{e} Unit\n  empty-row :: Unit ->{} Unit\n  qualified-row :: Unit ->{Network.Read r, Foreign CApi} Unit\n"
 
-row-of: String -> list/List Decl -> Option ast/Expr
+row-of: String -> list/List Decl -> Option TypeExpr
 row-of name ds = case find-type name ds of
   Some (TFunEff s input row output) -> Some row
   other -> None
 
-label-is: ast/Expr -> String -> String -> Bool
+label-is: TypeExpr -> String -> String -> Bool
 label-is label expected argument = case label of
   TApp s (TName hs name) args -> same name expected && (case type-args-of args of
     list/Cons (TName arg-span arg) list/Nil -> same arg argument
@@ -335,7 +335,7 @@ with-ok = case parse-program "with" (to-bytes "module Main where\n  main :: Int\
 
 -- A row in type-argument position is not a declaration block or an
 -- omitted argument. Keep its labels/tail and the following value type.
-argument-row: String -> String -> Option ast/Expr
+argument-row: String -> String -> Option TypeExpr
 argument-row head source = case parse-scheme "row-argument" (to-bytes source) of
   Parsed (TApp s (TName hs actual) args) list/Nil -> if same actual head then
     (case type-args-of args of
@@ -344,17 +344,17 @@ argument-row head source = case parse-scheme "row-argument" (to-bytes source) of
     else None
   other -> None
 
-empty-thunk: ast/Expr -> Bool
+empty-thunk: TypeExpr -> Bool
 empty-thunk ty = case ty of
   TApp s (TName hs name) args -> same name "Thunk" && (case type-args-of args of
     list/Cons (TRow rs (TArgsEnd end) None) (list/Cons (TName ts value) list/Nil) -> same value "Int"
     other -> False)
   other -> False
-array-thunk: ast/Expr -> Bool
+array-thunk: TypeExpr -> Bool
 array-thunk ty = case ty of
   TApp s (TName hs name) args -> same name "Array" && (case type-args-of args of list/Cons inner list/Nil -> empty-thunk inner; other -> False)
   other -> False
-borrowed-array-thunk: ast/Expr -> Bool
+borrowed-array-thunk: TypeExpr -> Bool
 borrowed-array-thunk ty = case ty of
   TApp s (TName hs name) args -> same name "Ref" && (case type-args-of args of
     list/Cons (TName rs region) (list/Cons inner list/Nil) -> same region "r" && array-thunk inner
@@ -425,7 +425,7 @@ check-decls ds =
 class-law-source: String
 class-law-source = "module LawExample where\n  infixr 6 <>\n  signature Semigroup a where\n    (<>) :: a -> a -> a\n    law assoc :: (x :: a) -> (y :: a) -> (z :: a) -> Eq ((x <> y) <> z) (x <> (y <> z))\n  signature Functor (f :: Type -> Type) where\n    map :: forall a b. (a -> b) -> f a -> f b\n    law map-identity :: forall a. (x :: f a) -> Eq (map identity x) x\n"
 
-law-value-binder: String -> ast/Expr -> Bool
+law-value-binder: String -> TypeExpr -> Bool
 law-value-binder expected domain = case domain of
   TBound sp name ty tail -> same name expected
   other -> False

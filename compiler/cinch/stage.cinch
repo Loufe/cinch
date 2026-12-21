@@ -4,7 +4,7 @@
 import data/list as list
 import data/string as string
 import cinch/ast as ast
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/elaboration (CheckedProgram)
 import cinch/expand (decl-has-macro-call, clauses-have-macro-call, hygienic-term, hygienic-term-with, walk-children, walk-one, walk-two, closed-code-template, fill-splices as macro-fill-splices, fill-splices-with, macro-name-argument, name-macro, value-macro, take-group, DeclarationProducer, QuotedDeclarations, ConstructDeclarations, declaration-spelling, declaration-macro, macro-parameters, macro-argument-roles, pattern-names-of, rename-type-references, syntax-template-of, expand-error)
 import cinch/parse/token (Fix, indexed-module-scope-fixes)
@@ -112,7 +112,7 @@ needs-stage-check declarations = any (\declaration -> case declaration of
 probe-name: Span -> String
 probe-name site = string/concat "#stage-probe-" (from-u64 (span-start site))
 
-probe: Span -> ast/Expr -> Expr -> list/List Decl
+probe: Span -> TypeExpr -> Expr -> list/List Decl
 probe site ty body = let name = probe-name site in
   [DSig site name ty, DFun site name [([], body)]]
 
@@ -121,7 +121,7 @@ probe site ty body = let name = probe-name site in
 quote-type-name: String
 quote-type-name = stage-code-type-name
 
-quotation-type: Span -> String -> String -> ast/Expr
+quotation-type: Span -> String -> String -> TypeExpr
 quotation-type site name carrier = TApp site (TName site name) (type-arg-spine site [TName site carrier])
 
 -- These are ordinary checked functions in a private compile-time module.
@@ -180,7 +180,7 @@ quotation-scope site quotations = Module site stage-quotation-module (decl-spine
 declaration-constructor: String -> String -> String
 declaration-constructor home name = "#stage-declarations:" <> home <> ":" <> name
 
-declarations-carrier: ast/Expr -> Bool
+declarations-carrier: TypeExpr -> Bool
 declarations-carrier ty = case ty of
   TName at name -> name == "Declarations" || name == stage-declaration-type-name
   other -> False
@@ -508,7 +508,7 @@ literal site carrier value = case value of
 data CodeTemplate = {
   field0: String,
   field1: list/List Pat,
-  field2: ast/Expr,
+  field2: TypeExpr,
   field3: Expr,
 
 }
@@ -529,13 +529,13 @@ template-equation name declarations = case declarations of
   other : rest -> template-equation name rest
   [] -> None
 
-stage-signature: String -> list/List Decl -> Option ast/Expr
+stage-signature: String -> list/List Decl -> Option TypeExpr
 stage-signature name declarations = case declarations of
   (DStage site (DSig at declared ty)) : rest | (declared == name) -> Some ty
   other : rest -> stage-signature name rest
   [] -> None
 
-code-carrier: ast/Expr -> Option ast/Expr
+code-carrier: TypeExpr -> Option TypeExpr
 code-carrier ty = case ty of
   TForall site parameters body -> (case code-carrier body of
     Some carrier -> Some (TForall site parameters carrier)
@@ -585,7 +585,7 @@ code-application checked owner scope site original expression args fuel = if fue
 -- A Code operand is a suspended runtime expression. The checked thunk
 -- preserves its caller's bindings, validates even unused operands and
 -- executes only at the splice sites that the quotation actually reaches.
-apply-code-template: CheckedStage -> String -> ExpandScope -> String -> Span -> list/List Pat -> ast/Expr -> list/List Expr -> list/List (String, String) -> Expr -> Nat -> Result (list/List Diagnostic) (Expr, Nat)
+apply-code-template: CheckedStage -> String -> ExpandScope -> String -> Span -> list/List Pat -> TypeExpr -> list/List Expr -> list/List (String, String) -> Expr -> Nat -> Result (list/List Diagnostic) (Expr, Nat)
 apply-code-template checked owner scope home site parameters ty arguments names body fuel = case (parameters, arguments, ty) of
   ([], [], result) -> (case code-carrier result of
     Some carrier -> (case template-holes checked home (defining-scope home scope) names body fuel of
@@ -1126,7 +1126,7 @@ fold-generated owner key declarations graph = case declarations of
   (DData at name params constructors) : rest -> fold-generated owner key rest (generated-members owner key constructors graph)
   other : rest -> fold-generated owner key rest graph
 
-generated-members: String -> String -> list/List (String, ast/Expr) -> StageDependencies -> StageDependencies
+generated-members: String -> String -> list/List (String, TypeExpr) -> StageDependencies -> StageDependencies
 generated-members owner key members graph = foldr (\member found -> case member of (name, ty) -> generated-node owner key name found) graph members
 
 generated-node: String -> String -> String -> StageDependencies -> StageDependencies
@@ -1200,12 +1200,12 @@ expand-modules check-and-retain resolve program headers names modules fuel = cas
 modules-have-stage-work: list/List Module -> Bool
 modules-have-stage-work modules = any (\m -> stage-work (module-decls m)) modules
 
-stage-code-carrier: String -> list/List Decl -> Option ast/Expr
+stage-code-carrier: String -> list/List Decl -> Option TypeExpr
 stage-code-carrier name declarations = case stage-signature name declarations of
   Some ty -> code-carrier ty
   None -> None
 
-stage-code-inputs: list/List Pat -> ast/Expr -> Option (list/List String)
+stage-code-inputs: list/List Pat -> TypeExpr -> Option (list/List String)
 stage-code-inputs patterns syntax = case (patterns, syntax) of
   ([], result) -> (case code-carrier result of Some carrier -> Some []; None -> None)
   ((PVar site name) : rest, TFun arrow domain result) -> (case (code-carrier domain, stage-code-inputs rest result) of
@@ -1224,7 +1224,7 @@ prepare-stage-code home available declarations declaration = case declaration of
     None -> declaration)
   other -> declaration
 
-stage-type: ast/Expr -> ast/Expr
+stage-type: TypeExpr -> TypeExpr
 stage-type = rename-type-references [("Declarations", stage-declaration-type-name), ("Name", stage-name-type-name)]
 
 stage-operation: list/List Decl -> String -> Option String

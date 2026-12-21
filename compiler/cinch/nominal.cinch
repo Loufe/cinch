@@ -4,7 +4,7 @@
 import data/list as list
 import cinch/ast as ast
 import data/string as string
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/builtin/names (array-type-name, cell-type-name, cell-effect-name)
 import cinch/report (Diagnostic)
 import cinch/document
@@ -699,7 +699,7 @@ measure-reference name rows = case rows of
   other -> False
 -- In an argument position a name can denote a constructor index. The
 -- elaborator subsequently checks its carrier and defining public table.
-qualify-argument: Json -> list/List String -> ast/Expr -> (ast/Expr, list/List Diagnostic)
+qualify-argument: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-argument refs locals argument = case argument of
   TName at name -> case qualify-name refs locals at name of
     (ty, []) -> (ty, [])
@@ -721,9 +721,9 @@ contains-identity: String -> Json -> Bool
 contains-identity identity rows = case rows of
   JArr row rest -> identity == text (field "identity" row) || contains-identity identity rest
   other -> False
-fail: Span -> String -> (ast/Expr, list/List Diagnostic)
+fail: Span -> String -> (TypeExpr, list/List Diagnostic)
 fail sp message = (TUnmodeled sp message, [Diagnostic "bootstrap.resolve" sp message])
-qualify-name: Json -> list/List String -> Span -> String -> (ast/Expr, list/List Diagnostic)
+qualify-name: Json -> list/List String -> Span -> String -> (TypeExpr, list/List Diagnostic)
 qualify-name refs locals sp name =
   if name == "Io" then (TName sp "b.Io", [])
   else if name == "Scope" then (TName sp "b.Scope", [])
@@ -735,19 +735,19 @@ qualify-name refs locals sp name =
   else if contains-identity name refs then (TName sp (interface-global name), [])
   else if name == "Box" then (TName sp "b.Box", [])
   else fail sp (string/concat "resolved scheme contains an unbound type name: " name)
-quantified-names: ast/Expr -> list/List String
+quantified-names: TypeExpr -> list/List String
 quantified-names qs = case qs of TQuantifier s name only kind rest -> name : (quantified-names rest); other -> []
 -- Qualify carrier annotations before adding their binder to the scope.
 -- The elaborator checks their kinds; this traversal checks provenance
 -- and ensures that later quantifiers cannot appear in earlier carriers.
-qualify-kind: Json -> list/List String -> ast/Expr -> (ast/Expr, list/List Diagnostic)
+qualify-kind: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-kind refs locals ty = case ty of
   TNoKind _ -> (ty, [])
   TName s name -> if elem name ["Type", "Region", "Effect", "Row"] then (ty, []) else qualify refs locals ty
   TFun s a b -> case (qualify-kind refs locals a, qualify-kind refs locals b) of
     ((x, ex), (y, ey)) -> (TFun s x y, ex <> ey)
   other -> qualify refs locals ty
-qualify-quantifiers: Json -> list/List String -> ast/Expr -> (ast/Expr, list/List Diagnostic)
+qualify-quantifiers: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-quantifiers refs locals qs = case qs of
   TQuantifier s name only kind rest -> if byte-length name == 0 || elem name locals then fail s "invalid resolved quantifier kinds or scope"
     else case (qualify-kind refs locals kind, qualify-quantifiers refs (name : locals) rest) of
@@ -760,9 +760,9 @@ signature-in-rows: String -> Json -> Bool
 signature-in-rows name refs = case refs of
   JArr row rest -> (name == text (field "identity" row) && (text (field "kind" row) == "signature" || text (field "kind" row) == "data")) || signature-in-rows name rest
   other -> False
-constraint-head: ast/Expr -> String
+constraint-head: TypeExpr -> String
 constraint-head ty = case ty of TName s name -> name; TApp s head args -> constraint-head head; other -> ""
-qualify-bounds: Json -> list/List String -> list/List String -> ast/Expr -> (ast/Expr, list/List Diagnostic)
+qualify-bounds: Json -> list/List String -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-bounds refs locals seen bounds = case bounds of
   TBoundsEnd s -> (bounds, [])
   TBound s name class-app rest ->
@@ -775,7 +775,7 @@ qualify-bounds refs locals seen bounds = case bounds of
     else case (qualify refs locals class-app, qualify-bounds refs locals (if name == "" then seen else name : seen) rest) of
       ((app, errors), (more, others)) -> (TBound s name app more, errors <> others)
   other -> fail (type-expr-span bounds) "resolved context needs dictionary or proposition elaboration"
-qualify: Json -> list/List String -> ast/Expr -> (ast/Expr, list/List Diagnostic)
+qualify: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify refs locals ty = case ty of
   TName s name -> qualify-name refs locals s name
   TRefined s (TIndexLambda at name predicate) carrier -> case qualify refs locals carrier of
@@ -823,7 +823,7 @@ qualify refs locals ty = case ty of
   other -> fail (type-expr-span ty) "resolved scheme needs dictionary, effect or dependent elaboration"
 -- Predicate application heads are contracts, never implicit binders.
 -- The predicate qualifier separately checks the admitted vocabulary.
-anonymous-predicate-names: list/List String -> ast/Expr -> list/List String -> list/List String
+anonymous-predicate-names: list/List String -> TypeExpr -> list/List String -> list/List String
 anonymous-predicate-names locals syntax seen = case syntax of
   TName s name -> if elem name locals || elem name seen || elem name ["True", "False"] then seen else name : seen
   TInfix s op a b -> anonymous-predicate-names locals b (anonymous-predicate-names locals a seen)
@@ -831,19 +831,19 @@ anonymous-predicate-names locals syntax seen = case syntax of
   TApp s head args -> anonymous-predicate-names locals args seen
   TArg s first rest -> anonymous-predicate-names locals rest (anonymous-predicate-names locals first seen)
   other -> seen
-qualify-row: Json -> list/List String -> ast/Expr -> (ast/Expr, list/List Diagnostic)
+qualify-row: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-row refs locals row = case row of
   TRow s labels tails -> if all (\name -> elem name locals) tails then
     (case qualify-effects refs locals labels of (out, errors) -> (TRow s out tails, errors))
     else fail s "unbound resolved effect row tail"
   other -> fail (type-expr-span row) "resolved effect row needs open-row elaboration"
-qualify-effects: Json -> list/List String -> ast/Expr -> (ast/Expr, list/List Diagnostic)
+qualify-effects: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-effects refs locals labels = case labels of
   TArgsEnd s -> (labels, [])
   TArg s label rest -> case (qualify-effect refs locals label, qualify-effects refs locals rest) of
     ((out, errors), (more, others)) -> (TArg s out more, errors <> others)
   other -> fail (type-expr-span labels) "invalid resolved effect label spine"
-qualify-effect: Json -> list/List String -> ast/Expr -> (ast/Expr, list/List Diagnostic)
+qualify-effect: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-effect refs locals label = case label of
   TName s name -> if cell-effect-name name then (TName s (string/concat "#kernel." name), [])
     else if elem name ["IO", "Diverge", "Blocking", "Global", "Fail", "Reentrant", "ThreadAffine"] then (label, [])
@@ -859,11 +859,11 @@ qualify-effect refs locals label = case label of
         (qargs, errors) -> (TApp s (TName h (interface-global name)) qargs, errors))
     else fail s "resolved effect label has an unknown identity or region"
   other -> fail (type-expr-span label) "resolved effect label needs region elaboration"
-qualify-resolved: Json -> ast/Expr -> (ast/Expr, list/List Diagnostic)
+qualify-resolved: Json -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-resolved metadata ty = if resolved-entry-valid metadata then qualify (append-rows (resolved-nominals metadata) (measure-references (resolved-measures metadata))) [] ty
   else fail (type-expr-span ty) "invalid resolved nominal contract"
 
-contract-argument-names: ast/Expr -> list/List String
+contract-argument-names: TypeExpr -> list/List String
 contract-argument-names ty = case ty of
   TFun s (TBound b name carrier (TBoundsEnd end)) body -> name : (contract-argument-names body)
   TFunEff s (TBound b name carrier (TBoundsEnd end)) row body -> name : (contract-argument-names body)
@@ -872,14 +872,14 @@ contract-argument-names ty = case ty of
   TUsageArrow s usage arrow -> contract-argument-names arrow
   other -> []
 
-resolved-predicate-syntax: ast/Expr -> Bool
+resolved-predicate-syntax: TypeExpr -> Bool
 resolved-predicate-syntax syntax = case syntax of
   TInfix s op a b -> elem op ["<", "<=", "==", "/=", ">=", ">", "&&", "||"]
   TName s name -> name == "True" || name == "False"
   TApp s (TName at name) (TArg first a (TArg second b (TArgsEnd end))) -> name == "Eq"
   TApp sp (TName at name) (TArg arg input (TArgsEnd end)) -> elem name ["Not", "NonZero", "NotNull", "Ascii", "Ordered", "NotNaN", "Finite", "Positive", "NonNegative"]
   other -> False
-qualify-predicate: Json -> list/List String -> ast/Expr -> (ast/Expr, list/List Diagnostic)
+qualify-predicate: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-predicate refs locals syntax = case syntax of
   TApp s (TName at name) (TArg first a (TArg second b (TArgsEnd end))) | (name == "Eq") ->
     case (qualify-predicate refs locals a, qualify-predicate refs locals b) of
@@ -913,10 +913,10 @@ qualify-predicate refs locals syntax = case syntax of
 
 -- A private defining template has a closed binder/parameter telescope.
 -- Decode its kernel operations using the same rule as resolved schemes.
-qualify-refinement-predicate: list/List String -> ast/Expr -> (ast/Expr, list/List Diagnostic)
+qualify-refinement-predicate: list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-refinement-predicate locals syntax = qualify-predicate JArrEnd locals syntax
 
-qualify-predicate-args: Json -> list/List String -> ast/Expr -> (ast/Expr, list/List Diagnostic)
+qualify-predicate-args: Json -> list/List String -> TypeExpr -> (TypeExpr, list/List Diagnostic)
 qualify-predicate-args refs locals arguments = case arguments of
   TArgsEnd sp -> (arguments, [])
   TArg sp first rest -> (case (qualify-predicate refs locals first, qualify-predicate-args refs locals rest) of

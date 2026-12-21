@@ -4,7 +4,7 @@ import data/bool as bool
 import data/string as string
 import cinch/ast as ast
 import cinch/soa/index (nat-to-u64-clamped)
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/ast/codec (portable-law-syntax)
 import cinch/kinds (KindIndex, kind-well-formed-in, empty-type-scope)
 import cinch/type/syntax (UError, KFun, KProp, KType, KValue, Kind, Store, UApp, UArg, UBound, UCon, UEnd, UForall, UFun, UFunEff, UPi, UProofFun, UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, USigma, UTuple, UType, UUsageArrow, UsageOne, add-error, index-of-type, store-error-count, value-carrier)
@@ -751,12 +751,12 @@ source-native-proof-kind kind = case kind of
   KFun argument result -> source-native-proof-kind result
   other -> False
 #[diverges]
-source-native-proof-types: TypeContext -> list/List ast/Expr -> Bool
+source-native-proof-types: TypeContext -> list/List TypeExpr -> Bool
 source-native-proof-types kinds types = case types of
   [] -> False
   first : rest -> source-native-proof-type kinds first || source-native-proof-types kinds rest
 #[diverges]
-source-native-proof-type: TypeContext -> ast/Expr -> Bool
+source-native-proof-type: TypeContext -> TypeExpr -> Bool
 source-native-proof-type kinds syntax = if predicate-syntax syntax then True else case syntax of
   TName sp name -> (case find-refinement name kinds of Some declaration -> True; None -> case context-kind name kinds of Some kind -> source-native-proof-kind kind; None -> False)
   TIndex sp value -> True
@@ -765,11 +765,11 @@ source-native-proof-type kinds syntax = if predicate-syntax syntax then True els
   TUsing sp bounds body -> source-native-proof-bounds kinds bounds || source-native-proof-type kinds body
   other -> source-native-proof-types kinds (source-native-proof-type-children syntax)
 #[diverges]
-source-native-proof-bounds: TypeContext -> ast/Expr -> Bool
+source-native-proof-bounds: TypeContext -> TypeExpr -> Bool
 source-native-proof-bounds kinds bounds = case bounds of
   TBound sp name predicate rest -> source-native-proof-type kinds predicate || source-native-proof-bounds kinds rest
   other -> False
-source-native-proof-result-prop: TypeContext -> ast/Expr -> Bool
+source-native-proof-result-prop: TypeContext -> TypeExpr -> Bool
 source-native-proof-result-prop kinds syntax = case syntax of
   TForall sp qs body -> source-native-proof-result-prop kinds body
   TUsing sp bounds body -> source-native-proof-result-prop kinds body
@@ -788,21 +788,21 @@ source-native-proof-prop-signatures kinds declarations index = case declarations
   DProof sp declaration : rest -> source-native-proof-prop-signatures kinds (declaration : rest) index
   other : rest -> source-native-proof-prop-signatures kinds rest index
 #[diverges]
-source-native-proof-type-predicate-refs: TypeContext -> ast/Expr -> list/List String
+source-native-proof-type-predicate-refs: TypeContext -> TypeExpr -> list/List String
 source-native-proof-type-predicate-refs kinds syntax =
   if predicate-syntax syntax then declaration-references [DSig zero "#native-proof-predicate" syntax]
   else case syntax of
     TRefined sp predicate carrier -> declaration-references [DSig sp "#native-proof-predicate" predicate] <> source-native-proof-type-predicate-refs kinds carrier
     TUsing sp bounds body -> source-native-proof-bounds-refs kinds bounds <> source-native-proof-type-predicate-refs kinds body
     other -> source-native-proof-type-children-refs kinds (source-native-proof-type-children syntax)
-source-native-proof-bounds-refs: TypeContext -> ast/Expr -> list/List String
+source-native-proof-bounds-refs: TypeContext -> TypeExpr -> list/List String
 source-native-proof-bounds-refs kinds bounds = case bounds of
   TBound sp name predicate rest ->
     (if source-native-proof-type kinds predicate then declaration-references [DSig sp "#native-proof-predicate" predicate] else [])
     <> source-native-proof-bounds-refs kinds rest
   other -> []
 #[diverges]
-source-native-proof-type-children-refs: TypeContext -> list/List ast/Expr -> list/List String
+source-native-proof-type-children-refs: TypeContext -> list/List TypeExpr -> list/List String
 source-native-proof-type-children-refs kinds types = case types of
   [] -> []
   first : rest -> source-native-proof-type-predicate-refs kinds first <> source-native-proof-type-children-refs kinds rest
@@ -891,20 +891,20 @@ source-native-proof-kind-imports imports materialized added checked = case impor
             source-native-proof-data-kinds claimed added checked (declarations.kind-index) base) in
     ElaborationImports admitted signatures syntax ordered families nominals reader (Some carried, instances)
 #[diverges]
-has-native-proof-type-predicate: TypeContext -> ast/Expr -> Bool
+has-native-proof-type-predicate: TypeContext -> TypeExpr -> Bool
 has-native-proof-type-predicate kinds syntax =
   if predicate-syntax syntax then True
   else case syntax of
     TRefined sp predicate carrier -> True
     TUsing sp bounds body -> has-native-proof-bounds-predicate kinds bounds || has-native-proof-type-predicate kinds body
     other -> has-native-proof-type-children-predicate kinds (source-native-proof-type-children syntax)
-has-native-proof-bounds-predicate: TypeContext -> ast/Expr -> Bool
+has-native-proof-bounds-predicate: TypeContext -> TypeExpr -> Bool
 has-native-proof-bounds-predicate kinds bounds = case bounds of
   TBound sp name predicate rest ->
     source-native-proof-type kinds predicate || has-native-proof-bounds-predicate kinds rest
   other -> False
 #[diverges]
-has-native-proof-type-children-predicate: TypeContext -> list/List ast/Expr -> Bool
+has-native-proof-type-children-predicate: TypeContext -> list/List TypeExpr -> Bool
 has-native-proof-type-children-predicate kinds types = case types of
   [] -> False
   first : rest -> has-native-proof-type-predicate kinds first || has-native-proof-type-children-predicate kinds rest
@@ -1049,7 +1049,7 @@ core-max-nat: Nat -> Nat -> Nat
 core-max-nat a b = if a >= b then a else b
 
 -- Evaluate worst-case allocation sites along any single non-recursive path.
-codata-return: ast/Expr -> Bool -> (Option String, Bool)
+codata-return: TypeExpr -> Bool -> (Option String, Bool)
 codata-return syntax diverges = case syntax of
   TForall sp params body -> codata-return body diverges
   TUsing sp constraints body -> codata-return body diverges
@@ -1060,7 +1060,7 @@ codata-return syntax diverges = case syntax of
   TApp sp head arguments -> codata-return head diverges
   other -> (None, diverges)
 data CodataHeaders = {
-  signatures: HashMap String ast/Expr,
+  signatures: HashMap String TypeExpr,
   marked: HashMap String Bool,
   records: HashMap String RecordShape,
 }
@@ -1131,14 +1131,14 @@ recursive-call-allowed productive diverges position = case position of
   DeferredObservation -> bool/not productive
   ObservationBody -> False
   StrictObservationPosition -> bool/not productive && diverges
-later-observation-type: ast/Expr -> Bool
+later-observation-type: TypeExpr -> Bool
 later-observation-type ty = case ty of
   TFun sp input body -> later-observation-type body
   TFunEff sp input (TRow at (TArgsEnd end) []) body -> later-observation-type body
   TApp sp (TName at head) (TArg arg carrier (TArgsEnd end)) -> head == "Later"
   TApp sp (TName at head) (TArg arg1 clock (TArg arg2 carrier (TArgsEnd end))) -> head == "Later"
   other -> False
-later-observation: String -> list/List (String, ast/Expr) -> Bool
+later-observation: String -> list/List (String, TypeExpr) -> Bool
 later-observation label fields = case fields of
   [] -> False
   (name, ty) : rest -> if name == label then later-observation-type ty else later-observation label rest
@@ -1257,7 +1257,7 @@ guarded-recursive-reference records group productive diverges position flow expr
     other -> if recursive-call-allowed productive diverges position && (bool/not productive || is-delayed-result flow) then None else case first-recursive-reference group (expr-references expression) of
       Some name -> Some (expr-span expression, name)
       None -> None
-guarded-observation-fields: HashMap String RecordShape -> (String -> Bool) -> Bool -> Bool -> Bool -> list/List (String, ast/Expr) -> Expr -> Option (Span, String)
+guarded-observation-fields: HashMap String RecordShape -> (String -> Bool) -> Bool -> Bool -> Bool -> list/List (String, TypeExpr) -> Expr -> Option (Span, String)
 guarded-observation-fields records group productive diverges result fields values = case values of
   ERecordField sp label value rest -> first-guard-error
     (guarded-recursive-reference records group productive diverges ObservationBody

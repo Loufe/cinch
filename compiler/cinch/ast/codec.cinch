@@ -10,7 +10,7 @@ import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/machine (u32-to-u64)
 import data/string (from-u64, to-bytes, empty)
 import algebra/semigroup
-import cinch/ast hiding (Expr)
+import cinch/ast
 
 params-unmodeled: list/List TypeParam -> Nat
 params-unmodeled ps = sum 0 (list/map (\p -> case (p: TypeParam).kind of
@@ -21,7 +21,7 @@ params-unmodeled ps = sum 0 (list/map (\p -> case (p: TypeParam).kind of
 -- ---------------------------------------------------------------- patterns
 
 #[decreases(t)]
-type-unmodeled-count: ast/Expr -> Nat
+type-unmodeled-count: TypeExpr -> Nat
 type-unmodeled-count t = case t of
   TName s n -> 0
   TIndex s n -> 0
@@ -61,7 +61,7 @@ type-unmodeled-count t = case t of
 -- projecting to a `List`: a list element is not a structural subterm of the
 -- value that held it, so a projection would break the checker's descent.
 #[decreases(ts)]
-type-unmodeleds: ast/Expr -> Nat
+type-unmodeleds: TypeExpr -> Nat
 type-unmodeleds ts = case ts of
   TArgsEnd s -> 0
   TArg s t rest -> type-unmodeled-count t + type-unmodeleds rest
@@ -70,7 +70,7 @@ type-unmodeleds ts = case ts of
 -- The bound spine is walked as its own `TypeExpr` (`TBound`), for the same
 -- descent reason as the other spines.
 #[decreases(bs)]
-bounds-unmodeled: ast/Expr -> Nat
+bounds-unmodeled: TypeExpr -> Nat
 bounds-unmodeled bs = case bs of
   TBoundsEnd s -> 0
   TBound s name t rest -> type-unmodeled-count t + bounds-unmodeled rest
@@ -220,11 +220,11 @@ alts-unmodeled alts = case alts of
 clauses-unmodeled: list/List (list/List Pat, Expr) -> Nat
 clauses-unmodeled cs = sum 0 (list/map (\(pats, body) -> pat-list-unmodeled pats + expr-unmodeled-count body) cs)
 
-ctors-unmodeled: list/List (String, ast/Expr) -> Nat
+ctors-unmodeled: list/List (String, TypeExpr) -> Nat
 ctors-unmodeled cs = sum 0 (list/map ctor-unmodeled cs)
 
 
-ctor-unmodeled: (String, ast/Expr) -> Nat
+ctor-unmodeled: (String, TypeExpr) -> Nat
 ctor-unmodeled c = case c of
   (name, t) -> type-unmodeled-count t
 
@@ -370,7 +370,7 @@ modules-unmodeled ms = sum 0 (list/map module-unmodeled-count ms)
 -- Span-free constructor-tagged identity of resolved source syntax.
 -- Used only after type checking; this grants no typing or proof authority.
 -- Qualified globals and argument order remain explicit.
-source-identity-type: ast/Expr -> Json
+source-identity-type: TypeExpr -> Json
 source-identity-type value = case value of
   TName part0 part1 -> JArr (JStr "TName") (JArr (JStr part1) (JArrEnd))
   TIndex part0 part1 -> JArr (JStr "TIndex") (JArr (JStr part1) (JArrEnd))
@@ -598,11 +598,11 @@ source-law-document declaration = case declaration of
     JArr (JStr "LawEquation") (JArr (source-identity-expr left) (JArr (source-identity-expr right) JArrEnd))
   LawProposition ty -> JNull
 
-source-law-arrow: Json -> ast/Expr -> LawSyntax -> Json
+source-law-arrow: Json -> TypeExpr -> LawSyntax -> Json
 source-law-arrow name domain body = JArr (JStr "LawArrow")
   (JArr name (JArr (source-identity-type domain) (JArr (source-law-document body) JArrEnd)))
 
-source-law-bounds: ast/Expr -> Json
+source-law-bounds: TypeExpr -> Json
 source-law-bounds bounds = case bounds of
   TBoundsEnd sp -> JArrEnd
   TBound sp name ty rest ->
@@ -748,23 +748,23 @@ default-predicate-op: String -> Bool
 default-predicate-op op =
   op == "==" || op == "/=" || op == "<" || op == "<=" || op == ">" || op == ">="
     || op == "&&" || op == "||" || op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "^"
-append-type-arg: Span -> ast/Expr -> ast/Expr -> ast/Expr
+append-type-arg: Span -> TypeExpr -> TypeExpr -> TypeExpr
 append-type-arg sp spine extra = case spine of
   TArg at head rest -> TArg at head (append-type-arg sp rest extra)
   other -> TArg sp extra (TArgsEnd sp)
 
-default-type-ap: Span -> ast/Expr -> ast/Expr -> ast/Expr
+default-type-ap: Span -> TypeExpr -> TypeExpr -> TypeExpr
 default-type-ap sp head arg = case head of
   TApp at base args -> default-type-app sp base (append-type-arg sp args arg)
   other -> default-type-app sp head (TArg sp arg (TArgsEnd sp))
 
-default-type-app: Span -> ast/Expr -> ast/Expr -> ast/Expr
+default-type-app: Span -> TypeExpr -> TypeExpr -> TypeExpr
 default-type-app sp head args = case (head, args) of
   (TName _ op, TArg _ a (TArg _ b (TArgsEnd _))) | default-predicate-op op -> TInfix sp op a b
   (TName _ "-", TArg _ a (TArgsEnd _)) -> TNegate sp a
   other -> TApp sp head args
 
-default-type-list: Span -> (String -> Option String) -> Json -> Option (list/List ast/Expr)
+default-type-list: Span -> (String -> Option String) -> Json -> Option (list/List TypeExpr)
 default-type-list sp globals syntax = case syntax of
   JArrEnd -> Some []
   JArr first rest -> case (default-type sp globals first, default-type-list sp globals rest) of
@@ -772,7 +772,7 @@ default-type-list sp globals syntax = case syntax of
     other -> None
   other -> None
 
-default-type-infix-fold: Span -> (String -> Option String) -> ast/Expr -> list/List ast/Expr -> Json -> Option ast/Expr
+default-type-infix-fold: Span -> (String -> Option String) -> TypeExpr -> list/List TypeExpr -> Json -> Option TypeExpr
 default-type-infix-fold sp globals acc items ops = case (items, ops) of
   ([], JArrEnd) -> Some acc
   (next : rest, JArr (JStr op) more) ->
@@ -782,12 +782,12 @@ default-type-infix-fold sp globals acc items ops = case (items, ops) of
       None -> None
   other -> None
 
-default-type-spine: Span -> list/List ast/Expr -> ast/Expr
+default-type-spine: Span -> list/List TypeExpr -> TypeExpr
 default-type-spine sp items = case items of
   [] -> TArgsEnd sp
   first : rest -> TArg sp first (default-type-spine sp rest)
 
-default-schema2-obligs: Span -> (String -> Option String) -> Json -> Option ast/Expr
+default-schema2-obligs: Span -> (String -> Option String) -> Json -> Option TypeExpr
 default-schema2-obligs sp globals syntax = case syntax of
   JArrEnd -> Some (TBoundsEnd sp)
   JArr (JArr (JStr "OClass") (JArr name (JArr (JStr class-ref) (JArr args JArrEnd)))) rest ->
@@ -808,7 +808,7 @@ default-schema2-obligs sp globals syntax = case syntax of
       other -> None
   other -> None
 
-default-schema2-binders: Span -> (String -> Option String) -> Json -> Option ast/Expr
+default-schema2-binders: Span -> (String -> Option String) -> Json -> Option TypeExpr
 default-schema2-binders sp globals syntax = case syntax of
   JArrEnd -> Some (TQuantifiersEnd sp)
   JArr (JArr (JStr name) (JArr (JBool flag) (JArr kind JArrEnd))) rest | default-local name ->
@@ -820,7 +820,7 @@ default-schema2-binders sp globals syntax = case syntax of
       other -> None
   other -> None
 
-default-type: Span -> (String -> Option String) -> Json -> Option ast/Expr
+default-type: Span -> (String -> Option String) -> Json -> Option TypeExpr
 default-type sp globals syntax = case syntax of
   JArr (JStr tag) JArrEnd -> case tag of
     "TArgsEnd" -> Some (TArgsEnd sp)
@@ -1322,7 +1322,7 @@ decode-law-syntax sp globals locals syntax = case syntax of
           other -> None))
   other -> None
 
-decode-law-bounds: Span -> (String -> Option String) -> Json -> Option (ast/Expr, list/List String)
+decode-law-bounds: Span -> (String -> Option String) -> Json -> Option (TypeExpr, list/List String)
 decode-law-bounds sp globals syntax = case syntax of
   JArrEnd -> Some (TBoundsEnd sp, [])
   JArr (JArr (JStr name) (JArr annotation JArrEnd)) rest ->
@@ -1345,7 +1345,7 @@ decode-law-parameters sp globals syntax = case syntax of
   JArrEnd -> Some ([], [])
   other -> None
 
-decode-law-kind: Span -> (String -> Option String) -> Json -> Option (Option ast/Expr)
+decode-law-kind: Span -> (String -> Option String) -> Json -> Option (Option TypeExpr)
 decode-law-kind sp globals syntax = case syntax of
   JNull -> Some None
   other -> (case default-type sp globals syntax of Some kind -> Some (Some kind); None -> None)
@@ -1420,5 +1420,5 @@ fact-payload-unmodeled p = case p of
 fact-row-unmodeled: list/List (String, Expr) -> Nat
 fact-row-unmodeled fields = sum 0 (list/map (\(name, value) -> expr-unmodeled-count value) fields)
 
-fields-unmodeled: list/List (String, ast/Expr) -> Nat
+fields-unmodeled: list/List (String, TypeExpr) -> Nat
 fields-unmodeled fields = sum 0 (list/map (\(name, ty) -> type-unmodeled-count ty) fields)

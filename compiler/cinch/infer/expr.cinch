@@ -3,7 +3,7 @@ import data/list as list
 import cinch/ast as ast
 import data/string as string
 import cinch/nominal (GlobalSymbol)
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/type/syntax (Quant, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Store, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UMeta, UPi, UProofFun, UPropAnd, UPropAscii, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQual, UQCons, UQEnd, UQuals, URefine, URequire, URigid, URow, USigma, UTuple, UType, UVia, add-error, borrow-constructor-kind, cell, core-list-type, escapes, index-of-type, mapped, quants-list, quants-of, store-error-count, type-all-ids, type-text, value-kind)
 import cinch/type/pretty (apply-app-spine, display-type-text, enter-level, fresh-id, promoted-fn-kind, repr-type-key, restore-level, store-active-reprs)
 import cinch/type/subst (ascii-carrier, borrow-type-parts, float-carrier, fresh-meta, include-effects, instantiate-params, kind-equal, length-carrier, make-index-math, normalize, ordered-carrier, refinement-view, same-shape, store-errors, substitute-rigid-types, type-kind, typed-index-carrier, unify, union-effects)
@@ -63,11 +63,11 @@ import cinch/infer/decision (DecisionHooks, check-try-bind, decision-unary, infe
 import cinch/infer/proof-elim (proof-elim-erased-argument-checked, proof-elim-infer-proof-elim, proof-elim-proof-goal, proof-elim-proof-goal-authorized)
 export check, check-required, erased-argument-checked, infer, infer-closed-quotation
 
-infer-forall-annotation: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> ast/Expr -> ast/Expr -> Store -> (CoreTerm, Store)
+infer-forall-annotation: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> TypeExpr -> TypeExpr -> Store -> (CoreTerm, Store)
 infer-forall-annotation classes kinds families env locals sp expression binders body st =
   infer-forall-annotation-with False classes kinds families env locals sp expression binders body st
 
-infer-forall-annotation-with: Bool -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> ast/Expr -> ast/Expr -> Store -> (CoreTerm, Store)
+infer-forall-annotation-with: Bool -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> TypeExpr -> TypeExpr -> Store -> (CoreTerm, Store)
 infer-forall-annotation-with retain classes kinds families env locals sp expression orig-binders orig-body st0 =
   let visible = value-locals env locals
       (binders, body, st) = desugar-elided-borrows-nested (map (\p -> case p of (n, _) -> n) visible) sp orig-binders orig-body st0
@@ -760,7 +760,7 @@ try-infer-sing-lifted-con sp classes kinds families env locals cname args-spine 
 
 -- Resolve visible applications against the same fresh instantiation used
 -- by ordinary calls. Inferred quantifiers stay in Core but consume no @T.
-visible-arguments: TypeContext -> list/List (String, UType) -> list/List Quant -> list/List UType -> list/List ast/Expr -> Store -> Store
+visible-arguments: TypeContext -> list/List (String, UType) -> list/List Quant -> list/List UType -> list/List TypeExpr -> Store -> Store
 visible-arguments kinds locals qs actuals args st = case args of
   [] -> st
   arg : rest -> case (qs, actuals) of
@@ -770,7 +770,7 @@ visible-arguments kinds locals qs actuals args st = case args of
         (ty, checked) -> visible-arguments kinds locals more next rest (unify (type-expr-span arg) actual ty checked)
     _ -> add-error (type-expr-span arg) "no remaining specified type parameter" st
 
-visible-application: list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> list/List ast/Expr -> Store -> (CoreTerm, Store)
+visible-application: list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> list/List TypeExpr -> Store -> (CoreTerm, Store)
 visible-application classes kinds env locals head args st = case head of
   ETypeApp _ input arg -> visible-application classes kinds env locals input (arg : args) st
   EVar sp name -> case (lookup-binding name env, lookup-expression-value sp kinds name env st) of
@@ -1321,7 +1321,7 @@ source-handler-operations classes kinds families env locals declaration label in
                 (tail, latent, done) -> (CHandlerOperation sp (operation.operation-slot) openings row closure tail, union-effects row latent, done)
       None -> (CError sp, UError, add-error sp "handler operation has unsupported or ill-scoped declaration constraints" st)
     other -> (CError (expr-span clauses), UError, add-error (expr-span clauses) "handler is missing a declared operation" st)
-infer-source-handler: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> ast/Expr -> Expr -> UType -> UType -> Store -> (CoreTerm, Store)
+infer-source-handler: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> TypeExpr -> Expr -> UType -> UType -> Store -> (CoreTerm, Store)
 infer-source-handler classes kinds families env locals sp syntax clauses input output st = case convert-effect kinds (value-locals env locals) syntax st of
   (label, converted) -> case source-effect label (kinds.effects) of
     Some declaration -> let shaped = source-handler-shape sp ("return" : (source-operation-names (declaration.effect-operations))) [] clauses converted in
@@ -1407,7 +1407,7 @@ infer-with classes kinds families env locals bindings body expected st = case bi
             (result, done) -> case resolve-inventory-term False classes (env-inventory env) (env-givens env) (CWith s (core-type result) (CoreGiven s symbol ty) value result) done of
               (resolved, verified) -> (resolved, case with-region ty of Some region -> check-capability-escape s region (core-type result) verified; None -> verified)
   other -> term-error (expr-span bindings) "malformed capability binding spine" st
-infer-with-repr: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> ast/Expr -> String -> Expr -> Option UType -> Store -> (CoreTerm, Store)
+infer-with-repr: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> TypeExpr -> String -> Expr -> Option UType -> Store -> (CoreTerm, Store)
 infer-with-repr classes kinds families env locals sp ty-ast inst body expected st =
   case convert False kinds (value-locals env locals) ty-ast st of
     (target-ty, s1) ->
@@ -1469,7 +1469,7 @@ check-memo-demand classes kinds families env locals sp input st = case infer cla
       Some parts -> (memo-demand-term sp carrier value, checked)
       None -> term-error sp "demand expects a checked Lazy cell" checked)
 
-infer-group-rhs: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> list/List (String, ast/Expr) -> Pat -> Expr -> Store -> (CoreTerm, Store)
+infer-group-rhs: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> list/List (String, TypeExpr) -> Pat -> Expr -> Store -> (CoreTerm, Store)
 infer-group-rhs classes kinds families env locals signatures pattern syntax st0 =
   case (case pattern of PVar sp name -> group-signature name signatures; other -> None) of
     Some orig-ann ->
@@ -1481,7 +1481,7 @@ infer-group-rhs classes kinds families env locals signatures pattern syntax st0 
           (ty, checked) -> check classes kinds families env locals syntax ty checked)
     None -> infer-strict-rhs classes kinds families env locals syntax st0
 -- | Retain each local group RHS's actual value restriction when binding its result.
-infer-group-strict: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> list/List (String, ast/Expr) -> Expr -> Store -> (list/List CheckedBinding, list/List LocalStep, Store)
+infer-group-strict: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> list/List (String, TypeExpr) -> Expr -> Store -> (list/List CheckedBinding, list/List LocalStep, Store)
 infer-group-strict classes kinds families env locals signatures bindings st = case bindings of
   ELocalStrict sp pattern syntax rest -> let level = st.level in
     (case infer-group-rhs classes kinds families env locals signatures pattern syntax (enter-level st) of

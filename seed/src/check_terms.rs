@@ -16925,14 +16925,16 @@ impl Checker {
                 let carrier = self.refine_base(&actual).unwrap_or(actual);
                 self.uni.unify(expected, &Ty::Nat).map_err(|m| Error::at(t.span(), m))?;
                 let supported = self.length_measure_carrier(&carrier);
-                return match carrier {
-                    Ty::Bytes => Ok(app_spine(ECore::Prim(PrimOp::Bytes(BytesOp::Len)), vec![ac])),
-                    Ty::Adt(name, _) if supported => {
-                        let gid = self.install_length_test(&name, t.span())?;
-                        Ok(app_spine(ECore::Global(gid, Vec::new()), vec![ac]))
-                    }
-                    other => Err(Error::at(arg.span(), crate::diagnostic!("length index operand needs Bytes or a list-shaped carrier, got {}", other))),
-                };
+                if matches!(carrier, Ty::Bytes) || matches!(&carrier, Ty::Adt(_, _) if supported) {
+                    return match carrier {
+                        Ty::Bytes => Ok(app_spine(ECore::Prim(PrimOp::Bytes(BytesOp::Len)), vec![ac])),
+                        Ty::Adt(name, _) => {
+                            let gid = self.install_length_test(&name, t.span())?;
+                            Ok(app_spine(ECore::Global(gid, Vec::new()), vec![ac]))
+                        }
+                        _ => unreachable!(),
+                    };
+                }
 
             }
             if name == "toNat" {

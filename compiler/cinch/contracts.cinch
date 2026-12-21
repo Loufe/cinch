@@ -6,7 +6,7 @@ import data/string as string
 import data/list as list
 import data/bool as bool
 import cinch/ast as ast
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/ast/codec (portable-default-clauses, portable-law-syntax)
 import cinch/builtin (builtin-syntax-metadata)
 import cinch/export-type (export-global)
@@ -471,7 +471,7 @@ kernel-canonical-reference name = if elem name ["List", "Option", "Result"] then
 kernel-canonical-references: list/List String -> list/List String
 kernel-canonical-references names = concat-map kernel-canonical-reference names
 
-external-type: Span -> String -> String -> Json -> (Option ast/Expr, list/List Diagnostic)
+external-type: Span -> String -> String -> Json -> (Option TypeExpr, list/List Diagnostic)
 external-type s name kind metadata =
   if kind == "value" || kind == "constructor" || kind == "method" then case resolved-text metadata of
     Some text -> case parse-scheme name (to-bytes text) of
@@ -484,7 +484,7 @@ external-type s name kind metadata =
 -- defining identities, not a bare alias: the kernel owns those families,
 -- and the checker compares against the identity (Infer's
 -- `kernel-canonical-type` states the same rule for its own path).
-canonical-kernel-type: ast/Expr -> ast/Expr
+canonical-kernel-type: TypeExpr -> TypeExpr
 canonical-kernel-type syntax = case syntax of
   TName sp name -> if name == "List" || name == "Option" || name == "Result" then TName sp (interface-global (string/concat "data/core." name)) else syntax
   TForall sp qs body -> TForall sp qs (canonical-kernel-type body)
@@ -494,13 +494,13 @@ canonical-kernel-type syntax = case syntax of
   TList sp fields -> TList sp (canonical-kernel-arguments fields)
   TSigma sp name dom body -> TSigma sp name (canonical-kernel-type dom) (canonical-kernel-type body)
   other -> syntax
-canonical-kernel-arguments: ast/Expr -> ast/Expr
+canonical-kernel-arguments: TypeExpr -> TypeExpr
 canonical-kernel-arguments args = case args of TArg sp ty rest -> TArg sp (canonical-kernel-type ty) (canonical-kernel-arguments rest); other -> args
 syntax-without-scheme: String -> Bool
 syntax-without-scheme name = case builtin-syntax-metadata name of
   Some owned -> (case field "scheme" owned of JStr text -> False; other -> True)
   None -> False
-display-type: Span -> String -> String -> Json -> (Option ast/Expr, list/List Diagnostic)
+display-type: Span -> String -> String -> Json -> (Option TypeExpr, list/List Diagnostic)
 display-type s name kind metadata =
   -- The owning kernel declaration decides whether syntax has a scheme.
   -- Infer checks the supplied metadata against that declaration.
@@ -512,7 +512,7 @@ display-type s name kind metadata =
     other -> (None, [Diagnostic "bootstrap.resolve" s (string/concat "missing imported scheme for " name)])
   else (None, [])
 
-type-references: ast/Expr -> list/List String
+type-references: TypeExpr -> list/List String
 type-references ty = case ty of
   TName s name -> [name]
   TNegate s x -> type-references x
@@ -645,7 +645,7 @@ default-method-references members methods = case methods of
 data ImportedClasses = {
   class-rows: list/List (String, Json),
   indexed: HashMap String Json,
-  methods: HashMap String (Option (list/List (String, Nat, ast/Expr))),
+  methods: HashMap String (Option (list/List (String, Nat, TypeExpr))),
 
 }
 -- Keep document order for checks that visit all rows, and keep the first
@@ -682,19 +682,19 @@ prepare-imported-class-methods: ImportedClasses -> ImportedClasses
 prepare-imported-class-methods (ImportedClasses ordered indexed methods) =
   ImportedClasses ordered indexed (prepare-class-method-rows ordered hash-map-empty)
 
-imported-class-methods: String -> ImportedClasses -> Option (list/List (String, Nat, ast/Expr))
+imported-class-methods: String -> ImportedClasses -> Option (list/List (String, Nat, TypeExpr))
 imported-class-methods owner (ImportedClasses ordered indexed methods) = case hash-map-lookup owner methods of
   Some prepared -> prepared
   None -> None
 
-prepare-class-method-rows: list/List (String, Json) -> HashMap String (Option (list/List (String, Nat, ast/Expr))) -> HashMap String (Option (list/List (String, Nat, ast/Expr)))
+prepare-class-method-rows: list/List (String, Json) -> HashMap String (Option (list/List (String, Nat, TypeExpr))) -> HashMap String (Option (list/List (String, Nat, TypeExpr)))
 prepare-class-method-rows rows prepared = case rows of
   [] -> prepared
   (owner, row) : rest -> case hash-map-lookup owner prepared of
     Some prior -> prepare-class-method-rows rest prepared
     None -> prepare-class-method-rows rest (hash-map-insert owner (read-class-methods (field "methods" row)) prepared)
 
-read-class-methods: Json -> Option (list/List (String, Nat, ast/Expr))
+read-class-methods: Json -> Option (list/List (String, Nat, TypeExpr))
 read-class-methods rows = case rows of
   JArr row rest -> case (field "name" row, field "slot" row, resolved-text row) of
     (JStr name, JNum slot, Some text) | slot >= 0 ->
@@ -709,7 +709,7 @@ read-class-methods rows = case rows of
   JArrEnd -> Some []
   other -> None
 
-instance-class-name: ast/Expr -> Option String
+instance-class-name: TypeExpr -> Option String
 instance-class-name ty = case ty of
   TName sp name -> Some name
   TApp sp f args -> instance-class-name f
@@ -774,7 +774,7 @@ class-references classes ds = case ds of
       None -> []) <> class-references classes rest
   other : rest -> class-references classes rest
 
-ctor-references: list/List (String, ast/Expr) -> list/List String
+ctor-references: list/List (String, TypeExpr) -> list/List String
 ctor-references ctors = concat-map (\ctor -> case ctor of (name, ty) -> type-references ty) ctors
 
 param-references: list/List TypeParam -> list/List String

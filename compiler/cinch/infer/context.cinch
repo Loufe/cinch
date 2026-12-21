@@ -4,7 +4,7 @@ import data/list as list
 import data/string as string
 import data/bool as bool
 import cinch/soa/index (nat-to-u64-clamped)
-import cinch/ast hiding (Expr)
+import cinch/ast
 import cinch/kinds (symbolic-effect-spelling, KindDeclarations, kind-declarations, kind-at)
 import cinch/type/syntax (BufferLength, IndexMeasure, KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Quant, Store, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UFun, UFunEff, UIndex, UIndexCall, UIndexConstructor, UIndexForget, UIndexPromote, UMeta, UPi, UPropAnd, UPropForall, UPropNot, UPropOr, URefine, URefineFormer, URigid, URow, UTuple, UType, UUsageArrow, UVia, WordToNat, add-error, extract-promoted-list, parse-arrow-usage, promoted-cons-name, promoted-ctor-name, promoted-nil-name, promoted-str-name, store-error-count, type-free-bound, type-text, value-carrier, value-kind)
 import cinch/type/subst (index-runtime-admissible, kind-equal, later-unrestricted, normalize, refinement-view, type-kind, typed-index-admissible, unify, valid-type)
@@ -77,8 +77,8 @@ data PayloadCertificate = {
 
 }
 data ImportedSyntax
-  | ParsedImport: String -> Option ast/Expr -> ImportedSyntax
-  | QualifiedImport: Json -> ast/Expr -> ImportedSyntax
+  | ParsedImport: String -> Option TypeExpr -> ImportedSyntax
+  | QualifiedImport: Json -> TypeExpr -> ImportedSyntax
 
 empty-family-index: FamilyIndex
 empty-family-index = FamilyIndex hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty
@@ -215,7 +215,7 @@ is-promoted-data-type kinds name =
       Some _ -> bool/not (is-type-family-in name (context-type-families kinds))
       None -> False
 #[diverges]
-parse-pdk-args: TypeContext -> ast/Expr -> Option PromotedDataKind
+parse-pdk-args: TypeContext -> TypeExpr -> Option PromotedDataKind
 parse-pdk-args kinds args = case args of
   TArgsEnd _ -> Some PDKEnd
   TArg _ first rest -> case parse-pdk-inner kinds first of
@@ -223,7 +223,7 @@ parse-pdk-args kinds args = case args of
     None -> None
   other -> None
 #[diverges]
-parse-pdk-inner: TypeContext -> ast/Expr -> Option PromotedDataKind
+parse-pdk-inner: TypeContext -> TypeExpr -> Option PromotedDataKind
 parse-pdk-inner kinds ty = case ty of
   TName _ name ->
     if name == "Type" then Some PDKType
@@ -244,7 +244,7 @@ parse-pdk-inner kinds ty = case ty of
     other -> None
   TTuple _ args -> case parse-pdk-args kinds args of Some ps -> Some (PDKTuple ps); None -> None
   other -> None
-parse-promoted-data-kind: TypeContext -> ast/Expr -> Option PromotedDataKind
+parse-promoted-data-kind: TypeContext -> TypeExpr -> Option PromotedDataKind
 parse-promoted-data-kind kinds ty = case ty of
   TName _ name ->
     if name == "Type" || is-scalar-carrier-name name then None
@@ -302,12 +302,12 @@ lookup-promoted-ctor kinds name =
 quant-locals: list/List Quant -> list/List (String, UType)
 quant-locals qs = case qs of [] -> []; q : rest -> (q.name, UBound (q.id) (q.name) (q.kind)) : (quant-locals rest)
 
-append-type-arguments: ast/Expr -> ast/Expr -> ast/Expr
+append-type-arguments: TypeExpr -> TypeExpr -> TypeExpr
 append-type-arguments first second = case first of
   TArgsEnd sp -> second
   TArg sp value rest -> TArg sp value (append-type-arguments rest second)
   other -> first
-source-type-application: ast/Expr -> ast/Expr -> (ast/Expr, ast/Expr)
+source-type-application: TypeExpr -> TypeExpr -> (TypeExpr, TypeExpr)
 source-type-application head args = case head of
   TApp sp function earlier -> source-type-application function (append-type-arguments earlier args)
   other -> (head, args)
@@ -465,7 +465,7 @@ identity-observation name observers = case observers of
 context-identity-observation: String -> TypeContext -> Option Scheme
 context-identity-observation name context = case context of TypeContext handling kinds aliases active observers effects source-classes payloads fams -> identity-observation name observers
 -- | Register an identity observation without changing sealed payload evidence.
-known-observation-input-type: list/List (String, UType) -> ast/Expr -> Option UType
+known-observation-input-type: list/List (String, UType) -> TypeExpr -> Option UType
 known-observation-input-type locals syntax = case syntax of
   TName sp name -> (case lookup name locals of Some value -> value-carrier (type-kind value); None -> None)
   TApp sp function (TArg at argument (TArgsEnd end)) -> (case known-observation-input-type locals function of
@@ -477,7 +477,7 @@ known-observation-input-type locals syntax = case syntax of
       None -> None)
     other -> None)
   other -> None
-reject-byte-application: list/List (String, UType) -> Span -> ast/Expr -> Store -> (UType, Store)
+reject-byte-application: list/List (String, UType) -> Span -> TypeExpr -> Store -> (UType, Store)
 reject-byte-application locals sp argument st = case known-observation-input-type locals argument of
   Some carrier -> let checked = unify sp (predicate-base-carrier carrier) (primitive-type "Bytes") st in
     if store-error-count checked > store-error-count st then (UError, checked)
@@ -540,7 +540,7 @@ source-header-observations observers = case observers of
   [] -> False
   RawProofHeaderObservation : rest -> True
   other : rest -> source-header-observations rest
-singleton-arrow: TypeContext -> String -> ast/Expr -> Option UType
+singleton-arrow: TypeContext -> String -> TypeExpr -> Option UType
 singleton-arrow kinds owner syntax = case syntax of
   TFun site (TName arg field) (TName end result) | (owner == result) -> case context-kind owner kinds of
     Some KType -> (case context-kind field kinds of Some KType -> Some (UFun (literal-type kinds field) (UCon owner KType)); other -> None)
@@ -549,7 +549,7 @@ singleton-arrow kinds owner syntax = case syntax of
 
 -- Only the defining module's complete, public constructor table supplies
 -- the arrow. Nominal references inside a client's predicate carry no such authority.
-nullary-owner: TypeContext -> String -> ast/Expr -> Option UType
+nullary-owner: TypeContext -> String -> TypeExpr -> Option UType
 nullary-owner kinds owner syntax = case syntax of
   TName sp name | (owner == name) -> (case context-kind owner kinds of Some KType -> Some (UCon owner KType); other -> None)
   other -> None
@@ -583,7 +583,7 @@ imported-constructor-arrow kinds home identity declarations = case declarations 
   other : rest -> imported-constructor-arrow kinds home identity rest
   [] -> None
 
-local-nullary-owner: TypeContext -> String -> String -> list/List (String, ast/Expr) -> Option UType
+local-nullary-owner: TypeContext -> String -> String -> list/List (String, TypeExpr) -> Option UType
 local-nullary-owner kinds owner name constructors = case constructors of
   (symbol, syntax) : rest -> if name == symbol then nullary-owner kinds owner syntax else local-nullary-owner kinds owner name rest
   [] -> None
@@ -618,7 +618,7 @@ pure-constructor-arrow ty = case ty of
   UApp f x -> valid-type ty && kind-equal (type-kind ty) KType
   other -> False
 
-has-ctor-named: String -> list/List (String, ast/Expr) -> Bool
+has-ctor-named: String -> list/List (String, TypeExpr) -> Bool
 has-ctor-named wanted cs = any (\pair -> case pair of (symbol, _) -> symbol == wanted) cs
 
 constant-index: TypeContext -> String -> Option UType
@@ -631,7 +631,7 @@ constant-index kinds name = case context-total-observation name kinds of
 
 local-types: list/List (String, UType) -> list/List UType
 local-types locals = map (\pair -> case pair of (name, ty) -> ty) locals
-proof-domain: list/List (String, UType) -> ast/Expr -> Bool
+proof-domain: list/List (String, UType) -> TypeExpr -> Bool
 proof-domain locals syntax = predicate-syntax syntax || (case syntax of
   TName sp name -> (case lookup name locals of Some ty -> kind-equal (type-kind ty) KProp; None -> False)
   TApp sp (TName at name) (TArg arg input (TArgsEnd end)) -> name == "Not"
@@ -665,7 +665,7 @@ max-arity: Nat -> Nat -> Nat
 max-arity a b = if a > b then a else b
 flat-kind-arity: Kind -> Nat
 flat-kind-arity kind = case kind of KFun KType rest -> 1 + flat-kind-arity rest; other -> 0
-closed-annotation-kind: ast/Expr -> Option Kind
+closed-annotation-kind: TypeExpr -> Option Kind
 closed-annotation-kind syntax = case syntax of
   TName sp name -> if name == "Type" then Some KType else if name == "Region" then Some KRegion else if name == "Prop" then Some KProp else if name == "Row" then Some KRow else if name == "Effect" then Some KEffect else None
   TFun sp a b -> case (closed-annotation-kind a, closed-annotation-kind b) of (Some first, Some second) -> Some (KFun first second); other -> None
@@ -674,14 +674,14 @@ annotated-parameter-kind: String -> list/List TypeParam -> Option Kind
 annotated-parameter-kind name params = case params of
   [] -> None
   p : rest -> if name == p.name then (case p.kind of Some kind -> closed-annotation-kind kind; None -> None) else annotated-parameter-kind name rest
-known-head-kind: TypeContext -> list/List (String, UType) -> list/List TypeParam -> ast/Expr -> Option Kind
+known-head-kind: TypeContext -> list/List (String, UType) -> list/List TypeParam -> TypeExpr -> Option Kind
 known-head-kind kinds locals params syntax = case syntax of
   TName sp name -> case lookup name locals of
     Some value -> Some (type-kind value)
     None -> case annotated-parameter-kind name params of Some kind -> Some kind; None -> context-kind name kinds
   other -> None
 #[diverges]
-constructor-arity-in: TypeContext -> list/List (String, UType) -> list/List TypeParam -> String -> Nat -> ast/Expr -> Nat
+constructor-arity-in: TypeContext -> list/List (String, UType) -> list/List TypeParam -> String -> Nat -> TypeExpr -> Nat
 constructor-arity-in kinds locals params sought expected syntax = case syntax of
   TName sp name -> if name == sought then expected else 0
   TApp sp head spine -> case source-type-application head spine of
@@ -701,17 +701,17 @@ constructor-arity-in kinds locals params sought expected syntax = case syntax of
   TForall sp binders body -> if elem sought (parameter-names-for-check (forall-params-of binders)) then 0 else constructor-arity-in kinds locals params sought expected body
   other -> 0
 #[diverges]
-constructor-arity-arguments: TypeContext -> list/List (String, UType) -> list/List TypeParam -> String -> Option Kind -> list/List ast/Expr -> Nat
+constructor-arity-arguments: TypeContext -> list/List (String, UType) -> list/List TypeParam -> String -> Option Kind -> list/List TypeExpr -> Nat
 constructor-arity-arguments kinds locals params sought head arguments = case arguments of
   [] -> 0
   first : rest -> case head of
     Some (KFun domain result) -> max-arity (constructor-arity-in kinds locals params sought (flat-kind-arity domain) first) (constructor-arity-arguments kinds locals params sought (Some result) rest)
     other -> max-arity (constructor-arity-in kinds locals params sought 0 first) (constructor-arity-arguments kinds locals params sought None rest)
-constructor-kind-syntax: Span -> Nat -> ast/Expr
+constructor-kind-syntax: Span -> Nat -> TypeExpr
 constructor-kind-syntax sp arity = if arity == 0 then TName sp "Type" else TFun sp (TName sp "Type") (constructor-kind-syntax sp (arity - 1))
 -- Only lexical row-tail occurrences determine an unannotated Row binder.
 -- Explicit kinds still pass through the ordinary conversion checks.
-row-parameter-names: ast/Expr -> list/List String
+row-parameter-names: TypeExpr -> list/List String
 row-parameter-names syntax = case syntax of
   TRow sp labels tail -> row-parameter-names labels <> tail
   TFun sp a b -> row-parameter-names a <> row-parameter-names b
@@ -729,9 +729,9 @@ row-parameter-names syntax = case syntax of
   other -> []
 remove-row-parameters: list/List String -> list/List String -> list/List String
 remove-row-parameters bound names = filter (\name -> bool/not (elem name bound)) names
-inferred-forall-parameters: TypeContext -> list/List (String, UType) -> list/List TypeParam -> ast/Expr -> list/List TypeParam
+inferred-forall-parameters: TypeContext -> list/List (String, UType) -> list/List TypeParam -> TypeExpr -> list/List TypeParam
 inferred-forall-parameters kinds locals params body = infer-forall-parameters kinds locals params params body
-infer-forall-parameters: TypeContext -> list/List (String, UType) -> list/List TypeParam -> list/List TypeParam -> ast/Expr -> list/List TypeParam
+infer-forall-parameters: TypeContext -> list/List (String, UType) -> list/List TypeParam -> list/List TypeParam -> TypeExpr -> list/List TypeParam
 infer-forall-parameters kinds locals all remaining body = case remaining of
   [] -> []
   p : rest -> (case p of
@@ -769,7 +769,7 @@ param-carrier-locals kinds ps = case ps of
           None -> more
       None -> more
 
-is-type-expr-bool: ast/Expr -> Bool
+is-type-expr-bool: TypeExpr -> Bool
 is-type-expr-bool ty = case ty of TName _ name -> name == "Bool"; other -> False
 
 checked-class-type: list/List (String, Kind) -> UType -> Bool
@@ -778,9 +778,9 @@ checked-class-type classes ty = valid-type ty && kind-equal (type-kind ty) KType
   None -> False)
 class-head-kind: UType -> Kind -> Bool
 class-head-kind ty expected = case ty of UCon name kind -> kind-equal kind expected; UApp f x -> class-head-kind f expected; other -> False
-quantifiers-ok: ast/Expr -> Bool
+quantifiers-ok: TypeExpr -> Bool
 quantifiers-ok qs = case qs of TQuantifier s name only k rest -> quantifier-tail rest; other -> False
-quantifier-tail: ast/Expr -> Bool
+quantifier-tail: TypeExpr -> Bool
 quantifier-tail qs = case qs of TQuantifiersEnd s -> True; TQuantifier s name only k rest -> quantifier-tail rest; other -> False
 -- Unannotated variables used by kernel capabilities or effect labels have
 -- kind Region. This does not bind otherwise free names in a using context.
@@ -791,7 +791,7 @@ region-parameters ps regions = case ps of
 
 -- | Infer a region argument from an already checked nominal constructor kind.
 -- Explicit parameter kinds remain authoritative and are checked during conversion.
-nominal-region-arguments: TypeContext -> list/List TypeParam -> Kind -> ast/Expr -> list/List String
+nominal-region-arguments: TypeContext -> list/List TypeParam -> Kind -> TypeExpr -> list/List String
 nominal-region-arguments kinds params kind arguments = case arguments of
   TArg sp value rest -> case kind of
     KFun domain result ->
@@ -806,7 +806,7 @@ unshadowed-region-names names bound = filter (\name -> bool/not (elem name bound
 
 -- | Follow region positions through nominal applications, function fields and tuples.
 -- A nested forall shadows names instead of changing the enclosing family's parameters.
-nominal-region-names: TypeContext -> list/List TypeParam -> ast/Expr -> list/List String
+nominal-region-names: TypeContext -> list/List TypeParam -> TypeExpr -> list/List String
 nominal-region-names kinds params syntax = case syntax of
   TApp sp head arguments ->
     (case known-head-kind kinds [] params head of
@@ -824,7 +824,7 @@ nominal-region-names kinds params syntax = case syntax of
   TForall sp binders body -> unshadowed-region-names (nominal-region-names kinds params body) (parameter-names-for-check (forall-params-of binders))
   other -> []
 
-row-region-names: TypeContext -> list/List TypeParam -> ast/Expr -> list/List String
+row-region-names: TypeContext -> list/List TypeParam -> TypeExpr -> list/List String
 row-region-names kinds params labels = case labels of
   TArg at (TApp sp (TName head name) (TArg pos (TName arg region) (TArgsEnd end))) rest | symbolic-effect-name kinds name ->
     region : (row-region-names kinds params rest)
@@ -833,15 +833,15 @@ row-region-names kinds params labels = case labels of
 
 -- | Infer a family's parameters across all of its defining signatures.
 -- Explicit annotations and nested forall binders retain their lexical scope.
-inferred-owner-parameters: TypeContext -> list/List TypeParam -> list/List ast/Expr -> list/List TypeParam
+inferred-owner-parameters: TypeContext -> list/List TypeParam -> list/List TypeExpr -> list/List TypeParam
 inferred-owner-parameters kinds params signatures = case params of
   [] -> []
   other -> let body = type-arg-spine zero signatures in
     inferred-forall-parameters kinds [] (region-parameters params (region-names body)) body
-inferred-data-parameters: TypeContext -> list/List TypeParam -> list/List (String, ast/Expr) -> list/List TypeParam
+inferred-data-parameters: TypeContext -> list/List TypeParam -> list/List (String, TypeExpr) -> list/List TypeParam
 inferred-data-parameters kinds params constructors =
   inferred-owner-parameters kinds params (map (\entry -> case entry of (name, annotation) -> annotation) constructors)
-region-names: ast/Expr -> list/List String
+region-names: TypeExpr -> list/List String
 region-names ty = case ty of
   TApp s (TName h name) (TArg a (TName r region) (TArg b carrier (TArgsEnd end))) ->
     if elem name ["Ref", "Mut", "Later"] then region : (region-names carrier)
@@ -867,7 +867,7 @@ region-names ty = case ty of
   TSigma s name dom body -> region-names dom <> region-names body
   TList s elems -> region-names elems
   other -> []
-latent-regions: ast/Expr -> list/List String
+latent-regions: TypeExpr -> list/List String
 latent-regions ty = case ty of
   TFun s a b -> latent-regions a <> latent-regions b
   TFunEff s a row b -> latent-regions a <> region-names row <> latent-regions b
@@ -909,7 +909,7 @@ lookup-promoted-fn-in kinds name =
         Some arity -> Some (name, arity, name == "data/list.length" || name == "length")
         None -> None
 
-is-promoted-length-call: TypeContext -> list/List (String, UType) -> String -> ast/Expr -> Bool
+is-promoted-length-call: TypeContext -> list/List (String, UType) -> String -> TypeExpr -> Bool
 is-promoted-length-call kinds locals name args =
   if bool/not (name == "length" || canonical-identity name == "data/list.length") then False
   else case args of
@@ -939,12 +939,12 @@ parse-decimal-bytes bs idx acc =
     else None
   else Some acc
 
-row-effect-names: ast/Expr -> list/List String
+row-effect-names: TypeExpr -> list/List String
 row-effect-names row = case row of
   TRow _ labels _ -> row-labels-names labels
   other -> []
 
-row-labels-names: ast/Expr -> list/List String
+row-labels-names: TypeExpr -> list/List String
 row-labels-names labels = case labels of
   TArg _ (TName _ name) rest -> (diagnostic-member-name name) : (row-labels-names rest)
   TArg _ (TApp _ (TName _ name) _) rest -> (diagnostic-member-name name) : (row-labels-names rest)
@@ -971,7 +971,7 @@ compile-promoted-binop op =
   _ -> None
 
 #[diverges]
-compile-type-expr-to-pexpr: list/List String -> ast/Expr -> Option PExpr
+compile-type-expr-to-pexpr: list/List String -> TypeExpr -> Option PExpr
 compile-type-expr-to-pexpr locals ty = case ty of
   TName _ name ->
     if elem name locals then Some (PEVar name)
@@ -1000,7 +1000,7 @@ compile-type-expr-to-pexpr locals ty = case ty of
   other -> None
 
 #[diverges]
-compile-type-exprs-to-pexprs: list/List String -> list/List ast/Expr -> Option PExprList
+compile-type-exprs-to-pexprs: list/List String -> list/List TypeExpr -> Option PExprList
 compile-type-exprs-to-pexprs locals ts = case ts of
   [] -> Some PEEnd
   first : rest -> case compile-type-expr-to-pexpr locals first of
@@ -1008,7 +1008,7 @@ compile-type-exprs-to-pexprs locals ts = case ts of
     None -> None
 
 #[diverges]
-compile-type-list-to-pexpr: list/List String -> list/List ast/Expr -> Option PExpr
+compile-type-list-to-pexpr: list/List String -> list/List TypeExpr -> Option PExpr
 compile-type-list-to-pexpr locals ts = case ts of
   [] -> Some (PECon promoted-nil-name PEEnd)
   first : rest -> case compile-type-expr-to-pexpr locals first of
@@ -1038,7 +1038,7 @@ resolve-parent-carrier kinds parent =
             Some k -> UCon mg k
             None -> UCon parent KType
 
-read-import-scheme: String -> Option ast/Expr
+read-import-scheme: String -> Option TypeExpr
 read-import-scheme text = case parse-scheme "resolved-interface" (to-bytes text) of
   Parsed ty [] -> Some ty
   other -> None
@@ -1083,7 +1083,7 @@ root-name ty = case ty of UCon name k -> Some name; URefineFormer name ids body 
 -- | Find recursive nominal occurrences through all structural carrier wrappers relevant to positivity.
 requirement-free-parameters: list/List Requirement -> list/List Nat
 requirement-free-parameters requirements = concat-map (\r -> type-free-bound (r.ty)) requirements
-ctor-has-type-universe-field: ast/Expr -> Bool
+ctor-has-type-universe-field: TypeExpr -> Bool
 ctor-has-type-universe-field ty = case ty of
   TForall _ _ body -> ctor-has-type-universe-field body
   TFun _ (TName _ name) rest -> name == "Type" || ctor-has-type-universe-field rest
@@ -1093,7 +1093,7 @@ ctor-has-type-universe-field ty = case ty of
   TBound _ _ _ rest -> ctor-has-type-universe-field rest
   other -> False
 -- | Check constructor result family and field positivity against the same authoritative context.
-filter-quants-not-in-forall: ast/Expr -> list/List Quant -> list/List Quant
+filter-quants-not-in-forall: TypeExpr -> list/List Quant -> list/List Quant
 filter-quants-not-in-forall ty qs = case ty of
   TForall _ binders _ -> filter-quants-excluding (parameter-names-for-check (forall-params-of binders)) qs
   other -> qs
@@ -1188,7 +1188,7 @@ quant-names qs = map (\q -> case q of Quant id name kind only -> name) qs
 data RecordShape = {
   field0: String,
   field1: list/List String,
-  field2: Option (list/List (String, ast/Expr)),
+  field2: Option (list/List (String, TypeExpr)),
 }
 data RecordIndex = {
   records: HashMap String RecordShape,
@@ -1220,7 +1220,7 @@ codata-name: String -> TypeContext -> Bool
 codata-name name kinds = case hash-map-lookup name (context-records kinds) of
   Some (RecordShape owner fields observations) -> is-some observations
   None -> False
-predicate-syntax-in: TypeContext -> ast/Expr -> Bool
+predicate-syntax-in: TypeContext -> TypeExpr -> Bool
 predicate-syntax-in kinds syntax = case syntax of
   TApp _ (TName _ "Finite") _ -> case context-kind "Finite" kinds of
     Some (KFun KType KType) -> False
@@ -1228,7 +1228,7 @@ predicate-syntax-in kinds syntax = case syntax of
   other -> predicate-syntax syntax
 kind-result: Kind -> Kind
 kind-result k = case k of KFun _ b -> kind-result b; other -> k
-bv-type-expr-carrier: TypeContext -> ast/Expr -> Option UType
+bv-type-expr-carrier: TypeContext -> TypeExpr -> Option UType
 bv-type-expr-carrier kinds ty = case ty of
   TName _ nm ->
     if elem nm ["Bool", "I8", "I16", "I32", "I64", "I128", "Isize", "U8", "U16", "U32", "U64", "U128", "Usize", "Nat", "Int", "Unit"] then
@@ -1245,13 +1245,13 @@ bv-type-expr-carrier kinds ty = case ty of
 -- | The word a signature position carries: a named parameter `(x: U32)`
 -- carries its type, and a refined result `{ r: U64 | p }` carries the type
 -- it refines. The refinement is a fact about the result, not another word.
-bv-sig-carrier: TypeContext -> Bool -> ast/Expr -> Option UType
+bv-sig-carrier: TypeContext -> Bool -> TypeExpr -> Option UType
 bv-sig-carrier kinds result ty = case ty of
   TBound _ _ inner (TBoundsEnd _) -> bv-type-expr-carrier kinds inner
   TRefined _ _ inner | result -> bv-sig-carrier kinds False inner
   other -> bv-type-expr-carrier kinds ty
 
-bv-sig-arrow-parts: TypeContext -> ast/Expr -> Option (list/List UType, UType)
+bv-sig-arrow-parts: TypeContext -> TypeExpr -> Option (list/List UType, UType)
 bv-sig-arrow-parts kinds ty = case ty of
   TFun _ dom cod ->
     case bv-sig-carrier kinds False dom of
@@ -1270,7 +1270,7 @@ bv-sig-arrow-parts kinds ty = case ty of
       Some ret -> Some ([], ret)
       None -> None
 
-bv-record-field-carriers: TypeContext -> list/List (String, ast/Expr) -> Option (list/List UType)
+bv-record-field-carriers: TypeContext -> list/List (String, TypeExpr) -> Option (list/List UType)
 bv-record-field-carriers kinds fs = case fs of
   [] -> Some []
   (_, fty) : rest ->
@@ -1298,7 +1298,7 @@ bv-fn-kind arity ret =
   if arity == 0 then value-kind ret
   else KFun KType (bv-fn-kind (saturating-sub arity 1) ret)
 
-predicate-carrier: TypeContext -> list/List (String, UType) -> ast/Expr -> Option UType
+predicate-carrier: TypeContext -> list/List (String, UType) -> TypeExpr -> Option UType
 predicate-carrier kinds locals syntax = case syntax of
   TName s name -> case lookup name locals of
     Some ty -> value-carrier (type-kind ty)
@@ -1344,12 +1344,12 @@ merge-predicate-carriers first second = case (first, second) of
     else Some (if predicate-math-carrier a then b else a)
   (Some a, None) -> Some a
   other -> second
-predicate-comparison-carrier: TypeContext -> list/List (String, UType) -> ast/Expr -> ast/Expr -> UType
+predicate-comparison-carrier: TypeContext -> list/List (String, UType) -> TypeExpr -> TypeExpr -> UType
 predicate-comparison-carrier kinds locals first second = case merge-predicate-carriers (predicate-carrier kinds locals first) (predicate-carrier kinds locals second) of
   Some carrier -> if predicate-math-carrier carrier then
     (if same-type (predicate-base-carrier carrier) (primitive-type "Nat") then primitive-type "Nat" else primitive-type "Int") else carrier
   None -> primitive-type "Int"
-predicate-arithmetic-input: TypeContext -> list/List (String, UType) -> ast/Expr -> Bool
+predicate-arithmetic-input: TypeContext -> list/List (String, UType) -> TypeExpr -> Bool
 predicate-arithmetic-input kinds locals syntax = case syntax of
   TApp sp (TName at name) arguments -> elem name ["SizeOf", "AlignOf", "OffsetOf"] || index-observer-name name kinds || string-length-binding name kinds || is-type-family-in name (context-type-families kinds) || is-promoted-length-call kinds locals name arguments || (case lookup-promoted-fn-in kinds name of Some (_, _, True) -> True; other -> False) || (case context-total-observation name kinds of
     Some binding -> elem (total-result (binding-function binding)) ["Nat", "Int"]
