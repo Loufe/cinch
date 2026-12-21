@@ -517,7 +517,7 @@ impl PromotedEnv {
             NativeBuiltin::ListLength,
         );
         add(
-            "data/list.list-length",
+            "data/list.length-nat",
             vec!["a"],
             vec![list_ty(a.clone())],
             Ty::Nat,
@@ -641,7 +641,7 @@ impl PromotedEnv {
             NativeBuiltin::ListProduct,
         );
         add(
-            "data/string.string-concat",
+            "data/string.concat",
             vec![],
             vec![str_ty.clone(), str_ty.clone()],
             str_ty.clone(),

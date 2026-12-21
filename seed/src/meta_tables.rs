@@ -122,7 +122,7 @@ pub fn deterministic_synthetic_symbol(
 //
 // The compiler names a declaration by its global identity, the declaring
 // module and the member joined by a dot (`Main.compute`,
-// `data/reflect.module-path`). That spelling stays inside the compiler. A
+// `data/reflect.path`). That spelling stays inside the compiler. A
 // meta `Symbol` spells the same declaration the way a tick literal does,
 // module path segments then the member, all slash separated
 // (`'Main/compute`, `'data/reflect/module-path`), so a rule can compare a

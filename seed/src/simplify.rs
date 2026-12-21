@@ -1168,9 +1168,9 @@ fn eval_domain_depth(e: &Core, scope: &Scope, tables: &Tables, depth: u8) -> Opt
                     "cinch.runtime.bytesLenI64"
                     | "cinch.runtime.arrayLenI64"
                     | "cinch.runtime.natToI64"
-                    | "data/bytes.bytes-len-i64"
-                    | "data/nat.nat-to-i64" => return Some(IntDomain::nonneg_i64()),
-                    "data/bytes.bytes-get-u8" | "data/bytes.bytes-get-u8-at" => {
+                    | "data/bytes.len-i64"
+                    | "data/nat.to-i64" => return Some(IntDomain::nonneg_i64()),
+                    "data/bytes.get-u8" | "data/bytes.get-u8-at" => {
                         return IntDomain::for_scalar(Scalar::U8);
                     }
                     _ => {}

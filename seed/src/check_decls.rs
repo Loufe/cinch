@@ -23471,9 +23471,9 @@ impl Checker {
                 ECore::Prim(PrimOp::Nat(NatOp::Div)) => Some(("/", lhs, rhs)),
                 ECore::Prim(PrimOp::Nat(NatOp::Rem)) => Some(("%", lhs, rhs)),
                 ECore::Global(gid, _) => match gid.as_str() {
-                    "data/nat.nat-sub" => Some(("-", lhs, rhs)),
-                    "data/nat.nat-div" => Some(("/", lhs, rhs)),
-                    "data/nat.nat-rem" => Some(("%", lhs, rhs)),
+                    "data/nat.sub" => Some(("-", lhs, rhs)),
+                    "data/nat.div" => Some(("/", lhs, rhs)),
+                    "data/nat.rem" => Some(("%", lhs, rhs)),
                     _ => None,
                 },
                 ECore::DictProj(dict, slot, _, ty) => {

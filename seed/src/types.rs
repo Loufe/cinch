@@ -1467,7 +1467,7 @@ impl Spell for ITerm {
             ITerm::Fn(n) => {
                 // The baked measure vocabulary reads as its spelling
                 // (`length xs > 100`, never `<builtin>.length xs > 100`).
-                let n = if n == BYTE_LENGTH_INDEX { "data/bytes.bytes-len" }
+                let n = if n == BYTE_LENGTH_INDEX { "data/bytes.len" }
                     else { n.strip_prefix("<builtin>.").unwrap_or(n) };
                 write!(f, "{n}")
             }
