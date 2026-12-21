@@ -107,3 +107,29 @@ fn an_undetermined_field_access_is_reported_by_its_field() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn construction_suggests_up_to_three_unwritten_fields_one_edit_away() {
+    let source = |case| common::cinch_corpus::source("record_fields", case);
+    for (case, expected) in [
+        ("field_typo_transpose", Some("did you mean `first-name`?")),
+        ("field_typo_insert", Some("did you mean `first-name`?")),
+        ("field_typo_delete", Some("did you mean `first-name`?")),
+        ("field_typo_substitute", Some("did you mean `first-name`?")),
+        ("field_typo_suffix", Some("did you mean `first-name`?")),
+        ("field_typo_ambiguous", Some("did you mean one of `code`, `cone`?")),
+        ("field_typo_many_matches", Some("did you mean one of `core`, `code`, `cone`?")),
+        ("field_typo_already_written", Some("did you mean `cone`?")),
+        ("field_typo_no_match", None),
+        ("field_typo_short", None),
+    ] {
+        let diagnostic =
+            common::source_frontend::check_sources(source(case), "Main.cinch").unwrap_err();
+        assert!(diagnostic.contains("unknown record field"), "{case}: {diagnostic}");
+        match expected {
+            Some(hint) => assert!(diagnostic.contains(hint), "{case}: {diagnostic}"),
+            None => assert!(!diagnostic.contains("did you mean"), "{case}: {diagnostic}"),
+        }
+    }
+    assert_eq!(common::source_frontend::run_source(source("field_typo_corrected")), Ok(0));
+}
