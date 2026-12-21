@@ -27,8 +27,9 @@ import cinch/runtime-ir/ownership (request-tuple-shape, SwitchJoin, alternatives
 import cinch/runtime-ir/array (all-clause-patterns-irrefutable, allocate-knots, args-have-frame-borrowed, clear-knots, cpr-agg-type, cpr-plan, function-is-multiversion, inline-admitted, inline-depth, parameter-locals, parameter-value, pop-inline, push-inline, release-terms, runtime-source-position, runtime-source-restore, wide-knot, ww-flatten-args, ww-param-llvms)
 import cinch/runtime-ir/foreign (move-result-inputs, reset-discards, CsrPlan, CsrArm, FoldCase, cpr-emit-extract, cpr-release-fields, csr-agg-type, csr-test-first, csr-emit-extract-words, csr-plan, ev-fresh-id, fold-alternatives, fold-field-locals, inline-scrutinee, known-constructor-fields, poly-class-positions, select-positions, vector-index, with-writer-rigids, writer-rigids, zip-classes, fold-field-roots)
 import cinch/runtime-ir/alloc (ExprHooks, eval-borrow-args, allocate, allocate-typed, allocate-typed-fields, bundled-let, concrete-ctor-descriptor, demand-worker, emit-memcmp-eq, match-fields-for, match-parameters-for, match-pattern-with-tag, request-demand, runtime-source-inline, specialize-local)
+import cinch/runtime-ir/decision-tree (dtree-compile-expr, tuple-root-types)
 
-export FieldMove (..), branch, case-value-mode, case-value-mode-u, decision-constructor, decision-expression, emit-reset-reuse, evaluate-move, fold-known-case, inline-call, knot-expression, match-alternative, match-alternative-with-tag, match-clause, match-clause-info, move-field, poly-components, poly-project, tuple, worker-result
+export FieldMove (..), branch, case-dtree-roots, case-value-mode, case-value-mode-u, decision-constructor, decision-expression, emit-reset-reuse, evaluate-move, fold-known-case, inline-call, knot-expression, match-alternative, match-alternative-with-tag, match-clause, match-clause-info, move-field, poly-components, poly-project, tuple, worker-result
 export late-case, reset-reuse-arm
 export CaseInput (..), input-roots, match-input, tuple-input, case-input-value
 
@@ -472,9 +473,12 @@ case-value-mode-u-inner hooks definitions locals w ty value owned is-uniq altern
                   Some (items, def-opt) | list-length items >= 3 -> (string-switch-value hooks) definitions locals one ty value owned base items def-opt
                   other -> (case-chain hooks) definitions locals one ty value owned alternatives)
               else
-                (case collect-tag-groups one alternatives [] of
-                  Some (groups, def-opt) | list-length groups >= 3 -> (case-grouped-switch hooks) definitions locals one ty value owned base groups def-opt
-                  other -> (case-chain hooks) definitions locals one ty value owned alternatives)
+                (case try-case-dtree hooks definitions locals one (WordInput None ty value owned) "i64" alternatives of
+                  Some compiled -> compiled
+                  None ->
+                    case collect-tag-groups one alternatives [] of
+                      Some (groups, def-opt) | list-length groups >= 3 -> (case-grouped-switch hooks) definitions locals one ty value owned base groups def-opt
+                      other -> (case-chain hooks) definitions locals one ty value owned alternatives)
 -- A case that only destructures a tuple of local words can read those
 -- words directly. Keep the enclosing locals alive through every guard and
 -- failed row. A pattern binding the whole tuple still needs the object.
@@ -534,19 +538,60 @@ match-input input pat body locals failed w = case input of
     ([unused], rebuilt, ready) | pattern-is-dead (Some rebuilt) unused -> (ready, [], rebuilt)
     other -> (refuse w (Span 0 0 1 1) "missing checked tuple pattern", [], body)
 
+zip-root-types: List UType -> List String -> Option (List (UType, String))
+zip-root-types ts ws = case (ts, ws) of
+  ([], []) -> Some []
+  (t : tre, w : wre) -> case zip-root-types tre wre of
+    Some more -> Some ((t, w) : more)
+    None -> None
+  other -> None
+
+case-dtree-roots: CaseInput -> CoreTerm -> Option (Option String, List (UType, String))
+case-dtree-roots input alternatives = case input of
+  WordInput hoisted ty value _ -> Some (hoisted, [(ty, value)])
+  TupleInput words -> case tuple-root-types alternatives of
+    Some ts -> (case zip-root-types ts words of
+      Some pairs -> Some (None, pairs)
+      None -> None)
+    None -> None
+
+try-case-dtree: ExprHooks -> List CoreDefinition -> List Local -> Writer -> CaseInput -> String -> CoreTerm -> Option (Writer, String)
+try-case-dtree hooks definitions locals w input result-ty alternatives =
+  case case-dtree-roots input alternatives of
+    None -> None
+    Some (hoisted-tag, roots) ->
+      let leaf-locals = input-roots input locals
+          eval-arm = \arm-ls w0 fail-lbl body ->
+            case (guarded-expression hooks) definitions arm-ls w0 fail-lbl body of
+              (done, result) ->
+                let cleaned = case input of WordInput _ ty value True -> count-op False ty value done; other -> done
+                in (cleaned, result)
+      in dtree-compile-expr eval-arm locals w hoisted-tag roots leaf-locals result-ty alternatives
+
 -- The chain tests one alternative at a time and delivers each taken arm's
 -- value into an SSA `phi` at `casejoin` (zero `%slot = alloca`).
 case-chain: ExprHooks -> List CoreDefinition -> List Local -> Writer -> UType -> String -> Bool -> CoreTerm -> (Writer, String)
 case-chain hooks definitions locals w ty value owned alternatives =
-  let (ready-w, hoisted) =
-        if count-boxed-ctor-arms w alternatives >= 2 then
-          (case constructor-tag-for w ty value of (loaded, tag) -> (loaded, Some tag))
-        else (w, None) in
-  (case-input-value hooks) definitions locals ready-w (WordInput hoisted ty value owned) alternatives
+  let result-ty = alternatives-llvm w alternatives
+      unhoisted = WordInput None ty value owned
+  in case try-case-dtree hooks definitions locals w unhoisted result-ty alternatives of
+    Some compiled -> compiled
+    None ->
+      let (ready-w, hoisted) =
+            if count-boxed-ctor-arms w alternatives >= 2 then
+              (case constructor-tag-for w ty value of (loaded, tag) -> (loaded, Some tag))
+            else (w, None)
+      in case-input-value-linear hooks definitions locals ready-w (WordInput hoisted ty value owned) result-ty alternatives
 
 case-input-value: ExprHooks -> List CoreDefinition -> List Local -> Writer -> CaseInput -> CoreTerm -> (Writer, String)
 case-input-value hooks definitions locals w input alternatives =
   let result-ty = alternatives-llvm w alternatives in
+  case try-case-dtree hooks definitions locals w input result-ty alternatives of
+    Some compiled -> compiled
+    None -> case-input-value-linear hooks definitions locals w input result-ty alternatives
+
+case-input-value-linear: ExprHooks -> List CoreDefinition -> List Local -> Writer -> CaseInput -> String -> CoreTerm -> (Writer, String)
+case-input-value-linear hooks definitions locals w input result-ty alternatives =
   let (two, joined) = fresh w "casejoin" in
   case (case-rows hooks) input definitions locals two joined alternatives [] of
     (finished, incoming) -> emit-phi-join finished joined result-ty incoming
