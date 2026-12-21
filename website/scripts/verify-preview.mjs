@@ -118,9 +118,10 @@ assert(page(fileAt('downloads/index.html')).links.includes('https://github.com/i
 const archives = fileAt('downloads/files');
 assert(!existsSync(archives) || !readdirSync(archives).some((name) => name.endsWith('.zip')), 'sample archives must not be published');
 const repository = 'https://github.com/iand675/cinch';
-for (const file of [fileAt('index.html'), fileAt('downloads/index.html'), fileAt('packages/index.html'), ...filesUnder(fileAt('learn'), '.html')]) {
+for (const file of [fileAt('index.html'), fileAt('documentation/index.html'), fileAt('downloads/index.html'), fileAt('packages/index.html'), ...filesUnder(fileAt('learn'), '.html')]) {
   const { links } = page(file);
   assert(links.includes(repository));
+  assert(links.includes('https://discuss.cinch.systems/'), `Missing Community link in ${file}`);
   assert(links.includes('/downloads/') && links.includes('/packages/'));
 }
 console.log(`Checked ${pages.length} package/download pages, ${links} local links, catalogue routes, nightly download wiring, and shared navigation.`);
