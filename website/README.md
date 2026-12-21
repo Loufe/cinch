@@ -76,7 +76,7 @@ npm run verify:playground
 
 ## Packages catalogue and nightly downloads
 
-- **`/packages/`:** statically generated at build time from `CINCH_CATALOGUE_REGISTRY` (default `http://127.0.0.1:8787`; pass `CINCH_CATALOGUE_OFFLINE=1` for an explicit offline build). Falls back to `src/data/catalogue-snapshot.json` when the registry is unreachable (refresh with `npm run catalogue:snapshot` after a live build; test end-to-end with `node scripts/verify-catalogue.mjs`). `.github/workflows/catalogue-refresh.yml` triggers the Vercel deploy hook daily.
+- **`/packages/`:** statically generated at build time from `CINCH_CATALOGUE_REGISTRY` (default `http://127.0.0.1:8787`; pass `CINCH_CATALOGUE_OFFLINE=1` for an explicit offline build). Falls back to `src/data/catalogue-snapshot.json` when the registry is unreachable (refresh with `npm run catalogue:snapshot` after a live build; test end-to-end with `node scripts/verify-catalogue.mjs`). `.github/workflows/website.yml` triggers the Vercel deploy hook daily.
 - **`/downloads/`:** reads complete GitHub nightly prereleases (Linux x86-64, Linux ARM64, macOS Apple Silicon Stage 3 standalone binaries with SHA-256 sidecars) at build time and refreshes from GitHub in the browser on page load.
 
 ## Deployment

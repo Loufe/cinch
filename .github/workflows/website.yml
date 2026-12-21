@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
     paths:
+      - "BUCK"
+      - ".buckconfig"
+      - "ci/**"
+      - "registry/**"
+      - "infra/**"
+      - "flake.nix"
+      - "flake.lock"
       - "website/**"
       - "!website/design/**"
       - "!website/screenshots/**"
@@ -19,6 +26,13 @@ on:
       - ".github/workflows/website.yml"
   pull_request:
     paths:
+      - "BUCK"
+      - ".buckconfig"
+      - "ci/**"
+      - "registry/**"
+      - "infra/**"
+      - "flake.nix"
+      - "flake.lock"
       - "website/**"
       - "!website/design/**"
       - "!website/screenshots/**"
@@ -32,44 +46,50 @@ on:
       - "tooling/editors/vscode/syntaxes/cinch.tmLanguage.json"
       - "tooling/tests/test_install_sh.sh"
       - ".github/workflows/website.yml"
+  schedule:
+    - cron: "17 6 * * *"
   workflow_dispatch:
+    inputs:
+      refresh:
+        description: Trigger the production catalogue refresh
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: website-${{ github.ref }}
+  group: website-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   check-and-build:
+    if: github.event_name != 'schedule' && inputs.refresh != true
     name: Astro check, build, and preview audit
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: website
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Verify Vercel ignore-step logic
-        run: bash scripts/test-vercel-ignore.sh
-      - name: Verify public install.sh script
-        run: sh ../tooling/tests/test_install_sh.sh
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: website/.node-version
           cache: npm
           cache-dependency-path: website/package-lock.json
-      - name: Install dependencies
-        run: npm ci
-      - name: Typecheck Astro and content schemas
-        run: npm run check
-      - name: Build static site
-        run: npm run build
-      - name: Audit built routes, links, downloads, and search
-        run: |
-          npm run verify:preview
-          npm run verify:downloads
-          npm run verify:hoogle
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - name: Verify the registry, website and NixOS configuration
+        run: ci/buck web
+
+  rebuild:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.refresh == true)
+    runs-on: ubuntu-latest
+    env:
+      VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+    steps:
+      - name: Trigger the Vercel production build
+        if: env.VERCEL_DEPLOY_HOOK_URL != ''
+        run: curl -fsS -X POST "$VERCEL_DEPLOY_HOOK_URL"
+      - name: Explain the missing hook
+        if: env.VERCEL_DEPLOY_HOOK_URL == ''
+        run: echo "Set the VERCEL_DEPLOY_HOOK_URL repository secret to refresh the live catalogue."
