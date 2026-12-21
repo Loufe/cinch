@@ -39,7 +39,7 @@ export MacroNamespaces (..), lookup-macro, macro-namespaces, mutation-source-spe
 export ResolutionCache, empty-resolution-cache, prepare-resolution-cache, add-resolution-scope
 export PreparedScope (..), prepare-interface-scope, prepare-admitted-resolution-with, prepare-admitted-resolution, render-cycle, resolve-admitted-signature-overlays
 export resolve-checked-mutation-selector, resolve-overlay-with, resolve-program, resolve-program-with
-export resolve-signature-overlays, source-import-closure, stage-operation-available, unshadowed-interfaces
+export resolve-signature-overlays, shadows-admitted-interface, source-import-closure, stage-operation-available, unshadowed-interfaces
 
 build-scope: HashMap String Bool -> Module -> HashMap String Scoped -> List Binding -> List (String, LexicalScope) -> List LoadedInterface -> (Scoped, List (String, LexicalScope), List Diagnostic)
 build-scope all-sources m done base earlier checked =
@@ -1353,7 +1353,7 @@ finish-resolution: Program -> Span -> List Module -> HashMap String Bool -> Opti
 finish-resolution p sp modules sources prepared resolution headers base = case resolution of
   (done, indexed, []) ->
     let source-surfaces = (case prepared of Some package -> done; None -> source-scopes sources done) in
-    let (select, imported-records, imported-record-index) = resolution-declarations prepared done source-surfaces in
+    let (select, imported-records, imported-record-index) = resolution-declarations prepared sources done source-surfaces in
     let source-records = source-record-symbols modules in
     let records = source-records <> imported-records in
     let record-index = reference-index-from source-records imported-record-index in
@@ -1400,17 +1400,26 @@ finish-resolution p sp modules sources prepared resolution headers base = case r
             (Program sp [Module sp "Main" (decl-spine sp (contexts <> expanded))], errors <> slot-errors, retained)
   (done, indexed, errors) -> (p, errors, False)
 
-resolution-declarations: Option PreparedDeclarations -> List Scoped -> List Scoped -> (HashMap String Bool -> List Decl, List String, HashMap String Bool)
-resolution-declarations prepared done sources = case prepared of
+package-scopes: HashMap String Bool -> List Scoped -> List Scoped
+package-scopes sources done = case done of
+  [] -> []
+  s : rest -> if referenced (s.name) sources then package-scopes sources rest else s : (package-scopes sources rest)
+
+resolution-declarations: Option PreparedDeclarations -> HashMap String Bool -> List Scoped -> List Scoped -> (HashMap String Bool -> List Decl, List String, HashMap String Bool)
+resolution-declarations prepared sources-set done sources = case prepared of
   -- The only external declaration source resolution can synthesize is
   -- the staging primitive. Imported record declarations belong to the
   -- pinned package, while source record names come from the source AST.
   Some (PreparedDeclarations externals records indexed headers known scopes) -> let body = scoped-decls sources in
     let keep-all = has-native-proof-roots body in
     (\refs -> (if keep-all then prepared-externals-all externals else select-externals refs externals) <> body, records, indexed)
-  None -> let declarations = builtin-declarations <> scoped-decls done in
-    let records = imported-record-symbols declarations in
-    (\refs -> declarations, records, reference-index records)
+  None ->
+    let pkg-decls = builtin-declarations <> scoped-decls (package-scopes sources-set done)
+        body = scoped-decls sources
+        externals = prepare-externals pkg-decls
+        records = imported-record-symbols pkg-decls
+        keep-all = has-native-proof-roots body
+    in (\refs -> (if keep-all then prepared-externals-all externals else select-externals refs externals) <> body, records, reference-index records)
 
 -- A program that names the signature, one of its methods, or the host
 -- instance keeps the kernel declarations. The instance is named so a

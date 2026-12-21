@@ -1,5 +1,5 @@
 
-import cinch/ast (Program, Module, module-decls, module-name-index, Decl, DClass, strip-test-declarations)
+import cinch/ast (Program, Module, module-decls, module-name-index, Decl, DClass, DImport, DStage, DMacro, DDeclarationMacro, strip-test-declarations)
 import cinch/infer/body (ContractCache, empty-contract-cache)
 import cinch/check (check-and-retain, prepare-admitted-check-cached, check-and-retain-with-interfaces-tuned, prepare-admitted-check-dynamic)
 import cinch/elaboration (CheckedProgram, with-generated)
@@ -26,7 +26,7 @@ import cinch/object (RuntimeObject)
 import cinch/object/admission (RuntimeObjectConfig, read-runtime-object-config, runtime-object-input-files, admit-runtime-object-view, admit-runtime-object-package-client)
 import cinch/package-write (encode-interface-package)
 import cinch/parse (parse-program-with-index-tuned)
-import cinch/load (LoadedInterface, load-interface, validate-interface-set, ValidatedInterfaces, canonical-interface-validation)
+import cinch/load (LoadedInterface, load-interface, validate-interface-set, ValidatedInterfaces, canonical-interface-validation, narrow-validated-interfaces)
 import cinch/inputs (InterfaceInputs, read-client-interfaces, embedded-library-home, read-interface-inputs, interface-input-files, load-client-interface-inputs)
 import cinch/contracts (interface-headers, interface-fixity-headers)
 import cinch/resolve (ResolutionCache, empty-resolution-cache, prepare-admitted-resolution-with, resolve-program, resolve-program-with, prepare-admitted-resolution, resolve-overlay-with, unshadowed-interfaces)
@@ -258,17 +258,29 @@ compile-manifest-profile-mode inlining reclaim selection mode manifest source ir
 compile-manifest-profile-mode-tuned: forall r. CompileTuning -> Bool -> Bool -> Result String TargetProfile -> PipelineMode -> String -> String -> Path -> Path -> Path -> [IO r] Int
 compile-manifest-profile-mode-tuned tuning inlining reclaim selection mode manifest source ir exe report = case selection of
   Err message -> write-failure ir message pipeline-bad-args
-  Ok profile -> if interface-output-conflict mode ir manifest then pipeline-bad-args else case read-client-interfaces (mode == IrOnly) manifest of
-    Err message -> write-failure ir (string-concat "bootstrap.interfaces: " message) pipeline-interface-failed
-    Ok admitted ->
-      let interfaces = admitted.interfaces-members in
-      (case mode of
-        InterfacesOnly -> compile-source-interfaces-tuned tuning profile interfaces source ir
-        ObjectOnly -> pipeline-bad-args
-        EmitWithInterfaces -> pipeline-bad-args
-        other -> (case fs-read (path-from-string source) of
-          Err error -> pipeline-read-failed
-          Ok src -> after-parse-with-tuned tuning (effective-inlining tuning inlining) reclaim profile mode admitted source src (parse-for-tuning tuning source src (module-name-index (interface-fixity-headers interfaces))) ir exe report))
+  Ok profile -> if interface-output-conflict mode ir manifest then pipeline-bad-args else case mode of
+    ObjectOnly -> pipeline-bad-args
+    EmitWithInterfaces -> pipeline-bad-args
+    InterfacesOnly ->
+      if interface-output-conflict InterfacesOnly ir source then pipeline-bad-args
+      else case fs-read (path-from-string source) of
+        Err error -> case invalidate-interface-package (interface-output-path ir) of
+          Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-write-failed
+          Ok ready -> write-failure ir "bootstrap.export: cannot read source" pipeline-read-failed
+        Ok src -> case read-client-interfaces False manifest of
+          Err message -> write-failure ir (string-concat "bootstrap.interfaces: " message) pipeline-interface-failed
+          Ok admitted ->
+            let interfaces = admitted.interfaces-members in
+            case invalidate-interface-package (interface-output-path ir) of
+              Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-write-failed
+              Ok ready -> emit-source-interfaces-bytes-tuned tuning profile interfaces source src ir
+    other -> case fs-read (path-from-string source) of
+      Err error -> pipeline-read-failed
+      Ok src -> case read-client-interfaces (mode == IrOnly || mode == TypesOnly || mode == BodiesOnly || mode == EmitCore) manifest of
+        Err message -> write-failure ir (string-concat "bootstrap.interfaces: " message) pipeline-interface-failed
+        Ok admitted ->
+          let interfaces = admitted.interfaces-members in
+          after-parse-with-tuned tuning (effective-inlining tuning inlining) reclaim profile mode admitted source src (parse-for-tuning tuning source src (module-name-index (interface-fixity-headers interfaces))) ir exe report
 
 -- `debug` selects debug counting (`--rc-debug`): the emitted program's
 -- count operations call the runtime's checked out-of-line entries.
@@ -302,16 +314,18 @@ emit-admitted-object-client: forall r. Bool -> Bool -> Bool -> TargetProfile -> 
 emit-admitted-object-client inlining debug reclaim profile mode manifest object-config source ir =
   emit-admitted-object-client-tuned default-tuning inlining debug reclaim profile mode manifest object-config source ir
 emit-admitted-object-client-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> String -> String -> String -> Path -> [IO r, MVar] Int
-emit-admitted-object-client-tuned tuning inlining debug reclaim profile mode manifest object-config source ir = do
-  arena <- arena-new phase-arena-first-chunk
-  status <- case load-object-view mode reclaim (read-interface-inputs manifest) (read-runtime-object-config object-config) of
-    Err message -> write-failure ir message pipeline-interface-failed
-    Ok (checked, provider, metadata, object-path, code) ->
-      if not (provider-matches-profile metadata profile) then
-        write-failure ir "bootstrap.object: runtime object target mismatch" pipeline-interface-failed
-      else emit-object-client-tuned tuning inlining debug reclaim profile mode checked provider source ir
-  _ <- arena-leave arena
-  status
+emit-admitted-object-client-tuned tuning inlining debug reclaim profile mode manifest object-config source ir = case fs-read (path-from-string source) of
+  Err error -> write-failure ir "bootstrap.object: cannot read source" pipeline-read-failed
+  Ok src -> do
+    arena <- arena-new phase-arena-first-chunk
+    status <- case load-object-view mode reclaim (read-interface-inputs manifest) (read-runtime-object-config object-config) of
+      Err message -> write-failure ir message pipeline-interface-failed
+      Ok (checked, provider, metadata, object-path, code) ->
+        if not (provider-matches-profile metadata profile) then
+          write-failure ir "bootstrap.object: runtime object target mismatch" pipeline-interface-failed
+        else emit-object-client-bytes-tuned tuning inlining debug reclaim profile mode checked provider source src ir
+    _ <- arena-leave arena
+    status
 
 load-object-client: forall r. Bool -> Result String InterfaceInputs -> Result String RuntimeObjectConfig -> [IO r] Result String (ValidatedInterfaces, RuntimeObject, Json, String, Bytes)
 load-object-client reclaim references configuration = load-object-view EmitOnly reclaim references configuration
@@ -668,6 +682,12 @@ emit-object-client-tuned tuning inlining debug reclaim profile mode admitted pro
       headers = module-name-index (interface-fixity-headers interfaces)
   in emit-object-client-using-tuned tuning inlining debug reclaim profile mode True interfaces provider
     (\name src -> parse-for-tuning tuning name src headers) (prepare-object-client tuning profile admitted) source ir
+emit-object-client-bytes-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> ValidatedInterfaces -> RuntimeObject -> String -> Bytes -> Path -> [IO r] Int
+emit-object-client-bytes-tuned tuning inlining debug reclaim profile mode admitted provider source src ir =
+  let interfaces = admitted.interfaces-members
+      headers = module-name-index (interface-fixity-headers interfaces)
+  in emit-object-client-using-bytes-tuned tuning inlining debug reclaim profile mode True interfaces provider
+    (\name bytes -> parse-for-tuning tuning name bytes headers) (prepare-object-client tuning profile admitted) source src ir
 emit-object-client-using: forall r. Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> List LoadedInterface -> RuntimeObject -> (String -> Bytes -> ParseOutcome Program) -> (Bytes -> Program -> Result String CheckedProgram) -> String -> Path -> [IO r] Int
 emit-object-client-using inlining debug reclaim profile mode interfaces provider parse check source ir =
   emit-object-client-using-tuned default-tuning inlining debug reclaim profile mode True interfaces provider parse check source ir
@@ -738,20 +758,23 @@ emit-object-client-using-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool 
 emit-object-client-using-tuned tuning inlining debug reclaim profile mode save-build interfaces provider parse check source ir =
   case fs-read (path-from-string source) of
     Err error -> write-failure ir "bootstrap.object: cannot read source" pipeline-read-failed
-    Ok src -> case parse source src of
-      Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
-      Parsed program [] -> case target-and-meta-view-io source profile src program of
+    Ok src -> emit-object-client-using-bytes-tuned tuning inlining debug reclaim profile mode save-build interfaces provider parse check source src ir
+emit-object-client-using-bytes-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> Bool -> List LoadedInterface -> RuntimeObject -> (String -> Bytes -> ParseOutcome Program) -> (Bytes -> Program -> Result String CheckedProgram) -> String -> Bytes -> Path -> [IO r] Int
+emit-object-client-using-bytes-tuned tuning inlining debug reclaim profile mode save-build interfaces provider parse check source src ir =
+  case parse source src of
+    Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
+    Parsed program [] -> case target-and-meta-view-io source profile src program of
+      Err message -> write-failure ir message pipeline-check-refused
+      Ok view -> case check src view of
         Err message -> write-failure ir message pipeline-check-refused
-        Ok view -> case check src view of
-          Err message -> write-failure ir message pipeline-check-refused
-          Ok checked -> case mode of
-            IrOnly -> write-runtime-module ir (emit-specialized-client tuning view (\next-view -> check src next-view) (\c -> emit-target-program-tuned tuning profile inlining debug reclaim c (Some provider)) checked)
-            other -> let admitted = unshadowed-interfaces (view.modules) interfaces in
-              let entry = path-stem (path-from-string source)
-                  exported = export-interfaces-aliased-hashed checked admitted src
-              in case emit-proof-todo-warnings (elaboration-proof-todos (checked.elaboration)) of
-                _ -> after-object-client-hashed-tuned-with-view tuning profile inlining debug reclaim (mode == EmitWithInterfaces) save-build admitted provider view (\next-view -> check src next-view) checked entry exported ir
-      Parsed program errors -> write-failure ir (render-bundle (Bundle source src errors)) pipeline-parse-failed
+        Ok checked -> case mode of
+          IrOnly -> write-runtime-module ir (emit-specialized-client tuning view (\next-view -> check src next-view) (\c -> emit-target-program-tuned tuning profile inlining debug reclaim c (Some provider)) checked)
+          other -> let admitted = unshadowed-interfaces (view.modules) interfaces in
+            let entry = path-stem (path-from-string source)
+                exported = export-interfaces-aliased-hashed checked admitted src
+            in case emit-proof-todo-warnings (elaboration-proof-todos (checked.elaboration)) of
+              _ -> after-object-client-hashed-tuned-with-view tuning profile inlining debug reclaim (mode == EmitWithInterfaces) save-build admitted provider view (\next-view -> check src next-view) checked entry exported ir
+    Parsed program errors -> write-failure ir (render-bundle (Bundle source src errors)) pipeline-parse-failed
 
 checked-object-bytes-with-snapshots: HashMap String Bytes -> TargetProfile -> (String -> Bytes -> ParseOutcome Program) -> (Bytes -> Program -> Result String CheckedProgram) -> String -> Bytes -> Result (String, Int) (Program, CheckedProgram)
 checked-object-bytes-with-snapshots snapshots profile parse check source src = case parse source src of
@@ -1027,7 +1050,9 @@ compile-source-interfaces-tuned tuning profile interfaces source prefix =
 emit-source-interfaces-tuned: forall r. CompileTuning -> TargetProfile -> List LoadedInterface -> String -> Path -> [IO r] Int
 emit-source-interfaces-tuned tuning profile interfaces source prefix = case fs-read (path-from-string source) of
   Err error -> write-failure prefix "bootstrap.export: cannot read source" pipeline-read-failed
-  Ok src -> case parse-for-tuning tuning source src (module-name-index (interface-fixity-headers interfaces)) of
+  Ok src -> emit-source-interfaces-bytes-tuned tuning profile interfaces source src prefix
+emit-source-interfaces-bytes-tuned: forall r. CompileTuning -> TargetProfile -> List LoadedInterface -> String -> Bytes -> Path -> [IO r] Int
+emit-source-interfaces-bytes-tuned tuning profile interfaces source src prefix = case parse-for-tuning tuning source src (module-name-index (interface-fixity-headers interfaces)) of
     Failed bundle -> write-failure prefix (render-bundle bundle) pipeline-parse-failed
     Parsed program [] -> case target-and-meta-view-io source profile src program of
       Err message -> write-failure prefix message pipeline-check-refused
@@ -1088,6 +1113,34 @@ after-parse-tuned tuning inlining reclaim profile mode name src outcome ir exe r
     Ok view -> after-resolve-tuned tuning profile inlining reclaim mode src view ir exe report
   Parsed prog recoverable -> write-failure ir (render-bundle (Bundle name src recoverable)) pipeline-parse-failed
 
+decl-is-stage-or-macro: Decl -> Bool
+decl-is-stage-or-macro d = case d of
+  DStage _ _ -> True
+  DMacro _ _ -> True
+  DDeclarationMacro _ _ _ _ -> True
+  _ -> False
+
+program-has-stage-or-macro: Program -> Bool
+program-has-stage-or-macro prog =
+  has-any-compile-fail-or-mutation-attr prog
+    || any (\m -> any decl-is-stage-or-macro (module-decls m)) (prog.modules)
+
+decl-import-roots: List Decl -> List String -> List String
+decl-import-roots ds acc = case ds of
+  [] -> acc
+  DImport _ path _ _ _ _ _ : rest -> decl-import-roots rest (path : acc)
+  _ : rest -> decl-import-roots rest acc
+
+module-interface-roots: List Module -> List String -> List String
+module-interface-roots ms acc = case ms of
+  [] -> acc
+  m : rest -> module-interface-roots rest (m.name : decl-import-roots (module-decls m) acc)
+
+narrow-for-program: Program -> ValidatedInterfaces -> ValidatedInterfaces
+narrow-for-program prog admitted =
+  if program-has-stage-or-macro prog then admitted
+  else narrow-validated-interfaces ("prelude" : module-interface-roots (prog.modules) []) admitted
+
 after-parse-with-tuned: forall r. CompileTuning -> Bool -> Bool -> TargetProfile -> PipelineMode -> ValidatedInterfaces -> String -> Bytes -> ParseOutcome Program -> Path -> Path -> Path -> [IO r] Int
 after-parse-with-tuned tuning inlining reclaim profile mode admitted name src outcome ir exe report = case outcome of
   Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
@@ -1101,9 +1154,9 @@ after-parse-with-tuned tuning inlining reclaim profile mode admitted name src ou
               done -> write-interface-output ir (Ok [])
             other -> write-interface-output ir (Ok []))
           (other, []) -> after-check-artifacts-tuned tuning profile inlining reclaim mode name src effective []
-            (checked-admitted-source-tuned tuning profile admitted [] remaining) ir exe report
+            (checked-admitted-source-tuned tuning profile (narrow-for-program remaining admitted) [] remaining) ir exe report
           other -> after-check-artifacts-tuned tuning profile inlining reclaim mode name src effective replaced (checked-source-tuned tuning profile remaining effective) ir exe report
-      else after-check-artifacts-tuned tuning profile inlining reclaim mode name src interfaces [] (checked-admitted-source-tuned tuning profile admitted [] view) ir exe report)
+      else after-check-artifacts-tuned tuning profile inlining reclaim mode name src interfaces [] (checked-admitted-source-tuned tuning profile (narrow-for-program view admitted) [] view) ir exe report)
   Parsed prog recoverable -> write-failure ir (render-bundle (Bundle name src recoverable)) pipeline-parse-failed
 
 -- A changed library module can invalidate a cached dependent while the
