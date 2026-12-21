@@ -130,6 +130,13 @@ fn exact_byte_queries_match_independent_offsets_and_counts() {
     );
 }
 
+/// The final substring window agrees with an independent scalar scan.
+#[test]
+fn substring_final_window_agrees_with_scalar() {
+    let source = common::cinch_corpus::source("lib_byte_search", "substring_final_window");
+    assert_eq!(common::source_frontend::run_source(&source).unwrap(), 0);
+}
+
 /// Bulk reductions count every lane and hand off correctly at block boundaries.
 #[test]
 fn exact_byte_count_crosses_bulk_boundaries() {
