@@ -1,0 +1,319 @@
+-- | cinch/library/syntax: parsing, token views, and concrete trees.
+--
+-- Wraps the compiler parser and lexer behind the public library API. Token
+-- views keep exact source spans so edits can be planned without re-lexing.
+
+import cinch/ast as ast
+import algebra/semigroup ((<>))
+import cinch/ast hiding (Expr)
+import cinch/exactprint/concrete
+import cinch/exactprint/types
+import cinch/library/types
+import cinch/parse (parse-program-with-index)
+import cinch/parse/token (slice-src)
+import cinch/report (Diagnostic)
+import data/hash-map (hash-map-empty)
+import data/list (List, Nil, Cons, map, reverse)
+import data/option (Option, None, Some)
+import data/string (from-bytes, length, slice, empty)
+import text/lex (span-end, span-start, LToken, LexedTokens, LexedFail, lex-source, lt-span, lt-token, lt-virtual, token-kind-name)
+import text/lex/token (Span, token-spelling)
+import text/parse (ParseOutcome, Parsed, Failed, Bundle, render-bundle, ParseError, error-span)
+
+export tokens-of-source, tokens-of-module
+export parse-source, parse-module, module-nodes, program-nodes
+export token-views-at-span, module-symbols, exported-symbols, module-imports, module-export-items, export-spans
+
+-- Exact source text for a token span. Comments and whitespace never enter
+-- this list; callers see only real and layout-inserted tokens.
+token-view: Bytes -> LToken -> TokenView
+token-view src tok =
+  TokenView (token-kind-name (lt-token tok))
+    (token-spelling (lt-token tok))
+    (slice-src src (lt-span tok))
+    (lt-span tok)
+    (lt-virtual tok)
+
+tokens-of-source: Bytes -> List TokenView
+tokens-of-source src = case lex-source src of
+  LexedTokens toks -> map (token-view src) toks
+  LexedFail _ _ -> Nil
+
+tokens-of-module: WorkspaceModule -> List TokenView
+tokens-of-module m = tokens-of-source m.workspace-module-bytes
+
+token-views-at-span: Bytes -> Span -> List TokenView
+token-views-at-span src sp =
+  filter-span (tokens-of-source src) sp []
+
+filter-span: List TokenView -> Span -> List TokenView -> List TokenView
+filter-span toks sp acc = case toks of
+  [] -> reverse acc
+  t : rest ->
+    if span-start t.token-view-span >= span-start sp && span-end t.token-view-span <= span-end sp then
+      filter-span rest sp (t : acc)
+    else filter-span rest sp acc
+
+rename-program-module: String -> Program -> Program
+rename-program-module name prog = Program prog.span (map (rename-module name) prog.modules)
+
+rename-module: String -> Module -> Module
+rename-module name m = Module m.span name m.decls
+
+parse-failure: String -> Bytes -> ParseError -> Diagnostic
+parse-failure path src err = Diagnostic "library.parse" (error-span err) (render-bundle (Bundle path src [err]))
+
+parse-soft-errors: String -> Bytes -> List ParseError -> List Diagnostic
+parse-soft-errors path src errs = map (parse-failure path src) errs
+
+parse-source: String -> String -> Bytes -> Result LibraryError ParseResult
+parse-source module-name path bytes = case parse-program-with-index path bytes hash-map-empty of
+  Failed bundle -> Err (ModuleParseFailed path [Diagnostic "library.parse" (Span 0 0 1 1) (render-bundle bundle)])
+  Parsed prog [] ->
+    let named = rename-program-module module-name prog
+    in case open-concrete path bytes named of
+      Err e -> Err (ModuleParseFailed path [Diagnostic "library.parse" (Span 0 0 1 1) "exactprint concrete construction failed"])
+      Ok concrete -> Ok (ParseResult named concrete)
+  Parsed _ errs -> Err (ModuleParseFailed path (parse-soft-errors path bytes errs))
+
+parse-module: WorkspaceModule -> Result LibraryError ParseResult
+parse-module m = parse-source m.workspace-module-name m.workspace-module-path m.workspace-module-bytes
+
+ctor-symbols: String -> List (String, ast/Expr) -> List SymbolView
+ctor-symbols owner cs = case cs of
+  [] -> []
+  (name, ty) : rest -> SymbolView "constructor" name owner : ctor-symbols owner rest
+
+field-symbols: String -> List (String, ast/Expr) -> List SymbolView
+field-symbols owner fs = case fs of
+  [] -> []
+  (name, ty) : rest -> SymbolView "field" name owner : field-symbols owner rest
+
+decl-symbols: Decl -> List SymbolView
+decl-symbols d = case d of
+  DSig s n t -> [SymbolView "value" n ""]
+  DFun s n cs -> [SymbolView "value" n ""]
+  DMethod s label name t -> [SymbolView "value" name ""]
+  DExternal s n kind scheme md -> [SymbolView "value" n ""]
+  DStatic s n t tls align -> [SymbolView "value" n ""]
+  DPrim s n t spec-opt bodies -> [SymbolView "value" n ""]
+  DForeign s dir conv sym fname t -> [SymbolView "value" fname ""]
+  DData s n p ctors -> SymbolView "type" n "" : ctor-symbols n ctors
+  DOpenData s n sc p ctors -> SymbolView "type" n "" : ctor-symbols n ctors
+  DRecord s n p fields -> SymbolView "type" n "" : field-symbols n fields
+  DCodata s n p fields -> SymbolView "type" n "" : field-symbols n fields
+  DTypeFamily s n p r c eqs -> [SymbolView "type" n ""]
+  DDataFamily s n p -> [SymbolView "type" n ""]
+  DOpaque s n p kind -> [SymbolView "type" n ""]
+  DRefine s n p b pr -> [SymbolView "type" n ""]
+  DProp s n p b -> [SymbolView "type" n ""]
+  DClass s n p members -> [SymbolView "class" n ""] <> collect-member-symbols n members
+  DInstance s i n p ty members -> [SymbolView "instance" n ""]
+  DMeta s md -> meta-symbol md
+  DProof s inner -> decl-symbols inner
+  DSpec s inner -> decl-symbols inner
+  DCorec s inner -> decl-symbols inner
+  other -> []
+
+meta-symbol: MetaDecl -> List SymbolView
+meta-symbol md = case md of
+  MetaTable s n fields -> [SymbolView "value" n ""]
+  MetaLattice s n params ty -> [SymbolView "value" n ""]
+  MetaAttr s n params payload targets -> [SymbolView "value" n ""]
+  MetaRule s sc n ty body -> [SymbolView "value" n ""]
+  MetaLint s sc n body targets -> [SymbolView "value" n ""]
+  MetaTest s n body -> []
+  MetaFnSig s n ty -> [SymbolView "value" n ""]
+  MetaFnEq s n pats body -> [SymbolView "value" n ""]
+  MetaFact s sc table payload -> []
+  MetaUse s path args alias -> []
+  MetaSnapshot s n opts table source -> [SymbolView "value" n ""]
+
+#[diverges]
+collect-member-symbols: String -> Decl -> List SymbolView
+collect-member-symbols owner members = case members of
+  DDecl s first rest -> decl-symbols first <> collect-member-symbols owner rest
+  DDeclsEnd s -> []
+  other -> []
+
+module-symbols: ParseResult -> List SymbolView
+module-symbols parsed = case parsed.parse-result-program of
+  Program span mods -> collect-module-symbols mods
+  other -> []
+
+#[diverges]
+collect-module-symbols: List Module -> List SymbolView
+collect-module-symbols mods = case mods of
+  [] -> []
+  m : rest -> collect-decl-symbols (module-decls m) <> collect-module-symbols rest
+
+#[diverges]
+collect-decl-symbols: List Decl -> List SymbolView
+collect-decl-symbols ds = case ds of
+  [] -> []
+  d : rest -> decl-symbols d <> collect-decl-symbols rest
+
+last-part: List String -> String
+last-part parts = case parts of
+  [] -> ""
+  [one] -> one
+  first : rest -> last-part rest
+
+export-item-name: ExportItem -> String
+export-item-name item = case item of
+  ExportName sp parts -> last-part parts
+  ExportFull sp parts -> last-part parts
+  ExportModule sp name -> name
+
+collect-export-items: List Decl -> List ExportItem
+collect-export-items ds = case ds of
+  [] -> []
+  DExport sp text items : rest -> items <> collect-export-items rest
+  other : rest -> collect-export-items rest
+
+ctor-names: List (String, ast/Expr) -> List String
+ctor-names cs = case cs of
+  [] -> []
+  (name, ty) : rest -> name : ctor-names rest
+
+field-names: List (String, ast/Expr) -> List String
+field-names fs = case fs of
+  [] -> []
+  (name, ty) : rest -> name : field-names rest
+
+export-full-names: List Decl -> String -> List String
+export-full-names ds name = case ds of
+  [] -> [name]
+  DData sp n p ctors : rest -> if n == name then name : ctor-names ctors else export-full-names rest name
+  DOpenData sp n sc p ctors : rest -> if n == name then name : ctor-names ctors else export-full-names rest name
+  DRecord sp n p fields : rest -> if n == name then name : field-names fields else export-full-names rest name
+  DCodata sp n p fields : rest -> if n == name then name : ctor-names fields else export-full-names rest name
+  DClass sp n p members : rest -> if n == name then [n] else export-full-names rest name
+  other : rest -> export-full-names rest name
+
+module-export-surface: List Decl -> List SymbolView -> List SymbolView
+module-export-surface ds symbols =
+  let items = collect-export-items ds
+  in case items of
+    [] -> symbols
+    _ -> collect-exported-items ds items symbols [] symbols
+
+collect-exported-items: List Decl -> List ExportItem -> List SymbolView -> List SymbolView -> List SymbolView -> List SymbolView
+collect-exported-items ds items symbols acc all = case items of
+  [] -> acc
+  item : rest -> case item of
+    ExportName sp parts -> collect-exported-items ds rest symbols (keep-symbols (last-part parts) all acc) all
+    ExportFull sp parts -> collect-full-export ds rest (last-part parts) symbols acc all
+    ExportModule sp name -> collect-exported-items ds rest symbols acc all
+
+collect-full-export: List Decl -> List ExportItem -> String -> List SymbolView -> List SymbolView -> List SymbolView -> List SymbolView
+collect-full-export ds rest name symbols acc all =
+  let wanted = export-full-names ds name
+  in collect-exported-items ds rest symbols (keep-unique wanted all acc) all
+
+keep-symbols: String -> List SymbolView -> List SymbolView -> List SymbolView
+keep-symbols name all acc =
+  let found = filter-kind-name name all
+  in case found of
+    Some sym -> if has-view sym acc then acc else sym : acc
+    None -> acc
+
+keep-unique: List String -> List SymbolView -> List SymbolView -> List SymbolView
+keep-unique names all acc = case names of
+  [] -> acc
+  name : rest -> keep-unique rest all (keep-symbols name all acc)
+
+filter-kind-name: String -> List SymbolView -> Option SymbolView
+filter-kind-name name symbols = case symbols of
+  [] -> None
+  s : rest -> if s.symbol-view-name == name then Some s else filter-kind-name name rest
+
+has-view: SymbolView -> List SymbolView -> Bool
+has-view target views = case views of
+  [] -> False
+  v : rest -> (v.symbol-view-kind == target.symbol-view-kind && v.symbol-view-name == target.symbol-view-name && v.symbol-view-owner == target.symbol-view-owner) || has-view target rest
+
+exported-symbols: ParseResult -> List SymbolView
+exported-symbols parsed = case parsed.parse-result-program of
+  Program span mods -> collect-exported-modules mods
+  other -> []
+
+#[diverges]
+collect-exported-modules: List Module -> List SymbolView
+collect-exported-modules mods = case mods of
+  [] -> []
+  m : rest ->
+    let ds = module-decls m
+        symbols = collect-decl-symbols ds
+    in module-export-surface ds symbols <> collect-exported-modules rest
+
+decl-imports: List Decl -> List ImportView
+decl-imports ds = case ds of
+  [] -> []
+  DImport sp path mods alias members hidden args : rest ->
+    let alias-text = case alias of Some a -> a; None -> ""
+    in ImportView path alias-text sp members hidden : decl-imports rest
+  other : rest -> decl-imports rest
+
+module-imports: ParseResult -> List ImportView
+module-imports parsed = case parsed.parse-result-program of
+  Program span mods -> collect-module-imports mods
+  other -> []
+
+#[diverges]
+collect-module-imports: List Module -> List ImportView
+collect-module-imports mods = case mods of
+  [] -> []
+  m : rest -> decl-imports (module-decls m) <> collect-module-imports rest
+
+export-item-view: ExportItem -> ExportItemView
+export-item-view item = case item of
+  ExportName sp parts -> ExportItemView "" (last-part parts) False False
+  ExportFull sp parts -> ExportItemView "" (last-part parts) True False
+  ExportModule sp name -> ExportItemView name "" False True
+
+decl-export-items: List Decl -> List ExportItemView
+decl-export-items ds = case ds of
+  [] -> []
+  DExport sp text items : rest -> map export-item-view items <> decl-export-items rest
+  other : rest -> decl-export-items rest
+
+decl-export-spans: List Decl -> List Span
+decl-export-spans ds = case ds of
+  [] -> []
+  DExport sp text items : rest -> sp : decl-export-spans rest
+  other : rest -> decl-export-spans rest
+
+export-spans: ParseResult -> List Span
+export-spans parsed = case parsed.parse-result-program of
+  Program span mods -> collect-export-spans mods
+  other -> []
+
+#[diverges]
+collect-export-spans: List Module -> List Span
+collect-export-spans mods = case mods of
+  [] -> []
+  m : rest -> decl-export-spans (module-decls m) <> collect-export-spans rest
+
+module-export-items: ParseResult -> List ExportItemView
+module-export-items parsed = case parsed.parse-result-program of
+  Program span mods -> collect-module-export-items mods
+  other -> []
+
+#[diverges]
+collect-module-export-items: List Module -> List ExportItemView
+collect-module-export-items mods = case mods of
+  [] -> []
+  m : rest -> decl-export-items (module-decls m) <> collect-module-export-items rest
+
+module-nodes: WorkspaceModule -> Result LibraryError ConcreteFile
+module-nodes m = case parse-module m of
+  Err e -> Err e
+  Ok parsed -> Ok parsed.parse-result-concrete
+
+program-nodes: List WorkspaceModule -> List ConcreteFile
+program-nodes mods = case mods of
+  [] -> []
+  m : rest -> case parse-module m of
+    Err _ -> program-nodes rest
+    Ok parsed -> parsed.parse-result-concrete : program-nodes rest

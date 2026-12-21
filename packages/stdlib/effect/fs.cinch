@@ -44,18 +44,20 @@
 -- Module scheme (design/base-library.md): `Effect.*` is the effect
 -- system's vocabulary.
 
+import data/bytes as bytes
+import prim/sys as sys
 import algebra/arithmetic
-import data/bytes
+import data/bytes hiding (len)
 import data/list
 import data/machine
 import data/nat
-import data/option
+import data/option hiding (from-list, map)
 import data/path
-import data/result
-import data/string
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/dispose (Dispose)
 import effect/throw (Throw)
-import prim/sys
+import prim/sys hiding (NotFound, PermissionDenied, AlreadyExists, NotADirectory, IsADirectory, InvalidName, IoError)
 import relation/eq
 import relation/ord
 
@@ -118,9 +120,9 @@ buf-from-bytes: Bytes -> [IO] I64
 buf-from-bytes b = buf-fill (buf-new) b 0
 
 buf-fill: I64 -> Bytes -> Nat -> [IO] I64
-buf-fill h b i = case i < bytes-len b of
+buf-fill h b i = case i < bytes/len b of
   False -> h
-  True -> case buf-push h (nat-to-i64 (bytes-get b i)) of
+  True -> case buf-push h (to-i64 (get b i)) of
     _ -> buf-fill h b (i + 1)
 
 -- A word buffer's contents as a fresh `Bytes` value, or `None` when
@@ -131,23 +133,23 @@ buf-to-bytes: I64 -> [IO] Option Bytes
 buf-to-bytes h = do
   n <- buf-len h
   case 0 <= n of
-    True -> buf-copy (bytes-new (nat-from-i64 n)) h 0
+    True -> buf-copy (new (from-i64 n)) h 0
     False -> None
 
 -- Each byte read back is `0..=255` or a negated error code.
 buf-copy: Bytes -> I64 -> Nat -> [IO] Option Bytes
-buf-copy b h i = case i < bytes-len b of
+buf-copy b h i = case i < bytes/len b of
   False -> Some b
   True -> do
-    v <- buf-get h (nat-to-i64 i)
+    v <- buf-get h (to-i64 i)
     case 0 <= v && v <= 255 of
-      True -> case bytes-set b i (nat-from-i64 v) of
+      True -> case set b i (from-i64 v) of
         _ -> buf-copy b h (i + 1)
       False -> None
 
 -- A path's bytes as a fresh word buffer.
 path-buf: Path -> [IO] I64
-path-buf p = buf-from-bytes (string-to-bytes (path-to-string p))
+path-buf p = buf-from-bytes (to-bytes (path-to-string p))
 
 -- The negated error code as the named vocabulary.
 fs-error-code: I64 -> FsError
@@ -163,15 +165,15 @@ fs-error-code c = case c of
 -- The syscall layer's vocabulary as this home's. The constructors are
 -- the same in the Darwin and the Linux module, so the import above is
 -- the only line that changes with the platform.
-fs-error-of-sys: SysError -> FsError
+fs-error-of-sys: Error -> FsError
 fs-error-of-sys e = case e of
-  SysNotFound -> NotFound
-  SysPermissionDenied -> PermissionDenied
-  SysAlreadyExists -> AlreadyExists
-  SysNotADirectory -> NotADirectory
-  SysIsADirectory -> IsADirectory
-  SysInvalidName -> InvalidName
-  SysIoError -> IoError
+  sys/NotFound -> NotFound
+  sys/PermissionDenied -> PermissionDenied
+  sys/AlreadyExists -> AlreadyExists
+  sys/NotADirectory -> NotADirectory
+  sys/IsADirectory -> IsADirectory
+  sys/InvalidName -> InvalidName
+  sys/IoError -> IoError
 
 -- The whole file at `p`, or the named error (missing paths report
 -- `NotFound`).
@@ -184,14 +186,14 @@ fs-error-of-sys e = case e of
 -- the kernel produced either way.
 fs-read: Path -> [IO] Result FsError Bytes
 fs-read p =
-  case sys-open-read (path-to-string p) of
+  case open-read (path-to-string p) of
     Err e -> Err (fs-error-of-sys e)
     Ok fd -> case file-bytes fd of
-      r -> case sys-close fd of
+      r -> case close fd of
         _ -> r
 
 file-bytes: I64 -> [IO] Result FsError Bytes
-file-bytes fd = case sys-lseek fd 0 sys-seek-end of
+file-bytes fd = case lseek fd 0 seek-end of
   Err e -> Err (fs-error-of-sys e)
   Ok size -> case bytes-of size of
     None -> Err IoError
@@ -213,12 +215,12 @@ file-bytes fd = case sys-lseek fd 0 sys-seek-end of
 -- is a descriptor answer this home reports as `IoError`).
 bytes-of: I64 -> Option Bytes
 bytes-of n = case 0 <= n of
-  True -> Some (bytes-new (nat-from-i64 n))
+  True -> Some (new (from-i64 n))
   False -> None
 
 -- Back to the start of the file.
 rewind: I64 -> [IO] Result FsError Unit
-rewind fd = case sys-lseek fd 0 sys-seek-set of
+rewind fd = case lseek fd 0 seek-set of
   Err e -> Err (fs-error-of-sys e)
   Ok _ -> Ok ()
 
@@ -228,10 +230,10 @@ rewind fd = case sys-lseek fd 0 sys-seek-set of
 #[diverges]
 read-fill: I64 -> Bytes -> I64 -> [IO] Result FsError I64
 read-fill fd buf i =
-  let len = nat-to-i64 (bytes-len buf) in
+  let len = to-i64 (bytes/len buf) in
   case i < len of
     False -> Ok i
-    True -> case sys-read fd buf i (wrapping-sub-i64 len i) of
+    True -> case read fd buf i (wrapping-sub-i64 len i) of
       Err e -> Err (fs-error-of-sys e)
       Ok 0 -> Ok i
       Ok n -> read-fill fd buf (wrapping-add-i64 i n)
@@ -242,19 +244,19 @@ read-fill fd buf i =
 -- (a write may be short), then close.
 fs-write: Path -> Bytes -> [IO] Result FsError Unit
 fs-write p content =
-  case sys-create (path-to-string p) of
+  case create (path-to-string p) of
     Err e -> Err (fs-error-of-sys e)
     Ok fd -> case write-fill fd content 0 of
-      r -> case sys-close fd of
+      r -> case close fd of
         _ -> r
 
 #[diverges]
 write-fill: I64 -> Bytes -> I64 -> [IO] Result FsError Unit
 write-fill fd buf i =
-  let len = nat-to-i64 (bytes-len buf) in
+  let len = to-i64 (bytes/len buf) in
   case i < len of
     False -> Ok ()
-    True -> case sys-write fd buf i (wrapping-sub-i64 len i) of
+    True -> case write fd buf i (wrapping-sub-i64 len i) of
       Err e -> Err (fs-error-of-sys e)
       Ok 0 -> Err IoError
       Ok n -> write-fill fd buf (wrapping-add-i64 i n)
@@ -267,7 +269,7 @@ fs-rename src dst = do
   let target = path-to-string dst
   case contains-nul source || contains-nul target of
     True -> Err InvalidName
-    False -> case sys-rename source target of
+    False -> case rename source target of
       Err e -> Err (fs-error-of-sys e)
       Ok done -> Ok done
 
@@ -275,8 +277,8 @@ fs-rename src dst = do
 -- truncated path can rename or replace another file.
 contains-nul: String -> Bool
 contains-nul name =
-  let bytes = string-to-bytes name in
-  0 <= bytes-find-byte-from bytes 0 (bytes-len-i64 bytes) 0
+  let bytes = to-bytes name in
+  0 <= find-byte-from bytes 0 (len-i64 bytes) 0
 
 -- The kind and size of what `p` names.
 fs-metadata: Path -> [IO] Result FsError FileMeta
@@ -322,7 +324,7 @@ dir-names dh out acc = case raw-fs-dir-next dh out of
     None -> case raw-fs-dir-close dh of
       _ -> case buf-free out of
         _ -> Err IoError
-    Some bs -> case string-from-bytes bs of
+    Some bs -> case from-bytes bs of
       Some s -> dir-names dh out (insert-name s acc)
       None -> case raw-fs-dir-close dh of
         _ -> case buf-free out of

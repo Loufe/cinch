@@ -16097,7 +16097,7 @@ impl Checker {
                                     let len = ast::Term::App(
                                         Box::new(ast::Term::Var(ast::VarPath {
                                             quals: Vec::new(),
-                                            name: ast::Name::new("bytes-len", *span),
+                                            name: ast::Name::new("len", *span),
                                         })),
                                         vec![(*buffer).clone()],
                                         *span,
@@ -16323,7 +16323,7 @@ impl Checker {
             /// or `None` for an ordinary function.
             fn vocab(self, p: &ast::VarPath) -> Option<&'static str> {
                 if !p.quals.is_empty() {
-                    return None;
+                    return self.checker.termination_vocab_path(self.module, p, (!self.measure).then_some(p.span()));
                 }
                 self.resolve(&p.name.text, p.span())
             }
@@ -16408,7 +16408,8 @@ impl Checker {
                     // bytes-len b`); the range that carrier gives it is a
                     // fact `cond_facts` states beside the guard reading it.
                     if args.len() == 1
-                        && matches!(name, "bytes-len" | "length" | "string-length" | "bytes-len-i64")
+                        && matches!(name, "bytes-len" | "length" | "string-length" | "bytes-len-i64"
+                            | "len" | "len-i64")
                     {
                         return Some(ITerm::App(
                             Box::new(ITerm::Fn("<builtin>.length".into())),
@@ -16422,6 +16423,7 @@ impl Checker {
                         && matches!(
                             name,
                             "nat-from-i64" | "nat-to-i64" | "nat-from-int" | "nat-to-int" | "int-to-i64" | "u32-to-nat"
+                            | "from-i64" | "to-i64" | "from-int" | "to-int"
                         )
                     {
                         return term_to_iterm_with(&args[0], sides, steps, rd);
@@ -16489,9 +16491,9 @@ impl Checker {
                         Some(crate::types::IdxOp::Sub)
                     } else {
                         match name {
-                            "+" | "nat-add" | "int-add" => Some(crate::types::IdxOp::Add),
-                            "-" | "nat-sub" | "int-sub" => Some(crate::types::IdxOp::Sub),
-                            "*" | "nat-mul" => Some(crate::types::IdxOp::Mul),
+                            "+" | "nat-add" | "int-add" | "add" => Some(crate::types::IdxOp::Add),
+                            "-" | "nat-sub" | "int-sub" | "sub" => Some(crate::types::IdxOp::Sub),
+                            "*" | "nat-mul" | "mul" => Some(crate::types::IdxOp::Mul),
                             _ if name.starts_with("wrapping-add-") => Some(crate::types::IdxOp::Add),
                             _ if name.starts_with("wrapping-mul-") => Some(crate::types::IdxOp::Mul),
                             _ => None,
@@ -16669,7 +16671,7 @@ impl Checker {
                 "wrapping-shr-u16" | "shr-u16" => shift_lit(15),
                 "wrapping-shr-u8" | "shr-u8" => shift_lit(7),
                 "wrapping-shr-usize" => shift_lit(30),
-                "nat-div" | "div-u64" | "raw-div-u64" | "div-u32" | "raw-div-u32"
+                "nat-div" | "div" | "div-u64" | "raw-div-u64" | "div-u32" | "raw-div-u32"
                 | "div-u16" | "raw-div-u16" | "div-u8" | "raw-div-u8" | "div-usize" | "/" => {
                     literal(rhs)
                 }
@@ -17209,7 +17211,7 @@ impl Checker {
             match t {
                 ast::Term::App(f, args, _) => {
                     if let ast::Term::Var(p) = f.as_ref() {
-                        if args.len() == 1 && rd.vocab(p) == Some("bytes-len-i64") {
+                        if args.len() == 1 && matches!(rd.vocab(p), Some("bytes-len-i64" | "len-i64")) {
                             if let Some(x) = term_to_iterm(&args[0], rd) {
                                 out.push(PTerm::Cmp(
                                     IdxCmp::Le,
@@ -32502,7 +32504,7 @@ impl<'a> FactWalk<'a> {
         }
         if let Some((op, lhs, rhs)) = self.ast_binop(u) {
             match op {
-                "-" | "nat-sub" => {
+                "-" | "nat-sub" | "sub" => {
                     if let Some(v) = Self::ast_var_name(lhs) {
                         if let Some((src, _)) = self.chain_origin(v) {
                             let rhs_pos = Self::ast_int_lit(rhs).is_some_and(|k| k >= 1)
@@ -32516,7 +32518,7 @@ impl<'a> FactWalk<'a> {
                         }
                     }
                 }
-                "/" | "nat-div" => {
+                "/" | "nat-div" | "div" => {
                     if let Some(v) = Self::ast_var_name(lhs) {
                         if let Some((src, _)) = self.chain_origin(v) {
                             if let Some(d) = Self::ast_int_lit(rhs) {
@@ -32530,7 +32532,7 @@ impl<'a> FactWalk<'a> {
                         }
                     }
                 }
-                "%" | "nat-rem" => {
+                "%" | "nat-rem" | "rem" => {
                     if let Some(v) = Self::ast_var_name(rhs) {
                         if let Some((src, _)) = self.chain_origin(v) {
                             out.push((src, dst, crate::sct::SizeRel::Lt, true));
@@ -32558,7 +32560,7 @@ impl<'a> FactWalk<'a> {
             // parameter's value at this very position.
             _ => {
                 if let Some((op, lhs, rhs)) = self.ast_binop(u) {
-                    let step = matches!(op, "-" | "nat-sub");
+                    let step = matches!(op, "-" | "nat-sub" | "sub");
                     let base = Self::ast_var_name(lhs).is_some_and(|v| {
                         !self.in_scope(v) && self.arg_names.get(pos).and_then(|o| o.as_deref()) == Some(v)
                     });
@@ -33325,6 +33327,10 @@ fn is_zero_alloc_builtin(name: &str) -> bool {
             | "nat-sub"
             | "nat-cmp"
             | "saturating-sub"
+            | "to-int"
+            | "from-int"
+            | "sub"
+            | "cmp"
             | "wrapping-add-i64"
             | "wrapping-sub-i64"
             | "wrapping-mul-i64"
@@ -33361,6 +33367,11 @@ fn is_zero_alloc_builtin(name: &str) -> bool {
             | "bytes-set"
             | "bytes-copy"
             | "bytes-compare"
+            | "len"
+            | "get"
+            | "set"
+            | "copy-range"
+            | "compare"
             | "array-len"
             | "array-set"
             | "char-code"
@@ -33373,6 +33384,7 @@ fn is_allocating_builtin(name: &str) -> bool {
         name,
         "bytes-new"
             | "bytesNew"
+            | "new"
             | "array-new"
             | "arrayNew"
             | "array-replicate"
@@ -33380,8 +33392,11 @@ fn is_allocating_builtin(name: &str) -> bool {
             | "arrayTabulate"
             | "string-concat"
             | "stringConcat"
+            | "concat"
             | "string-from-bytes"
             | "string-to-bytes"
+            | "from-bytes"
+            | "to-bytes"
             | "++"
             | "<>"
             | "cinch_alloc"
@@ -51879,7 +51894,7 @@ impl Checker {
             let buf = ast::Name::new("buf", sp);
             let mut binds = vec![ast::LocalDecl::Bind {
                 pat: ast::Pat::Var(buf.clone(), sp),
-                body: app(var("bytes-new"), vec![int(offset)]),
+                body: app(var("new"), vec![int(offset)]),
                 span: sp,
             }];
             for (fname, off, size, is_bool) in &cols {
@@ -51903,7 +51918,7 @@ impl Checker {
                     };
                     binds.push(ast::LocalDecl::Bind {
                         pat: ast::Pat::Wild(sp),
-                        body: app(var("bytes-set"), vec![var("buf"), int(off + k), byte_val]),
+                        body: app(var("set"), vec![var("buf"), int(off + k), byte_val]),
                         span: sp,
                     });
                 }
@@ -51935,7 +51950,7 @@ impl Checker {
                 let v = if *is_bool {
                     ast::Term::If {
                         cond: Box::new(app(var("=="), vec![
-                            app(var("nat-to-i64"), vec![app(var("bytes-get"), vec![var("b"), int(*off)])]),
+                            app(var("to-i64"), vec![app(var("get"), vec![var("b"), int(*off)])]),
                             int(1),
                         ])),
                         then: Box::new(con("True")),
@@ -51948,8 +51963,8 @@ impl Checker {
                 } else {
                     let mut acc = int(0);
                     for k in 0..*size {
-                        let byte = app(var("nat-to-i64"), vec![
-                            app(var("bytes-get"), vec![var("b"), int(off + k)]),
+                        let byte = app(var("to-i64"), vec![
+                            app(var("get"), vec![var("b"), int(off + k)]),
                         ]);
                         let shifted = app(var("wrapping-shl-i64"), vec![byte, int(k * 8)]);
                         acc = app(var("wrapping-add-i64"), vec![acc, shifted]);
@@ -51971,7 +51986,7 @@ impl Checker {
             let some = app(con("Some"), vec![record]);
             let body = ast::Term::If {
                 cond: Box::new(app(var("=="), vec![
-                    app(var("bytes-len"), vec![var("b")]),
+                    app(var("len"), vec![var("b")]),
                     int(offset),
                 ])),
                 then: Box::new(some),

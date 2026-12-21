@@ -18,9 +18,9 @@ import cinch/document (Json, JArr, JArrEnd, JObj, JObjEnd, JStr, ordered-json-by
 import data/list (List, map, reverse)
 import data/option (Option, None, Some)
 import data/path (path-from-string, path-join, path-stem, path-to-string)
-import data/string (string-from-bytes, string-to-bytes)
+import data/string (from-bytes, to-bytes)
 import effect/fs (FileIsDirectory, FileIsFile, file-meta-kind, fs-list, fs-metadata, fs-read, fs-write)
-import text/scan (string-contains, string-ends-with, string-join, string-starts-with)
+import text/scan (string-contains, string-ends-with, join, string-starts-with)
 
 import text/show (nat-to-string)
 
@@ -29,14 +29,14 @@ export run-doc-cli, run-doc-cli-with-runner
 foreign import ccall "cinch.runtime.fsMkdir" raw-mkdir: Bytes -> Bool -> I64
 
 write-str: String -> [IO] Unit
-write-str s = case ioWrite (string-to-bytes s) of _ -> ()
+write-str s = case ioWrite (to-bytes s) of _ -> ()
 
 emit-output: Option String -> String -> [IO] Int
 emit-output out-opt text = case out-opt of
   None -> do
     _ <- write-str text
     0
-  Some path -> case fs-write (path-from-string path) (string-to-bytes text) of
+  Some path -> case fs-write (path-from-string path) (to-bytes text) of
     Ok () -> 0
     Err _ -> do
       _ <- write-str ("cinch doc: cannot write `" <> path <> "`\n")
@@ -89,7 +89,7 @@ fold-dir-entries dir names acc = case names of
 load-doc: String -> Option String -> [IO] Result String ModuleDoc
 load-doc file mod-override = case fs-read (path-from-string file) of
   Err _ -> Err ("cannot read `" <> file <> "`")
-  Ok bs -> case string-from-bytes bs of
+  Ok bs -> case from-bytes bs of
     None -> Err ("invalid UTF-8 in `" <> file <> "`")
     Some src ->
       let mod-name = case mod-override of
@@ -137,10 +137,10 @@ run-html args =
       _ <- write-str "cinch doc: html requires a root path\n"
       1
     Some root -> do
-      let _ = raw-mkdir (string-to-bytes out-dir) True
+      let _ = raw-mkdir (to-bytes out-dir) True
       files <- collect-cinch-files root []
       docs <- load-all-docs files []
-      _ <- case fs-write (path-from-string (path-to-string (path-join (path-from-string out-dir) (path-from-string "index.html")))) (string-to-bytes (render-html-index title docs)) of
+      _ <- case fs-write (path-from-string (path-to-string (path-join (path-from-string out-dir) (path-from-string "index.html")))) (to-bytes (render-html-index title docs)) of
         _ -> ()
       write-html-docs out-dir docs
 
@@ -149,7 +149,7 @@ write-html-docs out-dir docs = case docs of
   [] -> 0
   mdoc : rest ->
     let out-file = path-to-string (path-join (path-from-string out-dir) (path-from-string (mdoc.md-module <> ".html")))
-    in case fs-write (path-from-string out-file) (string-to-bytes (render-module-html mdoc)) of
+    in case fs-write (path-from-string out-file) (to-bytes (render-module-html mdoc)) of
       Ok () -> write-html-docs out-dir rest
       Err _ -> 1
 
@@ -164,7 +164,7 @@ run-search-or-lookup mode args =
     Some needle -> do
       files <- collect-cinch-files root []
       matches <- search-files needle files []
-      let text = string-join "\n" (reverse matches)
+      let text = join "\n" (reverse matches)
       _ <- write-str (if text == "" then "" else text <> "\n")
       0
 
@@ -204,7 +204,7 @@ run-index args =
             in JObj "module" (JStr m.md-module)
                  (JObj "file" (JStr m.md-file)
                    (JObj "symbols" sym-arr JObjEnd))) docs)
-          json = case string-from-bytes (ordered-json-bytes (JObj "modules" arr JObjEnd)) of Some s -> s; None -> "{}"
+          json = case from-bytes (ordered-json-bytes (JObj "modules" arr JObjEnd)) of Some s -> s; None -> "{}"
       emit-output out-opt (json <> "\n")
 
 jarr-of: List Json -> Json
@@ -230,7 +230,7 @@ run-highlight is-md args =
       Err _ -> do
         _ <- write-str ("cinch doc: cannot read `" <> file <> "`\n")
         1
-      Ok bs -> case string-from-bytes bs of
+      Ok bs -> case from-bytes bs of
         None -> 1
         Some src ->
           let html = if is-md then highlight-markdown-html src else highlight-cinch-html src
@@ -240,7 +240,7 @@ run-one-doctest: (String -> [IO] Int) -> String -> Nat -> String -> [IO] Bool
 run-one-doctest check-fn file line-no code =
   let tmp = "/tmp/cinch-doctest-" <> path-stem (path-from-string file) <> "-" <> nat-to-string line-no <> ".cinch"
       wrapped = if string-contains "main" code then code else code <> "\nmain: Int\nmain = 0\n"
-  in case fs-write (path-from-string tmp) (string-to-bytes wrapped) of
+  in case fs-write (path-from-string tmp) (to-bytes wrapped) of
     Err _ -> do
       _ <- write-str ("  [FAIL] " <> file <> ":" <> nat-to-string line-no <> " (cannot write temp doctest)\n")
       False
@@ -266,7 +266,7 @@ run-doctest-files check-fn files passed failed = case files of
   [] -> (passed, failed)
   f : rest -> case fs-read (path-from-string f) of
     Err _ -> run-doctest-files check-fn rest passed failed
-    Ok bs -> case string-from-bytes bs of
+    Ok bs -> case from-bytes bs of
       None -> run-doctest-files check-fn rest passed failed
       Some src -> do
         (p, fl) <- run-doctest-blocks check-fn f (extract-doctests src) passed failed

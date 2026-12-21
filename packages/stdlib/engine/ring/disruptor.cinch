@@ -13,11 +13,12 @@
 --   * Offset 768: per-slot `available` sequence array (`cap * 8` bytes, init -1)
 --   * Offset `slots-off` (64B-aligned): contiguous array of `cap` 64-byte `MsgEnvelope`s
 
+import data/list as list
 import data/bool
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
+import data/option hiding (map)
 import engine/ring/spsc
 import engine/types
 import prim/atomic
@@ -86,7 +87,7 @@ data WaitStrategy
 -- upstream atomic `I64` cursor addresses in addition to slot availability.
 data SequenceBarrier = {
   barrier-disruptor: Disruptor,
-  barrier-gating-addrs: List I64,
+  barrier-gating-addrs: list/List I64,
 
 }
 -- Cache-line-isolated offsets (all multiples of 128 bytes)
@@ -167,7 +168,7 @@ init-avail-loop arr-base i cap =
   if ge-i64 i cap then ()
   else do
     let addr = wrapping-add-i64 arr-base (wrapping-shl-i64 i 3)
-    _ <- atomic-store-relaxed-i64 addr (-1)
+    _ <- store-relaxed-i64 addr (-1)
     init-avail-loop arr-base (wrapping-add-i64 i 1) cap
 
 mode-to-i64: ProducerMode -> I64
@@ -193,17 +194,17 @@ disruptor-new cap mode =
         let mask-i = wrapping-sub-i64 cap-i 1
         let slots-off = wrapping-u64-to-i64 slots-off-u
         let mode-i = mode-to-i64 mode
-        _ <- atomic-store-relaxed-i64 (wrapping-add-i64 base off-prod-cursor) 0
-        _ <- atomic-store-relaxed-i64 (wrapping-add-i64 base off-pub-cursor) (-1)
+        _ <- store-relaxed-i64 (wrapping-add-i64 base off-prod-cursor) 0
+        _ <- store-relaxed-i64 (wrapping-add-i64 base off-pub-cursor) (-1)
         _ <- raw-store-i64 (wrapping-add-i64 base off-mode) mode-i
-        _ <- atomic-store-relaxed-i64 (wrapping-add-i64 base off-cons-cursor) (-1)
-        _ <- atomic-store-relaxed-i64 (wrapping-add-i64 base off-parked-flag) 0
-        _ <- atomic-store-relaxed-i64 (wrapping-add-i64 base off-wake-flag) 0
+        _ <- store-relaxed-i64 (wrapping-add-i64 base off-cons-cursor) (-1)
+        _ <- store-relaxed-i64 (wrapping-add-i64 base off-parked-flag) 0
+        _ <- store-relaxed-i64 (wrapping-add-i64 base off-wake-flag) 0
         _ <- raw-store-i64 (wrapping-add-i64 base off-meta-mask) mask-i
         _ <- raw-store-i64 (wrapping-add-i64 base off-meta-cap) cap-i
         _ <- raw-store-i64 (wrapping-add-i64 base off-meta-slots) slots-off
         _ <- init-avail-loop (wrapping-add-i64 base off-avail-array) 0 cap-i
-        _ <- atomic-fence-release
+        _ <- fence-release
         Some (Disruptor base mask-i cap-i slots-off mode-i total-bytes)
 
 -- | Reconstruct an unboxed `Disruptor` handle from an initialized DMA slab
@@ -254,12 +255,12 @@ disruptor-try-claim-seq d =
   let cons-addr = wrapping-add-i64 d.dis-base off-cons-cursor in
   case eq-i64 d.dis-mode 0 of
     True -> do
-      seq <- atomic-load-relaxed-i64 prod-addr
-      cons <- atomic-load-acquire-i64 cons-addr
+      seq <- load-relaxed-i64 prod-addr
+      cons <- load-acquire-i64 cons-addr
       case gt-i64 (wrapping-sub-i64 seq cons) d.dis-cap of
         True -> -1
         False -> do
-          _ <- atomic-store-relaxed-i64 prod-addr (wrapping-add-i64 seq 1)
+          _ <- store-relaxed-i64 prod-addr (wrapping-add-i64 seq 1)
           seq
     False ->
       try-claim-mp-cas prod-addr cons-addr d.dis-cap
@@ -267,12 +268,12 @@ disruptor-try-claim-seq d =
 #[diverges]
 try-claim-mp-cas: I64 -> I64 -> I64 -> [MVar] I64
 try-claim-mp-cas prod-addr cons-addr cap = do
-  cur <- atomic-load-acquire-i64 prod-addr
-  cons <- atomic-load-acquire-i64 cons-addr
+  cur <- load-acquire-i64 prod-addr
+  cons <- load-acquire-i64 cons-addr
   case gt-i64 (wrapping-sub-i64 cur cons) cap of
     True -> -1
     False ->
-      case atomic-cas-acqrel-i64 prod-addr cur (wrapping-add-i64 cur 1) of
+      case cas-acqrel-i64 prod-addr cur (wrapping-add-i64 cur 1) of
         True -> cur
         False -> do
           _ <- cpu-pause
@@ -281,7 +282,7 @@ try-claim-mp-cas prod-addr cons-addr cap = do
 #[diverges]
 wait-for-wrap-space: I64 -> I64 -> I64 -> WaitStrategy -> [MVar] Unit
 wait-for-wrap-space cons-addr seq cap strat = do
-  cons <- atomic-load-acquire-i64 cons-addr
+  cons <- load-acquire-i64 cons-addr
   case le-i64 (wrapping-sub-i64 seq cons) cap of
     True -> ()
     False -> do
@@ -299,10 +300,10 @@ disruptor-claim-seq-blocking d strat = do
   let cons-addr = wrapping-add-i64 d.dis-base off-cons-cursor
   seq <- case eq-i64 d.dis-mode 0 of
     True -> do
-      s <- atomic-load-relaxed-i64 prod-addr
-      _ <- atomic-store-relaxed-i64 prod-addr (wrapping-add-i64 s 1)
+      s <- load-relaxed-i64 prod-addr
+      _ <- store-relaxed-i64 prod-addr (wrapping-add-i64 s 1)
       s
-    False -> atomic-fetch-add-acqrel-i64 prod-addr 1
+    False -> fetch-add-acqrel-i64 prod-addr 1
   _ <- wait-for-wrap-space cons-addr seq d.dis-cap strat
   seq
 
@@ -350,12 +351,12 @@ claim-write-msg msg tok = case tok of
 disruptor-publish-seq: Disruptor -> I64 -> [MVar] Unit
 disruptor-publish-seq d seq = do
   let avail-addr = avail-addr-of d.dis-base d.dis-mask seq
-  _ <- atomic-store-release-i64 avail-addr seq
-  _ <- if eq-i64 d.dis-mode 0 then atomic-store-release-i64 (wrapping-add-i64 d.dis-base off-pub-cursor) seq else ()
+  _ <- store-release-i64 avail-addr seq
+  _ <- if eq-i64 d.dis-mode 0 then store-release-i64 (wrapping-add-i64 d.dis-base off-pub-cursor) seq else ()
   -- SeqCst Dekker wake protocol: fence after publish, then check parked flag
-  _ <- atomic-fence-seqcst
-  parked <- atomic-load-seqcst-i64 (wrapping-add-i64 d.dis-base off-parked-flag)
-  if ne-i64 parked 0 then atomic-store-seqcst-i64 (wrapping-add-i64 d.dis-base off-wake-flag) 1 else ()
+  _ <- fence-seqcst
+  parked <- load-seqcst-i64 (wrapping-add-i64 d.dis-base off-parked-flag)
+  if ne-i64 parked 0 then store-seqcst-i64 (wrapping-add-i64 d.dis-base off-wake-flag) 1 else ()
 
 -- | Linearly consume a `ClaimToken %1` and publish its slot to consumers.
 -- Dropping a `ClaimToken %1` without calling `disruptor-publish` is rejected
@@ -381,7 +382,7 @@ disruptor-write-and-publish d msg tok = case tok of
 #[inline(always)]
 disruptor-is-available: Disruptor -> I64 -> [MVar] Bool
 disruptor-is-available d seq = do
-  avail <- atomic-load-acquire-i64 (avail-addr-of d.dis-base d.dis-mask seq)
+  avail <- load-acquire-i64 (avail-addr-of d.dis-base d.dis-mask seq)
   eq-i64 avail seq
 
 -- | Scan forward from `next-seq` up to `up-to` (inclusive) and return the
@@ -413,19 +414,19 @@ disruptor-read-slot-into d seq dst-addr =
 -- freeing slots up through `seq` for producer reuse.
 disruptor-commit-consumer: Disruptor -> I64 -> [MVar] Unit
 disruptor-commit-consumer d seq =
-  atomic-store-release-i64 (wrapping-add-i64 d.dis-base off-cons-cursor) seq
+  store-release-i64 (wrapping-add-i64 d.dis-base off-cons-cursor) seq
 
 -- | Create a `SequenceBarrier` tracking `gating-addrs` (upstream atomic
 -- `I64` cursor addresses) on `d`. Pass `Nil` for a top-level consumer that
 -- gates directly on producer slot publication.
-barrier-new: Disruptor -> List I64 -> SequenceBarrier
+barrier-new: Disruptor -> list/List I64 -> SequenceBarrier
 barrier-new d gating-addrs = SequenceBarrier d gating-addrs
 
-min-gating-loop: List I64 -> I64 -> [MVar] I64
+min-gating-loop: list/List I64 -> I64 -> [MVar] I64
 min-gating-loop addrs acc = case addrs of
-  Nil -> acc
-  Cons addr rest -> do
-    v <- atomic-load-acquire-i64 addr
+  list/Nil -> acc
+  list/Cons addr rest -> do
+    v <- load-acquire-i64 addr
     let next = if lt-i64 v acc then v else acc
     min-gating-loop rest next
 
@@ -440,8 +441,8 @@ barrier-ready-seq: SequenceBarrier -> I64 -> [MVar] I64
 barrier-ready-seq b target-seq = do
   let d = b.barrier-disruptor
   upper <- case b.barrier-gating-addrs of
-    Nil -> wrapping-add-i64 target-seq (wrapping-sub-i64 d.dis-cap 1)
-    Cons _ _ -> barrier-min-gating b 9223372036854775807
+    list/Nil -> wrapping-add-i64 target-seq (wrapping-sub-i64 d.dis-cap 1)
+    list/Cons _ _ -> barrier-min-gating b 9223372036854775807
   if lt-i64 upper target-seq then wrapping-sub-i64 target-seq 1 else disruptor-highest-published d target-seq upper
 
 #[diverges]
@@ -451,14 +452,14 @@ dekker-wait-wake b target-seq = do
   let parked-addr = wrapping-add-i64 d.dis-base off-parked-flag
   let wake-addr = wrapping-add-i64 d.dis-base off-wake-flag
   -- SeqCst Dekker phase 1: publish `consumer_parked = 1` + SeqCst fence
-  _ <- atomic-store-seqcst-i64 parked-addr 1
-  _ <- atomic-fence-seqcst
+  _ <- store-seqcst-i64 parked-addr 1
+  _ <- fence-seqcst
   -- SeqCst Dekker phase 2: re-check condition before parking
   r1 <- barrier-ready-seq b target-seq
   case ge-i64 r1 target-seq of
     True -> do
-      _ <- atomic-store-seqcst-i64 parked-addr 0
-      _ <- atomic-store-seqcst-i64 wake-addr 0
+      _ <- store-seqcst-i64 parked-addr 0
+      _ <- store-seqcst-i64 wake-addr 0
       r1
     False ->
       -- Spin/yield until producer sets `wake-flag` (guaranteed by Dekker)
@@ -467,18 +468,18 @@ dekker-wait-wake b target-seq = do
 #[diverges]
 dekker-park-loop: SequenceBarrier -> I64 -> I64 -> I64 -> [MVar] I64
 dekker-park-loop b target-seq parked-addr wake-addr = do
-  woke <- atomic-load-seqcst-i64 wake-addr
+  woke <- load-seqcst-i64 wake-addr
   r <- barrier-ready-seq b target-seq
   case ge-i64 r target-seq of
     True -> do
-      _ <- atomic-store-seqcst-i64 parked-addr 0
-      _ <- atomic-store-seqcst-i64 wake-addr 0
+      _ <- store-seqcst-i64 parked-addr 0
+      _ <- store-seqcst-i64 wake-addr 0
       r
     False ->
       case ne-i64 woke 0 of
         True -> do
-          _ <- atomic-store-seqcst-i64 wake-addr 0
-          _ <- atomic-store-seqcst-i64 parked-addr 0
+          _ <- store-seqcst-i64 wake-addr 0
+          _ <- store-seqcst-i64 parked-addr 0
           dekker-wait-wake b target-seq
         False -> do
           _ <- cpu-pause

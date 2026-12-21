@@ -7,19 +7,21 @@
 -- and syscall scratch slots so steady-state arm/poll/recv/writev ticks perform
 -- zero heap allocations and zero atomic reference-counting traffic.
 
+import prim/sys/io/darwin as darwin
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
 import data/machine
-import data/nat
-import data/option
-import data/result
+import data/nat hiding (rem)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
 import data/mutable/deque
 import data/mutable/var
 import engine/mem/dma-pool
 import engine/types
 import prim/atomic
-import prim/sys/io/darwin
+import prim/sys/io/darwin hiding (is-err, errno)
 
 -- Reactor handle, constants, and CQE flag decoders
 export DarwinReactor (..)
@@ -441,8 +443,8 @@ darwin-reactor-new cap = do
   let cl-cap = if eq-u32 cap 0 then 256 else cap
   let ev-cap = if lt-u32 cl-cap 256 then 256 else cl-cap
   kq <- res-i32-io (io-kqueue)
-  case io-is-err kq of
-    True -> wrap-err-reactor (darwin-errno-to-io-error (io-errno kq))
+  case darwin/is-err kq of
+    True -> wrap-err-reactor (darwin-errno-to-io-error (errno kq))
     False -> do
       let cl-bytes = wrapping-shl-u64 (u32-to-u64 cl-cap) 5
       let ev-bytes = wrapping-shl-u64 (u32-to-u64 ev-cap) 5
@@ -659,7 +661,7 @@ darwin-reactor-poll rx timeout-ns cqe-out-addr max-cqes =
               tp
           raw-r <- res-i32-io (io-kevent rx.kq-fd chg-ptr (wrapping-u32-to-i32 nchanges) ev-ptr (wrapping-u32-to-i32 want) ts-ptr)
           _ <- refresh-reactor-clock hdr
-          case io-is-err raw-r of
+          case darwin/is-err raw-r of
             True -> wrapping-i64-to-i32 raw-r
             False -> do
               _ <- raw-store-u32 (wrapping-add-i64 hdr hdr-off-cl-len) 0
@@ -714,27 +716,27 @@ darwin-sockaddr-read-ip-dma addr =
 set-nonblock-io: I32 -> [IO, MVar] I64
 set-nonblock-io fd = do
   flags <- res-i32-io (io-fcntl fd (wrapping-i64-to-i32 f-getfl) 0)
-  if io-is-err flags then flags else res-i32-io (io-fcntl fd (wrapping-i64-to-i32 f-setfl) (bit-or-i64 flags o-nonblock))
+  if darwin/is-err flags then flags else res-i32-io (io-fcntl fd (wrapping-i64-to-i32 f-setfl) (bit-or-i64 flags o-nonblock))
 
 -- | Set an integer `I32` socket option using a 4-byte stack-scoped `Bytes`.
 set-sockopt-i32: I32 -> I64 -> I64 -> U32 -> [IO, MVar] I64
 set-sockopt-i32 fd level opt val = do
-  let b = bytes-new 4
-  let _w = bytes-store-le32 b 0 val
+  let b = new 4
+  let _w = store-le32 b 0 val
   rc <- res-i32-io (io-setsockopt fd (wrapping-i64-to-i32 level) (wrapping-i64-to-i32 opt) (bytes-data b) 4)
-  sys-held b rc
+  held b rc
 
 -- | Build a 16-byte Darwin `struct sockaddr_in` `Bytes` buffer for `(ip-host, port)`.
 make-sockaddr-bytes: U32 -> U16 -> Bytes
 make-sockaddr-bytes ip-host port =
-  let b = bytes-new 16 in
+  let b = new 16 in
   let p-hi = wrapping-u16-to-u8 (wrapping-shr-u16 port 8) in
   let p-lo = wrapping-u16-to-u8 port in
-  let _0 = bytes-set-u8 b 0 16 in
-  let _1 = bytes-set-u8 b 1 2 in
-  let _2 = bytes-set-u8 b 2 p-hi in
-  let _3 = bytes-set-u8 b 3 p-lo in
-  let _4 = bytes-store-le32 b 4 (swap-bytes-u32 ip-host) in
+  let _0 = set-u8 b 0 16 in
+  let _1 = set-u8 b 1 2 in
+  let _2 = set-u8 b 2 p-hi in
+  let _3 = set-u8 b 3 p-lo in
+  let _4 = store-le32 b 4 (swap-bytes-u32 ip-host) in
   b
 
 -- | Build a 28-byte Darwin `struct sockaddr_in6` `Bytes` buffer for `(hi, lo, port)`.
@@ -742,36 +744,36 @@ make-sockaddr-bytes ip-host port =
 -- `sin6_flowinfo=0`, 16-byte big-endian `sin6_addr` (`hi || lo`), `sin6_scope_id=0`.
 make-sockaddr6-bytes: U64 -> U64 -> U16 -> Bytes
 make-sockaddr6-bytes hi lo port =
-  let b = bytes-new 28 in
+  let b = new 28 in
   let p-hi = wrapping-u16-to-u8 (wrapping-shr-u16 port 8) in
   let p-lo = wrapping-u16-to-u8 port in
-  let _0 = bytes-set-u8 b 0 28 in
-  let _1 = bytes-set-u8 b 1 30 in
-  let _2 = bytes-set-u8 b 2 p-hi in
-  let _3 = bytes-set-u8 b 3 p-lo in
-  let _4 = bytes-store-le32 b 8 (swap-bytes-u32 (wrapping-u64-to-u32 (wrapping-shr-u64 hi 32))) in
-  let _5 = bytes-store-le32 b 12 (swap-bytes-u32 (wrapping-u64-to-u32 hi)) in
-  let _6 = bytes-store-le32 b 16 (swap-bytes-u32 (wrapping-u64-to-u32 (wrapping-shr-u64 lo 32))) in
-  let _7 = bytes-store-le32 b 20 (swap-bytes-u32 (wrapping-u64-to-u32 lo)) in
+  let _0 = set-u8 b 0 28 in
+  let _1 = set-u8 b 1 30 in
+  let _2 = set-u8 b 2 p-hi in
+  let _3 = set-u8 b 3 p-lo in
+  let _4 = store-le32 b 8 (swap-bytes-u32 (wrapping-u64-to-u32 (wrapping-shr-u64 hi 32))) in
+  let _5 = store-le32 b 12 (swap-bytes-u32 (wrapping-u64-to-u32 hi)) in
+  let _6 = store-le32 b 16 (swap-bytes-u32 (wrapping-u64-to-u32 (wrapping-shr-u64 lo 32))) in
+  let _7 = store-le32 b 20 (swap-bytes-u32 (wrapping-u64-to-u32 lo)) in
   b
 
 -- | Query the actual bound host-order port of an IPv6 `fd` via `getsockname(2)`.
 query-bound-port-v6: I32 -> [IO, MVar] Result IoError U16
 query-bound-port-v6 fd = do
-  let bound = bytes-new 28
-  let alen = bytes-new 4
-  let _w = bytes-store-le32 alen 0 28
-  rc <- sys-held bound (sys-held alen (res-i32-io (io-getsockname fd (bytes-data bound) (bytes-data alen))))
-  if io-is-err rc then id-res (Err (darwin-errno-to-io-error (io-errno rc))) else id-res (Ok (sys-sockaddr-in-port bound))
+  let bound = new 28
+  let alen = new 4
+  let _w = store-le32 alen 0 28
+  rc <- held bound (held alen (res-i32-io (io-getsockname fd (bytes-data bound) (bytes-data alen))))
+  if darwin/is-err rc then id-res (Err (darwin-errno-to-io-error (errno rc))) else id-res (Ok (sockaddr-in-port bound))
 
 -- | Query the actual bound host-order port of `fd` via `getsockname(2)`.
 query-bound-port: I32 -> [IO, MVar] Result IoError U16
 query-bound-port fd = do
-  let bound = bytes-new 16
-  let alen = bytes-new 4
-  let _w = bytes-store-le32 alen 0 16
-  rc <- sys-held bound (sys-held alen (res-i32-io (io-getsockname fd (bytes-data bound) (bytes-data alen))))
-  if io-is-err rc then id-res (Err (darwin-errno-to-io-error (io-errno rc))) else id-res (Ok (sys-sockaddr-in-port bound))
+  let bound = new 16
+  let alen = new 4
+  let _w = store-le32 alen 0 16
+  rc <- held bound (held alen (res-i32-io (io-getsockname fd (bytes-data bound) (bytes-data alen))))
+  if darwin/is-err rc then id-res (Err (darwin-errno-to-io-error (errno rc))) else id-res (Ok (sockaddr-in-port bound))
 
 -- | Create a non-blocking IPv4 TCP listener bound to `127.0.0.1:port`
 -- (`port == 0` selects an ephemeral port), configured with `SO_REUSEADDR`,
@@ -780,9 +782,9 @@ query-bound-port fd = do
 darwin-tcp-listen-reuseport: U16 -> I32 -> [IO, MVar] Result IoError (Fd, U16)
 darwin-tcp-listen-reuseport port backlog = do
   let bl = if le-i32 backlog 0 then 128 else backlog
-  fd64 <- res-i32-io (io-socket (wrapping-i64-to-i32 af-inet) (wrapping-i64-to-i32 sock-stream) 0)
-  case io-is-err fd64 of
-    True -> wrap-err-fd-port (darwin-errno-to-io-error (io-errno fd64))
+  fd64 <- res-i32-io (io-socket (wrapping-i64-to-i32 af-inet) (wrapping-i64-to-i32 stream) 0)
+  case darwin/is-err fd64 of
+    True -> wrap-err-fd-port (darwin-errno-to-io-error (errno fd64))
     False -> do
       let fd = wrapping-i64-to-i32 fd64
       r1 <- set-sockopt-i32 fd sol-socket so-reuseaddr 1
@@ -790,24 +792,24 @@ darwin-tcp-listen-reuseport port backlog = do
       r3 <- set-sockopt-i32 fd ipproto-tcp tcp-nodelay 1
       _ <- set-sockopt-i32 fd sol-socket darwin-so-nosigpipe 1
       r5 <- set-nonblock-io fd
-      case io-is-err r1 || io-is-err r2 || io-is-err r3 || io-is-err r5 of
+      case darwin/is-err r1 || darwin/is-err r2 || darwin/is-err r3 || darwin/is-err r5 of
         True -> do
           _ <- io-close fd
-          let err-r = if io-is-err r1 then r1 else if io-is-err r2 then r2 else if io-is-err r3 then r3 else r5
-          wrap-err-fd-port (darwin-errno-to-io-error (io-errno err-r))
+          let err-r = if darwin/is-err r1 then r1 else if darwin/is-err r2 then r2 else if darwin/is-err r3 then r3 else r5
+          wrap-err-fd-port (darwin-errno-to-io-error (errno err-r))
         False -> do
           let addr = make-sockaddr-bytes ipv4-loopback port
-          rb <- sys-held addr (res-i32-io (io-bind fd (bytes-data addr) 16))
-          case io-is-err rb of
+          rb <- held addr (res-i32-io (io-bind fd (bytes-data addr) 16))
+          case darwin/is-err rb of
             True -> do
               _ <- io-close fd
-              wrap-err-fd-port (darwin-errno-to-io-error (io-errno rb))
+              wrap-err-fd-port (darwin-errno-to-io-error (errno rb))
             False -> do
               rl <- res-i32-io (io-listen fd bl)
-              case io-is-err rl of
+              case darwin/is-err rl of
                 True -> do
                   _ <- io-close fd
-                  wrap-err-fd-port (darwin-errno-to-io-error (io-errno rl))
+                  wrap-err-fd-port (darwin-errno-to-io-error (errno rl))
                 False ->
                   case query-bound-port fd of
                     Err e -> do
@@ -830,18 +832,18 @@ darwin-tcp-accept-raw lfd =
     True -> wrap-err-fd IoBadFd
     False -> do
       cfd64 <- res-i32-io (io-accept lfd 0 0)
-      case io-is-err cfd64 of
-        True -> wrap-err-fd (darwin-errno-to-io-error (io-errno cfd64))
+      case darwin/is-err cfd64 of
+        True -> wrap-err-fd (darwin-errno-to-io-error (errno cfd64))
         False -> do
           let cfd = wrapping-i64-to-i32 cfd64
           r1 <- set-nonblock-io cfd
           r2 <- set-sockopt-i32 cfd ipproto-tcp tcp-nodelay 1
           _ <- set-sockopt-i32 cfd sol-socket darwin-so-nosigpipe 1
-          case io-is-err r1 || io-is-err r2 of
+          case darwin/is-err r1 || darwin/is-err r2 of
             True -> do
               _ <- io-close cfd
-              let err-r = if io-is-err r1 then r1 else r2
-              wrap-err-fd (darwin-errno-to-io-error (io-errno err-r))
+              let err-r = if darwin/is-err r1 then r1 else r2
+              wrap-err-fd (darwin-errno-to-io-error (errno err-r))
             False ->
               wrap-ok-fd (fd-of cfd)
 
@@ -850,27 +852,27 @@ darwin-tcp-accept-raw lfd =
 -- `EINPROGRESS` as a successful non-blocking handshake start.
 darwin-tcp-connect-nonblock: U32 -> U16 -> [IO, MVar] Result IoError Fd
 darwin-tcp-connect-nonblock ip-host port = do
-  fd64 <- res-i32-io (io-socket (wrapping-i64-to-i32 af-inet) (wrapping-i64-to-i32 sock-stream) 0)
-  case io-is-err fd64 of
-    True -> wrap-err-fd (darwin-errno-to-io-error (io-errno fd64))
+  fd64 <- res-i32-io (io-socket (wrapping-i64-to-i32 af-inet) (wrapping-i64-to-i32 stream) 0)
+  case darwin/is-err fd64 of
+    True -> wrap-err-fd (darwin-errno-to-io-error (errno fd64))
     False -> do
       let fd = wrapping-i64-to-i32 fd64
       r1 <- set-nonblock-io fd
       r2 <- set-sockopt-i32 fd ipproto-tcp tcp-nodelay 1
       _ <- set-sockopt-i32 fd sol-socket darwin-so-nosigpipe 1
-      case io-is-err r1 || io-is-err r2 of
+      case darwin/is-err r1 || darwin/is-err r2 of
         True -> do
           _ <- io-close fd
-          let err-r = if io-is-err r1 then r1 else r2
-          wrap-err-fd (darwin-errno-to-io-error (io-errno err-r))
+          let err-r = if darwin/is-err r1 then r1 else r2
+          wrap-err-fd (darwin-errno-to-io-error (errno err-r))
         False -> do
           let dst = make-sockaddr-bytes ip-host port
-          rc <- sys-held dst (res-i32-io (io-connect fd (bytes-data dst) 16))
-          case eq-i64 rc 0 || io-is-in-progress rc of
+          rc <- held dst (res-i32-io (io-connect fd (bytes-data dst) 16))
+          case eq-i64 rc 0 || is-in-progress rc of
             True -> wrap-ok-fd (fd-of fd)
             False -> do
               _ <- io-close fd
-              wrap-err-fd (darwin-errno-to-io-error (io-errno rc))
+              wrap-err-fd (darwin-errno-to-io-error (errno rc))
 
 -- | Create a non-blocking IPv6 TCP listener bound to `[::1]:port`
 -- (`port == 0` selects an ephemeral port), configured with `SO_REUSEADDR`,
@@ -879,9 +881,9 @@ darwin-tcp-connect-nonblock ip-host port = do
 darwin-tcp-listen-reuseport-v6: U16 -> I32 -> [IO, MVar] Result IoError (Fd, U16)
 darwin-tcp-listen-reuseport-v6 port backlog = do
   let bl = if le-i32 backlog 0 then 128 else backlog
-  fd64 <- res-i32-io (io-socket (wrapping-i64-to-i32 af-inet6) (wrapping-i64-to-i32 sock-stream) 0)
-  case io-is-err fd64 of
-    True -> wrap-err-fd-port (darwin-errno-to-io-error (io-errno fd64))
+  fd64 <- res-i32-io (io-socket (wrapping-i64-to-i32 af-inet6) (wrapping-i64-to-i32 stream) 0)
+  case darwin/is-err fd64 of
+    True -> wrap-err-fd-port (darwin-errno-to-io-error (errno fd64))
     False -> do
       let fd = wrapping-i64-to-i32 fd64
       r1 <- set-sockopt-i32 fd sol-socket so-reuseaddr 1
@@ -889,24 +891,24 @@ darwin-tcp-listen-reuseport-v6 port backlog = do
       r3 <- set-sockopt-i32 fd ipproto-tcp tcp-nodelay 1
       _ <- set-sockopt-i32 fd sol-socket darwin-so-nosigpipe 1
       r5 <- set-nonblock-io fd
-      case io-is-err r1 || io-is-err r2 || io-is-err r3 || io-is-err r5 of
+      case darwin/is-err r1 || darwin/is-err r2 || darwin/is-err r3 || darwin/is-err r5 of
         True -> do
           _ <- io-close fd
-          let err-r = if io-is-err r1 then r1 else if io-is-err r2 then r2 else if io-is-err r3 then r3 else r5
-          wrap-err-fd-port (darwin-errno-to-io-error (io-errno err-r))
+          let err-r = if darwin/is-err r1 then r1 else if darwin/is-err r2 then r2 else if darwin/is-err r3 then r3 else r5
+          wrap-err-fd-port (darwin-errno-to-io-error (errno err-r))
         False -> do
           let addr = make-sockaddr6-bytes 0 1 port
-          rb <- sys-held addr (res-i32-io (io-bind fd (bytes-data addr) 28))
-          case io-is-err rb of
+          rb <- held addr (res-i32-io (io-bind fd (bytes-data addr) 28))
+          case darwin/is-err rb of
             True -> do
               _ <- io-close fd
-              wrap-err-fd-port (darwin-errno-to-io-error (io-errno rb))
+              wrap-err-fd-port (darwin-errno-to-io-error (errno rb))
             False -> do
               rl <- res-i32-io (io-listen fd bl)
-              case io-is-err rl of
+              case darwin/is-err rl of
                 True -> do
                   _ <- io-close fd
-                  wrap-err-fd-port (darwin-errno-to-io-error (io-errno rl))
+                  wrap-err-fd-port (darwin-errno-to-io-error (errno rl))
                 False ->
                   case query-bound-port-v6 fd of
                     Err e -> do
@@ -920,53 +922,53 @@ darwin-tcp-listen-reuseport-v6 port backlog = do
 -- Treats Darwin's `EINPROGRESS` as a successful non-blocking handshake start.
 darwin-tcp-connect-nonblock-v6: U64 -> U64 -> U16 -> [IO, MVar] Result IoError Fd
 darwin-tcp-connect-nonblock-v6 hi lo port = do
-  fd64 <- res-i32-io (io-socket (wrapping-i64-to-i32 af-inet6) (wrapping-i64-to-i32 sock-stream) 0)
-  case io-is-err fd64 of
-    True -> wrap-err-fd (darwin-errno-to-io-error (io-errno fd64))
+  fd64 <- res-i32-io (io-socket (wrapping-i64-to-i32 af-inet6) (wrapping-i64-to-i32 stream) 0)
+  case darwin/is-err fd64 of
+    True -> wrap-err-fd (darwin-errno-to-io-error (errno fd64))
     False -> do
       let fd = wrapping-i64-to-i32 fd64
       r1 <- set-nonblock-io fd
       r2 <- set-sockopt-i32 fd ipproto-tcp tcp-nodelay 1
       _ <- set-sockopt-i32 fd sol-socket darwin-so-nosigpipe 1
-      case io-is-err r1 || io-is-err r2 of
+      case darwin/is-err r1 || darwin/is-err r2 of
         True -> do
           _ <- io-close fd
-          let err-r = if io-is-err r1 then r1 else r2
-          wrap-err-fd (darwin-errno-to-io-error (io-errno err-r))
+          let err-r = if darwin/is-err r1 then r1 else r2
+          wrap-err-fd (darwin-errno-to-io-error (errno err-r))
         False -> do
           let dst = make-sockaddr6-bytes hi lo port
-          rc <- sys-held dst (res-i32-io (io-connect fd (bytes-data dst) 28))
-          case eq-i64 rc 0 || io-is-in-progress rc of
+          rc <- held dst (res-i32-io (io-connect fd (bytes-data dst) 28))
+          case eq-i64 rc 0 || is-in-progress rc of
             True -> wrap-ok-fd (fd-of fd)
             False -> do
               _ <- io-close fd
-              wrap-err-fd (darwin-errno-to-io-error (io-errno rc))
+              wrap-err-fd (darwin-errno-to-io-error (errno rc))
 
 -- | Bind a non-blocking IPv4 UDP socket on `127.0.0.1:port` (`port == 0`
 -- selects an ephemeral port) with `SO_REUSEADDR`, `SO_REUSEPORT`, and
 -- `O_NONBLOCK`. Returns `Ok (udp-fd, bound-port)`.
 darwin-udp-bind-reuseport: U16 -> [IO, MVar] Result IoError (Fd, U16)
 darwin-udp-bind-reuseport port = do
-  fd64 <- res-i32-io (io-socket (wrapping-i64-to-i32 af-inet) (wrapping-i64-to-i32 sock-dgram) 0)
-  case io-is-err fd64 of
-    True -> wrap-err-fd-port (darwin-errno-to-io-error (io-errno fd64))
+  fd64 <- res-i32-io (io-socket (wrapping-i64-to-i32 af-inet) (wrapping-i64-to-i32 dgram) 0)
+  case darwin/is-err fd64 of
+    True -> wrap-err-fd-port (darwin-errno-to-io-error (errno fd64))
     False -> do
       let fd = wrapping-i64-to-i32 fd64
       r1 <- set-sockopt-i32 fd sol-socket so-reuseaddr 1
       r2 <- set-sockopt-i32 fd sol-socket so-reuseport 1
       r3 <- set-nonblock-io fd
-      case io-is-err r1 || io-is-err r2 || io-is-err r3 of
+      case darwin/is-err r1 || darwin/is-err r2 || darwin/is-err r3 of
         True -> do
           _ <- io-close fd
-          let err-r = if io-is-err r1 then r1 else if io-is-err r2 then r2 else r3
-          wrap-err-fd-port (darwin-errno-to-io-error (io-errno err-r))
+          let err-r = if darwin/is-err r1 then r1 else if darwin/is-err r2 then r2 else r3
+          wrap-err-fd-port (darwin-errno-to-io-error (errno err-r))
         False -> do
           let addr = make-sockaddr-bytes ipv4-loopback port
-          rb <- sys-held addr (res-i32-io (io-bind fd (bytes-data addr) 16))
-          case io-is-err rb of
+          rb <- held addr (res-i32-io (io-bind fd (bytes-data addr) 16))
+          case darwin/is-err rb of
             True -> do
               _ <- io-close fd
-              wrap-err-fd-port (darwin-errno-to-io-error (io-errno rb))
+              wrap-err-fd-port (darwin-errno-to-io-error (errno rb))
             False ->
               case query-bound-port fd of
                 Err e -> do
@@ -982,7 +984,7 @@ darwin-close-fd fd =
     False -> IoBadFd
     True -> do
       rc <- res-i32-io (io-close fd.fd-raw)
-      if io-is-err rc then darwin-errno-to-io-error (io-errno rc) else IoOk
+      if darwin/is-err rc then darwin-errno-to-io-error (errno rc) else IoOk
 
 -- | Non-blocking read directly into a DMA buffer address `buf-addr`.
 -- Returns bytes read (`> 0`), `0` on EOF, or `-errno` (e.g. `-35` for `EAGAIN`).
@@ -1039,7 +1041,7 @@ darwin-sendfile-dma file-fd sock-fd offset len len-scratch-addr =
       rc <- res-i32-io (io-sendfile file-fd.fd-raw sock-fd.fd-raw (wrapping-u64-to-i64 offset) len-scratch-addr 0 0)
       sent <- raw-load-i64 len-scratch-addr
       if eq-i64 rc 0 then sent
-        else if (io-is-would-block rc || io-is-interrupted rc) && lt-i64 0 sent then sent
+        else if (is-would-block rc || is-interrupted rc) && lt-i64 0 sent then sent
         else rc
 
 -- | Zero-copy Darwin `sendfile(2)` transferring up to `len` bytes (`0` = until
@@ -1047,12 +1049,12 @@ darwin-sendfile-dma file-fd sock-fd offset len len-scratch-addr =
 -- Returns bytes transferred (`>= 0`) or `-errno`.
 darwin-sendfile-fd: Fd -> Fd -> U64 -> U64 -> [IO, MVar] I64
 darwin-sendfile-fd file-fd sock-fd offset len = do
-  let len-buf = bytes-new 8
-  let _w = bytes-store-le64 len-buf 0 len
-  rc <- sys-held len-buf (res-i32-io (io-sendfile file-fd.fd-raw sock-fd.fd-raw (wrapping-u64-to-i64 offset) (bytes-data len-buf) 0 0))
-  let sent = wrapping-u64-to-i64 (bytes-load-le64 len-buf 0)
+  let len-buf = new 8
+  let _w = store-le64 len-buf 0 len
+  rc <- held len-buf (res-i32-io (io-sendfile file-fd.fd-raw sock-fd.fd-raw (wrapping-u64-to-i64 offset) (bytes-data len-buf) 0 0))
+  let sent = wrapping-u64-to-i64 (load-le64 len-buf 0)
   if eq-i64 rc 0 then sent
-    else if (io-is-would-block rc || io-is-interrupted rc) && lt-i64 0 sent then sent
+    else if (is-would-block rc || is-interrupted rc) && lt-i64 0 sent then sent
     else rc
 
 -- | Non-blocking UDP `sendto(2)` directly from DMA address `buf-addr` to a
@@ -1078,10 +1080,10 @@ darwin-udp-recvfrom-dma fd buf-addr len src-addr src-len-addr = do
 -- | Copy `path` into a NUL-terminated `Bytes` buffer for `open(2)`.
 nul-terminate-path: Bytes -> Bytes
 nul-terminate-path path =
-  let n = bytes-len path in
-  let out = bytes-new (n + 1) in
-  let _c = if n <= bytes-len out && n <= bytes-len path then bytes-copy-range out path 0 0 n else () in
-  let _z = if n < bytes-len out then bytes-set-u8 out n 0 else () in
+  let n = bytes/len path in
+  let out = new (n + 1) in
+  let _c = if n <= bytes/len out && n <= bytes/len path then copy-range out path 0 0 n else () in
+  let _z = if n < bytes/len out then set-u8 out n 0 else () in
   out
 
 -- | Open a file at `path` with POSIX `flags` (e.g. `o-rdwr | o-creat | o-trunc`)
@@ -1090,16 +1092,16 @@ nul-terminate-path path =
 darwin-open-direct: Bytes -> I32 -> [IO, MVar] Result IoError Fd
 darwin-open-direct path flags = do
   let cpath = nul-terminate-path path
-  fd64 <- sys-held cpath (res-i32-io (io-open (bytes-data cpath) flags 420))
-  case io-is-err fd64 of
-    True -> wrap-err-fd (darwin-errno-to-io-error (io-errno fd64))
+  fd64 <- held cpath (res-i32-io (io-open (bytes-data cpath) flags 420))
+  case darwin/is-err fd64 of
+    True -> wrap-err-fd (darwin-errno-to-io-error (errno fd64))
     False -> do
       let fd = wrapping-i64-to-i32 fd64
       rc <- res-i32-io (io-fcntl fd (wrapping-i64-to-i32 f-nocache) 1)
-      case io-is-err rc of
+      case darwin/is-err rc of
         True -> do
           _ <- io-close fd
-          wrap-err-fd (darwin-errno-to-io-error (io-errno rc))
+          wrap-err-fd (darwin-errno-to-io-error (errno rc))
         False ->
           wrap-ok-fd (fd-of fd)
 
@@ -1134,7 +1136,7 @@ darwin-fsync-fd fd =
     False -> IoBadFd
     True -> do
       rc <- res-i32-io (io-fsync fd.fd-raw)
-      if io-is-err rc then darwin-errno-to-io-error (io-errno rc) else IoOk
+      if darwin/is-err rc then darwin-errno-to-io-error (errno rc) else IoOk
 
 -- | Resize an open file descriptor to `len` bytes via `ftruncate(2)`.
 darwin-ftruncate-fd: Fd -> U64 -> [IO, MVar] IoError
@@ -1143,7 +1145,7 @@ darwin-ftruncate-fd fd len =
     False -> IoBadFd
     True -> do
       rc <- res-i32-io (io-ftruncate fd.fd-raw (wrapping-u64-to-i64 len))
-      if io-is-err rc then darwin-errno-to-io-error (io-errno rc) else IoOk
+      if darwin/is-err rc then darwin-errno-to-io-error (errno rc) else IoOk
 
 -- | Read the monotonic clock in nanoseconds. Zero heap allocations.
 #[inline(always)]
@@ -1196,22 +1198,22 @@ data DarwinOpsState (r: Region) = {
 -- | Build one 32-byte `DarwinKevent` in a `Bytes` buffer for `ReactorOps`.
 make-ops-kevent: U64 -> I64 -> I64 -> U64 -> Bytes
 make-ops-kevent ident-v flt-v flg-v udata-v =
-  let b = bytes-new 32 in
-  let _0 = bytes-store-le64 b 0 ident-v in
+  let b = new 32 in
+  let _0 = store-le64 b 0 ident-v in
   let f16 = wrapping-i64-to-u16 flt-v in
   let fl16 = wrapping-i64-to-u16 flg-v in
-  let _1 = bytes-set-u8 b 8 (wrapping-u16-to-u8 f16) in
-  let _2 = bytes-set-u8 b 9 (wrapping-u16-to-u8 (wrapping-shr-u16 f16 8)) in
-  let _3 = bytes-set-u8 b 10 (wrapping-u16-to-u8 fl16) in
-  let _4 = bytes-set-u8 b 11 (wrapping-u16-to-u8 (wrapping-shr-u16 fl16 8)) in
-  let _5 = bytes-store-le64 b 24 udata-v in
+  let _1 = set-u8 b 8 (wrapping-u16-to-u8 f16) in
+  let _2 = set-u8 b 9 (wrapping-u16-to-u8 (wrapping-shr-u16 f16 8)) in
+  let _3 = set-u8 b 10 (wrapping-u16-to-u8 fl16) in
+  let _4 = set-u8 b 11 (wrapping-u16-to-u8 (wrapping-shr-u16 fl16 8)) in
+  let _5 = store-le64 b 24 udata-v in
   b
 
 -- | Register a one-shot edge-triggered kqueue watch for a parked `IoSqe`.
 ops-arm-fd: I32 -> I32 -> I64 -> U64 -> [IO] Unit
 ops-arm-fd kq fd flt tok = do
   let chg = make-ops-kevent (u32-to-u64 (wrapping-i32-to-u32 fd)) flt (bit-or-i64 (bit-or-i64 ev-add ev-enable) ev-clear) tok
-  _ <- sys-held chg (sys-kevent (i32-to-i64 kq) (bytes-data chg) 1 0 0 0)
+  _ <- held chg (kevent (i32-to-i64 kq) (bytes-data chg) 1 0 0 0)
   ()
 
 -- | Execute one `IoSqe` against live Darwin descriptors, parking on `EAGAIN`.
@@ -1226,69 +1228,69 @@ ops-exec-sqe st sqe =
     OpNop ->
       deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok 0 0))
     OpClose -> do
-      rc <- sys-close fd64
-      let res = if io-is-err rc then neg-io-err-i32 (darwin-errno-to-io-error (io-errno rc)) else 0
+      rc <- close fd64
+      let res = if darwin/is-err rc then neg-io-err-i32 (darwin-errno-to-io-error (errno rc)) else 0
       deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok res 0))
     OpAccept -> do
-      rc <- sys-accept fd64 0 0
-      case io-is-would-block rc of
+      rc <- accept fd64 0 0
+      case is-would-block rc of
         True -> do
           _ <- ops-arm-fd st.ops-kq sqe.sqe-fd evfilt-read sqe.sqe-token
           deque-push-back st.ops-parked (DarwinBoxedSqe sqe)
         False ->
-          case io-is-err rc of
+          case darwin/is-err rc of
             True ->
-              deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (io-errno rc))) 0))
+              deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (errno rc))) 0))
             False -> do
-              _ <- sys-set-nonblocking rc
+              _ <- set-nonblocking rc
               deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (wrapping-i64-to-i32 rc) 0))
     OpRecv -> do
-      rc <- sys-read fd64 addr len64
-      case io-is-would-block rc of
+      rc <- read fd64 addr len64
+      case is-would-block rc of
         True -> do
           _ <- ops-arm-fd st.ops-kq sqe.sqe-fd evfilt-read sqe.sqe-token
           deque-push-back st.ops-parked (DarwinBoxedSqe sqe)
         False ->
-          if io-is-err rc then deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (io-errno rc))) 0))
+          if darwin/is-err rc then deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (errno rc))) 0))
             else deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (wrapping-i64-to-i32 rc) 0))
     OpRecvMultishot -> do
-      rc <- sys-read fd64 addr len64
-      case io-is-would-block rc of
+      rc <- read fd64 addr len64
+      case is-would-block rc of
         True -> do
           _ <- ops-arm-fd st.ops-kq sqe.sqe-fd evfilt-read sqe.sqe-token
           deque-push-back st.ops-parked (DarwinBoxedSqe sqe)
         False ->
-          if io-is-err rc then deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (io-errno rc))) 0))
+          if darwin/is-err rc then deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (errno rc))) 0))
             else deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (wrapping-i64-to-i32 rc) 0))
     OpSend -> do
-      rc <- sys-write fd64 addr len64
-      case io-is-would-block rc of
+      rc <- write fd64 addr len64
+      case is-would-block rc of
         True -> do
           _ <- ops-arm-fd st.ops-kq sqe.sqe-fd evfilt-write sqe.sqe-token
           deque-push-back st.ops-parked (DarwinBoxedSqe sqe)
         False ->
-          if io-is-err rc then deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (io-errno rc))) 0))
+          if darwin/is-err rc then deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (errno rc))) 0))
             else deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (wrapping-i64-to-i32 rc) 0))
     OpSendV -> do
-      rc <- sys-writev fd64 addr len64
-      case io-is-would-block rc of
+      rc <- writev fd64 addr len64
+      case is-would-block rc of
         True -> do
           _ <- ops-arm-fd st.ops-kq sqe.sqe-fd evfilt-write sqe.sqe-token
           deque-push-back st.ops-parked (DarwinBoxedSqe sqe)
         False ->
-          if io-is-err rc then deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (io-errno rc))) 0))
+          if darwin/is-err rc then deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (errno rc))) 0))
             else deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (wrapping-i64-to-i32 rc) 0))
     OpReadDirect -> do
-      rc <- sys-pread fd64 addr len64 (wrapping-u64-to-i64 sqe.sqe-off)
-      if io-is-err rc then deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (io-errno rc))) 0))
+      rc <- pread fd64 addr len64 (wrapping-u64-to-i64 sqe.sqe-off)
+      if darwin/is-err rc then deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (errno rc))) 0))
         else deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (wrapping-i64-to-i32 rc) 0))
     OpWriteDirect -> do
-      rc <- sys-pwrite fd64 addr len64 (wrapping-u64-to-i64 sqe.sqe-off)
-      if io-is-err rc then deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (io-errno rc))) 0))
+      rc <- pwrite fd64 addr len64 (wrapping-u64-to-i64 sqe.sqe-off)
+      if darwin/is-err rc then deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 (darwin-errno-to-io-error (errno rc))) 0))
         else deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (wrapping-i64-to-i32 rc) 0))
     OpFsync -> do
-      rc <- sys-fsync fd64
-      let res = if io-is-err rc then neg-io-err-i32 (darwin-errno-to-io-error (io-errno rc)) else 0
+      rc <- fsync fd64
+      let res = if darwin/is-err rc then neg-io-err-i32 (darwin-errno-to-io-error (errno rc)) else 0
       deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok res 0))
     _ ->
       deque-push-back st.ops-cqes (DarwinBoxedCqe (completion-make tok (neg-io-err-i32 IoUnsupported) 0))
@@ -1350,15 +1352,15 @@ ops-wait-loop st deadline-ns =
       True -> 0
       False -> do
         let rem = wrapping-sub-u64 deadline-ns now-u
-        let ev-buf = bytes-new 256
-        let ts = bytes-new 16
-        let _s = bytes-store-le64 ts 0 (div-u64 rem 1000000000)
-        let _n = bytes-store-le64 ts 8 (rem-u64 rem 1000000000)
-        nev <- sys-held ev-buf (sys-held ts (sys-kevent (i32-to-i64 st.ops-kq) 0 0 (bytes-data ev-buf) 8 (bytes-data ts)))
+        let ev-buf = new 256
+        let ts = new 16
+        let _s = store-le64 ts 0 (div-u64 rem 1000000000)
+        let _n = store-le64 ts 8 (rem-u64 rem 1000000000)
+        nev <- held ev-buf (held ts (kevent (i32-to-i64 st.ops-kq) 0 0 (bytes-data ev-buf) 8 (bytes-data ts)))
         parked-len <- deque-length st.ops-parked
         _ <- ops-retry-parked st parked-len
         if not (deque-is-empty st.ops-cqes) then wrapping-u32-to-i32 (ops-u64-to-u32 (deque-length st.ops-cqes))
-          else if le-i64 nev 0 && not (io-is-interrupted nev) then 0
+          else if le-i64 nev 0 && not (is-interrupted nev) then 0
           else ops-wait-loop st deadline-ns
 
 -- | Build an `Engine.Types.ReactorOps r` capability dictionary backed by a

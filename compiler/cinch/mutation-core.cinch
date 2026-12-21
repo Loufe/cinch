@@ -1,8 +1,10 @@
 -- Checked-Core mutation bridge. Native plugins receive defining identities,
 -- exact types and scoped handles; source projection happens only after decoding.
+import data/list as list
+import data/bool as bool
 import cinch/nominal (GlobalSymbol)
 import algebra/semigroup
-import cinch/ast
+import cinch/ast hiding (Expr)
 import cinch/ast/codec (source-expression-children)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge, CEArgument, CEArgumentsEnd, CEGiven, CEInstance, CENeeded, CForget, CGuard, CHandlerOperation, CIf, CInt, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-data-constructors, core-data-name, core-data-params, core-effects, core-term-children, core-type, recursive-function-ids, term-children)
 import cinch/core/ops (CoreClause, CoreDefinition, bool-type, core-definition-has-proof-todo, rewrite-term-equal)
@@ -19,9 +21,9 @@ import cinch/temporal-mc/value (McBool, McField, McFieldsEnd, McInt, McNominal, 
 import cinch/temporal-mc/value (McTuple, McUnit, McValue)
 import cinch/temporal-mc/types (McContext, MkMcContext, mc-fields-from-list, mc-fields-to-list, unpack-list-val, pack-list-val, mc-exact-equal)
 import cinch/temporal-mc/eval (mc-eval-native-def)
-import data/list (reverse, elem, all, list-length, nth, any, map, filter, concat-map, find, find-map)
-import data/nat (nat-to-int, nat-from-int, nat-div)
-import data/int (int-rem)
+import data/list (reverse, elem, all, length-nat, nth, any, map, filter, concat-map, find, find-map)
+import data/nat (to-int, from-int, div)
+import data/int (rem)
 import cinch/closed-mutation (ClosedMutationQuote, closed-quotation-type, closed-quotation-component, quotation-handle)
 import cinch/total (total-decimal-value)
 import data/hash-map (HashMap, hash-map-empty, hash-map-lookup, hash-map-insert)
@@ -38,14 +40,14 @@ export restricted-clause-binders
 export MutationSymbols (..)
 
 data MutationSymbols = {
-  instances: List CoreInstance,
+  instances: list/List CoreInstance,
   owner: String,
-  origins: List IntrinsicOrigin,
-  globals: List MutationGlobal,
-  quotes: List ClosedMutationQuote,
+  origins: list/List IntrinsicOrigin,
+  globals: list/List MutationGlobal,
+  quotes: list/List ClosedMutationQuote,
 }
 
-node: String -> List McValue -> McValue
+node: String -> list/List McValue -> McValue
 node name fields = McNominal (interface-global ("effect/test/mutate." <> name)) (mc-fields-from-list fields)
 symbol: String -> McValue
 symbol name = node "MkCoreSymbol" [McString (defining-identity name)]
@@ -57,30 +59,30 @@ same-span a b = eq-u64 (span-start a) (span-start b) && eq-u64 (span-end a) (spa
 -- The handle table is immutable for one site. Even a plugin's own quote
 -- cannot create a local/opaque handle in the target's lexical scope.
 #[diverges]
-terms: CoreTerm -> List CoreTerm
+terms: CoreTerm -> list/List CoreTerm
 terms term = term : child-terms (core-term-children term)
 #[diverges]
-child-terms: List CoreTerm -> List CoreTerm
+child-terms: list/List CoreTerm -> list/List CoreTerm
 child-terms xs = case xs of [] -> []; x : rest -> terms x <> child-terms rest
-type-table: List CoreTerm -> List UType
+type-table: list/List CoreTerm -> list/List UType
 type-table xs = concat-map (\x -> nested-types (core-type x)) xs
-nested-types: UType -> List UType
+nested-types: UType -> list/List UType
 nested-types ty = ty : (case ty of
   UApp f x -> nested-types f <> nested-types x
   UFun a b -> nested-types a <> nested-types b
   UFunEff a row b -> nested-types a <> nested-types row <> nested-types b
   UTuple fields -> field-types fields
   other -> [])
-field-types: UType -> List UType
+field-types: UType -> list/List UType
 field-types fields = case fields of UArg x rest -> nested-types x <> field-types rest; other -> []
-type-handle: UType -> List UType -> Nat -> Nat
+type-handle: UType -> list/List UType -> Nat -> Nat
 type-handle ty pool index = case pool of
   [] -> index
   x : rest -> if same-shape ty x then index else type-handle ty rest (index + 1)
 nominal-name: String -> String
 nominal-name name = defining-identity name
 #[diverges]
-type-value: List UType -> UType -> McValue
+type-value: list/List UType -> UType -> McValue
 type-value pool ty = case ty of
   UCon "Bool" KType -> node "CTBool" []
   UCon name kind -> node "CTNominal" [node "MkCoreSymbol" [McString (nominal-name name)], pack-list-val []]
@@ -88,25 +90,25 @@ type-value pool ty = case ty of
   UFun a b -> node "CTFunction" [type-value pool a, type-value pool (URow UEnd), type-value pool b]
   UFunEff a row b -> node "CTFunction" [type-value pool a, type-value pool row, type-value pool b]
   UTuple fields -> node "CTTuple" [pack-list-val (type-field-values pool fields)]
-  UBound id name kind -> node "CTVariable" [McInt (nat-to-int id)]
-  URigid id name level kind -> node "CTOpaque" [McInt (nat-to-int (opaque-type-handle pool ty))]
-  other -> node "CTOpaque" [McInt (nat-to-int (opaque-type-handle pool ty))]
+  UBound id name kind -> node "CTVariable" [McInt (to-int id)]
+  URigid id name level kind -> node "CTOpaque" [McInt (to-int (opaque-type-handle pool ty))]
+  other -> node "CTOpaque" [McInt (to-int (opaque-type-handle pool ty))]
 #[diverges]
-nominal-value: List UType -> UType -> List McValue -> McValue
+nominal-value: list/List UType -> UType -> list/List McValue -> McValue
 nominal-value pool ty args = case ty of
   UApp f x -> nominal-value pool f (type-value pool x : args)
   UCon name kind -> node "CTNominal" [node "MkCoreSymbol" [McString (nominal-name name)], pack-list-val args]
-  other -> node "CTOpaque" [McInt (nat-to-int (opaque-type-handle pool ty))]
+  other -> node "CTOpaque" [McInt (to-int (opaque-type-handle pool ty))]
 #[diverges]
-type-field-values: List UType -> UType -> List McValue
+type-field-values: list/List UType -> UType -> list/List McValue
 type-field-values pool fields = case fields of UArg x rest -> type-value pool x : type-field-values pool rest; other -> []
-decode-type: List UType -> McValue -> Result String UType
+decode-type: list/List UType -> McValue -> Result String UType
 decode-type pool value = find-type pool pool value
-find-type: List UType -> List UType -> McValue -> Result String UType
+find-type: list/List UType -> list/List UType -> McValue -> Result String UType
 find-type pool remaining value = case remaining of
   [] -> Err "mutator returned an invented or unavailable checked type handle"
   ty : rest -> if representation-equal value (type-value pool ty) then Ok ty else find-type pool rest value
-exact-type: List UType -> UType -> UType -> Bool
+exact-type: list/List UType -> UType -> UType -> Bool
 exact-type pool a b = mc-exact-equal (type-value pool a) (type-value pool b)
 
 selected-symbol: MutationSymbols -> CoreTerm -> Option String
@@ -123,7 +125,7 @@ closed-dictionary dictionary = case (scheme-params (dictionary.scheme), scheme-r
 
 intrinsic-identity: MutationSymbols -> Span -> String -> UType -> Result String String
 intrinsic-identity symbols sp runtime ty = match-intrinsic-origins (symbols.owner) sp runtime ty (symbols.origins) None
-match-intrinsic-origins: String -> Span -> String -> UType -> List IntrinsicOrigin -> Option String -> Result String String
+match-intrinsic-origins: String -> Span -> String -> UType -> list/List IntrinsicOrigin -> Option String -> Result String String
 match-intrinsic-origins owner sp runtime ty remaining found = case remaining of
   [] -> (case found of Some identity -> Ok identity; None -> Err "checked intrinsic use has no captured defining provenance")
   origin : rest -> if origin.owner == owner && same-span sp (origin.s) && runtime == origin.runtime-symbol && same-shape ty (origin.ty) then
@@ -131,80 +133,80 @@ match-intrinsic-origins owner sp runtime ty remaining found = case remaining of
       Some prior -> if prior == origin.defining-symbol then match-intrinsic-origins owner sp runtime ty rest found else Err "ambiguous defining provenance for checked intrinsic use"
       None -> match-intrinsic-origins owner sp runtime ty rest (Some (origin.defining-symbol)))
     else match-intrinsic-origins owner sp runtime ty rest found
-validate-intrinsic-origins: MutationSymbols -> List CoreTerm -> Result String Unit
+validate-intrinsic-origins: MutationSymbols -> list/List CoreTerm -> Result String Unit
 validate-intrinsic-origins symbols remaining = case remaining of
   [] -> Ok ()
   (CUse sp ty (GlobalSymbol name) "intrinsic" actuals) : rest -> (case intrinsic-identity symbols sp name ty of Err e -> Err e; Ok _ -> validate-intrinsic-origins symbols rest)
   _ : rest -> validate-intrinsic-origins symbols rest
-origin-types: List IntrinsicOrigin -> List UType
+origin-types: list/List IntrinsicOrigin -> list/List UType
 origin-types origins = concat-map origin-type origins
-origin-type: IntrinsicOrigin -> List UType
+origin-type: IntrinsicOrigin -> list/List UType
 origin-type origin = nested-types (origin.ty)
-lookup-origin-global: List UType -> String -> UType -> List IntrinsicOrigin -> Result String CoreTerm
+lookup-origin-global: list/List UType -> String -> UType -> list/List IntrinsicOrigin -> Result String CoreTerm
 lookup-origin-global types identity ty remaining = case remaining of
   [] -> Err ("mutator returned unavailable global or wrong instantiation: " <> identity)
   origin : rest -> if (case origin.quoted-source of None -> True; Some _ -> False) && defining-identity (origin.defining-symbol) == identity && exact-type types ty (origin.ty) then
     Ok (CUse (origin.s) (origin.ty) (GlobalSymbol (origin.runtime-symbol)) "intrinsic" [])
     else lookup-origin-global types identity ty rest
-term-handle: CoreTerm -> List CoreTerm -> Nat -> Nat
+term-handle: CoreTerm -> list/List CoreTerm -> Nat -> Nat
 term-handle term pool index = case pool of
   [] -> index
   x : rest -> if rewrite-term-equal [] term x then index else term-handle term rest (index + 1)
 #[diverges]
-encode: MutationSymbols -> List UType -> List CoreTerm -> CoreTerm -> McValue
+encode: MutationSymbols -> list/List UType -> list/List CoreTerm -> CoreTerm -> McValue
 encode instances types handles term = let ty = type-value types (core-type term) in case term of
-  CLocal sp t id name [] -> node "CLocal" [ty, McInt (nat-to-int id)]
+  CLocal sp t id name [] -> node "CLocal" [ty, McInt (to-int id)]
   CInt sp t text -> (case total-decimal-value text of Some n -> node "CInt" [ty, McInt n]; None -> opaque-expression types handles term)
   CApply sp t fn arg -> let (head, args) = application term [] in node "CCall" [ty, encode instances types handles head, pack-list-val (encode-terms instances types handles args)]
   CApplyEff sp t (URow UEnd) fn arg -> let (head, args) = application term [] in node "CCall" [ty, encode instances types handles head, pack-list-val (encode-terms instances types handles args)]
   CIf sp t c yes no -> node "CIf" [ty, encode instances types handles c, encode instances types handles yes, encode instances types handles no]
   CUse sp t (GlobalSymbol name) role actuals | (name == "True" || name == "False") && bool-type t -> node "CBool" [McBool (name == "True")]
   other -> (case selected-symbol instances term of Some name -> node "CGlobal" [ty, symbol name]; None -> opaque-expression types handles term)
-opaque-expression: List UType -> List CoreTerm -> CoreTerm -> McValue
-opaque-expression types handles term = node "COpaque" [type-value types (core-type term), McInt (2 * nat-to-int (term-handle term handles 0))]
+opaque-expression: list/List UType -> list/List CoreTerm -> CoreTerm -> McValue
+opaque-expression types handles term = node "COpaque" [type-value types (core-type term), McInt (2 * to-int (term-handle term handles 0))]
 #[diverges]
-encode-terms: MutationSymbols -> List UType -> List CoreTerm -> List CoreTerm -> List McValue
+encode-terms: MutationSymbols -> list/List UType -> list/List CoreTerm -> list/List CoreTerm -> list/List McValue
 encode-terms instances types handles xs = case xs of [] -> []; x : rest -> encode instances types handles x : encode-terms instances types handles rest
-application: CoreTerm -> List CoreTerm -> (CoreTerm, List CoreTerm)
+application: CoreTerm -> list/List CoreTerm -> (CoreTerm, list/List CoreTerm)
 application term args = case term of CApply sp ty f x -> application f (x : args); CApplyEff sp ty (URow UEnd) f x -> application f (x : args); other -> (term, args)
 
-global-types: List CoreDefinition -> List CoreTerm
+global-types: list/List CoreDefinition -> list/List CoreTerm
 global-types definitions = map global-type definitions
 global-type: CoreDefinition -> CoreTerm
 global-type d = CUse (d.s) (scheme-body (d.scheme)) (GlobalSymbol (d.name)) "function" []
-constructor-terms: List CoreData -> List CoreTerm
+constructor-terms: list/List CoreData -> list/List CoreTerm
 constructor-terms datas = concat-map data-constructors datas
-data-constructors: CoreData -> List CoreTerm
+data-constructors: CoreData -> list/List CoreTerm
 data-constructors d = constructors (core-data-constructors d)
-constructors: List CoreConstructor -> List CoreTerm
+constructors: list/List CoreConstructor -> list/List CoreTerm
 constructors cs = map constructor-term cs
 constructor-term: CoreConstructor -> CoreTerm
 constructor-term c = CUse (c.s) (scheme-body (c.constructor-scheme)) (GlobalSymbol (c.constructor-name)) "constructor" []
-lookup-local: List UType -> Nat -> UType -> List CoreTerm -> Result String CoreTerm
+lookup-local: list/List UType -> Nat -> UType -> list/List CoreTerm -> Result String CoreTerm
 lookup-local types id ty handles = case handles of
   [] -> Err "mutator returned a local outside this checked lexical scope"
   (CLocal sp t key name actuals) : rest -> if key == id && exact-type types ty t then Ok (CLocal sp t key name actuals) else lookup-local types id ty rest
   _ : rest -> lookup-local types id ty rest
-lookup-global: MutationSymbols -> List UType -> String -> UType -> List CoreTerm -> Result String CoreTerm
+lookup-global: MutationSymbols -> list/List UType -> String -> UType -> list/List CoreTerm -> Result String CoreTerm
 lookup-global instances types identity ty globals = case globals of
   [] -> lookup-registered-global types identity ty (instances.globals) (instances.origins)
   term : rest -> (case selected-symbol instances term of
     Some name -> if defining-identity name == identity && exact-type types ty (core-type term) then Ok term else lookup-global instances types identity ty rest
     None -> lookup-global instances types identity ty rest)
-lookup-registered-global: List UType -> String -> UType -> List MutationGlobal -> List IntrinsicOrigin -> Result String CoreTerm
+lookup-registered-global: list/List UType -> String -> UType -> list/List MutationGlobal -> list/List IntrinsicOrigin -> Result String CoreTerm
 lookup-registered-global types identity ty remaining origins = case remaining of
   [] -> lookup-origin-global types identity ty origins
   global : rest -> if defining-identity (global.identity) == identity then
     (case registered-global types ty global of Some term -> Ok term; None -> lookup-registered-global types identity ty rest origins)
     else lookup-registered-global types identity ty rest origins
 #[diverges]
-decode: MutationSymbols -> List UType -> List CoreTerm -> List CoreTerm -> Span -> McValue -> Result String CoreTerm
+decode: MutationSymbols -> list/List UType -> list/List CoreTerm -> list/List CoreTerm -> Span -> McValue -> Result String CoreTerm
 decode instances types handles globals sp value = case value of
   McNominal name fields ->
     let items = mc-fields-to-list fields
         bad = Err "mutator returned malformed or unsupported typed CoreExpr"
     in if tag name "CLocal" then (case items of
-      [ty, McInt id] | id >= 0 -> (case decode-type types ty of Err e -> Err e; Ok t -> lookup-local types (nat-from-int id) t handles)
+      [ty, McInt id] | id >= 0 -> (case decode-type types ty of Err e -> Err e; Ok t -> lookup-local types (from-int id) t handles)
       other -> bad)
     else if tag name "CGlobal" then (case items of
       [ty, McNominal sym sf] | tag sym "MkCoreSymbol" -> (case (decode-type types ty, mc-fields-to-list sf) of
@@ -244,11 +246,11 @@ decode instances types handles globals sp value = case value of
     else bad
   other -> Err "mutator returned a non-CoreExpr value"
 #[diverges]
-decode-many: MutationSymbols -> List UType -> List CoreTerm -> List CoreTerm -> Span -> List McValue -> Result String (List CoreTerm)
+decode-many: MutationSymbols -> list/List UType -> list/List CoreTerm -> list/List CoreTerm -> Span -> list/List McValue -> Result String (list/List CoreTerm)
 decode-many instances types handles globals sp values = case values of
   [] -> Ok []
   x : rest -> (case decode instances types handles globals sp x of Err e -> Err e; Ok t -> (case decode-many instances types handles globals sp rest of Err e -> Err e; Ok more -> Ok (t : more)))
-checked-apply: List UType -> Span -> UType -> CoreTerm -> List CoreTerm -> Result String CoreTerm
+checked-apply: list/List UType -> Span -> UType -> CoreTerm -> list/List CoreTerm -> Result String CoreTerm
 checked-apply types sp result fn args = case args of
   [] -> if exact-type types result (core-type fn) then Ok fn else Err "mutator call result type mismatch"
   x : rest -> (case core-type fn of
@@ -271,15 +273,15 @@ local-uses id term = case term of
   CHandlerOperation sp slot arguments row body rest -> (if elem id (map (\entry -> case entry of (key, ty) -> key) arguments) then 0 else local-uses id body) + local-uses id rest
   other -> child-uses id (core-term-children term)
 #[diverges]
-child-uses: Nat -> List CoreTerm -> Nat
+child-uses: Nat -> list/List CoreTerm -> Nat
 child-uses id xs = case xs of [] -> 0; x : rest -> local-uses id x + child-uses id rest
-restricted-locals: (UType -> Bool) -> List UType -> List CoreTerm -> CoreTerm -> CoreTerm -> Bool
+restricted-locals: (UType -> Bool) -> list/List UType -> list/List CoreTerm -> CoreTerm -> CoreTerm -> Bool
 restricted-locals copyable types handles old new = case handles of
   [] -> True
   (CLocal sp ty id name actuals) : rest -> (copyable ty || local-uses id old == local-uses id new) && restricted-locals copyable types rest old new
   _ : rest -> restricted-locals copyable types rest old new
 #[diverges]
-free-locals: List Nat -> CoreTerm -> List Nat
+free-locals: list/List Nat -> CoreTerm -> list/List Nat
 free-locals bound term = case term of
   CLocal sp ty id name actuals -> if elem id bound then [] else [id]
   CLambda sp ty pattern body -> free-locals (pattern-ids pattern <> bound) body
@@ -290,9 +292,9 @@ free-locals bound term = case term of
   CHandlerOperation sp slot arguments row body rest -> free-locals (map (\entry -> case entry of (id, ty) -> id) arguments <> bound) body <> free-locals bound rest
   other -> free-children bound (core-term-children term)
 #[diverges]
-free-children: List Nat -> List CoreTerm -> List Nat
+free-children: list/List Nat -> list/List CoreTerm -> list/List Nat
 free-children bound xs = case xs of [] -> []; x : rest -> free-locals bound x <> free-children bound rest
-pattern-ids: CorePattern -> List Nat
+pattern-ids: CorePattern -> list/List Nat
 pattern-ids pattern = case pattern of
   CPVar sp ty id name -> [id]
   CPAs sp ty id name inner -> id : pattern-ids inner
@@ -300,33 +302,33 @@ pattern-ids pattern = case pattern of
   CPTuple sp ty fields -> pattern-ids fields
   CPField sp first rest -> pattern-ids first <> pattern-ids rest
   other -> []
-scope-contained: List Nat -> List Nat -> Bool
+scope-contained: list/List Nat -> list/List Nat -> Bool
 scope-contained allowed actual = all (\id -> elem id allowed) actual
 #[diverges]
-free-dictionaries: List String -> CoreTerm -> List String
+free-dictionaries: list/List String -> CoreTerm -> list/List String
 free-dictionaries bound term = case term of
   CQualIntro sp ty givens body -> free-dictionaries (map (\given -> given.symbol) givens <> bound) body
   CWith sp ty given value body -> free-dictionaries bound value <> free-dictionaries (given.symbol : bound) body
   other -> term-dictionaries bound term <> free-dictionary-children bound (core-term-children term)
 #[diverges]
-free-dictionary-children: List String -> List CoreTerm -> List String
+free-dictionary-children: list/List String -> list/List CoreTerm -> list/List String
 free-dictionary-children bound terms = case terms of [] -> []; term : rest -> free-dictionaries bound term <> free-dictionary-children bound rest
-term-dictionaries: List String -> CoreTerm -> List String
+term-dictionaries: list/List String -> CoreTerm -> list/List String
 term-dictionaries bound term = case term of
   CQualifiedUse sp ty _ role actuals evidence -> free-evidences bound evidence
   CMethod sp ty name owner slot actuals evidence -> free-evidences bound evidence
   CQualElim sp ty body evidence -> free-evidences bound evidence
   CScope sp ty region evidence body -> free-evidence bound evidence
   other -> []
-free-evidences: List String -> List CoreEvidence -> List String
+free-evidences: list/List String -> list/List CoreEvidence -> list/List String
 free-evidences bound evidence = case evidence of [] -> []; first : rest -> free-evidence bound first <> free-evidences bound rest
-free-evidence: List String -> CoreEvidence -> List String
+free-evidence: list/List String -> CoreEvidence -> list/List String
 free-evidence bound evidence = case evidence of
   CEGiven sp ty name -> if elem name bound then [] else [name]
   CEInstance sp ty name actuals arguments -> free-evidence bound arguments
   CEArgument sp first rest -> free-evidence bound first <> free-evidence bound rest
   other -> []
-dictionary-scope-contained: List String -> List String -> Bool
+dictionary-scope-contained: list/List String -> list/List String -> Bool
 dictionary-scope-contained allowed actual = all (\name -> elem name allowed) actual
 preserves-effects: CoreTerm -> CoreTerm -> Bool
 preserves-effects original candidate = case (core-effects original, core-effects candidate) of
@@ -343,7 +345,7 @@ preserves-effects original candidate = case (core-effects original, core-effects
 -- After a law's using-bound names have been elaborated, resolve those
 -- dictionaries normally at the concrete carrier. Only the instance's
 -- actual private self dictionary remains a lexical evaluator binding.
-concrete-law-givens: List CoreGiven -> CoreTerm -> CoreTerm
+concrete-law-givens: list/List CoreGiven -> CoreTerm -> CoreTerm
 concrete-law-givens self term =
   let evidence = concrete-evidence self in
   case term of
@@ -362,19 +364,19 @@ concrete-law-givens self term =
     CDischarge sp ty ps safe body -> CDischarge sp ty ps safe (concrete-law-givens self body)
     CQualElim sp ty body es -> CQualElim sp ty (concrete-law-givens self body) (map evidence es)
     other -> term
-concrete-evidence: List CoreGiven -> CoreEvidence -> CoreEvidence
+concrete-evidence: list/List CoreGiven -> CoreEvidence -> CoreEvidence
 concrete-evidence self ev = case ev of
   CEGiven sp ty name -> if given-name name self then ev else CENeeded sp ty self
   CEInstance sp ty name args es -> CEInstance sp ty name args (concrete-evidence self es)
   CEArgument sp first rest -> CEArgument sp (concrete-evidence self first) (concrete-evidence self rest)
   other -> ev
-given-name: String -> List CoreGiven -> Bool
+given-name: String -> list/List CoreGiven -> Bool
 given-name name gs = case gs of [] -> False; g : rest -> name == g.symbol || given-name name rest
 
 -- Complete structural carrier enumeration. A recursive, abstract or large
 -- carrier is unavailable, never truncated and never interpreted as proof.
 #[diverges]
-finite-domain: List CoreData -> List UType -> UType -> Nat -> Result String (Option (List McValue))
+finite-domain: list/List CoreData -> list/List UType -> UType -> Nat -> Result String (Option (list/List McValue))
 finite-domain datas seen ty budget = if budget == 0 then Err "mutation law enumeration exhausted deterministic budget" else if seen-type ty seen then Ok None else case ty of
   UCon "Bool" KType -> Ok (Some [McBool False, McBool True])
   UCon "Unit" KType -> Ok (Some [McUnit])
@@ -382,34 +384,34 @@ finite-domain datas seen ty budget = if budget == 0 then Err "mutation law enume
   UApp f x -> finite-applied datas seen ty ty [] budget
   UTuple fields -> (case finite-fields datas (ty : seen) fields budget of Err e -> Err e; Ok None -> Ok None; Ok (Some fs) -> Ok (Some (tuple-values fs)))
   other -> Ok None
-seen-type: UType -> List UType -> Bool
+seen-type: UType -> list/List UType -> Bool
 seen-type ty seen = any (same-shape ty) seen
 #[diverges]
-finite-applied: List CoreData -> List UType -> UType -> UType -> List UType -> Nat -> Result String (Option (List McValue))
+finite-applied: list/List CoreData -> list/List UType -> UType -> UType -> list/List UType -> Nat -> Result String (Option (list/List McValue))
 finite-applied datas seen whole head args budget = case head of
   UApp f x -> finite-applied datas seen whole f (x : args) budget
   UCon name kind -> finite-data datas (whole : seen) whole name args budget
   other -> Ok None
 #[diverges]
-finite-data: List CoreData -> List UType -> UType -> String -> List UType -> Nat -> Result String (Option (List McValue))
+finite-data: list/List CoreData -> list/List UType -> UType -> String -> list/List UType -> Nat -> Result String (Option (list/List McValue))
 finite-data datas seen ty name args budget = find-data-domain datas datas seen ty name args budget
 #[diverges]
-find-data-domain: List CoreData -> List CoreData -> List UType -> UType -> String -> List UType -> Nat -> Result String (Option (List McValue))
+find-data-domain: list/List CoreData -> list/List CoreData -> list/List UType -> UType -> String -> list/List UType -> Nat -> Result String (Option (list/List McValue))
 find-data-domain all remaining seen ty name args budget = case remaining of
-  [] -> (case integer-bounds ty of Some (lo, hi) -> if hi >= lo && hi - lo < nat-to-int budget then Ok (Some (integer-domain lo hi)) else Ok None; None -> Ok None)
+  [] -> (case integer-bounds ty of Some (lo, hi) -> if hi >= lo && hi - lo < to-int budget then Ok (Some (integer-domain lo hi)) else Ok None; None -> Ok None)
   d : rest -> if core-data-name d == name then (case parameter-pairs (core-data-params d) args of
     Some pairs -> finite-constructors all seen pairs (core-data-constructors d) budget
     None -> Ok None) else find-data-domain all rest seen ty name args budget
-parameter-pairs: List Quant -> List UType -> Option (List (Nat, UType))
+parameter-pairs: list/List Quant -> list/List UType -> Option (list/List (Nat, UType))
 parameter-pairs qs args = case (qs, args) of
   ([], []) -> Some []
   (q : rest, ty : more) -> (case parameter-pairs rest more of Some tail -> Some ((q.id, ty) : tail); None -> None)
   other -> None
 #[diverges]
-integer-domain: Int -> Int -> List McValue
+integer-domain: Int -> Int -> list/List McValue
 integer-domain lo hi = if lo > hi then [] else McInt lo : integer-domain (lo + 1) hi
 #[diverges]
-finite-constructors: List CoreData -> List UType -> List (Nat, UType) -> List CoreConstructor -> Nat -> Result String (Option (List McValue))
+finite-constructors: list/List CoreData -> list/List UType -> list/List (Nat, UType) -> list/List CoreConstructor -> Nat -> Result String (Option (list/List McValue))
 finite-constructors datas seen pairs cs budget = case cs of
   [] -> Ok (Some [])
   c : rest -> if (case scheme-requirements (c.constructor-scheme) of [] -> True; _ -> False) then
@@ -419,36 +421,36 @@ finite-constructors datas seen pairs cs budget = case cs of
       Ok (Some fields) -> (case finite-constructors datas seen pairs rest budget of
         Err e -> Err e
         Ok None -> Ok None
-        Ok (Some more) -> if list-length fields + list-length more > budget then Err "mutation law carrier exceeds deterministic enumeration budget" else Ok (Some (nominal-values (c.constructor-name) fields <> more))))
+        Ok (Some more) -> if length-nat fields + length-nat more > budget then Err "mutation law carrier exceeds deterministic enumeration budget" else Ok (Some (nominal-values (c.constructor-name) fields <> more))))
     else Ok None
 #[diverges]
-finite-arrow-fields: List CoreData -> List UType -> UType -> Nat -> Result String (Option (List McValue))
+finite-arrow-fields: list/List CoreData -> list/List UType -> UType -> Nat -> Result String (Option (list/List McValue))
 finite-arrow-fields datas seen ty budget = case ty of
   UFun input output -> combine-domains (finite-domain datas seen input budget) (finite-arrow-fields datas seen output budget) budget
   UFunEff input (URow UEnd) output -> combine-domains (finite-domain datas seen input budget) (finite-arrow-fields datas seen output budget) budget
   UPi id name input row output -> Ok None
   other -> Ok (Some [McFieldsEnd])
 #[diverges]
-finite-fields: List CoreData -> List UType -> UType -> Nat -> Result String (Option (List McValue))
+finite-fields: list/List CoreData -> list/List UType -> UType -> Nat -> Result String (Option (list/List McValue))
 finite-fields datas seen fields budget = case fields of
   UEnd -> Ok (Some [McFieldsEnd])
   UArg input rest -> combine-domains (finite-domain datas seen input budget) (finite-fields datas seen rest budget) budget
   other -> Ok None
-combine-domains: Result String (Option (List McValue)) -> Result String (Option (List McValue)) -> Nat -> Result String (Option (List McValue))
+combine-domains: Result String (Option (list/List McValue)) -> Result String (Option (list/List McValue)) -> Nat -> Result String (Option (list/List McValue))
 combine-domains first second budget = case (first, second) of
   (Err e, _) -> Err e
   (_, Err e) -> Err e
-  (Ok (Some xs), Ok (Some ys)) -> if list-length xs * list-length ys > budget then Err "mutation law product exceeds deterministic enumeration budget" else Ok (Some (field-product xs ys))
+  (Ok (Some xs), Ok (Some ys)) -> if length-nat xs * length-nat ys > budget then Err "mutation law product exceeds deterministic enumeration budget" else Ok (Some (field-product xs ys))
   other -> Ok None
-field-product: List McValue -> List McValue -> List McValue
+field-product: list/List McValue -> list/List McValue -> list/List McValue
 field-product xs ys = concat-map (\x -> prepend-field x ys) xs
-prepend-field: McValue -> List McValue -> List McValue
+prepend-field: McValue -> list/List McValue -> list/List McValue
 prepend-field x ys = map (McField x) ys
-nominal-values: String -> List McValue -> List McValue
+nominal-values: String -> list/List McValue -> list/List McValue
 nominal-values name fields = map (McNominal name) fields
-tuple-values: List McValue -> List McValue
+tuple-values: list/List McValue -> list/List McValue
 tuple-values fields = map McTuple fields
-law-domains: List CoreData -> List CorePattern -> Nat -> Result String (Option (List (List McValue)))
+law-domains: list/List CoreData -> list/List CorePattern -> Nat -> Result String (Option (list/List (list/List McValue)))
 law-domains datas patterns budget = case patterns of
   [] -> Ok (Some [])
   (CPVar sp ty id name) : rest -> (case (finite-domain datas [] ty budget, law-domains datas rest budget) of
@@ -457,17 +459,17 @@ law-domains datas patterns budget = case patterns of
     (_, Err e) -> Err e
     other -> Ok None)
   other -> Ok None
-combinations: List (List McValue) -> Nat -> Result String (List (List McValue))
+combinations: list/List (list/List McValue) -> Nat -> Result String (list/List (list/List McValue))
 combinations domains budget = case domains of
   [] -> Ok [[]]
   xs : rest -> (case combinations rest budget of
     Err e -> Err e
-    Ok tails -> if list-length xs * list-length tails > budget then Err "mutation law input product exceeds deterministic enumeration budget" else Ok (argument-products xs tails))
-argument-products: List McValue -> List (List McValue) -> List (List McValue)
+    Ok tails -> if length-nat xs * length-nat tails > budget then Err "mutation law input product exceeds deterministic enumeration budget" else Ok (argument-products xs tails))
+argument-products: list/List McValue -> list/List (list/List McValue) -> list/List (list/List McValue)
 argument-products xs tails = concat-map (\x -> prepend-argument x tails) xs
-prepend-argument: McValue -> List (List McValue) -> List (List McValue)
+prepend-argument: McValue -> list/List (list/List McValue) -> list/List (list/List McValue)
 prepend-argument x tails = map (\t -> x : t) tails
-check-equation-rows: McContext -> CoreInstance -> CoreDefinition -> String -> List (List McValue) -> Nat -> Result String Bool
+check-equation-rows: McContext -> CoreInstance -> CoreDefinition -> String -> list/List (list/List McValue) -> Nat -> Result String Bool
 check-equation-rows ctx dictionary equation self rows fuel = case rows of
   [] -> Ok True
   args : rest -> (case mc-eval-native-def ctx (Some (self, dictionary)) equation args fuel of
@@ -476,7 +478,7 @@ check-equation-rows ctx dictionary equation self rows fuel = case rows of
     Ok other -> Err "checked mutation law did not return its equation pair")
 -- The name selects a requested property, never an axiom. Its checked
 -- equation must structurally state that exact property for this operator.
-property-operator: MutationSymbols -> CheckedMutationLaw -> List CorePattern -> CoreTerm -> Option (UType, String)
+property-operator: MutationSymbols -> CheckedMutationLaw -> list/List CorePattern -> CoreTerm -> Option (UType, String)
 property-operator instances checked patterns body = case body of
   CTuple sp ty (CArgument a left (CArgument b right (CArgumentsEnd end))) ->
     (case binary-term left of
@@ -497,7 +499,7 @@ law-symbol instances checked operator = case operator of
   CMethod sp ty name owner slot args [CEGiven at subject self] -> if closed-dictionary (checked.dictionary) && given-name self (checked.equation.givens) && same-shape subject (scheme-body (checked.dictionary.scheme))
     then (case field-at slot (checked.dictionary.fields) of Some field -> Some (field.field-definition.name); None -> None) else None
   other -> selected-symbol instances operator
-property-shape: String -> List CorePattern -> CoreTerm -> CoreTerm -> CoreTerm -> Bool
+property-shape: String -> list/List CorePattern -> CoreTerm -> CoreTerm -> CoreTerm -> Bool
 property-shape law-name patterns op left right = case patterns of
   [CPVar sa ta ia na, CPVar sb tb ib nb] | law-name == "algebra/commutative.Commutative.comm" ->
     binary-is op ia ib left && binary-is op ib ia right
@@ -515,11 +517,11 @@ binary-is op a b term = case binary-term term of
   None -> False
 local-is: Nat -> CoreTerm -> Bool
 local-is id term = case term of CLocal sp ty key name args -> key == id; CDischarge sp ty ps safe body -> local-is id body; other -> False
-checked-law-values: McContext -> List CoreData -> List UType -> List CheckedMutationLaw -> Result String (List McValue)
+checked-law-values: McContext -> list/List CoreData -> list/List UType -> list/List CheckedMutationLaw -> Result String (list/List McValue)
 checked-law-values ctx datas types laws = case validate-opaque-types types hash-map-empty of
   Err message -> Err message
   Ok () -> checked-law-values-with-types ctx datas types laws
-checked-law-values-with-types: McContext -> List CoreData -> List UType -> List CheckedMutationLaw -> Result String (List McValue)
+checked-law-values-with-types: McContext -> list/List CoreData -> list/List UType -> list/List CheckedMutationLaw -> Result String (list/List McValue)
 checked-law-values-with-types ctx datas types laws = case laws of
   [] -> Ok []
   checked : rest -> (case checked-law-value ctx datas types checked of
@@ -531,12 +533,12 @@ verified-law-proof-status: McContext -> CheckedMutationLaw -> Result String Bool
 verified-law-proof-status ctx checked = case checked.proof-todos of
   Err message -> Err message
   Ok assumed -> law-proof-definitions ctx checked assumed (checked.equation : law-dictionary-definitions (checked.dictionary.fields)) hash-map-empty
-law-dictionary-definitions: List CoreDictionaryField -> List CoreDefinition
+law-dictionary-definitions: list/List CoreDictionaryField -> list/List CoreDefinition
 law-dictionary-definitions fields = map (\field -> (field: CoreDictionaryField).field-definition) fields
-law-proof-assumed: String -> List String -> Bool
+law-proof-assumed: String -> list/List String -> Bool
 law-proof-assumed name assumed = elem (defining-identity name) assumed
 #[diverges]
-law-proof-definitions: McContext -> CheckedMutationLaw -> List String -> List CoreDefinition -> HashMap String Bool -> Result String Bool
+law-proof-definitions: McContext -> CheckedMutationLaw -> list/List String -> list/List CoreDefinition -> HashMap String Bool -> Result String Bool
 law-proof-definitions ctx checked assumed pending seen = case pending of
   [] -> Ok True
   definition : rest -> case hash-map-lookup (definition.name) seen of
@@ -546,21 +548,21 @@ law-proof-definitions ctx checked assumed pending seen = case pending of
         Err message -> Err message
         Ok more -> law-proof-definitions ctx checked assumed more (hash-map-insert (definition.name) True seen))
 #[diverges]
-law-proof-clauses: McContext -> CheckedMutationLaw -> List CoreClause -> List CoreDefinition -> Result String (List CoreDefinition)
+law-proof-clauses: McContext -> CheckedMutationLaw -> list/List CoreClause -> list/List CoreDefinition -> Result String (list/List CoreDefinition)
 law-proof-clauses ctx checked clauses pending = case clauses of
   [] -> Ok pending
   CoreClause sp patterns body : rest -> case law-proof-term ctx checked body pending of
     Err message -> Err message
     Ok more -> law-proof-clauses ctx checked rest more
 #[diverges]
-law-proof-terms: McContext -> CheckedMutationLaw -> List CoreTerm -> List CoreDefinition -> Result String (List CoreDefinition)
+law-proof-terms: McContext -> CheckedMutationLaw -> list/List CoreTerm -> list/List CoreDefinition -> Result String (list/List CoreDefinition)
 law-proof-terms ctx checked children pending = case children of
   [] -> Ok pending
   child : rest -> case law-proof-term ctx checked child pending of
     Err message -> Err message
     Ok more -> law-proof-terms ctx checked rest more
 #[diverges]
-law-proof-term: McContext -> CheckedMutationLaw -> CoreTerm -> List CoreDefinition -> Result String (List CoreDefinition)
+law-proof-term: McContext -> CheckedMutationLaw -> CoreTerm -> list/List CoreDefinition -> Result String (list/List CoreDefinition)
 law-proof-term ctx checked term pending = case law-proof-reference ctx checked term of
   Err message -> Err message
   Ok found -> law-proof-terms ctx checked (term-children term) (case found of Some definition -> definition : pending; None -> pending)
@@ -576,7 +578,7 @@ law-proof-reference ctx checked term = case term of
       None -> Err "mutation law proof dependency dictionary has no admitted definition"
   CMethod sp ty name owner slot actuals evidence -> Err "mutation law proof dependency dictionary is not resolved"
   other -> Ok None
-law-proof-field: Nat -> List CoreDictionaryField -> Result String (Option CoreDefinition)
+law-proof-field: Nat -> list/List CoreDictionaryField -> Result String (Option CoreDefinition)
 law-proof-field slot fields = case field-at slot fields of Some field -> Ok (Some (field.field-definition)); None -> Err "mutation law proof dependency has no checked dictionary field"
 law-proof-global: McContext -> String -> Result String (Option CoreDefinition)
 law-proof-global ctx name = case ctx of
@@ -585,11 +587,11 @@ law-proof-global ctx name = case ctx of
     Err _ -> case law-proof-instance-definition name instances of
       Some definition -> Ok (Some definition)
       None -> Err ("mutation law proof dependency requires an admitted checked body: " <> defining-identity name)
-law-proof-instance-definition: String -> List CoreInstance -> Option CoreDefinition
+law-proof-instance-definition: String -> list/List CoreInstance -> Option CoreDefinition
 law-proof-instance-definition name instances = find-map (\dictionary -> law-proof-field-definition name (dictionary.fields)) instances
-law-proof-field-definition: String -> List CoreDictionaryField -> Option CoreDefinition
+law-proof-field-definition: String -> list/List CoreDictionaryField -> Option CoreDefinition
 law-proof-field-definition name fields = find-map (\field -> if field.field-definition.name == name then Some (field.field-definition) else None) fields
-checked-law-value: McContext -> List CoreData -> List UType -> CheckedMutationLaw -> Result String (List McValue)
+checked-law-value: McContext -> list/List CoreData -> list/List UType -> CheckedMutationLaw -> Result String (list/List McValue)
 checked-law-value ctx datas types checked = case (ctx, checked.equation.givens, checked.equation.clauses) of
   (MkMcContext home defs all-data instances scope fields, [given], [CoreClause sp patterns body]) ->
     (case (law-domains datas patterns 4096, property-operator (MutationSymbols instances (checked.equation.name) [] [] []) checked patterns body) of
@@ -606,11 +608,11 @@ checked-law-value ctx datas types checked = case (ctx, checked.equation.givens, 
       other -> Ok [])
   other -> Ok []
 
-find-definition: String -> List CoreDefinition -> Result String CoreDefinition
+find-definition: String -> list/List CoreDefinition -> Result String CoreDefinition
 find-definition name defs = case find (\d -> name == (d: CoreDefinition).name) defs of
   Some d -> Ok d
   None -> Err ("resolved mutator has no checked native definition: " <> defining-identity name)
-run-plugins: (UType -> Bool) -> McContext -> MutationSymbols -> List UType -> List CoreTerm -> List CoreTerm -> List CoreDefinition -> McValue -> List String -> CoreTerm -> Nat -> Result String (List (String, String, CoreTerm, McValue), Nat)
+run-plugins: (UType -> Bool) -> McContext -> MutationSymbols -> list/List UType -> list/List CoreTerm -> list/List CoreTerm -> list/List CoreDefinition -> McValue -> list/List String -> CoreTerm -> Nat -> Result String (list/List (String, String, CoreTerm, McValue), Nat)
 run-plugins copyable ctx instances types handles globals defs context plugins term fuel = case plugins of
   [] -> Ok ([], fuel)
   name : rest -> (case find-definition name defs of
@@ -626,19 +628,19 @@ run-plugins copyable ctx instances types handles globals defs context plugins te
               Err e -> Err e
               Ok (more, done) -> Ok (mine <> more, done)))))
       else Err ("mutator is not pure: " <> defining-identity name))
-core-effects-of-clauses: List CoreClause -> UType
+core-effects-of-clauses: list/List CoreClause -> UType
 core-effects-of-clauses clauses = case clauses of [] -> URow UEnd; (CoreClause sp pats body) : rest -> union-effects (core-effects body) (core-effects-of-clauses rest)
-decode-mutants: (UType -> Bool) -> MutationSymbols -> List UType -> List CoreTerm -> List CoreTerm -> CoreTerm -> String -> List McValue -> Result String (List (String, String, CoreTerm, McValue))
+decode-mutants: (UType -> Bool) -> MutationSymbols -> list/List UType -> list/List CoreTerm -> list/List CoreTerm -> CoreTerm -> String -> list/List McValue -> Result String (list/List (String, String, CoreTerm, McValue))
 decode-mutants copyable instances types handles globals original plugin values = case values of
   [] -> Ok []
   McNominal name fields : rest | tag name "MkMutant" -> (case mc-fields-to-list fields of
     [McString label, expression] -> (case decode instances types handles globals (core-span original) expression of
       Err e -> Err ("unsupported candidate from `" <> defining-identity plugin <> "`: " <> e)
-      Ok candidate -> if not (exact-type types (core-type original) (core-type candidate)) then Err "mutator changed the checked site result type"
-        else if not (scope-contained (free-locals [] original) (free-locals [] candidate)) then Err "mutator returned escaped local or opaque checked handle"
-        else if not (dictionary-scope-contained (free-dictionaries [] original) (free-dictionaries [] candidate)) then Err "mutator returned an opaque handle with an escaped lexical dictionary"
-        else if not (restricted-locals copyable types handles original candidate) then Err "mutator changes use of a non-Copy checked local"
-        else if not (preserves-effects original candidate) then Err "mutator changes strict effect evaluation"
+      Ok candidate -> if bool/not (exact-type types (core-type original) (core-type candidate)) then Err "mutator changed the checked site result type"
+        else if bool/not (scope-contained (free-locals [] original) (free-locals [] candidate)) then Err "mutator returned escaped local or opaque checked handle"
+        else if bool/not (dictionary-scope-contained (free-dictionaries [] original) (free-dictionaries [] candidate)) then Err "mutator returned an opaque handle with an escaped lexical dictionary"
+        else if bool/not (restricted-locals copyable types handles original candidate) then Err "mutator changes use of a non-Copy checked local"
+        else if bool/not (preserves-effects original candidate) then Err "mutator changes strict effect evaluation"
         else (case decode-mutants copyable instances types handles globals original plugin rest of Err e -> Err e; Ok more -> Ok ((plugin, label, candidate, expression) : more)))
     other -> Err "mutator returned a malformed MkMutant")
   other -> Err "mutator returned a value other than MkMutant"
@@ -661,21 +663,21 @@ core-span term = case term of
 -- Reification emits ordinary checked constructor applications. It does not
 -- execute the reflected operand, and private identity constructors are
 -- introduced only by this compiler-owned bridge.
-constructor-arrow: List CoreTerm -> UType -> UType
+constructor-arrow: list/List CoreTerm -> UType -> UType
 constructor-arrow xs result = case xs of [] -> result; x : rest -> UFun (core-type x) (constructor-arrow rest result)
-apply-constructor: Span -> UType -> CoreTerm -> List CoreTerm -> CoreTerm
+apply-constructor: Span -> UType -> CoreTerm -> list/List CoreTerm -> CoreTerm
 apply-constructor sp result fn fields = case fields of [] -> fn; x : rest -> case core-type fn of UFun a b -> apply-constructor sp result (CApply sp b fn x) rest; other -> fn
 closed-mutation-code: CoreTerm -> Bool
 closed-mutation-code term = core-quotation-closed term && closed-quotation-type (core-type term) && (case free-locals [] term of [] -> True; other -> False)
   && (case free-dictionaries [] term of [] -> True; other -> False)
 quotation-representation: MutationSymbols -> Nat -> CoreTerm -> Result String McValue
 quotation-representation symbols opaque-id term =
-  if not (closed-mutation-code term) then Err "core-value requires closed checked code" else
+  if bool/not (closed-mutation-code term) then Err "core-value requires closed checked code" else
   let handles = terms term in let types = (URow UEnd) : type-table handles in
   case validate-mutation-input symbols types handles of
     Err message -> Err message
     Ok () -> let value = encode symbols types handles term in
-      Ok (if reflectable value then value else node "COpaque" [type-value types (core-type term), McInt (nat-to-int opaque-id)])
+      Ok (if reflectable value then value else node "COpaque" [type-value types (core-type term), McInt (to-int opaque-id)])
 reflected-core: MutationSymbols -> Span -> Nat -> CoreTerm -> Result String CoreTerm
 reflected-core symbols site opaque-id term = case quotation-representation symbols opaque-id term of
   Err message -> Err message
@@ -689,11 +691,11 @@ list-type element = UApp (UCon global-data-core-list (KFun KType KType)) element
 #[diverges]
 reflectable: McValue -> Bool
 reflectable value = case value of
-  McNominal name fields -> not (tag name "CLocal" || tag name "COpaque" || tag name "CTVariable")
+  McNominal name fields -> bool/not (tag name "CLocal" || tag name "COpaque" || tag name "CTVariable")
     && (if tag name "CTOpaque" then mc-exact-equal fields (mc-fields-from-list [McInt 0]) else reflectable-values (mc-fields-to-list fields))
   other -> True
 #[diverges]
-reflectable-values: List McValue -> Bool
+reflectable-values: list/List McValue -> Bool
 reflectable-values values = case values of [] -> True; x : rest -> reflectable x && reflectable-values rest
 #[diverges]
 reflect-value: Span -> UType -> McValue -> Result String CoreTerm
@@ -708,12 +710,12 @@ reflect-value sp expected value = case value of
       Ok xs -> Ok (apply-constructor sp expected (CUse sp (constructor-arrow xs expected) (GlobalSymbol name) "constructor" actuals) xs)))
   other -> Err "core-value cannot reflect an evaluator-only value"
 #[diverges]
-reflect-values: Span -> List UType -> List McValue -> Result String (List CoreTerm)
+reflect-values: Span -> list/List UType -> list/List McValue -> Result String (list/List CoreTerm)
 reflect-values sp types values = case (types, values) of
   ([], []) -> Ok []
   (ty : rest, x : more) -> (case reflect-value sp ty x of Err e -> Err e; Ok first -> (case reflect-values sp rest more of Err e -> Err e; Ok tail -> Ok (first : tail)))
   other -> Err "core-value reflection constructor arity mismatch"
-reflected-fields: String -> UType -> Option (List UType, List UType)
+reflected-fields: String -> UType -> Option (list/List UType, list/List UType)
 reflected-fields name expected =
   let ty = mutation-type "CoreType" in let expression = mutation-type "CoreExpr" in let sym = mutation-type "CoreSymbol" in let nat = UCon "Nat" KType in
   if name == global-data-core-nil then (case expected of UApp list element -> Some ([], [element]); other -> None)
@@ -733,9 +735,9 @@ reflected-fields name expected =
   else None
 -- Reification must use the actual admitted/source ABI declarations, not
 -- assumed imported spellings or a constructor signature made from strings.
-check-reflection: List MutationGlobal -> CoreTerm -> Result String CoreTerm
+check-reflection: list/List MutationGlobal -> CoreTerm -> Result String CoreTerm
 check-reflection globals term = let pool = type-table (map (\global -> (global: MutationGlobal).term) globals) in check-reflected-term globals pool term
-check-reflected-term: List MutationGlobal -> List UType -> CoreTerm -> Result String CoreTerm
+check-reflected-term: list/List MutationGlobal -> list/List UType -> CoreTerm -> Result String CoreTerm
 check-reflected-term globals pool term = case term of
   CUse sp ty (GlobalSymbol name) "constructor" actuals ->
     let actual-type = reflection-type pool ty in
@@ -757,11 +759,11 @@ check-reflected-term globals pool term = case term of
   CInt sp ty text -> Ok (CInt sp (reflection-type pool ty) text)
   CString sp ty text -> Ok (CString sp (reflection-type pool ty) text)
   other -> Err "unsupported core-value ABI term"
-reflection-constructor: List MutationGlobal -> String -> Option MutationGlobal
+reflection-constructor: list/List MutationGlobal -> String -> Option MutationGlobal
 reflection-constructor globals name = case globals of
   [] -> None
   global : rest -> if defining-identity (global.identity) == defining-identity name && (case global.term of CUse sp ty (GlobalSymbol symbol) "constructor" actuals -> True; other -> False) then Some global else reflection-constructor rest name
-reflection-type: List UType -> UType -> UType
+reflection-type: list/List UType -> UType -> UType
 reflection-type pool ty = case ty of
   UCon name kind -> reflection-nominal pool name kind ty
   UApp fn argument -> UApp (reflection-type pool fn) (reflection-type pool argument)
@@ -770,12 +772,12 @@ reflection-type pool ty = case ty of
   UTuple fields -> UTuple (reflection-type pool fields)
   UArg first rest -> UArg (reflection-type pool first) (reflection-type pool rest)
   other -> ty
-reflection-nominal: List UType -> String -> Kind -> UType -> UType
+reflection-nominal: list/List UType -> String -> Kind -> UType -> UType
 reflection-nominal pool name kind fallback = case pool of
   [] -> fallback
   UCon actual actual-kind : rest -> if defining-identity name == defining-identity actual && kind-equal kind actual-kind then UCon actual actual-kind else reflection-nominal rest name kind fallback
   other : rest -> reflection-nominal rest name kind fallback
-registered-global: List UType -> UType -> MutationGlobal -> Option CoreTerm
+registered-global: list/List UType -> UType -> MutationGlobal -> Option CoreTerm
 registered-global types wanted global = case scheme-requirements (global.scheme) of
   [] -> case match-global-type (scheme-params (global.scheme)) [] (scheme-body (global.scheme)) wanted of
     Some pairs -> case global-actuals (scheme-params (global.scheme)) pairs of
@@ -783,29 +785,29 @@ registered-global types wanted global = case scheme-requirements (global.scheme)
       None -> None
     None -> None
   other -> None
-global-actuals: List Quant -> List (Nat, UType) -> Option (List UType)
+global-actuals: list/List Quant -> list/List (Nat, UType) -> Option (list/List UType)
 global-actuals parameters pairs = case parameters of
   [] -> Some []
   parameter : rest -> case (global-substitution (parameter.id) pairs, global-actuals rest pairs) of (Some ty, Some more) -> Some (ty : more); other -> None
-global-substitution: Nat -> List (Nat, UType) -> Option UType
+global-substitution: Nat -> list/List (Nat, UType) -> Option UType
 global-substitution id pairs = case pairs of [] -> None; (key, ty) : rest -> if id == key then Some ty else global-substitution id rest
-global-parameter: Nat -> List Quant -> Bool
+global-parameter: Nat -> list/List Quant -> Bool
 global-parameter id parameters = case parameters of [] -> False; parameter : rest -> parameter.id == id || global-parameter id rest
-match-global-type: List Quant -> List (Nat, UType) -> UType -> UType -> Option (List (Nat, UType))
+match-global-type: list/List Quant -> list/List (Nat, UType) -> UType -> UType -> Option (list/List (Nat, UType))
 match-global-type parameters pairs pattern actual = case pattern of
-  UBound id name kind | global-parameter id parameters -> if not (valid-app-arg-kind kind actual) then None else case global-substitution id pairs of Some prior -> if same-shape prior actual then Some pairs else None; None -> Some ((id, actual) : pairs)
+  UBound id name kind | global-parameter id parameters -> if bool/not (valid-app-arg-kind kind actual) then None else case global-substitution id pairs of Some prior -> if same-shape prior actual then Some pairs else None; None -> Some ((id, actual) : pairs)
   UFun domain result -> case actual of UFun a b -> match-global-pair parameters pairs domain result a b; other -> None
   UFunEff domain row result -> case actual of UFunEff a effects b -> if same-shape row effects then match-global-pair parameters pairs domain result a b else None; other -> None
   UApp fn argument -> case actual of UApp f x -> match-global-pair parameters pairs fn argument f x; other -> None
   UTuple fields -> case actual of UTuple other -> match-global-type parameters pairs fields other; other -> None
   UArg first rest -> case actual of UArg x xs -> match-global-pair parameters pairs first rest x xs; other -> None
   other -> if same-shape pattern actual then Some pairs else None
-match-global-pair: List Quant -> List (Nat, UType) -> UType -> UType -> UType -> UType -> Option (List (Nat, UType))
+match-global-pair: list/List Quant -> list/List (Nat, UType) -> UType -> UType -> UType -> UType -> Option (list/List (Nat, UType))
 match-global-pair parameters pairs first rest a b = case match-global-type parameters pairs first a of Some next -> match-global-type parameters next rest b; None -> None
 
 -- The source carrier is retained only for schemata and the independent
 -- rechecker. It never supplies sites, types, operators or plugin input.
-typed-clause-mutations: McContext -> List CoreInstance -> List IntrinsicOrigin -> List MutationGlobal -> List ClosedMutationQuote -> (List CoreGiven -> UType -> Bool) -> List CoreGiven -> String -> List CoreData -> List CoreDefinition -> List CheckedMutationLaw -> String -> (String -> Result String String) -> List Nat -> List String -> Expr -> CoreTerm -> Result String (List (String, String, Expr))
+typed-clause-mutations: McContext -> list/List CoreInstance -> list/List IntrinsicOrigin -> list/List MutationGlobal -> list/List ClosedMutationQuote -> (list/List CoreGiven -> UType -> Bool) -> list/List CoreGiven -> String -> list/List CoreData -> list/List CoreDefinition -> list/List CheckedMutationLaw -> String -> (String -> Result String String) -> list/List Nat -> list/List String -> Expr -> CoreTerm -> Result String (list/List (String, String, Expr))
 typed-clause-mutations ctx instances origins registered quotes copyable givens owner datas definitions laws home spelling restricted plugins source body =
   let symbols = MutationSymbols instances owner origins registered quotes
       globals = terms body <> global-types definitions <> constructor-terms datas
@@ -817,9 +819,9 @@ typed-clause-mutations ctx instances origins registered quotes copyable givens o
       Ok evidence -> let context = node "MkMutateCtx" [node "MkCoreSymbol" [McString home], pack-list-val evidence, pack-list-val (comparison-values symbols types globals)] in
         visit-sites copyable ctx symbols types globals definitions context plugins spelling restricted source (scoped-sites givens body) 200000
 
-restricted-clause-binders: Scheme -> List CorePattern -> List Nat
+restricted-clause-binders: Scheme -> list/List CorePattern -> list/List Nat
 restricted-clause-binders scheme patterns = restricted-patterns (scheme-body scheme) patterns
-restricted-patterns: UType -> List CorePattern -> List Nat
+restricted-patterns: UType -> list/List CorePattern -> list/List Nat
 restricted-patterns ty patterns = case (ty, patterns) of
   (_, []) -> []
   (UUsageArrow usage arrow, p : rest) -> (case usage of UsageOne -> pattern-ids p; UsageAffine -> pattern-ids p; UsageZero -> pattern-ids p; UsageMany -> []) <> restricted-patterns (arrow-tail arrow) rest
@@ -831,33 +833,33 @@ restricted-patterns ty patterns = case (ty, patterns) of
   other -> []
 arrow-tail: UType -> UType
 arrow-tail ty = case ty of UFun a b -> b; UFunEff a row b -> b; UPi id name a row b -> b; other -> UError
-unchanged-restricted: List Nat -> CoreTerm -> CoreTerm -> Bool
+unchanged-restricted: list/List Nat -> CoreTerm -> CoreTerm -> Bool
 unchanged-restricted ids original candidate = all (\id -> local-uses id original == local-uses id candidate) ids
-relevant-laws: MutationSymbols -> CoreTerm -> List CheckedMutationLaw -> List CheckedMutationLaw
+relevant-laws: MutationSymbols -> CoreTerm -> list/List CheckedMutationLaw -> list/List CheckedMutationLaw
 relevant-laws instances body laws = concat-map (\checked -> case checked.equation.clauses of
   [CoreClause sp ps equation] -> (case property-operator instances checked ps equation of
     Some (carrier, operator) -> if operator-used instances carrier operator (terms body) then [checked] else []
     None -> [])
   other -> []) laws
-operator-used: MutationSymbols -> UType -> String -> List CoreTerm -> Bool
+operator-used: MutationSymbols -> UType -> String -> list/List CoreTerm -> Bool
 operator-used instances carrier operator xs = any (\term -> operator-used-term instances carrier operator term) xs
 operator-used-term: MutationSymbols -> UType -> String -> CoreTerm -> Bool
 operator-used-term instances carrier operator term = case binary-term term of
   Some (fn, a, b) -> same-shape carrier (core-type term) && (case selected-symbol instances fn of Some name -> name == operator; None -> False)
   None -> False
-comparison-values: MutationSymbols -> List UType -> List CoreTerm -> List McValue
+comparison-values: MutationSymbols -> list/List UType -> list/List CoreTerm -> list/List McValue
 comparison-values symbols types globals = comparison-roots symbols types globals (symbols.globals)
-comparison-roots: MutationSymbols -> List UType -> List CoreTerm -> List MutationGlobal -> List McValue
+comparison-roots: MutationSymbols -> list/List UType -> list/List CoreTerm -> list/List MutationGlobal -> list/List McValue
 comparison-roots symbols types remaining registered = concat-map (\term -> comparison-root symbols types registered term) remaining
-comparison-root: MutationSymbols -> List UType -> List MutationGlobal -> CoreTerm -> List McValue
+comparison-root: MutationSymbols -> list/List UType -> list/List MutationGlobal -> CoreTerm -> list/List McValue
 comparison-root symbols types registered term = case term of
   CUse sp ty (GlobalSymbol runtime) "intrinsic" actuals -> (case (intrinsic-identity symbols sp runtime ty, scalar-intrinsic runtime) of
     (Ok identity, Some operation) -> comparison-alternatives types identity ty (operation.operation-code) registered
     other -> [])
   other -> []
-comparison-alternatives: List UType -> String -> UType -> String -> List MutationGlobal -> List McValue
+comparison-alternatives: list/List UType -> String -> UType -> String -> list/List MutationGlobal -> list/List McValue
 comparison-alternatives types identity ty code registered = concat-map (\global -> comparison-alternative types identity ty code global) registered
-comparison-alternative: List UType -> String -> UType -> String -> MutationGlobal -> List McValue
+comparison-alternative: list/List UType -> String -> UType -> String -> MutationGlobal -> list/List McValue
 comparison-alternative types identity ty code global = case global.term of
   CUse sp other (GlobalSymbol runtime) "intrinsic" actuals -> (case scalar-intrinsic runtime of
     Some operation -> if exact-type types ty other && comparison-opcodes code (operation.operation-code) then [McTuple (mc-fields-from-list [symbol identity, symbol (global.identity)])] else []
@@ -867,7 +869,7 @@ comparison-opcodes: String -> String -> Bool
 comparison-opcodes a b = (a == "eq" && b == "ne") || (a == "ne" && b == "eq")
   || (a == "lt" && b == "ge") || (a == "ge" && b == "lt")
   || (a == "gt" && b == "le") || (a == "le" && b == "gt")
-visit-sites: (List CoreGiven -> UType -> Bool) -> McContext -> MutationSymbols -> List UType -> List CoreTerm -> List CoreDefinition -> McValue -> List String -> (String -> Result String String) -> List Nat -> Expr -> List (CoreTerm, List CoreGiven) -> Nat -> Result String (List (String, String, Expr))
+visit-sites: (list/List CoreGiven -> UType -> Bool) -> McContext -> MutationSymbols -> list/List UType -> list/List CoreTerm -> list/List CoreDefinition -> McValue -> list/List String -> (String -> Result String String) -> list/List Nat -> Expr -> list/List (CoreTerm, list/List CoreGiven) -> Nat -> Result String (list/List (String, String, Expr))
 visit-sites copyable ctx instances types globals definitions context plugins spelling restricted source sites fuel = case sites of
   [] -> Ok []
   (site, givens) : rest -> if same-shape (core-type site) UError then visit-sites copyable ctx instances types globals definitions context plugins spelling restricted source rest fuel else
@@ -879,10 +881,10 @@ visit-sites copyable ctx instances types globals definitions context plugins spe
           Err e -> Err e
           Ok more -> Ok (mine <> more))))
 
-project-candidates: MutationSymbols -> (String -> Result String String) -> List Nat -> Expr -> CoreTerm -> List (String, String, CoreTerm, McValue) -> Result String (List (String, String, Expr))
+project-candidates: MutationSymbols -> (String -> Result String String) -> list/List Nat -> Expr -> CoreTerm -> list/List (String, String, CoreTerm, McValue) -> Result String (list/List (String, String, Expr))
 project-candidates symbols spelling restricted source original found = case found of
   [] -> Ok []
-  (plugin, label, replacement, typed-value) : rest -> if not (literal-projection-provenance source original) then Err "generated checked literal has no exact source-expression provenance" else if not (unchanged-restricted restricted original replacement) then Err "mutator changes explicit linear/affine binder usage" else
+  (plugin, label, replacement, typed-value) : rest -> if bool/not (literal-projection-provenance source original) then Err "generated checked literal has no exact source-expression provenance" else if bool/not (unchanged-restricted restricted original replacement) then Err "mutator changes explicit linear/affine binder usage" else
     (case lower-value symbols (core-span original) spelling source typed-value replacement of
       Err e -> Err ("unsupported candidate projection: " <> e)
       Ok projected -> (case patch-source (core-span original) projected source of
@@ -932,7 +934,7 @@ lower-value-raw symbols site spelling source value term = case value of
           (_, _, Err e) -> Err e)
       other -> bad)
     else if tag name "COpaque" then (case items of
-      [ty, McInt opaque-id] | int-rem opaque-id 2 == 1 -> quotation-projection symbols site value term "closed quotation lost its retained source occurrence"
+      [ty, McInt opaque-id] | rem opaque-id 2 == 1 -> quotation-projection symbols site value term "closed quotation lost its retained source occurrence"
       _ -> (case term of
         CMethod sp ty method owner slot actuals evidence -> lower-global spelling term (defining-identity method)
         CQualifiedUse sp ty (GlobalSymbol method) role actuals evidence -> lower-global spelling term (defining-identity method)
@@ -950,7 +952,7 @@ lower-global spelling term identity =
     Err message -> Err message
     Ok visible -> Ok (case term of CUse sp ty (GlobalSymbol name) "constructor" args -> ECon sp visible (EArgsEnd sp); other -> EVar (core-span term) visible)
 #[diverges]
-lower-arguments: MutationSymbols -> Span -> (String -> Result String String) -> Expr -> Span -> Expr -> List McValue -> List CoreTerm -> Result String Expr
+lower-arguments: MutationSymbols -> Span -> (String -> Result String String) -> Expr -> Span -> Expr -> list/List McValue -> list/List CoreTerm -> Result String Expr
 lower-arguments symbols site spelling source sp function values inputs = case (values, inputs) of
   ([], []) -> Ok function
   (value : rest, term : more) -> case lower-value symbols site spelling source value term of
@@ -969,13 +971,13 @@ patch-source wanted replacement expression = if same-span wanted (expr-span expr
 source-count: Span -> Expr -> Nat
 source-count wanted expression = if same-span wanted (expr-span expression) then 1 else source-child-count wanted (source-expression-children expression)
 #[diverges]
-source-child-count: Span -> List Expr -> Nat
+source-child-count: Span -> list/List Expr -> Nat
 source-child-count wanted children = case children of [] -> 0; x : rest -> source-count wanted x + source-child-count wanted rest
 #[diverges]
 source-at: Span -> Expr -> Option Expr
 source-at wanted expression = if same-span wanted (expr-span expression) then Some expression else source-at-children wanted (source-expression-children expression)
 #[diverges]
-source-at-children: Span -> List Expr -> Option Expr
+source-at-children: Span -> list/List Expr -> Option Expr
 source-at-children wanted children = case children of [] -> None; x : rest -> case source-at wanted x of Some value -> Some value; None -> source-at-children wanted rest
 map-source: (Expr -> Expr) -> Expr -> Expr
 map-source f expression = case expression of
@@ -1005,29 +1007,29 @@ representation-fields-equal a b = case (a, b) of
   (McFieldsEnd, McFieldsEnd) -> True
   (McField x xs, McField y ys) -> representation-equal x y && representation-fields-equal xs ys
   other -> False
-find-quotation-handle: Nat -> List ClosedMutationQuote -> Option ClosedMutationQuote
+find-quotation-handle: Nat -> list/List ClosedMutationQuote -> Option ClosedMutationQuote
 find-quotation-handle opaque-id quotes = find (\quote -> (quote: ClosedMutationQuote).quote-id == opaque-id) quotes
-decode-opaque: MutationSymbols -> List UType -> List CoreTerm -> McValue -> Int -> Result String CoreTerm
+decode-opaque: MutationSymbols -> list/List UType -> list/List CoreTerm -> McValue -> Int -> Result String CoreTerm
 decode-opaque symbols types handles ty id =
   if id < 0 then Err "mutator invented a negative opaque expression handle" else
-  let opaque-id = nat-from-int id in
-  if int-rem id 2 == 1 then case find-quotation-handle opaque-id (symbols.quotes) of
+  let opaque-id = from-int id in
+  if rem id 2 == 1 then case find-quotation-handle opaque-id (symbols.quotes) of
     None -> Err "mutator invented or leaked an opaque closed quotation handle"
     Some quote -> let pool = (URow UEnd) : type-table (terms (quote.term)) in
       if representation-equal ty (type-value pool (core-type (quote.term))) then Ok (quote.term) else Err "closed quotation checked type mismatch"
-  else case (decode-type types ty, nth (nat-div opaque-id 2) handles) of
+  else case (decode-type types ty, nth (div opaque-id 2) handles) of
     (Ok actual, Some original) -> if exact-type types actual (core-type original) then Ok original else Err "opaque checked handle type mismatch"
     (Err message, _) -> Err message
     other -> Err "mutator invented an opaque checked expression handle"
-quotation-terms: List ClosedMutationQuote -> List CoreTerm
+quotation-terms: list/List ClosedMutationQuote -> list/List CoreTerm
 quotation-terms quotes = concat-map quotation-term quotes
-quotation-term: ClosedMutationQuote -> List CoreTerm
+quotation-term: ClosedMutationQuote -> list/List CoreTerm
 quotation-term quote = terms (quote.term)
-closed-global-types: List UType -> List UType
+closed-global-types: list/List UType -> list/List UType
 closed-global-types types = filter closed-quotation-component types
 quotation-projection: MutationSymbols -> Span -> McValue -> CoreTerm -> String -> Result String Expr
 quotation-projection symbols site value term message = project-retained-quotation site value term message (symbols.quotes)
-project-retained-quotation: Span -> McValue -> CoreTerm -> String -> List ClosedMutationQuote -> Result String Expr
+project-retained-quotation: Span -> McValue -> CoreTerm -> String -> list/List ClosedMutationQuote -> Result String Expr
 project-retained-quotation site value term message quotes = case quotes of
   [] -> Err message
   quote : rest -> if representation-equal value (quote.representation) && rewrite-term-equal [] term (quote.term) then
@@ -1035,13 +1037,13 @@ project-retained-quotation site value term message quotes = case quotes of
     else project-retained-quotation site value term message rest
 
 #[diverges]
-scoped-sites: List CoreGiven -> CoreTerm -> List (CoreTerm, List CoreGiven)
+scoped-sites: list/List CoreGiven -> CoreTerm -> list/List (CoreTerm, list/List CoreGiven)
 scoped-sites givens term = (term, givens) : (case term of
   CQualIntro sp ty introduced body -> scoped-sites (introduced <> givens) body
   CWith sp ty given value body -> scoped-sites givens value <> scoped-sites (given : givens) body
   other -> scoped-site-children givens (core-term-children term))
 #[diverges]
-scoped-site-children: List CoreGiven -> List CoreTerm -> List (CoreTerm, List CoreGiven)
+scoped-site-children: list/List CoreGiven -> list/List CoreTerm -> list/List (CoreTerm, list/List CoreGiven)
 scoped-site-children givens children = case children of [] -> []; child : rest -> scoped-sites givens child <> scoped-site-children givens rest
 
 -- Compiler-introduced metadata constants are real Core but are not the
@@ -1059,12 +1061,12 @@ source-literal-value expression = case expression of
   EAnn sp inner ty -> source-literal-value inner
   other -> None
 
-validate-mutation-input: MutationSymbols -> List UType -> List CoreTerm -> Result String Unit
+validate-mutation-input: MutationSymbols -> list/List UType -> list/List CoreTerm -> Result String Unit
 validate-mutation-input symbols types handles = case validate-opaque-types types hash-map-empty of
   Err message -> Err message
   Ok () -> validate-intrinsic-origins symbols handles
 
-opaque-type-handle: List UType -> UType -> Nat
+opaque-type-handle: list/List UType -> UType -> Nat
 opaque-type-handle pool ty = case ty of
   URow UEnd -> 0
   URow row -> if closed-quotation-component ty then (case export-type (UFunEff (UCon "Unit" KType) ty (UCon "Unit" KType)) of
@@ -1086,7 +1088,7 @@ opaque-type-key ty = case ty of
   URow UEnd -> None
   URow row -> if closed-quotation-component ty then Some (case export-type (UFunEff (UCon "Unit" KType) ty (UCon "Unit" KType)) of Ok key -> Ok ("#checked-row\n" <> key); Err message -> Ok ("#checked-opaque\n" <> show ty)) else None
   other -> if closed-quotation-component ty then Some (case export-type ty of Ok key -> Ok key; Err message -> Ok ("#checked-opaque\n" <> show ty)) else None
-validate-opaque-types: List UType -> HashMap Nat String -> Result String Unit
+validate-opaque-types: list/List UType -> HashMap Nat String -> Result String Unit
 validate-opaque-types types known = case types of
   [] -> Ok ()
   ty : rest -> case opaque-type-key ty of

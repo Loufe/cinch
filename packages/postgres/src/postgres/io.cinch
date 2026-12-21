@@ -11,16 +11,16 @@
 import algebra/semigroup ((<>))
 import category/functor ((<$>))
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/bytes-builder (
   BytesBuilder, bb-new, bb-push-bytes, bb-finish, format-u64-dec-bytes
 )
 import data/list
 import data/machine
-import data/nat
-import data/option hiding (or-else)
+import data/nat hiding (rem, sub)
+import data/option hiding (or-else, from-list, map)
 import data/result (Result, Ok, Err, is-ok)
-import data/string
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import data/sql/dialect (DoubleQuoteIdent, quote-ident)
 import data/sql/kernel as sql-kernel
 import effect/sql/backend (
@@ -116,7 +116,7 @@ new-memory-pipe: Bytes -> Option (String, Bytes) -> [STM] MemoryPipe
 new-memory-pipe inbound-bytes cb = MemoryPipe {
   inbound = tvar-new-io inbound-bytes,
   in-pos = tvar-new-io 0,
-  outbound = tvar-new-io (bytes-new 0),
+  outbound = tvar-new-io (new 0),
   closed = tvar-new-io False,
   cb-info = cb,
 }
@@ -128,8 +128,8 @@ memory-pipe-outbound mp = tvar-read-io mp.outbound
 -- | Append two `Bytes` buffers.
 append-bytes: Bytes -> Bytes -> Bytes
 append-bytes a b =
-  if bytes-len-i64 a == 0 then b
-  else if bytes-len-i64 b == 0 then a
+  if len-i64 a == 0 then b
+  else if len-i64 b == 0 then a
   else bb-finish (bb-push-bytes (bb-push-bytes (bb-new ()) a) b)
 
 -- | Slice `[start .. start + len)` out of `b`.
@@ -148,8 +148,8 @@ memory-pipe-stream mp = PgByteStream {
       False -> do
         src <- tvar-read-io mp.inbound
         pos <- tvar-read-io mp.in-pos
-        let avail = wrapping-sub-i64 (bytes-len-i64 src) pos
-        let req = case checked-nat-to-i64 max-n of { Some i -> i; None -> avail }
+        let avail = wrapping-sub-i64 (len-i64 src) pos
+        let req = case checked-to-i64 max-n of { Some i -> i; None -> avail }
         let take-n = if avail <= 0 then 0 else if req < avail then req else avail
         _ <- atomically (tvar-write mp.in-pos (wrapping-add-i64 pos take-n))
         Ok (slice-bytes src pos take-n)),
@@ -170,14 +170,14 @@ memory-pipe-stream mp = PgByteStream {
 #[diverges]
 write-fd-all: I64 -> Bytes -> I64 -> Result (BackendError PgServerError) Unit
 write-fd-all fd buf off =
-  let total = bytes-len-i64 buf in
+  let total = len-i64 buf in
   if off >= total then Ok ()
   else
     let sub = if off == 0 then buf else slice-bytes buf off (wrapping-sub-i64 total off) in
     case rt-net-write fd sub of
       Err _ -> Err (BadConn "pg io: socket write failed")
       Ok wrote-nat ->
-        let wrote = case checked-nat-to-i64 wrote-nat of { Some i -> i; None -> 0 } in
+        let wrote = case checked-to-i64 wrote-nat of { Some i -> i; None -> 0 } in
         if wrote <= 0 then Err (BadConn "pg io: socket write returned 0 bytes")
         else write-fd-all fd buf (wrapping-add-i64 off wrote)
 
@@ -199,7 +199,7 @@ fd-to-byte-stream fd = PgByteStream {
 #[diverges]
 open-tcp-stream: forall (r: Region). String -> I64 -> [IO, STM] Result (BackendError PgServerError) (PgByteStream r)
 open-tcp-stream host port =
-  case rt-tcp-connect (string-to-bytes host) port of
+  case rt-tcp-connect (to-bytes host) port of
     Ok fd -> Ok (fd-to-byte-stream fd)
     Err _ -> Err (BadConn ("pg io: failed to connect TCP " <> host))
 
@@ -207,7 +207,7 @@ open-tcp-stream host port =
 #[diverges]
 open-unix-stream: forall (r: Region). String -> [IO, STM] Result (BackendError PgServerError) (PgByteStream r)
 open-unix-stream sock-path =
-  case rt-unix-connect (string-to-bytes sock-path) of
+  case rt-unix-connect (to-bytes sock-path) of
     Ok fd -> Ok (fd-to-byte-stream fd)
     Err _ -> Err (BadConn ("pg io: failed to connect Unix socket " <> sock-path))
 
@@ -230,7 +230,7 @@ data PgCancelToken = {
 #[diverges]
 cancel-pg-query: PgCancelToken -> [IO, STM] Result (BackendError PgServerError) Unit
 cancel-pg-query tok =
-  if bytes-len-i64 tok.secret-key == 0 then Ok ()
+  if len-i64 tok.secret-key == 0 then Ok ()
   else
     case open-endpoint-stream tok.endpoint of
       Err e -> Err e
@@ -328,10 +328,10 @@ raw-server-param conn key =
 -- | Parse leading decimal digits from `b[pos..]` returning `(value, next_pos)`.
 scan-ver-num: Bytes -> I64 -> Nat -> (Nat, I64)
 scan-ver-num b pos acc =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if pos >= n then (acc, pos)
   else
-    let c = if 0 <= pos && pos < n then bytes-get-u8-at b pos else 0 in
+    let c = if 0 <= pos && pos < n then get-u8-at b pos else 0 in
     if c >= 48 && c <= 57 then
       let d = u8-to-nat (wrapping-sub-u8 c 48) in
       scan-ver-num b (wrapping-add-i64 pos 1) (acc * 10 + d)
@@ -342,10 +342,10 @@ scan-ver-num b pos acc =
 parse-pg-server-version: String -> Nat
 parse-pg-server-version s =
   let
-    b = string-to-bytes s
-    n = bytes-len-i64 b
+    b = to-bytes s
+    n = len-i64 b
     (maj, p1) = scan-ver-num b 0 0
-    dot = if 0 <= p1 && p1 < n then bytes-get-u8-at b p1 else 0
+    dot = if 0 <= p1 && p1 < n then get-u8-at b p1 else 0
     (min-v, _) = if dot == 46 then scan-ver-num b (wrapping-add-i64 p1 1) 0 else (0, p1)
   in maj * 10000 + min-v
 
@@ -392,10 +392,10 @@ compact-rx-if-needed: forall (r: Region). PgRawConn r -> [STM] Unit
 compact-rx-if-needed conn = do
   buf <- tvar-read-io conn.rx-buf
   off <- tvar-read-io conn.rx-off
-  let total = bytes-len-i64 buf
+  let total = len-i64 buf
   case off >= total of
     True -> do
-      _ <- atomically (tvar-write conn.rx-buf (bytes-new 0))
+      _ <- atomically (tvar-write conn.rx-buf (new 0))
       _ <- atomically (tvar-write conn.rx-off 0)
       ()
     False ->
@@ -438,7 +438,7 @@ recv-next-msg conn = do
           _ <- ignore (apply-kernel-event conn EvFatalTransport)
           Err e
         Ok chunk ->
-          case bytes-len-i64 chunk == 0 of
+          case len-i64 chunk == 0 of
             True -> do
               _ <- ignore (apply-kernel-event conn EvFatalTransport)
               Err (BadConn "pg io: unexpected EOF from PostgreSQL server")
@@ -462,9 +462,9 @@ negotiate-ssl cfg base-stream =
         case base-stream.read-chunk 1 of
           Err e -> Err e
           Ok resp ->
-            if bytes-len-i64 resp < 1 then Err (BadConn "pg ssl: EOF waiting for SSLRequest response")
+            if len-i64 resp < 1 then Err (BadConn "pg ssl: EOF waiting for SSLRequest response")
             else
-              let b = if 0 < bytes-len-i64 resp then bytes-get-u8-at resp 0 else 0 in
+              let b = if 0 < len-i64 resp then get-u8-at resp 0 else 0 in
               if b == 83 then
                 -- 'S': server accepted TLS upgrade
                 let host-name = case cfg.endpoint of { TcpEndpoint h _ -> h; _ -> "localhost" } in
@@ -587,7 +587,7 @@ startup-on-stream cfg base-stream =
       _ <- base-stream.close-raw ()
       Err e
     Ok stream -> do
-      rx-buf <- tvar-new-io (bytes-new 0)
+      rx-buf <- tvar-new-io (new 0)
       rx-off <- tvar-new-io 0
       kstate <- tvar-new-io pg-conn-init
       negotiated-minor <- tvar-new-io (if cfg.prefer-v32 then 2 else 0)
@@ -597,7 +597,7 @@ startup-on-stream cfg base-stream =
       cancel-tok <- tvar-new-io (PgCancelToken {
         endpoint = cfg.endpoint,
         backend-pid = 0,
-        secret-key = bytes-new 0,
+        secret-key = new 0,
       })
       let conn = PgRawConn {
         stream = stream,
@@ -1061,8 +1061,8 @@ raw-notify:
 raw-notify conn channel payload =
   let
     params = [
-      (BinaryFormat, Some (string-to-bytes channel)),
-      (BinaryFormat, Some (string-to-bytes payload))
+      (BinaryFormat, Some (to-bytes channel)),
+      (BinaryFormat, Some (to-bytes payload))
     ]
   in (\_ -> ()) <$> raw-extended-exec () conn "" "SELECT pg_notify($1, $2)" True [25, 25] params
 

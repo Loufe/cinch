@@ -62,27 +62,27 @@ import algebra/arithmetic
 import data/bytes
 import data/machine
 import data/nat
-import data/result
-import data/string
+import data/result hiding (from)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 
-export SysError, SysNotFound, SysPermissionDenied, SysAlreadyExists
-export SysNotADirectory, SysIsADirectory, SysInvalidName, SysIoError
+export Error, NotFound, PermissionDenied, AlreadyExists
+export NotADirectory, IsADirectory, InvalidName, IoError
 export sys-error-of
-export sys-cpath, sys-open-read, sys-create, sys-read, sys-write
-export sys-close, sys-lseek, sys-seek-set, sys-seek-end, sys-o-rdonly
-export sys-rename, sys-mkdir, sys-unlink, sys-fsync, sys-fstat-into
-export sys-getpid
+export cpath, open-read, create, read, write
+export close, lseek, seek-set, seek-end, o-rdonly
+export rename, mkdir, unlink, fsync, fstat-into
+export getpid
 
 -- What the kernel said, named. The same constructors as the Darwin
 -- module's, so a caller's mapping is written once.
-data SysError
-  | SysNotFound: SysError
-  | SysPermissionDenied: SysError
-  | SysAlreadyExists: SysError
-  | SysNotADirectory: SysError
-  | SysIsADirectory: SysError
-  | SysInvalidName: SysError
-  | SysIoError: SysError
+data Error
+  | NotFound: Error
+  | PermissionDenied: Error
+  | AlreadyExists: Error
+  | NotADirectory: Error
+  | IsADirectory: Error
+  | InvalidName: Error
+  | IoError: Error
 
 -- `AT_FDCWD`: the "relative to the working directory" descriptor,
 -- minus one hundred on Linux.
@@ -90,8 +90,8 @@ sys-at-fdcwd: I64
 sys-at-fdcwd = -100
 
 -- `O_RDONLY`.
-sys-o-rdonly: I64
-sys-o-rdonly = 0
+o-rdonly: I64
+o-rdonly = 0
 
 -- `O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC` = 1 + 0o100 + 0o1000 +
 -- 0o2000000.
@@ -103,12 +103,12 @@ sys-create-mode: I64
 sys-create-mode = 438
 
 -- `SEEK_SET`.
-sys-seek-set: I64
-sys-seek-set = 0
+seek-set: I64
+seek-set = 0
 
 -- `SEEK_END`.
-sys-seek-end: I64
-sys-seek-end = 2
+seek-end: I64
+seek-end = 2
 
 -- `AT_SYMLINK_NOFOLLOW`, for the metadata call.
 sys-at-symlink-nofollow: I64
@@ -915,35 +915,35 @@ prim linux-getpid: I64 -> I64
 
 -- The kernel's negative return as the named vocabulary. The six numbers
 -- are fixed by POSIX; anything else is `SysIoError`.
-sys-error-of: I64 -> SysError
+sys-error-of: I64 -> Error
 sys-error-of r = case r == -2 of
-  True -> SysNotFound
+  True -> NotFound
   False -> case r == -13 of
-    True -> SysPermissionDenied
+    True -> PermissionDenied
     False -> case r == -17 of
-      True -> SysAlreadyExists
+      True -> AlreadyExists
       False -> case r == -20 of
-        True -> SysNotADirectory
+        True -> NotADirectory
         False -> case r == -21 of
-          True -> SysIsADirectory
+          True -> IsADirectory
           False -> case r == -22 of
-            True -> SysInvalidName
-            False -> SysIoError
+            True -> InvalidName
+            False -> IoError
 
 -- A return value as a result: a negative answer is an error number and
 -- anything else is the value.
-linux-result: I64 -> Result SysError I64
+linux-result: I64 -> Result Error I64
 linux-result r = case 0 <= r of
   True -> Ok r
   False -> Err (sys-error-of r)
 
 -- `s` as a C string, the same shape as the Darwin module's.
-sys-cpath: String -> Bytes
-sys-cpath s =
-  let src = string-to-bytes s in
-  let out = bytes-new (bytes-len src + 1) in
-  let copied = bytes-copy-range out src 0 0 (bytes-len src) in
-  case bytes-set out (bytes-len src) 0 of
+cpath: String -> Bytes
+cpath s =
+  let src = to-bytes s in
+  let out = new (len src + 1) in
+  let copied = copy-range out src 0 0 (len src) in
+  case set out (len src) 0 of
     _ -> out
 
 -- `x`, holding a reference to `b` until `x` has been computed, the
@@ -957,54 +957,54 @@ sys-held b x = case sys-keep-alive b of
   _ -> x
 
 -- Open `path` for reading: the descriptor.
-sys-open-read: String -> [IO] Result SysError I64
-sys-open-read path =
-  let b = sys-cpath path in
-  linux-result (sys-held b (linux-openat sys-at-fdcwd (bytes-data b) sys-o-rdonly 0))
+open-read: String -> [IO] Result Error I64
+open-read path =
+  let b = cpath path in
+  linux-result (sys-held b (linux-openat sys-at-fdcwd (bytes-data b) o-rdonly 0))
 
 -- Create or truncate `path` for writing: the descriptor.
-sys-create: String -> [IO] Result SysError I64
-sys-create path =
-  let b = sys-cpath path in
+create: String -> [IO] Result Error I64
+create path =
+  let b = cpath path in
   linux-result (sys-held b (linux-openat sys-at-fdcwd (bytes-data b) sys-o-create sys-create-mode))
 
 -- Read up to `count` bytes of `fd` into `buf` at `at`: the count read.
-sys-read: I64 -> Bytes -> I64 -> I64 -> [IO] Result SysError I64
-sys-read fd buf at count =
+read: I64 -> Bytes -> I64 -> I64 -> [IO] Result Error I64
+read fd buf at count =
   let addr = wrapping-add-i64 (bytes-data buf) at in
   linux-result (sys-held buf (linux-read fd addr count))
 
 -- Write up to `count` bytes of `buf` from `at` to `fd`: the count
 -- written.
-sys-write: I64 -> Bytes -> I64 -> I64 -> [IO] Result SysError I64
-sys-write fd buf at count =
+write: I64 -> Bytes -> I64 -> I64 -> [IO] Result Error I64
+write fd buf at count =
   let addr = wrapping-add-i64 (bytes-data buf) at in
   linux-result (sys-held buf (linux-write fd addr count))
 
 -- Close `fd`.
-sys-close: I64 -> [IO] Result SysError Unit
-sys-close fd = case linux-result (linux-close fd) of
+close: I64 -> [IO] Result Error Unit
+close fd = case linux-result (linux-close fd) of
   Err e -> Err e
   Ok _ -> Ok ()
 
 -- Move `fd`'s offset.
-sys-lseek: I64 -> I64 -> I64 -> [IO] Result SysError I64
-sys-lseek fd off whence = linux-result (linux-lseek fd off whence)
+lseek: I64 -> I64 -> I64 -> [IO] Result Error I64
+lseek fd off whence = linux-result (linux-lseek fd off whence)
 
 -- Rename `from` onto `dst`, atomically.
-sys-rename: String -> String -> [IO] Result SysError Unit
-sys-rename from dst =
-  let f = sys-cpath from in
-  let t = sys-cpath dst in
+rename: String -> String -> [IO] Result Error Unit
+rename from dst =
+  let f = cpath from in
+  let t = cpath dst in
   let r = sys-held f (sys-held t (linux-renameat sys-at-fdcwd (bytes-data f) sys-at-fdcwd (bytes-data t))) in
   case linux-result r of
     Err e -> Err e
     Ok _ -> Ok ()
 
 -- Create the directory `path`, one level.
-sys-mkdir: String -> I64 -> [IO] Result SysError Unit
-sys-mkdir path mode =
-  let b = sys-cpath path in
+mkdir: String -> I64 -> [IO] Result Error Unit
+mkdir path mode =
+  let b = cpath path in
   case linux-result (sys-held b (linux-mkdirat sys-at-fdcwd (bytes-data b) mode)) of
     Err e -> Err e
     Ok _ -> Ok ()
@@ -1012,29 +1012,29 @@ sys-mkdir path mode =
 -- Remove the name `path` with `unlinkat`'s flag word: 0 removes a file
 -- or a link, `sys-at-removedir` (0x200) an empty directory. The flag is
 -- spelled out so the caller owns the choice.
-sys-unlink: String -> I64 -> [IO] Result SysError Unit
-sys-unlink path flags =
-  let b = sys-cpath path in
+unlink: String -> I64 -> [IO] Result Error Unit
+unlink path flags =
+  let b = cpath path in
   case linux-result (sys-held b (linux-unlinkat sys-at-fdcwd (bytes-data b) flags)) of
     Err e -> Err e
     Ok _ -> Ok ()
 
 -- Flush `fd` to the storage device.
-sys-fsync: I64 -> [IO] Result SysError Unit
-sys-fsync fd = case linux-result (linux-fsync fd) of
+fsync: I64 -> [IO] Result Error Unit
+fsync fd = case linux-result (linux-fsync fd) of
   Err e -> Err e
   Ok _ -> Ok ()
 
 -- Fill `buf` with the raw `struct stat` of `path`. The layout belongs
 -- to the caller that reads the fields out of it.
-sys-fstat-into: String -> Bytes -> I64 -> [IO] Result SysError Unit
-sys-fstat-into path buf flags =
-  let b = sys-cpath path in
+fstat-into: String -> Bytes -> I64 -> [IO] Result Error Unit
+fstat-into path buf flags =
+  let b = cpath path in
   let r = sys-held b (sys-held buf (linux-newfstatat sys-at-fdcwd (bytes-data b) (bytes-data buf) flags)) in
   case linux-result r of
     Err e -> Err e
     Ok _ -> Ok ()
 
 -- This process's own id.
-sys-getpid: [IO] I64
-sys-getpid = linux-getpid 0
+getpid: [IO] I64
+getpid = linux-getpid 0

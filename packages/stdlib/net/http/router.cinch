@@ -31,15 +31,17 @@
 --   * Non-empty parameter & wildcard semantics: both `:param` and `*wildcard`
 --     capture at least 1 byte (`param-len >= 1`).
 
+import data/bytes as bytes
+import data/list as list
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import data/wide
 import engine/types
 import prim/atomic
@@ -1290,7 +1292,7 @@ router-match-dma router method path-addr path-len params-out-addr =
 #[inline(never)]
 keep-bytes-alive: Bytes -> RouteMatch -> RouteMatch
 keep-bytes-alive path res =
-  if lt-i64 (bytes-len-i64 path) 0 then route-match-none ()
+  if lt-i64 (len-i64 path) 0 then route-match-none ()
   else res
 
 -- | Convenience wrapper matching a `Bytes` path buffer with zero heap allocation.
@@ -1299,7 +1301,7 @@ keep-bytes-alive path res =
 router-match-bytes: RouterFrozen -> U8 -> Bytes -> I64 -> [MVar] RouteMatch
 router-match-bytes router method path params-out-addr =
   let addr = bytes-data path in
-  let len64 = bytes-len-i64 path in
+  let len64 = len-i64 path in
   if gt-i64 len64 4294967295 then route-match-none ()
   else do
     res <- router-match-dma router method addr (wrapping-i64-to-u32 len64) params-out-addr
@@ -1369,41 +1371,41 @@ router-builder-new _ =
 -- Copy `[start, end)` from `src` into a fresh `Bytes` buffer.
 slice-bytes: Bytes -> I64 -> I64 -> Bytes
 slice-bytes src start end =
-  if le-i64 end start || lt-i64 start 0 then bytes-new 0
+  if le-i64 end start || lt-i64 start 0 then new 0
   else
     let len64 = wrapping-sub-i64 end start in
-    let src-len = bytes-len-i64 src in
-    if gt-i64 end src-len then bytes-new 0
+    let src-len = len-i64 src in
+    if gt-i64 end src-len then new 0
     else if 0 <= start && 0 <= len64 then
-      let s-nat = nat-from-i64 start in
-      let n-nat = nat-from-i64 len64 in
-      let out = bytes-new n-nat in
-      if n-nat <= bytes-len out && s-nat + n-nat <= bytes-len src then
-        let _ = bytes-copy-range out src 0 s-nat n-nat in
+      let s-nat = from-i64 start in
+      let n-nat = from-i64 len64 in
+      let out = new n-nat in
+      if n-nat <= bytes/len out && s-nat + n-nat <= bytes/len src then
+        let _ = copy-range out src 0 s-nat n-nat in
         out
       else out
-    else bytes-new 0
+    else new 0
 
 -- Concatenate two `Bytes` buffers into a fresh `Bytes`.
 concat-bytes: Bytes -> Bytes -> Bytes
 concat-bytes a b =
-  let na = bytes-len a in
-  let nb = bytes-len b in
+  let na = bytes/len a in
+  let nb = bytes/len b in
   if na == 0 then b
   else if nb == 0 then a
   else
     let total = na + nb in
-    let out = bytes-new total in
-    if na <= bytes-len out && na + nb <= bytes-len out && na <= bytes-len a && nb <= bytes-len b then
-      let _1 = bytes-copy-range out a 0 0 na in
-      let _2 = bytes-copy-range out b na 0 nb in
+    let out = new total in
+    if na <= bytes/len out && na + nb <= bytes/len out && na <= bytes/len a && nb <= bytes/len b then
+      let _1 = copy-range out a 0 0 na in
+      let _2 = copy-range out b na 0 nb in
       out
     else out
 
 -- Safe byte read at I64 offset (0 if out of range).
 byte-at: Bytes -> I64 -> U8
 byte-at b pos =
-  if 0 <= pos && pos < bytes-len-i64 b then bytes-get-u8-at b pos else 0
+  if 0 <= pos && pos < len-i64 b then get-u8-at b pos else 0
 
 -- Longest common byte prefix length of `a` and `b`.
 common-prefix-from: Bytes -> Bytes -> I64 -> I64 -> I64
@@ -1415,16 +1417,16 @@ common-prefix-from a b pos limit =
 
 common-prefix-len: Bytes -> Bytes -> I64
 common-prefix-len a b =
-  let la = bytes-len-i64 a in
-  let lb = bytes-len-i64 b in
+  let la = len-i64 a in
+  let lb = len-i64 b in
   let lim = if lt-i64 la lb then la else lb in
   common-prefix-from a b 0 lim
 
 -- Reverse a `List RouteSeg`.
-rev-segs-acc: List RouteSeg -> List RouteSeg -> List RouteSeg
+rev-segs-acc: list/List RouteSeg -> list/List RouteSeg -> list/List RouteSeg
 rev-segs-acc xs acc = case xs of
-  Nil -> acc
-  Cons h t -> rev-segs-acc t (Cons h acc)
+  list/Nil -> acc
+  list/Cons h t -> rev-segs-acc t (list/Cons h acc)
 
 -- Scan `:param` name ending at `'/'` or end of buffer.
 scan-param-end: Bytes -> I64 -> I64 -> Result String I64
@@ -1449,11 +1451,11 @@ scan-wild-end b i n =
     else scan-wild-end b (wrapping-add-i64 i 1) n
 
 -- Scan static run `[seg-start .. i)` until `:`, `*`, or end of buffer.
-parse-static-run: Bytes -> I64 -> I64 -> I64 -> U32 -> List RouteSeg -> Result String (List RouteSeg)
+parse-static-run: Bytes -> I64 -> I64 -> I64 -> U32 -> list/List RouteSeg -> Result String (list/List RouteSeg)
 parse-static-run b seg-start i n pcount acc =
   if ge-i64 i n then
-    let acc1 = (if gt-i64 i seg-start then Cons (SegStatic (slice-bytes b seg-start i)) acc else acc) in
-    Ok (rev-segs-acc acc1 Nil)
+    let acc1 = (if gt-i64 i seg-start then list/Cons (SegStatic (slice-bytes b seg-start i)) acc else acc) in
+    Ok (rev-segs-acc acc1 list/Nil)
   else
     let ch = byte-at b i in
     if eq-u8 ch 63 || eq-u8 ch 35 then Err "route pattern must not contain '?' or '#'"
@@ -1472,7 +1474,7 @@ parse-static-run b seg-start i n pcount acc =
             if le-i64 name-end name-start then Err "empty parameter name after ':'"
             else
               let param-seg = SegParam (slice-bytes b name-start name-end) in
-              let acc1 = Cons param-seg (Cons static-seg acc) in
+              let acc1 = list/Cons param-seg (list/Cons static-seg acc) in
               parse-static-run b name-end name-end n (wrapping-add-u32 pcount 1) acc1
     else if eq-u8 ch 42 then
       -- '*' must immediately follow '/' and be the final segment
@@ -1489,17 +1491,17 @@ parse-static-run b seg-start i n pcount acc =
             if le-i64 name-end name-start then Err "empty wildcard name after '*'"
             else
               let wild-seg = SegWild (slice-bytes b name-start name-end) in
-              Ok (rev-segs-acc (Cons wild-seg (Cons static-seg acc)) Nil)
+              Ok (rev-segs-acc (list/Cons wild-seg (list/Cons static-seg acc)) list/Nil)
     else
       parse-static-run b seg-start (wrapping-add-i64 i 1) n pcount acc
 
-parse-pattern: String -> Result String (List RouteSeg)
+parse-pattern: String -> Result String (list/List RouteSeg)
 parse-pattern pattern =
-  let b = string-to-bytes pattern in
-  let n = bytes-len-i64 b in
+  let b = to-bytes pattern in
+  let n = len-i64 b in
   if le-i64 n 0 then Err "route pattern must not be empty"
   else if ne-u8 (byte-at b 0) 47 then Err "route pattern must start with '/'"
-  else parse-static-run b 0 0 n 0 Nil
+  else parse-static-run b 0 0 n 0 list/Nil
 
 set-next-sibling: BuildNode -> BuildNode -> BuildNode
 set-next-sibling node sib = case node of
@@ -1507,19 +1509,19 @@ set-next-sibling node sib = case node of
   BNode k pref has-h hid amask fc _ pc wc -> BNode k pref has-h hid amask fc sib pc wc
 
 -- Construct a fresh chain of `BuildNode`s from a non-empty `List RouteSeg`.
-make-chain: List RouteSeg -> U32 -> U16 -> BuildNode
+make-chain: list/List RouteSeg -> U32 -> U16 -> BuildNode
 make-chain segs hid amask = case segs of
-  Nil -> BEmpty
-  Cons seg rest -> case seg of
+  list/Nil -> BEmpty
+  list/Cons seg rest -> case seg of
     SegStatic p -> case rest of
-      Nil -> BNode node-kind-static p True hid amask BEmpty BEmpty BEmpty BEmpty
-      Cons next-seg _ -> case next-seg of
+      list/Nil -> BNode node-kind-static p True hid amask BEmpty BEmpty BEmpty BEmpty
+      list/Cons next-seg _ -> case next-seg of
         SegStatic _ -> BNode node-kind-static p False 0 0 (make-chain rest hid amask) BEmpty BEmpty BEmpty
         SegParam _ -> BNode node-kind-static p False 0 0 BEmpty BEmpty (make-chain rest hid amask) BEmpty
         SegWild _ -> BNode node-kind-static p False 0 0 BEmpty BEmpty BEmpty (make-chain rest hid amask)
     SegParam name -> case rest of
-      Nil -> BNode node-kind-param name True hid amask BEmpty BEmpty BEmpty BEmpty
-      Cons _ _ -> BNode node-kind-param name False 0 0 (make-chain rest hid amask) BEmpty BEmpty BEmpty
+      list/Nil -> BNode node-kind-param name True hid amask BEmpty BEmpty BEmpty BEmpty
+      list/Cons _ _ -> BNode node-kind-param name False 0 0 (make-chain rest hid amask) BEmpty BEmpty BEmpty
     SegWild name ->
       BNode node-kind-wildcard name True hid amask BEmpty BEmpty BEmpty BEmpty
 
@@ -1530,14 +1532,14 @@ pair-sorted-children a ab b bb =
   else set-next-sibling b (set-next-sibling a BEmpty)
 
 -- Insert remaining tokens after a `:param` node.
-insert-after-param: BuildNode -> List RouteSeg -> U32 -> U16 -> Result String BuildNode
+insert-after-param: BuildNode -> list/List RouteSeg -> U32 -> U16 -> Result String BuildNode
 insert-after-param pnode rest hid amask = case pnode of
   BEmpty -> Err "internal: empty param node"
   BNode pk pname has-h cur-hid cur-amask fc ns pc wc -> case rest of
-    Nil ->
+    list/Nil ->
       if has-h then Err "duplicate parameter route"
       else Ok (BNode pk pname True hid amask fc ns pc wc)
-    Cons seg rest2 -> case seg of
+    list/Cons seg rest2 -> case seg of
       SegStatic s ->
         case insert-into-children fc s rest2 hid amask of
           Err e -> Err e
@@ -1546,15 +1548,15 @@ insert-after-param pnode rest hid amask = case pnode of
       SegWild _ -> Err "wildcard after parameter must be separated by '/'"
 
 -- Insert `(seg-bytes, rest-segs)` into a first-byte-sorted static-children linked list.
-insert-into-children: BuildNode -> Bytes -> List RouteSeg -> U32 -> U16 -> Result String BuildNode
+insert-into-children: BuildNode -> Bytes -> list/List RouteSeg -> U32 -> U16 -> Result String BuildNode
 insert-into-children children seg-bytes rest-segs hid amask =
   let b0 = byte-at seg-bytes 0 in
   case children of
-    BEmpty -> Ok (make-chain (Cons (SegStatic seg-bytes) rest-segs) hid amask)
+    BEmpty -> Ok (make-chain (list/Cons (SegStatic seg-bytes) rest-segs) hid amask)
     BNode k pref has-h cur-hid cur-amask fc ns pc wc ->
       let c0 = byte-at pref 0 in
       if lt-u8 b0 c0 then
-        let fresh = make-chain (Cons (SegStatic seg-bytes) rest-segs) hid amask in
+        let fresh = make-chain (list/Cons (SegStatic seg-bytes) rest-segs) hid amask in
         Ok (set-next-sibling fresh children)
       else if eq-u8 b0 c0 then
         insert-static-into-node children seg-bytes rest-segs hid amask
@@ -1565,12 +1567,12 @@ insert-into-children children seg-bytes rest-segs hid amask =
 
 -- Insert `(seg-bytes, rest-segs)` into a matching `Static` node, splitting its
 -- prefix cleanly if `common-prefix-len < bytes-len pref`.
-insert-static-into-node: BuildNode -> Bytes -> List RouteSeg -> U32 -> U16 -> Result String BuildNode
+insert-static-into-node: BuildNode -> Bytes -> list/List RouteSeg -> U32 -> U16 -> Result String BuildNode
 insert-static-into-node node seg-bytes rest-segs hid amask = case node of
-  BEmpty -> Ok (make-chain (Cons (SegStatic seg-bytes) rest-segs) hid amask)
+  BEmpty -> Ok (make-chain (list/Cons (SegStatic seg-bytes) rest-segs) hid amask)
   BNode k pref has-h cur-hid cur-amask fc ns pc wc ->
-    let plen = bytes-len-i64 pref in
-    let slen = bytes-len-i64 seg-bytes in
+    let plen = len-i64 pref in
+    let slen = len-i64 seg-bytes in
     let lcp = common-prefix-len pref seg-bytes in
     if lt-i64 lcp plen then
       -- Split this static node at `lcp`: old handler, children, param, and wild move to `old-child`.
@@ -1579,9 +1581,9 @@ insert-static-into-node node seg-bytes rest-segs hid amask = case node of
       let old-child = BNode node-kind-static old-suf has-h cur-hid cur-amask fc BEmpty pc wc in
       if eq-i64 lcp slen then
         case rest-segs of
-          Nil ->
+          list/Nil ->
             Ok (BNode node-kind-static common True hid amask old-child ns BEmpty BEmpty)
-          Cons next-seg rest2 -> case next-seg of
+          list/Cons next-seg rest2 -> case next-seg of
             SegParam _ ->
               let new-pc = make-chain rest-segs hid amask in
               Ok (BNode node-kind-static common False 0 0 old-child ns new-pc BEmpty)
@@ -1594,7 +1596,7 @@ insert-static-into-node node seg-bytes rest-segs hid amask = case node of
                 Ok merged -> Ok (BNode node-kind-static common False 0 0 merged ns BEmpty BEmpty)
       else
         let new-suf = slice-bytes seg-bytes lcp slen in
-        let new-child = make-chain (Cons (SegStatic new-suf) rest-segs) hid amask in
+        let new-child = make-chain (list/Cons (SegStatic new-suf) rest-segs) hid amask in
         let both-kids = pair-sorted-children old-child (byte-at old-suf 0) new-child (byte-at new-suf 0) in
         Ok (BNode node-kind-static common False 0 0 both-kids ns BEmpty BEmpty)
     else
@@ -1607,10 +1609,10 @@ insert-static-into-node node seg-bytes rest-segs hid amask = case node of
       else
         -- Exact match of `pref` and `seg-bytes`; dispatch on `rest-segs`.
         case rest-segs of
-          Nil ->
+          list/Nil ->
             if has-h then Err "duplicate route"
             else Ok (BNode k pref True hid amask fc ns pc wc)
-          Cons seg rest2 -> case seg of
+          list/Cons seg rest2 -> case seg of
             SegStatic s2 ->
               case insert-into-children fc s2 rest2 hid amask of
                 Err e -> Err e
@@ -1620,7 +1622,7 @@ insert-static-into-node node seg-bytes rest-segs hid amask = case node of
                 let pc1 = make-chain rest-segs hid amask in
                 Ok (BNode k pref has-h cur-hid cur-amask fc ns pc1 wc)
               BNode _ cur-pname _ _ _ _ _ _ _ ->
-                if not (bytes-content-eq cur-pname pname) then
+                if not (content-eq cur-pname pname) then
                   Err "conflicting parameter names at same route segment"
                 else
                   case insert-after-param pc rest2 hid amask of
@@ -1633,10 +1635,10 @@ insert-static-into-node node seg-bytes rest-segs hid amask = case node of
               BNode _ _ _ _ _ _ _ _ _ ->
                 Err "duplicate or conflicting wildcard route"
 
-insert-into-root: BuildNode -> List RouteSeg -> U32 -> U16 -> Result String BuildNode
+insert-into-root: BuildNode -> list/List RouteSeg -> U32 -> U16 -> Result String BuildNode
 insert-into-root root segs hid amask = case segs of
-  Nil -> Err "empty route segments"
-  Cons seg rest -> case seg of
+  list/Nil -> Err "empty route segments"
+  list/Cons seg rest -> case seg of
     SegStatic s -> insert-static-into-node root s rest hid amask
     SegParam _ -> Err "route pattern must start with '/'"
     SegWild _ -> Err "route pattern must start with '/'"
@@ -1691,24 +1693,24 @@ is-bempty n = case n of
   BNode _ _ _ _ _ _ _ _ _ -> False
 
 -- Extract all pure-static routes (reachable from root via static edges only).
-collect-static-siblings: U8 -> Bytes -> BuildNode -> List StaticRoute -> List StaticRoute
+collect-static-siblings: U8 -> Bytes -> BuildNode -> list/List StaticRoute -> list/List StaticRoute
 collect-static-siblings m acc-pref node out = case node of
   BEmpty -> out
   BNode k pref has-h hid amask fc ns _ _ ->
     let out1 = (if eq-u8 k node-kind-static then
         let full = concat-bytes acc-pref pref in
-        let out-h = if has-h then Cons (StaticRoute m full hid amask) out else out in
+        let out-h = if has-h then list/Cons (StaticRoute m full hid amask) out else out in
         collect-static-siblings m full fc out-h
       else out) in
     collect-static-siblings m acc-pref ns out1
 
 #[diverges]
-collect-all-static: RouterBuilder -> U8 -> List StaticRoute -> List StaticRoute
+collect-all-static: RouterBuilder -> U8 -> list/List StaticRoute -> list/List StaticRoute
 collect-all-static builder m acc =
   if ge-u8 m router-max-methods then acc
   else
     let root = builder-get-root builder m in
-    let acc1 = collect-static-siblings m (bytes-new 0) root acc in
+    let acc1 = collect-static-siblings m (new 0) root acc in
     collect-all-static builder (wrapping-add-u8 m 1) acc1
 
 -- Prune pure-static handlers/leaves from the top static prefix tree while
@@ -1760,39 +1762,39 @@ prune-builder-dynamic b =
     (prune-static-node b.rb-m8)
 
 -- Statistics over extracted static routes.
-static-list-count: List StaticRoute -> U32 -> U32
+static-list-count: list/List StaticRoute -> U32 -> U32
 static-list-count xs acc = case xs of
-  Nil -> acc
-  Cons _ t -> static-list-count t (wrapping-add-u32 acc 1)
+  list/Nil -> acc
+  list/Cons _ t -> static-list-count t (wrapping-add-u32 acc 1)
 
-static-list-pool-bytes: List StaticRoute -> U64 -> U64
+static-list-pool-bytes: list/List StaticRoute -> U64 -> U64
 static-list-pool-bytes xs acc = case xs of
-  Nil -> acc
-  Cons r t -> case r of
+  list/Nil -> acc
+  list/Cons r t -> case r of
     StaticRoute _ p _ _ ->
-      static-list-pool-bytes t (wrapping-add-u64 acc (wrapping-i64-to-u64 (bytes-len-i64 p)))
+      static-list-pool-bytes t (wrapping-add-u64 acc (wrapping-i64-to-u64 (len-i64 p)))
 
-static-list-max-len: List StaticRoute -> U32 -> U32
+static-list-max-len: list/List StaticRoute -> U32 -> U32
 static-list-max-len xs acc = case xs of
-  Nil -> acc
-  Cons r t -> case r of
+  list/Nil -> acc
+  list/Cons r t -> case r of
     StaticRoute _ p _ _ ->
-      let l = wrapping-i64-to-u32 (bytes-len-i64 p) in
+      let l = wrapping-i64-to-u32 (len-i64 p) in
       static-list-max-len t (if gt-u32 l acc then l else acc)
 
-static-list-len-mask: List StaticRoute -> U64 -> U64
+static-list-len-mask: list/List StaticRoute -> U64 -> U64
 static-list-len-mask xs acc = case xs of
-  Nil -> acc
-  Cons r t -> case r of
+  list/Nil -> acc
+  list/Cons r t -> case r of
     StaticRoute _ p _ _ ->
-      let l = wrapping-i64-to-u32 (bytes-len-i64 p) in
+      let l = wrapping-i64-to-u32 (len-i64 p) in
       let bit-idx = if lt-u32 l 63 then l else 63 in
       static-list-len-mask t (bit-or-u64 acc (wrapping-shl-u64 1 bit-idx))
 
-static-list-method-mask: List StaticRoute -> U64 -> U64
+static-list-method-mask: list/List StaticRoute -> U64 -> U64
 static-list-method-mask xs acc = case xs of
-  Nil -> acc
-  Cons r t -> case r of
+  list/Nil -> acc
+  list/Cons r t -> case r of
     StaticRoute m _ _ _ ->
       static-list-method-mask t (bit-or-u64 acc (wrapping-shl-u64 1 (u8-to-u32 m)))
 
@@ -1814,7 +1816,7 @@ count-pool: BuildNode -> U64
 count-pool n = case n of
   BEmpty -> 0
   BNode _ pref _ _ _ fc ns pc wc ->
-    let p0 = wrapping-i64-to-u64 (bytes-len-i64 pref) in
+    let p0 = wrapping-i64-to-u64 (len-i64 pref) in
     let p1 = wrapping-add-u64 p0 (count-pool fc) in
     let p2 = wrapping-add-u64 p1 (count-pool ns) in
     let p3 = wrapping-add-u64 p2 (count-pool pc) in
@@ -1835,7 +1837,7 @@ emit-child-bytes dst sib lane =
   else case sib of
     BEmpty -> ()
     BNode _ pref _ _ _ _ ns _ _ -> do
-      let fb = if gt-i64 (bytes-len-i64 pref) 0 then byte-at pref 0 else 0
+      let fb = if gt-i64 (len-i64 pref) 0 then byte-at pref 0 else 0
       _ <- raw-store-u8 (wrapping-add-i64 dst (u32-to-i64 lane)) fb
       emit-child-bytes dst ns (wrapping-add-u32 lane 1)
 
@@ -1850,7 +1852,7 @@ emit-node: U64 -> U64 -> U32 -> BuildNode -> U64 -> [MVar] U64
 emit-node base pool-addr my-idx node cur = case node of
   BEmpty -> cur
   BNode kind pref has-h hid amask fc _ pc wc -> do
-    let plen64 = bytes-len-i64 pref
+    let plen64 = len-i64 pref
     let plen = wrapping-i64-to-u32 plen64
     let poff = cursor-pool cur
     let cur-node-idx = cursor-node cur
@@ -1935,12 +1937,12 @@ insert-static-slot tbl mask idx slot-word w0 w1 poff wlast-lo =
   else
     insert-static-slot tbl mask (bit-and-u32 (wrapping-add-u32 idx 1) mask) slot-word w0 w1 poff wlast-lo
 
-emit-static-routes: U64 -> U32 -> U64 -> U32 -> List StaticRoute -> [MVar] U32
+emit-static-routes: U64 -> U32 -> U64 -> U32 -> list/List StaticRoute -> [MVar] U32
 emit-static-routes tbl mask pool-addr pool-cur xs = case xs of
-  Nil -> pool-cur
-  Cons r rest -> case r of
+  list/Nil -> pool-cur
+  list/Cons r rest -> case r of
     StaticRoute m path hid _ -> do
-      let len64 = bytes-len-i64 path
+      let len64 = len-i64 path
       let len = wrapping-i64-to-u32 len64
       let dst-u64 = wrapping-add-u64 pool-addr (u32-to-u64 pool-cur)
       _ <- copy-bytes-to-dma dst-u64 path 0 len64
@@ -1981,7 +1983,7 @@ count-all-pool builder m acc =
 -- contiguous byte pool live in one mapping.
 router-freeze: RouterBuilder -> [IO, MVar] Result String RouterFrozen
 router-freeze builder =
-  let static-routes = collect-all-static builder 0 Nil in
+  let static-routes = collect-all-static builder 0 list/Nil in
   let static-count = static-list-count static-routes 0 in
   let static-pool64 = static-list-pool-bytes static-routes 0 in
   let static-max-len = static-list-max-len static-routes 0 in

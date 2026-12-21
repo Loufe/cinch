@@ -1,6 +1,9 @@
 
+import data/list as list
+import data/string as string
+import cinch/ast as ast
 import cinch/core/scheme (scheme-equivalent)
-import cinch/ast
+import cinch/ast hiding (Expr)
 import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KType, KValue, Kind, Quant, Store, TypeFamilyRule, TypeFamilyRuleSet, UApp, UArg, UBound, UCon, UFun, UFunEff, UIndex, UIndexMath, URigid, USigma, UTuple, UType, add-error, kind-free-bound, promoted-ctor-name, promoted-str-name, store-error-count, value-carrier, KRow)
 import cinch/type/pretty (display-type-text, empty-store, fresh-id)
 import cinch/type/subst (kind-equal, read-carrier-tree, read-kind-tree, unify)
@@ -11,9 +14,9 @@ import cinch/total
 import cinch/body-contract
 import cinch/guarded
 import cinch/proof-goals (ProofGoalSnapshot)
-import data/nat (nat-from-int)
+import data/nat (from-int)
 import text/show (nat-to-string)
-import data/bytes (bytes-len, bytes-get)
+import data/bytes (len, get)
 import cinch/core/syntax (CRefine, CRefineProof, CoreGiven, CorePattern, CoreTerm)
 import cinch/core/ops (normalize-pattern-types)
 import cinch/instance
@@ -35,7 +38,7 @@ import cinch/elaboration (PDKArg, PDKData, PDKEnd, PDKList, PDKNat, PDKString)
 import cinch/elaboration (PDKTuple, PDKType, PromotedCtorInfo, PromotedDataKind)
 import cinch/elaboration (family-ctors)
 import data/list (any, concat-map, elem, filter-map, foldr, map, zip)
-import data/option (from-option, is-some)
+import data/option (from, is-some)
 import function/combinators (snd)
 
 import cinch/elaboration (lookup-binding)
@@ -50,17 +53,17 @@ import cinch/infer/record (is-byte-length-symbol)
 
 export array-import-binding, array-or-ad-canonical, array-quantifiers-match, bind-family-pat-vars, bind-requirements, check-mvar-kernel-scheme, class-signature-types, closed-imported-kind, collect-kinds-with, collect-pat-var-names-list, constructor-result-arguments, context-add-byte-observation, context-add-identity, context-mvar-observation, elaboration-all-bindings, elaboration-proof-goals, find-data-param-kinds, foreign-defining-owner, has-any-pdk, identity-scheme, imported-carrier-kinds, imported-kinds, imported-observation-scheme, imported-refinement, infer-nat-vars-in-arg, infer-nat-vars-in-pats, infer-pat-var-kinds, kernel-canonical-type, kind-arrow, kind-domains, law-class-arguments, law-local-quantifiers, law-type-locals, needs-inference, normalize-patterns, param-data-kinds-of, pattern-vars-to-quants, phantom-signature-groups, refine-phantom-data-kinds, register-imported-array, register-imported-mvar, register-nominal-kind, rewrite-wildcards-list, source-effect-kind, structural-type-names, type-names, unsupported-decl, unsupported-import, upsert-data-family, upsert-type-family, validate-refinements
 
-elaboration-all-bindings: Elaboration -> List CheckedBinding
+elaboration-all-bindings: Elaboration -> list/List CheckedBinding
 elaboration-all-bindings e = e.source-bindings
-elaboration-proof-goals: Elaboration -> List ProofGoalSnapshot
+elaboration-proof-goals: Elaboration -> list/List ProofGoalSnapshot
 elaboration-proof-goals e = e.proof-goals
 unsupported-import: String -> String -> String
 unsupported-import category name =
   case category of
-  "builtin" -> string-concat "builtin needs region, capability and effect elaboration: " name
-  "builtin-syntax" -> string-concat "builtin syntax needs dependent predicate elaboration: " name
-  "builtin-constructor" -> string-concat "builtin constructor needs proposition instantiation and erasure checking: " name
-  _ -> string-concat-all ["imported ", category, " needs kind, constructor or dictionary elaboration: ", name]
+  "builtin" -> string/concat "builtin needs region, capability and effect elaboration: " name
+  "builtin-syntax" -> string/concat "builtin syntax needs dependent predicate elaboration: " name
+  "builtin-constructor" -> string/concat "builtin constructor needs proposition instantiation and erasure checking: " name
+  _ -> concat-all ["imported ", category, " needs kind, constructor or dictionary elaboration: ", name]
 unsupported-decl: Decl -> String
 unsupported-decl d = case d of
   DInstance s only name ps app members -> "instance declarations are not supported in this rung"
@@ -69,8 +72,8 @@ unsupported-decl d = case d of
   DEffect s name ps ops -> "effect declarations are not supported in this rung"
   DRefine s name ps binder predicate -> "named refinement declarations need proof checking, which is not supported in this rung"
   DImport s path mods alias members hidden args -> "module imports need interface resolution, which is not supported in this rung"
-  other -> string-concat-all ["declaration needs dictionary, effect or dependent elaboration: ", (case decl-name other of Some name -> name; None -> "<anonymous>")]
-needs-type: TypeExpr -> Bool
+  other -> concat-all ["declaration needs dictionary, effect or dependent elaboration: ", (case decl-name other of Some name -> name; None -> "<anonymous>")]
+needs-type: ast/Expr -> Bool
 needs-type ty = case ty of
   TName s name -> elem name ["Nat", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "I128", "U128", "F32", "F64"]
   TForall s qs body -> True
@@ -90,7 +93,7 @@ needs-type ty = case ty of
   TVia s base inst -> True
   TProj s base field -> True
   other -> False
-needs-decls: List Decl -> Bool
+needs-decls: list/List Decl -> Bool
 needs-decls ds = case ds of
   [] -> False
   d : rest -> (case d of
@@ -129,7 +132,7 @@ needs-decls ds = case ds of
     DExternal s name kind (Some ty) metadata -> needs-type ty || (case resolved-text metadata of Some text -> True; other -> False)
     DFun s name clauses -> clauses-need clauses
     other -> False) || needs-decls rest
-clauses-need: List (List Pat, Expr) -> Bool
+clauses-need: list/List (list/List Pat, Expr) -> Bool
 clauses-need cs = any (\(ps, body) -> expression-needs body) cs
 expression-needs: Expr -> Bool
 expression-needs e = case e of
@@ -164,53 +167,53 @@ expression-needs e = case e of
   EQuote s body -> True
   EClosedMutationQuote s owner original operand -> True
   other -> False
-ctor-needs: List (String, TypeExpr) -> Bool
+ctor-needs: list/List (String, ast/Expr) -> Bool
 ctor-needs cs = any (\(name, ty) -> needs-type ty) cs
 needs-inference: Program -> Bool
 needs-inference p = module-needs (p.modules)
-module-needs: List Module -> Bool
+module-needs: list/List Module -> Bool
 module-needs ms = case ms of
   [] -> False
   m : rest -> let ds = module-decls m in
     needs-decls ds || unknown-declaration-types ds (data-names ds) || module-needs rest
-unknown-type-names: List String -> List String -> Bool
+unknown-type-names: list/List String -> list/List String -> Bool
 unknown-type-names names known = any (\name -> not (primitive name) && not (elem name known)) names
-unknown-constructor-types: List (String, TypeExpr) -> List String -> Bool
+unknown-constructor-types: list/List (String, ast/Expr) -> list/List String -> Bool
 unknown-constructor-types cs known = any (\(name, ty) -> unknown-type-names (type-names ty) known) cs
-unknown-declaration-types: List Decl -> List String -> Bool
+unknown-declaration-types: list/List Decl -> list/List String -> Bool
 unknown-declaration-types ds known = any (\decl -> case decl of
   DSig s name ty -> unknown-type-names (type-names ty) known
   DData s name ps cs -> unknown-constructor-types cs (parameter-names-for-check ps <> known)
   d -> False) ds
-find-data-param-kinds: String -> String -> List (String, List (Option PromotedDataKind)) -> List (Option PromotedDataKind)
+find-data-param-kinds: String -> String -> list/List (String, list/List (Option PromotedDataKind)) -> list/List (Option PromotedDataKind)
 find-data-param-kinds raw canon entries = case entries of
   [] -> []
   (key, pdks) : rest -> if raw == key || canon == key || canon == canonical-identity key then pdks else find-data-param-kinds raw canon rest
-param-data-kinds-of: TypeContext -> List TypeParam -> List (Option PromotedDataKind)
+param-data-kinds-of: TypeContext -> list/List TypeParam -> list/List (Option PromotedDataKind)
 param-data-kinds-of kinds ps = case ps of
   [] -> []
   p : rest -> (case p.kind of Some ann -> parse-promoted-data-kind kinds ann; None -> None) : (param-data-kinds-of kinds rest)
-has-any-pdk: List (Option PromotedDataKind) -> Bool
+has-any-pdk: list/List (Option PromotedDataKind) -> Bool
 has-any-pdk pdks = any is-some pdks
-kind-arrow: List Quant -> Kind
+kind-arrow: list/List Quant -> Kind
 kind-arrow qs = case qs of [] -> KType; q : rest -> KFun (q.kind) (kind-arrow rest)
-opaque-result-kind: Span -> TypeExpr -> Store -> Store
+opaque-result-kind: Span -> ast/Expr -> Store -> Store
 opaque-result-kind sp syntax st = case syntax of
   TName at name -> if name == "Type" then st else add-error sp "opaque declaration needs a Type result kind" st
   other -> add-error sp "opaque declaration needs a Type result kind" st
 -- KFun cannot substitute an earlier declaration parameter into a later
 -- carrier. Refuse this path until a binder-aware declaration kind is
 -- available; forall/Pi schemes retain their binders and are unaffected.
-declaration-kind-errors: Span -> List Quant -> Store -> Store
+declaration-kind-errors: Span -> list/List Quant -> Store -> Store
 declaration-kind-errors sp qs st = case qs of
   [] -> st
   q : rest -> case kind-free-bound (q.kind) of
     [] -> declaration-kind-errors sp rest st
     other -> add-error sp "dependent declaration parameter kinds need binder-aware kind application" st
-imported-refinement-parameters: Span -> Json -> Store -> (List TypeParam, Store)
+imported-refinement-parameters: Span -> Json -> Store -> (list/List TypeParam, Store)
 imported-refinement-parameters sp rows st = case rows of
   JArr row rest -> case (field "name" row, field "kind" row, field "implicit" row) of
-    (JStr name, JStr kind, JBool only) -> case parse-scheme "refinement parameter" (string-to-bytes kind) of
+    (JStr name, JStr kind, JBool only) -> case parse-scheme "refinement parameter" (to-bytes kind) of
       Parsed annotation [] -> case imported-refinement-parameters sp rest st of
         (more, checked) -> ((TypeParam sp name (Some annotation) only) : more, checked)
       other -> ([], add-error sp "invalid imported refinement parameter kind" st)
@@ -219,11 +222,11 @@ imported-refinement-parameters sp rows st = case rows of
   other -> ([], add-error sp "missing imported refinement parameters" st)
 -- Qualifying syntax grants no nominal contract. The normal carrier
 -- conversion below still requires the actual defining headers and kinds.
-imported-refinement-carrier: List String -> TypeExpr -> (TypeExpr, Bool)
+imported-refinement-carrier: list/List String -> ast/Expr -> (ast/Expr, Bool)
 imported-refinement-carrier params syntax = case syntax of
   TName sp name ->
     if elem name params || (primitive name && name /= "String") then (syntax, True)
-    else if string-length (nominal-owner name) > 0 then (TName sp (interface-global name), True)
+    else if string/length (nominal-owner name) > 0 then (TName sp (interface-global name), True)
     else (syntax, False)
   TApp sp head args -> case (imported-refinement-carrier params head, imported-refinement-carrier params args) of
     ((qualified, head-valid), (arguments, args-valid)) -> (TApp sp qualified arguments, head-valid && args-valid)
@@ -231,7 +234,7 @@ imported-refinement-carrier params syntax = case syntax of
     ((qualified, first-valid), (arguments, rest-valid)) -> (TArg sp qualified arguments, first-valid && rest-valid)
   TArgsEnd sp -> (syntax, True)
   other -> (syntax, False)
-imported-refinement-param-names: List TypeParam -> Json -> Bool
+imported-refinement-param-names: list/List TypeParam -> Json -> Bool
 imported-refinement-param-names params names = case (params, names) of
   ([], JArrEnd) -> True
   (parameter : rest, JArr (JStr name) more) -> parameter.name == name && imported-refinement-param-names rest more
@@ -239,21 +242,21 @@ imported-refinement-param-names params names = case (params, names) of
 imported-refinement: Span -> String -> Json -> Store -> (Option Decl, Store)
 imported-refinement sp owner metadata st = case (field "identity" metadata, field "binder" (field "refinement" metadata), field "carrier" (field "refinement" metadata), field "predicate" (field "refinement" metadata)) of
   (JStr identity, JStr binder, JStr carrier, JStr predicate) ->
-    if owner /= interface-global identity || string-length identity == 0 || string-length binder == 0 then
+    if owner /= interface-global identity || string/length identity == 0 || string/length binder == 0 then
       (None, add-error sp "imported refinement has an invalid defining identity or binder" st)
     else case imported-refinement-parameters sp (field "parameters" metadata) st of
       (params, checked) ->
         if not (imported-refinement-param-names params (field "params" metadata)) then
           (None, add-error sp "imported refinement parameter names disagree" checked)
-        else case (parse-scheme "refinement carrier" (string-to-bytes carrier), parse-scheme "refinement predicate" (string-to-bytes predicate)) of
+        else case (parse-scheme "refinement carrier" (to-bytes carrier), parse-scheme "refinement predicate" (to-bytes predicate)) of
           (Parsed base [], Parsed condition []) -> case imported-refinement-carrier (parameter-names-for-check params) base of
             (carrier-type, True) -> (case qualify-refinement-predicate (binder : (parameter-names-for-check params)) condition of
               (decoded, []) -> (Some (DRefine sp owner params (TypeParam sp binder (Some carrier-type) False) decoded), checked)
               other -> (None, add-error sp "invalid imported refinement predicate operation or scope" checked))
-            other -> (None, add-error sp (string-concat-all ["imported refinement carrier needs defining nominal contracts: ", identity, " = ", carrier]) checked)
+            other -> (None, add-error sp (concat-all ["imported refinement carrier needs defining nominal contracts: ", identity, " = ", carrier]) checked)
           other -> (None, add-error sp "invalid imported refinement predicate or carrier syntax" checked)
   other -> (None, add-error sp "imported refinement is missing its defining contract" st)
-refinement-mentions: String -> TypeExpr -> Bool
+refinement-mentions: String -> ast/Expr -> Bool
 refinement-mentions name syntax = case syntax of
   TName sp actual -> name == actual
   TInfix sp op left right -> refinement-mentions name left || refinement-mentions name right
@@ -261,7 +264,7 @@ refinement-mentions name syntax = case syntax of
   TApp sp head args -> refinement-mentions name head || refinement-mentions name args
   TArg sp first rest -> refinement-mentions name first || refinement-mentions name rest
   other -> False
-refinement-predicate-scope: TypeContext -> List String -> TypeExpr -> Bool
+refinement-predicate-scope: TypeContext -> list/List String -> ast/Expr -> Bool
 refinement-predicate-scope kinds names syntax = case syntax of
   TName sp name -> elem name names || elem name ["True", "False"]
   TIndex sp text -> True
@@ -287,7 +290,7 @@ validate-refinement kinds declaration st = case declaration of
               UBound id name KType -> proper
               other -> case instantiate-refinement sp kinds locals binder predicate proper of (value, final) -> final
   other -> st
-validate-refinements: TypeContext -> List Decl -> Store -> Store
+validate-refinements: TypeContext -> list/List Decl -> Store -> Store
 validate-refinements kinds declarations st = case declarations of
   [] -> st
   declaration : rest -> validate-refinements kinds rest (validate-refinement kinds declaration st)
@@ -303,7 +306,7 @@ string-length-row: Json -> Bool
 string-length-row rows = case rows of
   JArr row rest -> (case (field "name" row, field "symbol" row, field "arity" row) of
     (JStr name, JStr symbol, JNum 1) | (name == "string-length") && symbol == "data/string.string-length" -> (case resolved-text row of
-      Some text -> (case parse-scheme "resolved-interface" (string-to-bytes text) of
+      Some text -> (case parse-scheme "resolved-interface" (to-bytes text) of
         Parsed syntax [] -> (case qualify-resolved row syntax of
           (TFun at (TName a domain) (TName b result), []) -> domain == global-data-string-string && result == "Nat"
           other -> False)
@@ -311,7 +314,7 @@ string-length-row rows = case rows of
       None -> False)
     other -> string-length-row rest)
   other -> False
-byte-observation-carrier: TypeExpr -> Option String
+byte-observation-carrier: ast/Expr -> Option String
 byte-observation-carrier syntax = case syntax of
   TFun sp domain result ->
     let domain-ok = (case domain of
@@ -326,7 +329,7 @@ byte-observation-carrier syntax = case syntax of
 imported-observation-scheme: String -> Json -> TypeContext -> Bool
 imported-observation-scheme name metadata context = case (context-byte-observation name context, field "scheme" metadata) of
   (Some (ByteObservation binding (Some declared)), JStr actual) ->
-    declared == actual || (case (parse-scheme name (string-to-bytes declared), parse-scheme name (string-to-bytes actual)) of
+    declared == actual || (case (parse-scheme name (to-bytes declared), parse-scheme name (to-bytes actual)) of
       (Parsed decl [], Parsed act []) -> (case (byte-observation-carrier decl, byte-observation-carrier act) of
         (Some dc, Some ac) -> dc == ac
         other -> False)
@@ -334,31 +337,31 @@ imported-observation-scheme name metadata context = case (context-byte-observati
   other -> False
 context-add-identity: String -> Scheme -> TypeContext -> TypeContext
 context-add-identity name sc context = case context of TypeContext handling kinds aliases active observers effects source-classes payloads fams -> TypeContext handling kinds aliases active ((IdentityObservation name sc) : observers) effects source-classes payloads fams
-identity-type-parameters: List Quant -> Bool
+identity-type-parameters: list/List Quant -> Bool
 identity-type-parameters params = case params of [] -> True; q : rest -> kind-equal (q.kind) KType && identity-type-parameters rest
 identity-scheme: Scheme -> Bool
 identity-scheme sc = identity-type-parameters (scheme-params sc) && (case scheme-requirements sc of
   [] -> (case scheme-body sc of UFun domain result -> same-type domain result; other -> False)
   other -> False)
-has-nullary-constructor: String -> List (String, TypeExpr) -> Bool
+has-nullary-constructor: String -> list/List (String, ast/Expr) -> Bool
 has-nullary-constructor owner constructors = any (\pair -> case pair of
     (symbol, TName at result) -> owner == result
     other -> False) constructors
-reify-projected-argument: Span -> List CheckedBinding -> CoreTerm -> Store -> (UType, Store)
+reify-projected-argument: Span -> list/List CheckedBinding -> CoreTerm -> Store -> (UType, Store)
 reify-projected-argument sp env term st = case term of
   CRefine source ty evidence body -> reify-argument sp env body st
   CRefineProof source ty witness body -> reify-argument sp env body st
   other -> reify-argument sp env term st
 
-convert-args: Bool -> TypeContext -> List (String, UType) -> Span -> UType -> TypeExpr -> Store -> (UType, Store)
+convert-args: Bool -> TypeContext -> list/List (String, UType) -> Span -> UType -> ast/Expr -> Store -> (UType, Store)
 convert-args external kinds locals sp head args st = convert-args-pdk external kinds locals sp head [] args st
-constructor-arity-list: TypeContext -> List (String, UType) -> List TypeParam -> String -> List TypeExpr -> Nat
+constructor-arity-list: TypeContext -> list/List (String, UType) -> list/List TypeParam -> String -> list/List ast/Expr -> Nat
 constructor-arity-list kinds locals params sought elems = case elems of
   [] -> 0
   first : rest -> max-arity (constructor-arity-in kinds locals params sought 0 first) (constructor-arity-list kinds locals params sought rest)
-row-parameter-names-list: List TypeExpr -> List String
+row-parameter-names-list: list/List ast/Expr -> list/List String
 row-parameter-names-list elems = concat-map row-parameter-names elems
-class-signature-types: List Decl -> List TypeExpr
+class-signature-types: list/List Decl -> list/List ast/Expr
 class-signature-types declarations = filter-map (\d -> case d of
     DMethod sp label symbol annotation ->
       case desugar-elided-borrows-sig [] annotation (empty-store "") of (rewritten, _, _) -> Some rewritten
@@ -369,7 +372,7 @@ class-signature-types declarations = filter-map (\d -> case d of
 -- | Group only source-owned declaration signatures by their canonical defining module.
 -- Imported interface schemes never rewrite a source datatype's parameter kinds.
 #[diverges]
-phantom-signature-groups: List Decl -> HashMap String (List TypeExpr) -> HashMap String (List TypeExpr)
+phantom-signature-groups: list/List Decl -> HashMap String (list/List ast/Expr) -> HashMap String (list/List ast/Expr)
 phantom-signature-groups declarations groups = case declarations of
   [] -> groups
   declaration : rest -> case declaration of
@@ -380,7 +383,7 @@ phantom-signature-groups declarations groups = case declarations of
     other -> phantom-signature-groups rest groups
 
 -- | Keep a method's actual enclosing class binders, not just names that appear in its own annotation.
-phantom-class-signatures: List TypeParam -> List Decl -> HashMap String (List TypeExpr) -> HashMap String (List TypeExpr)
+phantom-class-signatures: list/List TypeParam -> list/List Decl -> HashMap String (list/List ast/Expr) -> HashMap String (list/List ast/Expr)
 phantom-class-signatures params members groups = case members of
   [] -> groups
   member : rest -> case member of
@@ -391,20 +394,20 @@ phantom-class-signatures params members groups = case members of
     other -> phantom-class-signatures params rest groups
 
 -- | Nest the class's lexical forall outside the method's own binders so shadowing cannot grant outer authority.
-phantom-class-annotation: Span -> List TypeParam -> TypeExpr -> TypeExpr
+phantom-class-annotation: Span -> list/List TypeParam -> ast/Expr -> ast/Expr
 phantom-class-annotation sp params annotation = case params of
   [] -> annotation
   other -> TForall sp (forall-param-spine sp params) annotation
 
 -- | Retain one source annotation under its defining module without trusting a local display alias.
-phantom-add-signature: String -> TypeExpr -> HashMap String (List TypeExpr) -> HashMap String (List TypeExpr)
+phantom-add-signature: String -> ast/Expr -> HashMap String (list/List ast/Expr) -> HashMap String (list/List ast/Expr)
 phantom-add-signature name annotation groups =
   let owner = foreign-defining-owner (reverse (unpack name)) in
   let previous = case hash-map-lookup owner groups of None -> []; Some annotations -> annotations in
   hash-map-insert owner (annotation : previous) groups
 
 -- | Collect declared or inferred Region binders while preserving explicit non-Region annotations.
-phantom-scoped-regions: TypeContext -> List TypeParam -> TypeExpr -> List String -> List String
+phantom-scoped-regions: TypeContext -> list/List TypeParam -> ast/Expr -> list/List String -> list/List String
 phantom-scoped-regions kinds params body inherited =
   let names = parameter-names-for-check params
       suggested = region-names body <> nominal-region-names kinds params body
@@ -412,13 +415,13 @@ phantom-scoped-regions kinds params body inherited =
     <> unshadowed-region-names suggested names <> unshadowed-region-names inherited names
 
 -- | Read only actual Region annotations, rather than guessing from a binder's spelling.
-phantom-region-parameters: List TypeParam -> List String
+phantom-region-parameters: list/List TypeParam -> list/List String
 phantom-region-parameters params = filter-map (\parameter -> case parameter of
     TypeParam sp name (Some (TName at kind)) only -> if kind == "Region" then Some name else None
     other -> None) params
 
 -- | Test one exact nominal argument position for a scoped Region variable.
-phantom-region-argument: Nat -> List String -> TypeExpr -> Bool
+phantom-region-argument: Nat -> list/List String -> ast/Expr -> Bool
 phantom-region-argument index regions arguments = case arguments of
   TArg sp value rest -> if index == 0 then (case value of TName at name -> elem name regions; other -> False)
     else phantom-region-argument (index - 1) regions rest
@@ -426,7 +429,7 @@ phantom-region-argument index regions arguments = case arguments of
 
 -- | Follow a nominal identity through one lexical annotation, respecting nested forall shadowing.
 #[diverges]
-phantom-region-use: TypeContext -> String -> Nat -> List String -> List String -> TypeExpr -> Bool
+phantom-region-use: TypeContext -> String -> Nat -> list/List String -> list/List String -> ast/Expr -> Bool
 phantom-region-use kinds owner index bound regions syntax = case syntax of
   TForall sp binders body ->
     let params = forall-params-of binders in
@@ -448,14 +451,14 @@ phantom-region-use kinds owner index bound regions syntax = case syntax of
   other -> False
 
 -- | Require a Region-position constraint from an actual source signature in the defining module.
-phantom-region-used: TypeContext -> String -> Nat -> List TypeExpr -> Bool
+phantom-region-used: TypeContext -> String -> Nat -> list/List ast/Expr -> Bool
 phantom-region-used kinds owner index annotations = case annotations of
   [] -> False
   annotation : rest -> phantom-region-use kinds owner index [] (phantom-scoped-regions kinds [] annotation []) annotation
     || phantom-region-used kinds owner index rest
 
 -- | Detect a parameter occurring in a constructor input, excluding its own nominal result application.
-phantom-input-mentions: String -> TypeExpr -> Bool
+phantom-input-mentions: String -> ast/Expr -> Bool
 phantom-input-mentions name annotation = case annotation of
   TFun sp first last -> elem name (structural-type-names first) || phantom-input-mentions name last
   TFunEff sp first row last -> elem name (structural-type-names first <> structural-type-names row) || phantom-input-mentions name last
@@ -465,13 +468,13 @@ phantom-input-mentions name annotation = case annotation of
   other -> False
 
 -- | A phantom parameter has no runtime constructor input that already fixes it as an ordinary value type.
-phantom-input-present: String -> List (String, TypeExpr) -> Bool
+phantom-input-present: String -> list/List (String, ast/Expr) -> Bool
 phantom-input-present name constructors = case constructors of
   [] -> False
   (label, annotation) : rest -> phantom-input-mentions name annotation || phantom-input-present name rest
 
 -- | Refine only unannotated phantom positions, retaining explicit source kinds as authoritative.
-phantom-data-parameters: TypeContext -> String -> List (String, TypeExpr) -> List TypeExpr -> Nat -> List TypeParam -> (List TypeParam, Bool)
+phantom-data-parameters: TypeContext -> String -> list/List (String, ast/Expr) -> list/List ast/Expr -> Nat -> list/List TypeParam -> (list/List TypeParam, Bool)
 phantom-data-parameters kinds owner constructors annotations index params = case params of
   [] -> ([], False)
   parameter : rest -> case phantom-data-parameters kinds owner constructors annotations (index + 1) rest of
@@ -482,7 +485,7 @@ phantom-data-parameters kinds owner constructors annotations index params = case
       other -> (parameter : more, changed)
 
 -- | Apply definition-site constraints only to source datatype declarations, never imported headers.
-phantom-data-declarations: TypeContext -> HashMap String (List TypeExpr) -> List Decl -> (List Decl, Bool)
+phantom-data-declarations: TypeContext -> HashMap String (list/List ast/Expr) -> list/List Decl -> (list/List Decl, Bool)
 phantom-data-declarations kinds groups declarations = case declarations of
   [] -> ([], False)
   declaration : rest -> case phantom-data-declarations kinds groups rest of
@@ -498,18 +501,18 @@ phantom-data-declarations kinds groups declarations = case declarations of
 -- Each round can only refine an unannotated phantom parameter once. Imported
 -- kinds remain fixed, and recollection starts from the original contract store.
 #[diverges]
-refine-phantom-data-kinds: HashMap String (List TypeExpr) -> List Decl -> TypeContext -> TypeContext -> Store -> Store -> (List Decl, TypeContext, Store)
+refine-phantom-data-kinds: HashMap String (list/List ast/Expr) -> list/List Decl -> TypeContext -> TypeContext -> Store -> Store -> (list/List Decl, TypeContext, Store)
 refine-phantom-data-kinds groups declarations base-kinds kinds seed checked = case phantom-data-declarations kinds groups declarations of
   (refined, False) -> (declarations, kinds, checked)
   (refined, True) -> case collect-kinds refined base-kinds seed of
     (next-kinds, next-store) -> refine-phantom-data-kinds groups refined base-kinds next-kinds seed next-store
-region-names-list: List TypeExpr -> List String
+region-names-list: list/List ast/Expr -> list/List String
 region-names-list elems = concat-map region-names elems
-latent-regions-list: List TypeExpr -> List String
+latent-regions-list: list/List ast/Expr -> list/List String
 latent-regions-list elems = concat-map latent-regions elems
-imported-parameter-kind: TypeContext -> List (String, UType) -> TypeExpr -> Store -> (Kind, Store)
+imported-parameter-kind: TypeContext -> list/List (String, UType) -> ast/Expr -> Store -> (Kind, Store)
 imported-parameter-kind kinds locals syntax st = case syntax of
-  TName sp name | not (kind-form syntax || kernel-type-name name) -> case lookup name locals of
+  TName sp name | not (kind-form syntax || kernel-type-name name) -> case list/lookup name locals of
     None -> let canonical = interface-global name in case context-kind canonical kinds of
       Some KType -> carrier-kind False kinds locals (TName sp canonical) st
       other -> kind-of True kinds locals syntax st
@@ -518,16 +521,16 @@ imported-parameter-kind kinds locals syntax st = case syntax of
 closed-imported-kind: String -> Option Kind
 closed-imported-kind text = if text == "Type -> Type" then Some (KFun KType KType) else atomic-kind text
 
-imported-kinds: TypeContext -> Json -> Store -> (List Quant, Store)
+imported-kinds: TypeContext -> Json -> Store -> (list/List Quant, Store)
 imported-kinds kinds rows st = case imported-kinds-from kinds [] 0 [] rows st of
   (qs, checked) -> (qs, declaration-kind-errors zero qs checked)
-imported-kinds-from: TypeContext -> List (String, UType) -> Nat -> List String -> Json -> Store -> (List Quant, Store)
+imported-kinds-from: TypeContext -> list/List (String, UType) -> Nat -> list/List String -> Json -> Store -> (list/List Quant, Store)
 imported-kinds-from kinds locals next seen rows st = case rows of
   JArr row rest -> case (field "name" row, field "kind" row, field "implicit" row) of
     (JStr name, JStr text, JBool only) ->
       let annotation = (case closed-imported-kind text of
         Some k -> Some (\store -> (k, store))
-        None -> case parse-scheme "interface-kind" (string-to-bytes text) of
+        None -> case parse-scheme "interface-kind" (to-bytes text) of
           Parsed ast [] -> Some (imported-parameter-kind kinds locals ast)
           other -> None) in
       (case annotation of
@@ -541,12 +544,12 @@ imported-kinds-from kinds locals next seen rows st = case rows of
   other -> ([], add-error zero "missing imported declaration parameters" st)
 add-kind: Span -> String -> Kind -> TypeContext -> Store -> (TypeContext, Store)
 add-kind sp name k kinds st = case context-kind name kinds of
-  Some old -> (kinds, add-error sp (string-concat "duplicate type declaration: " name) st)
+  Some old -> (kinds, add-error sp (string/concat "duplicate type declaration: " name) st)
   None -> (context-add-kind name k kinds, st)
 -- | Read a checked array observation independently from primitive payload certificates.
 context-array-observation: String -> TypeContext -> Option Json
 context-array-observation name context = case context of TypeContext handling kinds aliases active observers effects source-classes payloads fams -> array-observation name observers
-array-observation: String -> List ByteObservation -> Option Json
+array-observation: String -> list/List ByteObservation -> Option Json
 array-observation name observers = case observers of
   [] -> None
   (ArrayObservation binding row) : rest -> if name == binding then Some row else array-observation name rest
@@ -561,7 +564,7 @@ context-mvar-observation name context = case context of
   TypeContext handling kinds aliases active observers effects source-classes payloads fams -> mvar-observation name observers
 
 -- | Read only the MVar-specific observation constructor.
-mvar-observation: String -> List ByteObservation -> Option Json
+mvar-observation: String -> list/List ByteObservation -> Option Json
 mvar-observation name observers = case observers of
   [] -> None
   (MVarObservation binding row) : rest -> if name == binding then Some row else mvar-observation name rest
@@ -579,9 +582,9 @@ imported-mvar-observers sp owner rows context st = case rows of
     JStr symbol -> (case mvar-plan symbol of
       Some plan -> (case (field "symbol" row, field "kind" row, field "abi" row, field "effects" row, field "type" row) of
         (JStr local, JStr category, JStr abi, JStr effects, JStr syntax) ->
-          if string-length local == 0 || not (category == "intrinsic" && abi == "ccall" && effects == "") then
+          if string/length local == 0 || not (category == "intrinsic" && abi == "ccall" && effects == "") then
             imported-mvar-observers sp owner rest context (add-error sp "invalid imported MVar intrinsic authority" st)
-          else let identity = interface-global (string-concat-all [owner, ".", local]) in
+          else let identity = interface-global (concat-all [owner, ".", local]) in
             (case context-mvar-observation identity context of
               Some prior -> imported-mvar-observers sp owner rest context (add-error sp "duplicate imported MVar intrinsic authority" st)
               None -> imported-mvar-observers sp owner rest (context-add-mvar-observation identity row context) st)
@@ -595,16 +598,16 @@ imported-mvar-observers sp owner rows context st = case rows of
 check-mvar-kernel-scheme: Span -> Scheme -> Scheme -> Store -> Store
 check-mvar-kernel-scheme sp actual wanted st =
   if not (array-quantifiers-match (scheme-params actual) (scheme-params wanted))
-    || list-length (scheme-requirements actual) /= 0 || not (scheme-equivalent actual wanted) then
+    || length-nat (scheme-requirements actual) /= 0 || not (scheme-equivalent actual wanted) then
     add-error sp ("MVar intrinsic requires its exact checked polymorphic kernel scheme and effects: " <> display-type-text (scheme-body wanted)) st
   else st
 
 -- | Match both the resolved value contract and its defining foreign row against one canonical plan.
-register-imported-mvar: Span -> String -> Scheme -> List (String, Kind) -> TypeContext -> List CheckedBinding -> Store -> (List CheckedBinding, Store)
+register-imported-mvar: Span -> String -> Scheme -> list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> Store -> (list/List CheckedBinding, Store)
 register-imported-mvar sp name actual classes context env st = case context-mvar-observation name context of
   Some row -> (case (field "external" row, field "type" row) of
     (JStr symbol, JStr declared) -> (case mvar-plan symbol of
-      Some (operation, canonical) -> (case (parse-scheme symbol (string-to-bytes canonical), parse-scheme name (string-to-bytes declared)) of
+      Some (operation, canonical) -> (case (parse-scheme symbol (to-bytes canonical), parse-scheme name (to-bytes declared)) of
         (Parsed expected [], Parsed cached []) -> (case make-scheme False classes context [] (kernel-canonical-type expected) st of
           (wanted, ready) -> case make-scheme False classes context [] (kernel-canonical-type cached) ready of
             (foreign-scheme, checked) ->
@@ -630,9 +633,9 @@ imported-array-observers sp owner rows context st = case rows of
     JStr symbol -> (case array-or-ad-canonical symbol of
       Some plan -> (case (field "symbol" row, field "kind" row, field "abi" row, field "effects" row, field "type" row) of
         (JStr local, JStr category, JStr abi, JStr effects, JStr syntax) ->
-          if string-length local == 0 || not (category == "intrinsic" && abi == "ccall" && effects == "") then
+          if string/length local == 0 || not (category == "intrinsic" && abi == "ccall" && effects == "") then
             imported-array-observers sp owner rest context (add-error sp "invalid imported array intrinsic authority" st)
-          else let identity = interface-global (string-concat-all [owner, ".", local]) in
+          else let identity = interface-global (concat-all [owner, ".", local]) in
             (case context-array-observation identity context of
               Some prior -> imported-array-observers sp owner rest context (add-error sp "duplicate imported array intrinsic authority" st)
               None -> imported-array-observers sp owner rest (context-add-array-observation identity row context) st)
@@ -645,14 +648,14 @@ array-import-binding: String -> TypeContext -> Bool
 array-import-binding name context = case context-array-observation name context of Some row -> True; None -> False
 check-array-kernel-scheme: Span -> Scheme -> Scheme -> Store -> Store
 check-array-kernel-scheme sp actual wanted st =
-  if not (array-quantifiers-match (scheme-params actual) (scheme-params wanted)) || list-length (scheme-requirements actual) /= 0 then
+  if not (array-quantifiers-match (scheme-params actual) (scheme-params wanted)) || length-nat (scheme-requirements actual) /= 0 then
     add-error sp "array intrinsic requires its exact polymorphic kernel scheme" st
   else unify sp (scheme-body actual) (scheme-body wanted) st
-register-imported-array: Span -> String -> Scheme -> List (String, Kind) -> TypeContext -> List CheckedBinding -> Store -> (List CheckedBinding, Store)
+register-imported-array: Span -> String -> Scheme -> list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> Store -> (list/List CheckedBinding, Store)
 register-imported-array sp name actual classes context env st = case context-array-observation name context of
   Some row -> (case (field "external" row, field "type" row) of
     (JStr symbol, JStr declared) -> (case array-or-ad-canonical symbol of
-      Some canonical -> (case (parse-scheme symbol (string-to-bytes canonical), parse-scheme name (string-to-bytes declared)) of
+      Some canonical -> (case (parse-scheme symbol (to-bytes canonical), parse-scheme name (to-bytes declared)) of
         (Parsed expected [], Parsed cached []) -> (case make-scheme False classes context [] (kernel-canonical-type expected) st of
           (wanted, ready) -> case make-scheme False classes context [] (kernel-canonical-type cached) ready of
             (foreign-scheme, checked) ->
@@ -670,8 +673,8 @@ imported-byte-observers sp owner rows kinds st = case rows of
     (JStr category, JStr abi, JStr external) ->
       if category == "intrinsic" && is-byte-length-symbol external then
         (case (field "symbol" row, field "effects" row, field "type" row) of
-          (JStr name, JStr effects, JStr scheme) -> if abi == "ccall" && string-length name > 0 && string-length effects == 0 then
-            let identity = interface-global (string-concat-all [owner, ".", name]) in
+          (JStr name, JStr effects, JStr scheme) -> if abi == "ccall" && string/length name > 0 && string/length effects == 0 then
+            let identity = interface-global (concat-all [owner, ".", name]) in
             imported-byte-observers sp owner rest (context-add-byte-observation identity (Some scheme) kinds) st
             else imported-byte-observers sp owner rest kinds (add-error sp "invalid imported byte observation ABI contract" st)
           other -> imported-byte-observers sp owner rest kinds (add-error sp "incomplete imported byte observation contract" st))
@@ -691,13 +694,13 @@ imported-carrier-headers owner rows kinds = case rows of
         Some prior -> imported-carrier-headers owner rest kinds
     other -> imported-carrier-headers owner rest kinds
   other -> kinds
-imported-carrier-kinds: List Decl -> TypeContext -> TypeContext
+imported-carrier-kinds: list/List Decl -> TypeContext -> TypeContext
 imported-carrier-kinds ds kinds = case ds of
   (DInterface sp owner hash metadata) : rest -> imported-carrier-kinds rest
     (imported-carrier-headers owner (field "types" (field "exports" metadata)) kinds)
   other : rest -> imported-carrier-kinds rest kinds
   [] -> kinds
-kind-arrow-to: List Quant -> Kind -> Kind
+kind-arrow-to: list/List Quant -> Kind -> Kind
 kind-arrow-to qs ret = case qs of [] -> ret; q : rest -> KFun (q.kind) (kind-arrow-to rest ret)
 remap-imported-name: String -> String
 remap-imported-name name =
@@ -724,19 +727,19 @@ remap-imported-kind k = case k of
   KValue c -> KValue (remap-imported-type c)
   other -> k
 int-to-nat-or-zero: Int -> Nat
-int-to-nat-or-zero n = if n >= 0 then unrefine (nat-from-int n) else 0
-read-nat-list-json: Json -> List Nat
+int-to-nat-or-zero n = if n >= 0 then unrefine (from-int n) else 0
+read-nat-list-json: Json -> list/List Nat
 read-nat-list-json doc = case doc of
   JArr (JNum n) rest -> if n >= 0 then (int-to-nat-or-zero n) : (read-nat-list-json rest) else read-nat-list-json rest
   other -> []
-read-type-list-json: Json -> Option (List UType)
+read-type-list-json: Json -> Option (list/List UType)
 read-type-list-json doc = case doc of
   JArrEnd -> Some []
   JArr item rest -> case (read-carrier-tree item, read-type-list-json rest) of
     (Some ty, Some more) -> Some ((remap-imported-type ty) : more)
     other -> None
   other -> None
-read-type-family-rules-json: Json -> List TypeFamilyRule
+read-type-family-rules-json: Json -> list/List TypeFamilyRule
 read-type-family-rules-json doc = case doc of
   JArr row rest ->
     let pvars = read-nat-list-json (field "pvars" row) in
@@ -768,17 +771,17 @@ read-pdk-json doc = case doc of
       other -> None)
     else None
   other -> None
-read-opt-pdk-list-json: Json -> List (Option PromotedDataKind)
+read-opt-pdk-list-json: Json -> list/List (Option PromotedDataKind)
 read-opt-pdk-list-json doc = case doc of
   JArr item rest -> (read-pdk-json item) : (read-opt-pdk-list-json rest)
   other -> []
-read-data-family-patterns-json: Json -> List (List UType)
+read-data-family-patterns-json: Json -> list/List (list/List UType)
 read-data-family-patterns-json doc = case doc of
   JArr pat rest -> case read-type-list-json pat of
     Some tys -> tys : (read-data-family-patterns-json rest)
     None -> read-data-family-patterns-json rest
   other -> []
-upsert-type-family: TypeFamilyRuleSet -> List TypeFamilyRuleSet -> List TypeFamilyRuleSet
+upsert-type-family: TypeFamilyRuleSet -> list/List TypeFamilyRuleSet -> list/List TypeFamilyRuleSet
 upsert-type-family fs existing = case existing of
   [] -> [fs]
   first : rest ->
@@ -786,7 +789,7 @@ upsert-type-family fs existing = case existing of
       (TypeFamilyRuleSet (first.identity) (first.arity) (first.closed) (first.returns-idx)
         (first.rules <> fs.rules)) : rest
     else first : (upsert-type-family fs rest)
-upsert-data-family: DataFamilyInfo -> List DataFamilyInfo -> List DataFamilyInfo
+upsert-data-family: DataFamilyInfo -> list/List DataFamilyInfo -> list/List DataFamilyInfo
 upsert-data-family df existing = case existing of
   [] -> [df]
   first : rest ->
@@ -821,7 +824,7 @@ import-data-families-json rows kinds = case rows of
     other -> import-data-families-json rest kinds
   other -> kinds
 #[diverges]
-dummy-quants: Nat -> Nat -> List Quant
+dummy-quants: Nat -> Nat -> list/List Quant
 dummy-quants idx rem = if rem == 0 then [] else (Quant idx ("p" <> nat-to-string idx) KType False) : (dummy-quants (idx + 1) (rem - 1))
 import-promoted-ctors-json: Json -> TypeContext -> TypeContext
 import-promoted-ctors-json rows kinds = case rows of
@@ -839,7 +842,7 @@ import-data-param-kinds-json rows kinds = case rows of
       import-data-param-kinds-json rest (context-add-data-param-kinds (interface-global identity) pdks kinds)
     other -> import-data-param-kinds-json rest kinds
   other -> kinds
-import-promoted-fns-list: List PromotedFn -> TypeContext -> TypeContext
+import-promoted-fns-list: list/List PromotedFn -> TypeContext -> TypeContext
 import-promoted-fns-list fns kinds = case fns of
   [] -> kinds
   f : rest -> import-promoted-fns-list rest (context-add-promoted-fn f kinds)
@@ -847,18 +850,18 @@ row-string: String -> Json -> Option String
 row-string key row = case field key row of
   JStr value -> Some value
   other -> None
-alias-string-list: Json -> List String
+alias-string-list: Json -> list/List String
 alias-string-list doc =
   filter-map (\item -> case item of JStr name -> Some name; other -> None) (json-rows doc)
 alias-param-kind: String -> Kind
 alias-param-kind name =
-  from-option (if name == "Nat" then KValue (UCon "Nat" KType) else KType) (atomic-kind name)
-alias-zip-params: List String -> List Kind -> Option (List (String, Kind))
+  from (if name == "Nat" then KValue (UCon "Nat" KType) else KType) (atomic-kind name)
+alias-zip-params: list/List String -> list/List Kind -> Option (list/List (String, Kind))
 alias-zip-params names kinds =
-  if list-length names == list-length kinds then Some (zip names kinds) else None
+  if length-nat names == length-nat kinds then Some (zip names kinds) else None
 alias-kind-string: Json -> Kind
 alias-kind-string doc = case doc of
-  JStr name -> from-option KType (atomic-kind name)
+  JStr name -> from KType (atomic-kind name)
   other -> KType
 alias-family-defined: String -> TypeFamilyRuleSet -> Bool
 alias-family-defined name family = family.identity == name
@@ -872,7 +875,7 @@ import-one-type-alias row kinds = case (row-string "identity" row, row-string "r
       case alias-zip-params names pks of
         None -> kinds
         Some var-kinds ->
-          case parse-scheme ("imported type alias " <> name) (string-to-bytes rhs) of
+          case parse-scheme ("imported type alias " <> name) (to-bytes rhs) of
             Parsed rhs-expr [] ->
               let (pvars, locals, _) = bind-family-pat-vars names [] var-kinds 0
                   (rhs-ty, _) = convert False kinds locals rhs-expr (empty-store "imported type alias")
@@ -880,7 +883,7 @@ import-one-type-alias row kinds = case (row-string "identity" row, row-string "r
                 UError -> kinds
                 other ->
                   let rule = TypeFamilyRule pvars (foldr UArg UEnd (map snd locals)) other
-                      fs = TypeFamilyRuleSet name (list-length names) True False [rule]
+                      fs = TypeFamilyRuleSet name (length-nat names) True False [rule]
                       full-kind = foldr KFun (alias-kind-string (field "kind" row)) pks
                       with-k = case context-kind name kinds of Some _ -> kinds; None -> context-add-kind name full-kind kinds
                   in context-set-type-families (upsert-type-family fs (context-type-families with-k)) with-k
@@ -897,9 +900,9 @@ import-interface-families exports kinds =
       k4 = import-data-param-kinds-json (field "data_param_kinds" exports) k3
       k5 = import-type-aliases-json (field "type_aliases" exports) k4
   in import-promoted-fns-list (read-promoted-fns-json (field "promoted_fns" exports)) k5
-collect-kinds: List Decl -> TypeContext -> Store -> (TypeContext, Store)
+collect-kinds: list/List Decl -> TypeContext -> Store -> (TypeContext, Store)
 collect-kinds ds kinds st = collect-kinds-with ds ds kinds st
-collect-kinds-with: List Decl -> List Decl -> TypeContext -> Store -> (TypeContext, Store)
+collect-kinds-with: list/List Decl -> list/List Decl -> TypeContext -> Store -> (TypeContext, Store)
 collect-kinds-with authority ds kinds st = case native-materialized-type-contracts authority of
   Err message -> (kinds, add-error zero message st)
   Ok contracts -> collect-kinds-in contracts ds kinds st
@@ -913,7 +916,7 @@ add-native-kind contracts sp name kind kinds st = case hash-map-lookup name cont
       else (kinds, add-error sp "native data kind conflicts with its admitted nominal contract" st)
     None -> add-kind sp name kind kinds st
 #[diverges]
-collect-kinds-in: HashMap String Json -> List Decl -> TypeContext -> Store -> (TypeContext, Store)
+collect-kinds-in: HashMap String Json -> list/List Decl -> TypeContext -> Store -> (TypeContext, Store)
 collect-kinds-in contracts ds kinds st = case ds of
   [] -> (kinds, st)
   (DInterface sp owner hash metadata) : rest -> case imported-byte-observers sp owner (field "foreign" (field "exports" metadata)) kinds st of
@@ -942,7 +945,7 @@ collect-kinds-in contracts ds kinds st = case ds of
           let ret-idx = case value-carrier ret-k of Some _ -> True; None -> False in
           case add-kind s name fk kinds (declaration-kind-errors s qs sr) of
             (ks, sk) ->
-              let fs = TypeFamilyRuleSet name (list-length qs) closed ret-idx [] in
+              let fs = TypeFamilyRuleSet name (length-nat qs) closed ret-idx [] in
               collect-kinds-in contracts rest (context-set-type-families (upsert-type-family fs (context-type-families ks)) ks) sk
     DDataFamily s name ps -> case parameters False kinds [] ps 0 [] st of
       (qs, sq) -> case add-kind s name (kind-arrow qs) kinds (declaration-kind-errors s qs sq) of
@@ -960,9 +963,9 @@ collect-kinds-in contracts ds kinds st = case ds of
     -- The generated single-constructor data has already checked the
     -- kind. Keep the defining labels as separate source provenance.
     DRecord s name ps fields ->
-      let k-rec = if list-length ps == 0 then context-add-bv-sig name d (context-add-alias d kinds) else context-add-alias d kinds in
+      let k-rec = if length-nat ps == 0 then context-add-bv-sig name d (context-add-alias d kinds) else context-add-alias d kinds in
       collect-kinds-in contracts rest k-rec
-        (duplicate-names-with (string-concat "duplicate record field ") s (record-labels fields) [] st)
+        (duplicate-names-with (string/concat "duplicate record field ") s (record-labels fields) [] st)
     DSig s name ty -> collect-kinds-in contracts rest (context-add-bv-sig name d kinds) st
     DPrim s name syntax specification bodies -> collect-kinds-in contracts rest (context-add-bv-sig name d kinds) st
     DTypeSlots _ _ _ _ -> collect-kinds-in contracts rest (context-add-alias d kinds) st
@@ -1023,9 +1026,9 @@ collect-kinds-in contracts ds kinds st = case ds of
 -- type family equations/instances, and data family instance overlap checks.
 starts-lower-name: String -> Bool
 starts-lower-name name =
-  let bs = string-to-bytes name in
-  if 0 < bytes-len bs then
-    let b = bytes-get bs 0 in b >= 97 && b <= 122
+  let bs = to-bytes name in
+  if 0 < len bs then
+    let b = get bs 0 in b >= 97 && b <= 122
   else False
 is-family-pat-var: TypeContext -> String -> Bool
 is-family-pat-var kinds name =
@@ -1035,7 +1038,7 @@ is-family-pat-var kinds name =
     && not (starts-with-b-dot name)
     && (case lookup-promoted-ctor kinds name of Some _ -> False; None -> True)
     && (case context-kind name kinds of Some _ -> False; None -> True))
-rewrite-wildcards: TypeExpr -> Nat -> (TypeExpr, Nat)
+rewrite-wildcards: ast/Expr -> Nat -> (ast/Expr, Nat)
 rewrite-wildcards ty n = case ty of
   TName sp name | (name == "_") -> (TName sp ("$_" <> nat-to-string n), n + 1)
   TApp sp f args -> case rewrite-wildcards f n of
@@ -1049,12 +1052,12 @@ rewrite-wildcards ty n = case ty of
   TFun sp a b -> case rewrite-wildcards a n of
     (a1, n1) -> case rewrite-wildcards b n1 of (b1, n2) -> (TFun sp a1 b1, n2)
   other -> (ty, n)
-rewrite-wildcards-list: List TypeExpr -> Nat -> (List TypeExpr, Nat)
+rewrite-wildcards-list: list/List ast/Expr -> Nat -> (list/List ast/Expr, Nat)
 rewrite-wildcards-list xs n = case xs of
   [] -> ([], n)
   first : rest -> case rewrite-wildcards first n of
     (x1, n1) -> case rewrite-wildcards-list rest n1 of (rs, n2) -> (x1 : rs, n2)
-collect-pat-var-names: TypeContext -> TypeExpr -> List String -> List String
+collect-pat-var-names: TypeContext -> ast/Expr -> list/List String -> list/List String
 collect-pat-var-names kinds ty seen = case ty of
   TName _ name -> if is-family-pat-var kinds name && not (elem name seen) then name : seen else seen
   TApp _ f args -> collect-pat-var-names kinds args (collect-pat-var-names kinds f seen)
@@ -1064,14 +1067,14 @@ collect-pat-var-names kinds ty seen = case ty of
   TInfix _ op a b -> collect-pat-var-names kinds b (collect-pat-var-names kinds a seen)
   TFun _ a b -> collect-pat-var-names kinds b (collect-pat-var-names kinds a seen)
   other -> seen
-collect-pat-var-names-list: TypeContext -> List TypeExpr -> List String -> List String
+collect-pat-var-names-list: TypeContext -> list/List ast/Expr -> list/List String -> list/List String
 collect-pat-var-names-list kinds xs seen = case xs of
   [] -> seen
   first : rest -> collect-pat-var-names-list kinds rest (collect-pat-var-names kinds first seen)
-kind-domains: Kind -> List Kind
+kind-domains: Kind -> list/List Kind
 kind-domains k = case k of KFun a b -> a : (kind-domains b); other -> []
 #[diverges]
-infer-nat-vars-in-arg: TypeContext -> Option Kind -> Option PromotedDataKind -> TypeExpr -> List String -> List String
+infer-nat-vars-in-arg: TypeContext -> Option Kind -> Option PromotedDataKind -> ast/Expr -> list/List String -> list/List String
 infer-nat-vars-in-arg kinds mk mpdk ty acc = case ty of
   TName _ name ->
     let is-nat = (case mk of Some k -> is-nat-kind k; None -> False) || (case mpdk of Some PDKNat -> True; other -> False) in
@@ -1099,12 +1102,12 @@ infer-nat-vars-in-arg kinds mk mpdk ty acc = case ty of
     other -> acc
   other -> acc
 #[diverges]
-infer-nat-vars-in-list: TypeContext -> Option PromotedDataKind -> List TypeExpr -> List String -> List String
+infer-nat-vars-in-list: TypeContext -> Option PromotedDataKind -> list/List ast/Expr -> list/List String -> list/List String
 infer-nat-vars-in-list kinds epdk xs acc = case xs of
   [] -> acc
   first : rest -> infer-nat-vars-in-list kinds epdk rest (infer-nat-vars-in-arg kinds None epdk first acc)
 #[diverges]
-infer-nat-vars-in-tuple: TypeContext -> Option PromotedDataKind -> TypeExpr -> List String -> List String
+infer-nat-vars-in-tuple: TypeContext -> Option PromotedDataKind -> ast/Expr -> list/List String -> list/List String
 infer-nat-vars-in-tuple kinds spdk args acc = case args of
   TArgsEnd _ -> acc
   TArg _ first rest ->
@@ -1112,14 +1115,14 @@ infer-nat-vars-in-tuple kinds spdk args acc = case args of
     infer-nat-vars-in-tuple kinds more rest (infer-nat-vars-in-arg kinds None k1 first acc)
   other -> acc
 #[diverges]
-infer-nat-vars-in-pdk-args: TypeContext -> PromotedDataKind -> TypeExpr -> List String -> List String
+infer-nat-vars-in-pdk-args: TypeContext -> PromotedDataKind -> ast/Expr -> list/List String -> list/List String
 infer-nat-vars-in-pdk-args kinds spine args acc = case spine of
   PDKArg k more -> (case args of
     TArg _ first rest -> infer-nat-vars-in-pdk-args kinds more rest (infer-nat-vars-in-arg kinds None (Some k) first acc)
     other -> acc)
   other -> acc
 #[diverges]
-infer-nat-vars-in-kind-args: TypeContext -> List Kind -> List (Option PromotedDataKind) -> TypeExpr -> List String -> List String
+infer-nat-vars-in-kind-args: TypeContext -> list/List Kind -> list/List (Option PromotedDataKind) -> ast/Expr -> list/List String -> list/List String
 infer-nat-vars-in-kind-args kinds ks pdks args acc = case args of
   TArgsEnd _ -> acc
   TArg _ first rest ->
@@ -1127,22 +1130,22 @@ infer-nat-vars-in-kind-args kinds ks pdks args acc = case args of
     let (mp, rp) = case pdks of [] -> (None, []); p : tail -> (p, tail) in
     infer-nat-vars-in-kind-args kinds rk rp rest (infer-nat-vars-in-arg kinds mk mp first acc)
   other -> acc
-infer-nat-vars-in-pats: TypeContext -> List Kind -> List (Option PromotedDataKind) -> List TypeExpr -> List String -> List String
+infer-nat-vars-in-pats: TypeContext -> list/List Kind -> list/List (Option PromotedDataKind) -> list/List ast/Expr -> list/List String -> list/List String
 infer-nat-vars-in-pats kinds ks pdks pats acc = case pats of
   [] -> acc
   first : rest ->
     let (mk, rk) = case ks of [] -> (None, []); k : tail -> (Some k, tail) in
     let (mp, rp) = case pdks of [] -> (None, []); p : tail -> (p, tail) in
     infer-nat-vars-in-pats kinds rk rp rest (infer-nat-vars-in-arg kinds mk mp first acc)
-has-pat-var-kind: String -> List (String, Kind) -> Bool
+has-pat-var-kind: String -> list/List (String, Kind) -> Bool
 has-pat-var-kind target entries = any (\pair -> case pair of (v, _) -> v == target) entries
 
-lookup-pat-var-kind: String -> List (String, Kind) -> Kind
+lookup-pat-var-kind: String -> list/List (String, Kind) -> Kind
 lookup-pat-var-kind target entries = case entries of
   [] -> KType
   (v, k) : rest -> if v == target then k else lookup-pat-var-kind target rest
 
-infer-pat-var-kinds: List Kind -> List TypeExpr -> List (String, Kind) -> List (String, Kind)
+infer-pat-var-kinds: list/List Kind -> list/List ast/Expr -> list/List (String, Kind) -> list/List (String, Kind)
 infer-pat-var-kinds ks pats acc = case (ks, pats) of
   (k : more-ks, pat : more-pats) ->
     let next = case pat of
@@ -1151,14 +1154,14 @@ infer-pat-var-kinds ks pats acc = case (ks, pats) of
     infer-pat-var-kinds more-ks more-pats next
   _ -> acc
 
-bind-family-pat-vars: List String -> List String -> List (String, Kind) -> Nat -> (List Nat, List (String, UType), Nat)
+bind-family-pat-vars: list/List String -> list/List String -> list/List (String, Kind) -> Nat -> (list/List Nat, list/List (String, UType), Nat)
 bind-family-pat-vars names nat-vars var-kinds next = case names of
   [] -> ([], [], next)
   v : rest ->
     let ty = if elem v nat-vars then UIndex (UCon "Nat" KType) (IBound next v) else UBound next v (lookup-pat-var-kind v var-kinds) in
     case bind-family-pat-vars rest nat-vars var-kinds (next + 1) of
       (ids, locals, done) -> (next : ids, (v, ty) : locals, done)
-pattern-vars-to-quants: TypeContext -> String -> List TypeExpr -> List Quant
+pattern-vars-to-quants: TypeContext -> String -> list/List ast/Expr -> list/List Quant
 pattern-vars-to-quants kinds owner pat-args =
   let ks = case context-kind owner kinds of Some k -> kind-domains k; None -> [] in
   let pdks = find-data-param-kinds owner (canonical-identity owner) (context-data-param-kinds kinds)
@@ -1166,7 +1169,7 @@ pattern-vars-to-quants kinds owner pat-args =
       nat-vars = infer-nat-vars-in-pats kinds ks pdks pat-args []
       var-kinds = infer-pat-var-kinds ks pat-args []
   in make-pat-quants names nat-vars var-kinds 0
-make-pat-quants: List String -> List String -> List (String, Kind) -> Nat -> List Quant
+make-pat-quants: list/List String -> list/List String -> list/List (String, Kind) -> Nat -> list/List Quant
 make-pat-quants names nat-vars var-kinds id = case names of
   [] -> []
   v : rest ->
@@ -1179,18 +1182,18 @@ register-nominal-kind sp name k kinds st = case context-kind name kinds of
   None -> (context-add-kind name k kinds, st)
   Some prior -> (kinds, if kind-equal prior k then st else add-error sp "conflicting defining nominal kinds" st)
 
-constructor-result-arguments: UType -> List UType -> List UType
+constructor-result-arguments: UType -> list/List UType -> list/List UType
 constructor-result-arguments result tail = case result of
   UApp function argument -> constructor-result-arguments function (argument : tail)
   other -> tail
 -- Only value indices may vary in a constructor's family result. Ordinary
 -- type, constructor and proposition parameters keep their declared identity.
-source-effect-kind: List Quant -> Kind
+source-effect-kind: list/List Quant -> Kind
 source-effect-kind qs = case qs of [] -> KEffect; q : rest -> KFun (q.kind) (source-effect-kind rest)
-foreign-defining-owner: List Char -> String
+foreign-defining-owner: list/List Char -> String
 foreign-defining-owner reversed = case reversed of
   [] -> ""
-  first : rest -> if char-code first == 46 then pack (reverse rest) else foreign-defining-owner rest
+  first : rest -> if code first == 46 then pack (reverse rest) else foreign-defining-owner rest
 -- Foreign display schemes deliberately carry no portable body authority.
 -- Their nominal arguments still need the actual defining opaque header,
 -- even when a client mentions only the imported function, not the type.
@@ -1214,9 +1217,9 @@ foreign-opaque-kinds sp owner rows kinds st = case rows of
   other -> (kinds, add-error sp "foreign nominal headers need an actual type table" st)
 -- | Preserve the original order of matching foreign rows. Check intrinsic
 -- support only after a source value actually names the corresponding row.
-kernel-canonical-type: TypeExpr -> TypeExpr
+kernel-canonical-type: ast/Expr -> ast/Expr
 kernel-canonical-type syntax = case syntax of
-  TName sp name -> if name == "List" || name == "Option" || name == "Result" then TName sp (interface-global (string-concat "data/core." name))
+  TName sp name -> if name == "List" || name == "Option" || name == "Result" then TName sp (interface-global (string/concat "data/core." name))
     else if name == "data/core.List" || name == "data/core.Option" || name == "data/core.Result" || name == "data/bytes.bytes-len" then TName sp (interface-global name)
     else if name == "bytes-len" then TName sp (interface-global "data/bytes.bytes-len")
     else syntax
@@ -1235,31 +1238,31 @@ kernel-canonical-type syntax = case syntax of
   TTuple sp fields -> TTuple sp (kernel-canonical-arguments fields)
   other -> syntax
 -- | Canonical runtime contracts name the kernel effect even in a scope with a source effect named MVar.
-kernel-cell-row: TypeExpr -> TypeExpr
+kernel-cell-row: ast/Expr -> ast/Expr
 kernel-cell-row row = case row of
   TRow sp labels tail -> TRow sp (kernel-cell-labels labels) tail
   other -> row
 
 -- | Preserve every other label while assigning the compiler-owned MVar identity.
-kernel-cell-labels: TypeExpr -> TypeExpr
+kernel-cell-labels: ast/Expr -> ast/Expr
 kernel-cell-labels labels = case labels of
   TArg sp (TName at name) rest -> TArg sp (if cell-effect-name name then TName at ("#kernel." <> name) else TName at name) (kernel-cell-labels rest)
   TArg sp label rest -> TArg sp label (kernel-cell-labels rest)
   other -> labels
 
-kernel-canonical-arguments: TypeExpr -> TypeExpr
+kernel-canonical-arguments: ast/Expr -> ast/Expr
 kernel-canonical-arguments args = case args of TArg sp ty rest -> TArg sp (kernel-canonical-type ty) (kernel-canonical-arguments rest); other -> args
-array-quantifiers-match: List Quant -> List Quant -> Bool
+array-quantifiers-match: list/List Quant -> list/List Quant -> Bool
 array-quantifiers-match actual expected = case (actual, expected) of
   ([], []) -> True
   (a : rest, b : more) -> a.id == b.id && kind-equal (a.kind) (b.kind) && (kind-equal (a.kind) KType || kind-equal (a.kind) KRegion || kind-equal (a.kind) KRow) && array-quantifiers-match rest more
   other -> False
-data-names: List Decl -> List String
+data-names: list/List Decl -> list/List String
 data-names ds = filter-map (\d -> case d of
     DData s name ps cs -> Some name
     DDataFamily s name ps -> Some name
     other -> None) ds
-type-names: TypeExpr -> List String
+type-names: ast/Expr -> list/List String
 type-names ty = case ty of
   TName s name -> [name]
   TFun s a b -> type-names a <> type-names b
@@ -1270,7 +1273,7 @@ type-names ty = case ty of
   TArg s x rest -> type-names x <> type-names rest
   TForall s qs body -> type-names body
   other -> []
-structural-type-names: TypeExpr -> List String
+structural-type-names: ast/Expr -> list/List String
 structural-type-names ty = case ty of
   TName s name -> [name]
   TNegate s body -> structural-type-names body
@@ -1297,33 +1300,33 @@ structural-type-names ty = case ty of
 -- declaration with one constructor, so its fields are walked the same
 -- way: excluding records would leave a cycle `A -> R -> A` unchecked
 -- when `R`'s field is negative (design/mutual-data-groups.md section 2).
-bind-requirements: Span -> List Requirement -> List CheckedBinding -> Store -> (List CheckedBinding, List CoreGiven, Store)
+bind-requirements: Span -> list/List Requirement -> list/List CheckedBinding -> Store -> (list/List CheckedBinding, list/List CoreGiven, Store)
 bind-requirements sp requirements env st = case requirements of
   [] -> (env, [], st)
   requirement : rest -> case fresh-id st of
-    (id, fresh) -> let symbol = string-concat "#dictionary_" (nat-to-string id) in
+    (id, fresh) -> let symbol = string/concat "#dictionary_" (nat-to-string id) in
       let ty = requirement.ty in
       case bind-requirements sp rest ((MkGivenBinding (requirement.name) ty symbol) : env) fresh of
         (bound, more, done) -> (bound, (CoreGiven sp symbol ty) : more, done)
 -- A law justifies this unit only when its checked equation starts with the
 -- unit applied to every named binder, in order. The ordinary law pass checks
 -- both operands and their effects in the complete declaration environment.
-law-type-locals: List Quant -> List UType -> List (String, UType)
+law-type-locals: list/List Quant -> list/List UType -> list/List (String, UType)
 law-type-locals parameters actuals = case (parameters, actuals) of
   (q : rest, ty : more) -> (q.name, ty) : (law-type-locals rest more)
   other -> []
 
-law-local-quantifiers: List Quant -> List Quant -> List Quant
+law-local-quantifiers: list/List Quant -> list/List Quant -> list/List Quant
 law-local-quantifiers inherited parameters = case (inherited, parameters) of
   (first : rest, parameter : more) -> law-local-quantifiers rest more
   other -> parameters
 
-normalize-patterns: Store -> List CorePattern -> List CorePattern
+normalize-patterns: Store -> list/List CorePattern -> list/List CorePattern
 normalize-patterns st patterns = case patterns of
   [] -> []
   p : rest -> (normalize-pattern-types st p) : (normalize-patterns st rest)
 
-law-class-arguments: List Quant -> List UType -> List (Nat, UType)
+law-class-arguments: list/List Quant -> list/List UType -> list/List (Nat, UType)
 law-class-arguments parameters actuals = case (parameters, actuals) of
   (parameter : rest, actual : more) -> (parameter.id, actual) : (law-class-arguments rest more)
   other -> []

@@ -21,6 +21,7 @@
 -- PCG draw on amd64, where the reference's mutable generator takes about 2 ns. The arithmetic itself is one
 -- 128-bit multiply-add and the DXSM fold.
 
+import data/bool as bool
 import data/bytes
 import data/bytes/word
 import data/array
@@ -28,8 +29,8 @@ import data/chacha8
 import data/float
 import data/list
 import data/nat
-import data/option
-import data/result
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
 import data/wide (u64-to-u128, wrapping-u128-to-u64, wrapping-shl-u128, wrapping-shr-u128, bit-or-u128, wrapping-mul-u128, wrapping-add-u128)
 
 export Source, source-uint64
@@ -106,21 +107,21 @@ pcg-uint64 p = case p of Pcg s -> let t = pcg-advance s in (pcg-dxsm t, Pcg t)
 pcg-marshal: Pcg -> Bytes
 pcg-marshal p = case p of
   Pcg s ->
-    let out = bytes-new 20 in
+    let out = new 20 in
     let a = put-tag out in
-    let b = (if 12 <= bytes-len out then bytes-write-le64 out 4 (swap-bytes-u64 (high64 s)) else ()) in
-    let c = (if 20 <= bytes-len out then bytes-write-le64 out 12 (swap-bytes-u64 (low64 s)) else ()) in
+    let b = (if 12 <= len out then bytes-write-le64 out 4 (swap-bytes-u64 (high64 s)) else ()) in
+    let c = (if 20 <= len out then bytes-write-le64 out 12 (swap-bytes-u64 (low64 s)) else ()) in
     out
 
 -- | Write the "pcg:" tag.
 put-tag: Bytes -> Unit
-put-tag out = if 4 <= bytes-len out then (let a = bytes-set out 0 112 in let b = bytes-set out 1 99 in let c = bytes-set out 2 103 in bytes-set out 3 58) else ()
+put-tag out = if 4 <= len out then (let a = set out 0 112 in let b = set out 1 99 in let c = set out 2 103 in set out 3 58) else ()
 
 -- | A generator from its encoding.
 pcg-unmarshal: Bytes -> Result PcgError Pcg
 pcg-unmarshal b =
-  if not (bytes-len b == 20) then Err PcgBadEncoding
-  else if not (bytes-get b 0 == 112 && bytes-get b 1 == 99 && bytes-get b 2 == 103 && bytes-get b 3 == 58) then Err PcgBadEncoding
+  if bool/not (len b == 20) then Err PcgBadEncoding
+  else if bool/not (get b 0 == 112 && get b 1 == 99 && get b 2 == 103 && get b 3 == 58) then Err PcgBadEncoding
   else Ok (Pcg (pack128 (swap-bytes-u64 (bytes-read-le64 b 4)) (swap-bytes-u64 (bytes-read-le64 b 12))))
 
 -- | PCG as a source.
@@ -212,18 +213,18 @@ rand-float32 g = case rand-uint32 g of (x, h) -> (mul-f32 (u32-to-f32 (wrapping-
 -- | A Nat index from a small machine value.
 index: U64 -> Nat
 index w = case checked-u64-to-i64 w of
-  Some wi -> if 0 <= wi then nat-from-i64 wi else 0
+  Some wi -> if 0 <= wi then from-i64 wi else 0
   None -> 0
 
 -- | Allocate Bytes from a U64 length, clamping values >= 2^63 to i64::MAX so heap checks catch OOM instead of wrapping.
 alloc-bytes-u64: U64 -> Bytes
 alloc-bytes-u64 n = case checked-u64-to-i64 n of
-  Some ni -> if 0 <= ni then bytes-new (nat-from-i64 ni) else bytes-new 0
-  None -> bytes-new (nat-from-i64 9223372036854775807)
+  Some ni -> if 0 <= ni then new (from-i64 ni) else new 0
+  None -> new (from-i64 9223372036854775807)
 
 -- | Length of a Bytes buffer as U64.
 bytes-len-u64: Bytes -> U64
-bytes-len-u64 b = wrapping-i64-to-u64 (bytes-len-i64 b)
+bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
 
 -- | A random permutation of 0 .. n-1.
 rand-perm: forall s. (src: Source s) => s -> U64 -> (List I64, s)
@@ -233,7 +234,7 @@ rand-perm g n = case shuffled g n of (buf, h) -> (perm-list buf 0 n Nil, h)
 rand-shuffle: forall a s. (src: Source s) => s -> List a -> (List a, s)
 rand-shuffle g xs =
   let items = array-from-list xs in
-  let n = case checked-nat-to-i64 (list-length xs) of Some ni -> wrapping-i64-to-u64 ni; None -> 0 in
+  let n = case checked-to-i64 (length-nat xs) of Some ni -> wrapping-i64-to-u64 ni; None -> 0 in
   case shuffled g n of (buf, h) -> (gather items buf 0 n, h)
 
 -- | The Fisher-Yates swaps applied to the identity: entry i of the result is the source index for slot i.
@@ -253,10 +254,10 @@ fill: Bytes -> U64 -> U64 -> Unit
 fill buf i n =
   if ge-u64 i n then ()
   else
-    let bl = bytes-len-i64 buf in
+    let bl = len-i64 buf in
     let off = wrapping-mul-u64 8 i in
     let w = (case checked-u64-to-i64 off of
-          Some p -> if 0 <= p && 8 <= bl && nat-from-i64 p <= nat-from-i64 bl - 8 then bytes-store-le64-at buf p i else ()
+          Some p -> if 0 <= p && 8 <= bl && from-i64 p <= from-i64 bl - 8 then store-le64-at buf p i else ()
           None -> ()) in
     fill buf (wrapping-add-u64 i 1) n
 
@@ -267,13 +268,13 @@ swaps g buf i = if eq-u64 i 0 then g else (case uint64n g (wrapping-add-u64 i 1)
 -- | Exchange two slots.
 swap: Bytes -> U64 -> U64 -> Unit
 swap buf i j =
-  let bl = bytes-len-i64 buf in
+  let bl = len-i64 buf in
   let oi = wrapping-mul-u64 8 i in
   let oj = wrapping-mul-u64 8 j in
   case (checked-u64-to-i64 oi, checked-u64-to-i64 oj) of
     (Some pi, Some pj) ->
-      if 0 <= pi && 0 <= pj && 8 <= bl && nat-from-i64 pi <= nat-from-i64 bl - 8 && nat-from-i64 pj <= nat-from-i64 bl - 8 then
-        (let a = bytes-load-le64-at buf pi in let b = bytes-load-le64-at buf pj in let x = bytes-store-le64-at buf pi b in bytes-store-le64-at buf pj a)
+      if 0 <= pi && 0 <= pj && 8 <= bl && from-i64 pi <= from-i64 bl - 8 && from-i64 pj <= from-i64 bl - 8 then
+        (let a = load-le64-at buf pi in let b = load-le64-at buf pj in let x = store-le64-at buf pi b in store-le64-at buf pj a)
       else ()
     _ -> ()
 
@@ -284,10 +285,10 @@ perm-list buf i n acc = if ge-u64 i n then reverse acc else perm-list buf (wrapp
 -- | The index at a slot.
 slot: Bytes -> U64 -> I64
 slot buf i =
-  let bl = bytes-len-i64 buf in
+  let bl = len-i64 buf in
   let off = wrapping-mul-u64 8 i in
   case checked-u64-to-i64 off of
-    Some p -> if 0 <= p && 8 <= bl && nat-from-i64 p <= nat-from-i64 bl - 8 then wrapping-u64-to-i64 (bytes-load-le64-at buf p) else 0
+    Some p -> if 0 <= p && 8 <= bl && from-i64 p <= from-i64 bl - 8 then wrapping-u64-to-i64 (load-le64-at buf p) else 0
     None -> 0
 
 -- | The elements in slot order.

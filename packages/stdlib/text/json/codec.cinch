@@ -1,21 +1,24 @@
 -- | Typed JSON descriptors, explicit application record capabilities and immutable conversion policies.
 -- Descriptors make type metadata and custom conversion callbacks explicit. Decoding
 -- can retain a partially updated value together with its first structured error.
+import data/string as string
+import data/nat as nat
+import data/bytes as bytes
 import text/json/binary32
 import text/json/value
 import text/base64/encoding
 import data/array
 import data/bool
-import data/bytes
+import data/bytes hiding (compare)
 import data/bytes/word
 import data/char
 import data/int
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, empty)
 import data/unicode/kernel
 import data/wide
 
@@ -417,7 +420,7 @@ write-next-error reversed delimiter error =
   case error of
     JsonWrittenError info cause ->
       let written = json-write-written-bytes info in
-      let actual = if bytes-len written > 0 then join-fragments [before, delimiter, written] else before in
+      let actual = if len written > 0 then join-fragments [before, delimiter, written] else before in
       let logical = join-fragments [before, delimiter, json-write-logical-prefix info] in
       JsonWrittenError (json-write-info actual logical) cause
     other -> JsonWrittenError (json-write-info before (join-fragments [before, delimiter])) error
@@ -449,7 +452,7 @@ data JsonEncoded
 
 -- | Export an independent copy of successful output or the retained partial prefix.
 json-encoded-bytes: JsonEncoded -> Bytes
-json-encoded-bytes encoded = case encoded of Encoded output error -> codec-part output 0 (bytes-len output)
+json-encoded-bytes encoded = case encoded of Encoded output error -> codec-part output 0 (len output)
 
 -- | Inspect the original diagnostic without exposing internal output-transport wrappers.
 json-encoded-error: JsonEncoded -> Option JsonError
@@ -457,17 +460,17 @@ json-encoded-error encoded = case encoded of Encoded output error -> error
 
 -- | Require successful encoding when a partial output prefix is not useful.
 json-encoded-result: JsonEncoded -> Result JsonError Bytes
-json-encoded-result encoded = case encoded of Encoded output error -> case error of None -> Ok (codec-part output 0 (bytes-len output)); Some cause -> Err cause
+json-encoded-result encoded = case encoded of Encoded output error -> case error of None -> Ok (codec-part output 0 (len output)); Some cause -> Err cause
 
 -- | Marshal with policy-selected partial output and the original error family on failure.
 json-marshal-attempt: forall a. JsonType a -> JsonWriteOptions -> a -> JsonEncoded
 json-marshal-attempt descriptor options value = case marshal-fragment descriptor options value of
   Err error -> case write-final-error options error of
-    JsonWrittenError info cause -> Encoded (if json-policy-enabled (json-write-policies options) JsonContinueAfterTypeErrors then bytes-new 0 else json-write-written-bytes info) (Some (write-public-cause cause))
-    other -> Encoded (bytes-new 0) (Some (write-public-cause other))
+    JsonWrittenError info cause -> Encoded (if json-policy-enabled (json-write-policies options) JsonContinueAfterTypeErrors then new 0 else json-write-written-bytes info) (Some (write-public-cause cause))
+    other -> Encoded (new 0) (Some (write-public-cause other))
   Ok output ->
     let formatted = if json-write-pretty options then json-indent output (json-write-prefix options) (json-write-step options) else Ok output in
-    case formatted of Err error -> Encoded (bytes-new 0) (Some error); Ok bytes -> Encoded bytes None
+    case formatted of Err error -> Encoded (new 0) (Some error); Ok bytes -> Encoded bytes None
 
 -- | Marshal one complete value using explicit HTML, indentation and conversion policies.
 json-marshal-with: forall a. JsonType a -> JsonWriteOptions -> a -> Result JsonError Bytes
@@ -500,8 +503,8 @@ json-update-with descriptor options input prior =
 semantic-field-path: String -> String
 semantic-field-path pointer =
   let chars = unpack pointer in
-  let rest = case chars of Nil -> Nil; Cons first tail -> if char-code first == 47 then tail else chars in
-  pack (map (\character -> if char-code character == 47 then '.' else character) rest)
+  let rest = case chars of Nil -> Nil; Cons first tail -> if code first == 47 then tail else chars in
+  pack (map (\character -> if code character == 47 then '.' else character) rest)
 
 -- | Describe a semantic kind and independently supplied value without inferring an application type.
 semantic-type-description: JsonSemanticInfo -> String
@@ -509,7 +512,7 @@ semantic-type-description info =
   let kind = u8-to-nat (json-semantic-kind-byte info) in
   let category = if kind == 110 then "null" else if kind == 34 then "string" else if kind == 48 then "number" else if kind == 116 || kind == 102 then "bool" else if kind == 91 || kind == 93 then "array" else if kind == 123 || kind == 125 then "object" else "" in
   let reported = json-semantic-reported-bytes info in
-  if bytes-len reported == 0 then category else string-concat-all [category, " ", (case string-from-bytes reported of None -> ""; Some text -> text)]
+  if len reported == 0 then category else concat-all [category, " ", (case from-bytes reported of None -> ""; Some text -> text)]
 
 -- | Adapt final read reporting while retaining absent type identity and the original structured cause.
 read-final-error: String -> JsonReadOptions -> JsonError -> JsonError
@@ -636,7 +639,7 @@ text-method-update: forall a. JsonType a -> (JsonReadOptions -> Bytes -> a -> Js
 text-method-update descriptor callback options source prior = case json-value-kind source of
   JsonNullKind -> json-update-value descriptor options source prior
   other -> case json-value-string source of
-    Some text -> callback options (string-to-bytes text) prior
+    Some text -> callback options (to-bytes text) prior
     None -> type-mismatch (json-type-label descriptor) source prior
 
 -- | Replace only text decoding, preserving encoding and passing independently owned decoded string bytes.
@@ -696,12 +699,12 @@ methods-write-error label receiver options source cause =
   if json-policy-enabled (json-write-policies options) JsonContinueAfterTypeErrors then JsonCustomError receiver (JsonReturnedError cause)
   else case json-error-semantic cause of
     Some info -> cause
-    None -> JsonSemanticError (json-semantic-info-with-value "marshal" 0 "" source label 0 (bytes-new 0)) cause
+    None -> JsonSemanticError (json-semantic-info-with-value "marshal" 0 "" source label 0 (new 0)) cause
 
 -- | Validate a complete JSON method result before it enters a containing value.
 methods-json-encode: forall a. String -> String -> (JsonWriteOptions -> a -> Result JsonError Bytes) -> JsonWriteOptions -> a -> Result JsonError Bytes
 methods-json-encode label receiver callback options value = case callback options value of
-  Err cause -> Err (methods-write-error label receiver options (bytes-new 0) cause)
+  Err cause -> Err (methods-write-error label receiver options (new 0) cause)
   Ok raw -> case json-compact raw of
     Err cause -> Err (methods-write-error label receiver options raw cause)
     Ok output -> Ok (if json-write-html options then json-html-escape output else output)
@@ -709,10 +712,10 @@ methods-json-encode label receiver callback options value = case callback option
 -- | Preserve a text method's directly returned semantic context independently of containing output position.
 methods-text-write-error: String -> String -> JsonWriteOptions -> JsonError -> JsonError
 methods-text-write-error label receiver options cause =
-  if json-policy-enabled (json-write-policies options) JsonContinueAfterTypeErrors then methods-write-error label receiver options (bytes-new 0) cause
+  if json-policy-enabled (json-write-policies options) JsonContinueAfterTypeErrors then methods-write-error label receiver options (new 0) cause
   else case cause of
     JsonSemanticError info original -> json-preserve-error-context cause
-    other -> methods-write-error label receiver options (bytes-new 0) cause
+    other -> methods-write-error label receiver options (new 0) cause
 
 -- | Select an eligible text writer or retain the ordinary fragment encoder.
 methods-text-encode: forall a. String -> String -> (JsonWriteOptions -> a -> Result JsonError Bytes) -> Option (Bool, JsonWriteOptions -> a -> Result JsonError Bytes) -> JsonWriteOptions -> a -> Result JsonError Bytes
@@ -760,7 +763,7 @@ methods-text-update label ordinary method options source prior = case method of
   Some callback -> if not (json-value-complete source) then incomplete-read source prior else case json-value-kind source of
     JsonNullKind -> ordinary options source prior
     other -> case json-value-string source of
-      Some text -> methods-read-result label True options source (callback options (string-to-bytes text) prior)
+      Some text -> methods-read-result label True options source (callback options (to-bytes text) prior)
       None ->
         let cause = JsonEncodingError (json-value-start source) "JSON value must be string type" in
         if json-policy-enabled (json-read-policies options) JsonContinueAfterTypeErrors then json-decoded-with-error prior (JsonTypeCause label (case json-value-kind source of JsonBooleanKind -> "bool"; other -> source-description source) (source-error-offset source) "" cause)
@@ -780,7 +783,7 @@ json-type-with-methods descriptor methods = case descriptor of
 
 -- | Encode a boolean without scalar text conversions.
 bool-encode: JsonWriteOptions -> Bool -> Result JsonError Bytes
-bool-encode options value = Ok (string-to-bytes (if value then "true" else "false"))
+bool-encode options value = Ok (to-bytes (if value then "true" else "false"))
 
 -- | Decode boolean or null, retaining an existing scalar under merge-preserving policies.
 bool-update: JsonReadOptions -> JsonValue -> Bool -> JsonDecoded Bool
@@ -808,7 +811,7 @@ json-string-type = Type "String" "" (\options -> JsonStringKind) JsonStringKind 
 
 -- | Encode exact numeric text under the current nested stringification policy.
 numeric-encoded: JsonWriteOptions -> String -> Bytes
-numeric-encoded options text = if json-write-stringify-numbers options then json-quote text (json-write-html options) else string-to-bytes text
+numeric-encoded options text = if json-write-stringify-numbers options then json-quote text (json-write-html options) else to-bytes text
 
 -- | Read the required quoted numeric token before a typed numeric conversion.
 numeric-source: JsonReadOptions -> JsonValue -> Result JsonError JsonValue
@@ -816,7 +819,7 @@ numeric-source options source =
   if json-read-stringify-numbers options then
     case json-value-string source of
       None -> Err (JsonTypeError "quoted number" (source-description source) (json-value-end source) "")
-      Some text -> case json-document (string-to-bytes text) of
+      Some text -> case json-document (to-bytes text) of
         Err error -> Err (JsonTypeCause "quoted number" "string" (json-value-end source) "" error)
         Ok document -> case json-value-kind (json-document-value document) of
           JsonNumberKind -> Ok (json-document-value document)
@@ -825,19 +828,19 @@ numeric-source options source =
 
 -- | Encode a signed integer through its exact mathematical value.
 int64-encode: JsonWriteOptions -> I64 -> Result JsonError Bytes
-int64-encode options value = Ok (numeric-encoded options (int-to-string (int-from-i64 value)))
+int64-encode options value = Ok (numeric-encoded options (int-to-string (from-i64 value)))
 
 -- | Preserve the exact numeric spelling and conversion cause when an integer is out of range.
 int64-update: JsonReadOptions -> JsonValue -> I64 -> JsonDecoded I64
 int64-update options source prior = case json-value-kind source of
   JsonNullKind -> null-scalar options prior 0
   other -> case numeric-source options source of
-    Err error -> json-decoded-with-error prior (JsonTypeError "I64" (case json-value-string source of Some text -> string-concat "number " text; None -> source-description source) (source-error-offset source) "")
+    Err error -> json-decoded-with-error prior (JsonTypeError "I64" (case json-value-string source of Some text -> string/concat "number " text; None -> source-description source) (source-error-offset source) "")
     Ok token -> case json-value-number token of
       None -> type-mismatch "I64" source prior
       Some number -> case json-number-int64 number of
         Ok value -> json-decoded-ok value
-        Err error -> json-decoded-with-error prior (JsonTypeError "I64" (string-concat "number " (json-number-text number)) (json-value-end source) "")
+        Err error -> json-decoded-with-error prior (JsonTypeError "I64" (string/concat "number " (json-number-text number)) (json-value-end source) "")
 
 -- | The exact signed 64-bit integer descriptor.
 json-int64-type: JsonType I64
@@ -851,7 +854,7 @@ default-number unit = json-empty-number
 number-encode: JsonWriteOptions -> JsonNumber -> Result JsonError Bytes
 number-encode options number =
   let input = json-number-bytes number in
-  if bytes-len input == 0 then Ok (numeric-encoded options "0") else case json-number-check number of
+  if len input == 0 then Ok (numeric-encoded options "0") else case json-number-check number of
     Ok checked -> Ok (numeric-encoded options (json-number-text checked))
     Err error -> Err (JsonCustomError "JsonNumber" (JsonNumberError (json-numeric-error-info "MarshalJSONTo" input JsonNumericSyntax)))
 
@@ -864,7 +867,7 @@ number-update options source prior = case json-value-kind source of
     None -> type-mismatch "JsonNumber" source prior
     Some text -> case json-number text of
       Ok number -> json-decoded-ok number
-      Err error -> json-decoded-with-error prior (JsonTypeCause "JsonNumber" (string-concat "string " (case string-from-bytes (json-value-source source) of Some original -> original; None -> text)) 0 "" error)
+      Err error -> json-decoded-with-error prior (JsonTypeCause "JsonNumber" (string/concat "string " (case from-bytes (json-value-source source) of Some original -> original; None -> text)) 0 "" error)
   other -> if json-read-stringify-numbers options then json-decoded-with-error prior (JsonTypeError "JsonNumber" (source-description source) 0 "")
     else case json-value-number source of Some number -> json-decoded-ok number; None -> json-decoded-with-error prior (JsonTypeError "JsonNumber" (source-description source) 0 "")
 
@@ -879,7 +882,7 @@ json-number-type = Type "JsonNumber" "" (\options -> JsonNumberKind) JsonNumberK
 -- | Emit null for an absent raw message, otherwise validate, compact and apply the HTML policy.
 raw-encode: JsonWriteOptions -> JsonRawMessage -> Result JsonError Bytes
 raw-encode options value = case json-raw-bytes value of
-  None -> Ok (string-to-bytes "null")
+  None -> Ok (to-bytes "null")
   Some bytes -> case json-compact bytes of Err error -> Err (JsonCustomError "JsonRawMessage" error); Ok compact -> Ok (if json-write-html options then json-html-escape compact else compact)
 
 -- | Assign a fresh exact raw value snapshot, including the literal null spelling.
@@ -892,7 +895,7 @@ raw-zero value = case json-raw-bytes value of None -> True; Some bytes -> False
 
 -- | Classify raw-message emptiness independently of its syntax validity.
 raw-empty: JsonRawMessage -> Bool
-raw-empty value = case json-raw-bytes value of None -> True; Some bytes -> bytes-len bytes == 0
+raw-empty value = case json-raw-bytes value of None -> True; Some bytes -> len bytes == 0
 
 -- | Owned raw JSON fragments with copying assignment and validated marshaling.
 json-raw-type: JsonType JsonRawMessage
@@ -900,7 +903,7 @@ json-raw-type = Type "JsonRawMessage" "" (\options -> JsonInvalidKind) JsonInval
 
 -- | Encode an explicit absent/present value without fabricating mutable pointers.
 nullable-encode: forall a. JsonType a -> JsonWriteOptions -> Option a -> Result JsonError Bytes
-nullable-encode descriptor options value = case value of None -> Ok (string-to-bytes "null"); Some present -> marshal-fragment descriptor (json-write-with-addressability options True) present
+nullable-encode descriptor options value = case value of None -> Ok (to-bytes "null"); Some present -> marshal-fragment descriptor (json-write-with-addressability options True) present
 
 -- | Null clears an optional value; a non-null value updates its previous pointee when present.
 nullable-update: forall a. JsonType a -> JsonReadOptions -> JsonValue -> Option a -> JsonDecoded (Option a)
@@ -916,23 +919,23 @@ nullable-empty value = case value of None -> True; Some present -> False
 
 -- | Compose an explicit nullable/pointee descriptor with ordinary typed update semantics.
 json-nullable-type: forall a. JsonType a -> JsonType (Option a)
-json-nullable-type descriptor = Type (string-concat "Option " (json-type-label descriptor)) (json-type-read-name descriptor) (\options -> json-type-write-kind-with descriptor (json-write-with-addressability options True)) (json-type-read-kind descriptor) (\unit -> None) nullable-empty nullable-empty (nullable-encode descriptor) (nullable-update descriptor)
+json-nullable-type descriptor = Type (string/concat "Option " (json-type-label descriptor)) (json-type-read-name descriptor) (\options -> json-type-write-kind-with descriptor (json-write-with-addressability options True)) (json-type-read-kind descriptor) (\unit -> None) nullable-empty nullable-empty (nullable-encode descriptor) (nullable-update descriptor)
 
 -- | Sum immutable byte fragments with a tail traversal before allocating an output.
 fragment-size: List Bytes -> Nat -> Nat
-fragment-size pieces total = case pieces of Nil -> total; Cons first rest -> fragment-size rest (total + bytes-len first)
+fragment-size pieces total = case pieces of Nil -> total; Cons first rest -> fragment-size rest (total + len first)
 
 -- | Copy each complete fragment through checked source and destination intervals.
 fragment-write: List Bytes -> Bytes -> Nat -> Unit
 fragment-write pieces out at = case pieces of
   Nil -> ()
   Cons first rest ->
-    let size = bytes-len first in
-    if at + size <= bytes-len out then let copied = bytes-copy-range out first at 0 size in fragment-write rest out (at + size) else ()
+    let size = len first in
+    if at + size <= len out then let copied = copy-range out first at 0 size in fragment-write rest out (at + size) else ()
 
 -- | Allocate exactly once for an ordered sequence of independently owned byte fragments.
 join-fragments: List Bytes -> Bytes
-join-fragments pieces = let out = bytes-new (fragment-size pieces 0) in let copied = fragment-write pieces out 0 in out
+join-fragments pieces = let out = new (fragment-size pieces 0) in let copied = fragment-write pieces out 0 in out
 
 -- | Keep the earliest recoverable conversion error while subsequent fields continue.
 first-error: Option JsonError -> Option JsonError -> Option JsonError
@@ -945,18 +948,18 @@ stop-decoding options decoded = json-decoded-fatal decoded || (not (json-policy-
 -- | Escape one pointer component without repeatedly copying a growing prefix.
 method-pointer-component: List Char -> List String -> String
 method-pointer-component characters pieces = case characters of
-  Nil -> string-concat-all (reverse pieces)
-  Cons first rest -> method-pointer-component rest (Cons (if char-code first == 126 then "~0" else if char-code first == 47 then "~1" else pack (Cons first Nil)) pieces)
+  Nil -> concat-all (reverse pieces)
+  Cons first rest -> method-pointer-component rest (Cons (if code first == 126 then "~0" else if code first == 47 then "~1" else pack (Cons first Nil)) pieces)
 
 -- | Extend precise pointers and explicitly supplied conventional field context independently.
 semantic-context-info: String -> String -> JsonSemanticInfo -> JsonSemanticInfo
 semantic-context-info name conventional info =
-  let pointer = string-concat-all ["/", method-pointer-component (unpack name) Nil, json-semantic-pointer info] in
+  let pointer = concat-all ["/", method-pointer-component (unpack name) Nil, json-semantic-pointer info] in
   let updated = json-semantic-with-pointer info pointer in
   case json-semantic-field-path info of
     None -> updated
     Some inner ->
-      let path = if inner == "" then conventional else case string-char-at inner 0 of Some character -> if char-code character == 91 then string-concat conventional inner else string-concat-all [conventional, ".", inner]; None -> conventional in
+      let path = if inner == "" then conventional else case char-at inner 0 of Some character -> if code character == 91 then string/concat conventional inner else concat-all [conventional, ".", inner]; None -> conventional in
       json-semantic-with-field-path updated (Some path)
 
 -- | Prepend one semantic pointer component while retaining its owned source and original cause.
@@ -967,8 +970,8 @@ semantic-member-cause name info cause = JsonSemanticError (semantic-context-info
 index-cause: Nat -> JsonError -> JsonError
 index-cause at error = case error of
   JsonWrittenError info cause -> JsonWrittenError info (index-cause at cause)
-  JsonSemanticError info cause -> JsonSemanticError (semantic-context-info (nat-to-string at) (string-concat-all ["[", nat-to-string at, "]"]) info) cause
-  other -> case json-error-returned error of Some cause -> error; None -> record-member-path (string-concat-all ["[", nat-to-string at, "]"]) error
+  JsonSemanticError info cause -> JsonSemanticError (semantic-context-info (nat-to-string at) (concat-all ["[", nat-to-string at, "]"]) info) cause
+  other -> case json-error-returned error of Some cause -> error; None -> record-member-path (concat-all ["[", nat-to-string at, "]"]) error
 
 -- | Add one sequence position to an existing structured error without losing its source offset.
 index-error: Nat -> Option JsonError -> Option JsonError
@@ -977,14 +980,14 @@ index-error at error = case error of None -> None; Some cause -> Some (index-cau
 -- | Encode a sequence into ordered fragments without repeatedly copying its prefix.
 list-encode-from: forall a. JsonType a -> JsonWriteOptions -> List a -> Nat -> List Bytes -> Result JsonError Bytes
 list-encode-from descriptor options values at pieces = case values of
-  Nil -> Ok (join-fragments (reverse (Cons (string-to-bytes "]") pieces)))
+  Nil -> Ok (join-fragments (reverse (Cons (to-bytes "]") pieces)))
   Cons first rest -> case marshal-fragment descriptor options first of
-    Err error -> Err (write-next-error pieces (string-to-bytes (if at > 0 then "," else "")) (index-cause at error))
-    Ok output -> list-encode-from descriptor options rest (at + 1) (Cons output (if at > 0 then Cons (string-to-bytes ",") pieces else pieces))
+    Err error -> Err (write-next-error pieces (to-bytes (if at > 0 then "," else "")) (index-cause at error))
+    Ok output -> list-encode-from descriptor options rest (at + 1) (Cons output (if at > 0 then Cons (to-bytes ",") pieces else pieces))
 
 -- | Begin a non-null JSON array using the supplied element capability.
 list-encode: forall a. JsonType a -> JsonWriteOptions -> List a -> Result JsonError Bytes
-list-encode descriptor options values = list-encode-from descriptor (json-write-with-addressability options True) values 0 (Cons (string-to-bytes "[") Nil)
+list-encode descriptor options values = list-encode-from descriptor (json-write-with-addressability options True) values 0 (Cons (to-bytes "[") Nil)
 
 -- | Complete unvisited elements after an explicitly stopping error using the proper prior/default values.
 list-fill-rest: forall a. JsonType a -> Bool -> Nat -> List a -> List a -> List a
@@ -1015,7 +1018,7 @@ list-update-from descriptor options source at count prior reversed error =
 list-update: forall a. JsonType a -> JsonReadOptions -> JsonValue -> List a -> JsonDecoded (List a)
 list-update descriptor options source prior = case json-value-kind source of
   JsonNullKind -> json-decoded-ok Nil
-  other -> case json-array-length source of None -> type-mismatch (string-concat "List " (json-type-label descriptor)) source prior; Some count -> list-update-from descriptor options source 0 count prior Nil None
+  other -> case json-array-length source of None -> type-mismatch (string/concat "List " (json-type-label descriptor)) source prior; Some count -> list-update-from descriptor options source 0 count prior Nil None
 
 -- | Empty immutable lists are both zero and empty application values.
 list-empty: forall a. List a -> Bool
@@ -1023,7 +1026,7 @@ list-empty values = case values of Nil -> True; Cons first rest -> False
 
 -- | Compose non-null arrays represented by ordinary immutable lists.
 json-list-type: forall a. JsonType a -> JsonType (List a)
-json-list-type descriptor = Type (string-concat "List " (json-type-label descriptor)) "" (\options -> JsonArrayKind) JsonArrayKind (\unit -> Nil) list-empty list-empty (list-encode descriptor) (aggregate-update (list-update descriptor))
+json-list-type descriptor = Type (string/concat "List " (json-type-label descriptor)) "" (\options -> JsonArrayKind) JsonArrayKind (\unit -> Nil) list-empty list-empty (list-encode descriptor) (aggregate-update (list-update descriptor))
 
 -- | Distinguish a null sequence from a present empty array using an explicit optional list.
 json-slice-type: forall a. JsonType a -> JsonType (Option (List a))
@@ -1061,7 +1064,7 @@ codec-array-list values = codec-array-list-from values 0 Nil
 
 -- | Marshal fixed arrays while refusing an application value with the wrong declared length.
 fixed-array-encode: forall a. JsonType a -> Nat -> JsonWriteOptions -> Array a -> Result JsonError Bytes
-fixed-array-encode descriptor size options values = if array-length values == size then list-encode-from descriptor options (codec-array-list values) 0 (Cons (string-to-bytes "[") Nil)
+fixed-array-encode descriptor size options values = if array-length values == size then list-encode-from descriptor options (codec-array-list values) 0 (Cons (to-bytes "[") Nil)
   else Err (JsonValueError "Array" "application array length differs from its JSON descriptor")
 
 -- | Update exactly the declared array positions, zeroing any positions absent from the source.
@@ -1087,12 +1090,12 @@ fixed-array-update descriptor size label options source prior = case json-value-
   other -> case json-array-length source of
     None -> type-mismatch label source prior
     Some count -> if not (json-value-complete source) || count == size || json-policy-enabled (json-read-policies options) JsonAllowArrayLengthMismatch then fixed-array-update-from descriptor options source prior 0 count size Nil None
-      else json-decoded-with-error prior (JsonTypeError label (string-concat "array of length " (nat-to-string count)) (json-value-end source) "")
+      else json-decoded-with-error prior (JsonTypeError label (string/concat "array of length " (nat-to-string count)) (json-value-end source) "")
 
 -- | Compose an exact fixed-array descriptor with immutable element defaults and checked lengths.
 json-fixed-array-type: forall a. JsonType a -> Nat -> JsonType (Array a)
 json-fixed-array-type descriptor size =
-  let label = string-concat-all ["Array ", nat-to-string size, " ", json-type-label descriptor] in
+  let label = concat-all ["Array ", nat-to-string size, " ", json-type-label descriptor] in
   Type label "" (\options -> JsonArrayKind) JsonArrayKind (fixed-array-default descriptor size) (\values -> fixed-array-zero-from descriptor values 0) fixed-array-empty (fixed-array-encode descriptor size) (aggregate-update (fixed-array-update descriptor size label))
 
 -- | Observe floating-point exponent bits without changing NaN payloads or signed zero.
@@ -1112,70 +1115,70 @@ nonfinite-float64-text value =
 
 -- | Copy one exact byte interval while keeping all mutable backing storage private.
 codec-part: Bytes -> Nat -> Nat -> Bytes
-codec-part input at size = if at + size <= bytes-len input then
-  let out = bytes-new size in let copied = bytes-copy-range out input 0 at size in out
-  else bytes-new 0
+codec-part input at size = if at + size <= len input then
+  let out = new size in let copied = copy-range out input 0 at size in out
+  else new 0
 
 -- | Find the exponent marker in the finite runtime's bounded scientific spelling.
 decimal-marker: Bytes -> Nat -> Nat
-decimal-marker input at = if at < bytes-len input && bytes-get input at /= 101 && bytes-get input at /= 69 then decimal-marker input (at + 1) else at
+decimal-marker input at = if at < len input && get input at /= 101 && get input at /= 69 then decimal-marker input (at + 1) else at
 
 -- | Read a bounded formatter-produced nonnegative decimal exponent.
 decimal-exponent: Bytes -> Nat -> Nat -> Nat
-decimal-exponent input at total = if at < bytes-len input then
-  let byte = bytes-get input at in
+decimal-exponent input at total = if at < len input then
+  let byte = get input at in
   if byte >= 48 && byte <= 57 then decimal-exponent input (at + 1) (total * 10 + (byte - 48)) else total
   else total
 
 -- | Collect a bounded coefficient's digits without its sign or decimal point.
 decimal-digits: Bytes -> Nat -> Nat -> List (InRange 0 255 Nat) -> Bytes
-decimal-digits input at end reversed = if at < end && end <= bytes-len input then
-  let byte = bytes-get input at in decimal-digits input (at + 1) end (if byte >= 48 && byte <= 57 then Cons byte reversed else reversed)
-  else bytes-from-list (reverse reversed)
+decimal-digits input at end reversed = if at < end && end <= len input then
+  let byte = get input at in decimal-digits input (at + 1) end (if byte >= 48 && byte <= 57 then Cons byte reversed else reversed)
+  else from-list (reverse reversed)
 
 -- | Convert a proved ASCII formatting fragment into scalar text with an explicit failure result.
 decimal-text: Bytes -> Result JsonError String
-decimal-text input = case string-from-bytes input of Some text -> Ok text; None -> Err (JsonValueError "F64" "runtime decimal formatter returned invalid text")
+decimal-text input = case from-bytes input of Some text -> Ok text; None -> Err (JsonValueError "F64" "runtime decimal formatter returned invalid text")
 
 -- | Render the fixed-point form selected by the JSON exponent thresholds.
 decimal-fixed: Bytes -> Bool -> Nat -> Result JsonError String
 decimal-fixed digits negative exponent = case decimal-text digits of
   Err error -> Err error
-  Ok text -> if negative && exponent > 0 then Ok (string-concat-all ["0.", string-repeat (exponent - 1) "0", text])
+  Ok text -> if negative && exponent > 0 then Ok (concat-all ["0.", repeat (exponent - 1) "0", text])
     else let point = exponent + 1 in
-      if point >= bytes-len digits then Ok (string-concat text (string-repeat (point - bytes-len digits) "0"))
+      if point >= len digits then Ok (string/concat text (repeat (point - len digits) "0"))
       else case decimal-text (codec-part digits 0 point) of
         Err error -> Err error
-        Ok left -> case decimal-text (codec-part digits point (bytes-len digits - point)) of Err error -> Err error; Ok right -> Ok (string-concat-all [left, ".", right])
+        Ok left -> case decimal-text (codec-part digits point (len digits - point)) of Err error -> Err error; Ok right -> Ok (concat-all [left, ".", right])
 
 -- | Fill `count` ASCII `'0'` bytes in `buf` starting at `at`.
 codec-fill-zeros: Bytes -> Nat -> Nat -> Unit
 codec-fill-zeros buf at count =
   if count == 0 then ()
   else
-    let _ = if at < bytes-len buf then bytes-set buf at 48 else () in
+    let _ = if at < len buf then set buf at 48 else () in
     codec-fill-zeros buf (at + 1) (count - 1)
 
 -- | Copy digits from `input[at..end)` into `out[dst..)` skipping `'.'`.
 codec-copy-digits: Bytes -> Nat -> Nat -> Bytes -> Nat -> Nat
 codec-copy-digits input at end out dst =
-  if at >= end || at >= bytes-len input then dst
+  if at >= end || at >= len input then dst
   else
-    let b = bytes-get input at in
+    let b = get input at in
     if b >= 48 && b <= 57 then
-      let _ = if dst < bytes-len out then bytes-set out dst b else () in
+      let _ = if dst < len out then set out dst b else () in
       codec-copy-digits input (at + 1) end out (dst + 1)
     else codec-copy-digits input (at + 1) end out dst
 
 -- | Normalize a finite shortest decimal to JSON's fixed/scientific thresholds and exponent notation in one exact buffer.
 float64-text: F64 -> Result JsonError String
 float64-text value =
-  let input = f64-to-decimal value in let len = bytes-len input in let end = decimal-marker input 0 in
-  let negative = len > 0 && bytes-get input 0 == 45 in
+  let input = f64-to-decimal value in let len = len input in let end = decimal-marker input 0 in
+  let negative = len > 0 && get input 0 == 45 in
   let begin = if negative then (1: Nat) else 0 in
   let exponent-start = if end < len then end + 1 else end in
-  let exponent-negative = exponent-start < len && bytes-get input exponent-start == 45 in
-  let exponent-digits = if exponent-start < len && (bytes-get input exponent-start == 45 || bytes-get input exponent-start == 43) then exponent-start + 1 else exponent-start in
+  let exponent-negative = exponent-start < len && get input exponent-start == 45 in
+  let exponent-digits = if exponent-start < len && (get input exponent-start == 45 || get input exponent-start == 43) then exponent-start + 1 else exponent-start in
   let exponent = decimal-exponent input exponent-digits 0 in
   let scientific = if exponent-negative then exponent > 6 else exponent >= 21 in
   if begin <= end then
@@ -1183,19 +1186,19 @@ float64-text value =
     let nd = if end > begin + 1 then end - begin - 1 else end - begin in
     if scientific then
       let exp-len = if len > exponent-digits then len - exponent-digits else 1 in
-      let out = bytes-new (end + 2 + exp-len) in
-      let _ = if end <= bytes-len out && end <= len then bytes-copy-range out input 0 0 end else () in
-      let _ = if end < bytes-len out then bytes-set out end 101 else () in
-      let _ = if end + 1 < bytes-len out then bytes-set out (end + 1) (if exponent-negative then 45 else 43) else () in
-      let _ = if end + 2 + exp-len <= bytes-len out && exponent-digits + exp-len <= len then bytes-copy-range out input (end + 2) exponent-digits exp-len else () in
+      let out = new (end + 2 + exp-len) in
+      let _ = if end <= len out && end <= len then copy-range out input 0 0 end else () in
+      let _ = if end < len out then set out end 101 else () in
+      let _ = if end + 1 < len out then set out (end + 1) (if exponent-negative then 45 else 43) else () in
+      let _ = if end + 2 + exp-len <= len out && exponent-digits + exp-len <= len then copy-range out input (end + 2) exponent-digits exp-len else () in
       decimal-text out
     else if exponent-negative && exponent > 0 then
       let lead-zeros = exponent - 1 in
       let total = sign-len + 2 + lead-zeros + nd in
-      let out = bytes-new total in
-      let _ = if negative && 0 < bytes-len out then bytes-set out 0 45 else () in
-      let _ = if sign-len < bytes-len out then bytes-set out sign-len 48 else () in
-      let _ = if sign-len + 1 < bytes-len out then bytes-set out (sign-len + 1) 46 else () in
+      let out = new total in
+      let _ = if negative && 0 < len out then set out 0 45 else () in
+      let _ = if sign-len < len out then set out sign-len 48 else () in
+      let _ = if sign-len + 1 < len out then set out (sign-len + 1) 46 else () in
       let _ = codec-fill-zeros out (sign-len + 2) lead-zeros in
       let _ = codec-copy-digits input begin end out (sign-len + 2 + lead-zeros) in
       decimal-text out
@@ -1203,20 +1206,20 @@ float64-text value =
       let point = exponent + 1 in
       if point >= nd then
         let tail-zeros = point - nd in
-        let out = bytes-new (sign-len + nd + tail-zeros) in
-        let _ = if negative && 0 < bytes-len out then bytes-set out 0 45 else () in
+        let out = new (sign-len + nd + tail-zeros) in
+        let _ = if negative && 0 < len out then set out 0 45 else () in
         let _ = codec-copy-digits input begin end out sign-len in
         let _ = codec-fill-zeros out (sign-len + nd) tail-zeros in
         decimal-text out
       else
-        let out = bytes-new (sign-len + nd + 1) in
-        let _ = if negative && 0 < bytes-len out then bytes-set out 0 45 else () in
-        let _ = if sign-len < bytes-len out && begin < len then bytes-set out sign-len (bytes-get input begin) else () in
-        let _ = if point > 1 && begin + 2 + (point - 1) <= len && sign-len + 1 + (point - 1) <= bytes-len out then bytes-copy-range out input (sign-len + 1) (begin + 2) (point - 1) else () in
-        let _ = if sign-len + point < bytes-len out then bytes-set out (sign-len + point) 46 else () in
+        let out = new (sign-len + nd + 1) in
+        let _ = if negative && 0 < len out then set out 0 45 else () in
+        let _ = if sign-len < len out && begin < len then set out sign-len (get input begin) else () in
+        let _ = if point > 1 && begin + 2 + (point - 1) <= len && sign-len + 1 + (point - 1) <= len out then copy-range out input (sign-len + 1) (begin + 2) (point - 1) else () in
+        let _ = if sign-len + point < len out then set out (sign-len + point) 46 else () in
         let frac-len = nd - point in
         let src-frac = begin + 1 + point in
-        let _ = if frac-len > 0 && src-frac + frac-len <= len && sign-len + point + 1 + frac-len <= bytes-len out then bytes-copy-range out input (sign-len + point + 1) src-frac frac-len else () in
+        let _ = if frac-len > 0 && src-frac + frac-len <= len && sign-len + point + 1 + frac-len <= len out then copy-range out input (sign-len + point + 1) src-frac frac-len else () in
         decimal-text out
   else Err (JsonValueError "F64" "runtime decimal coefficient interval is reversed")
 
@@ -1230,12 +1233,12 @@ float64-update: JsonReadOptions -> JsonValue -> F64 -> JsonDecoded F64
 float64-update options source prior = case json-value-kind source of
   JsonNullKind -> null-scalar options prior (i64-to-f64 0)
   other -> case numeric-source options source of
-    Err error -> json-decoded-with-error prior (JsonTypeError "F64" (case json-value-string source of Some text -> string-concat "number " text; None -> source-description source) (source-error-offset source) "")
+    Err error -> json-decoded-with-error prior (JsonTypeError "F64" (case json-value-string source of Some text -> string/concat "number " text; None -> source-description source) (source-error-offset source) "")
     Ok token -> case json-value-number token of
       None -> type-mismatch "F64" source prior
       Some number -> case json-number-float64 number of
         Ok value -> json-decoded-ok value
-        Err error -> json-decoded-with-error prior (JsonTypeError "F64" (string-concat "number " (json-number-text number)) (json-value-end source) "")
+        Err error -> json-decoded-with-error prior (JsonTypeError "F64" (string/concat "number " (json-number-text number)) (json-value-end source) "")
 
 -- | The finite binary64 descriptor with shortest JSON decimal formatting.
 json-float64-type: JsonType F64
@@ -1243,8 +1246,8 @@ json-float64-type = Type "F64" "" (\options -> JsonNumberKind) JsonNumberKind (\
 
 -- | Encode finite binary32 values with shortest exact decimal coefficients.
 float32-encode: JsonWriteOptions -> F32 -> Result JsonError Bytes
-float32-encode options value = if is-finite-f32 value then
-  case string-from-bytes (binary32-to-decimal value) of
+float32-encode options value = if is-f32 value then
+  case from-bytes (binary32-to-decimal value) of
     Some text -> Ok (numeric-encoded options text)
     None -> Err (JsonValueError "F32" "decimal formatter returned invalid text")
   else Err (JsonValueError "F32" (nonfinite-float64-text (f32-to-f64 value)))
@@ -1254,12 +1257,12 @@ float32-update: JsonReadOptions -> JsonValue -> F32 -> JsonDecoded F32
 float32-update options source prior = case json-value-kind source of
   JsonNullKind -> null-scalar options prior (i64-to-f32 0)
   other -> case numeric-source options source of
-    Err error -> json-decoded-with-error prior (JsonTypeError "F32" (case json-value-string source of Some text -> string-concat "number " text; None -> source-description source) (source-error-offset source) "")
+    Err error -> json-decoded-with-error prior (JsonTypeError "F32" (case json-value-string source of Some text -> string/concat "number " text; None -> source-description source) (source-error-offset source) "")
     Ok token -> case json-value-number token of
       None -> type-mismatch "F32" source prior
       Some number -> case json-number-float32 number of
         Ok value -> json-decoded-ok value
-        Err error -> json-decoded-with-error prior (JsonTypeError "F32" (string-concat "number " (json-number-text number)) (json-value-end source) "")
+        Err error -> json-decoded-with-error prior (JsonTypeError "F32" (string/concat "number " (json-number-text number)) (json-value-end source) "")
 
 -- | The finite binary32 descriptor with exact rounding and shortest JSON decimal formatting.
 json-float32-type: JsonType F32
@@ -1399,7 +1402,7 @@ field-encode-value descriptor quoted options value =
     let reject = not (json-policy-enabled (json-write-policies options) JsonContinueAfterTypeErrors) in
     let category = json-type-write-kind-with descriptor options in
     let invalid = case category of JsonBooleanKind -> not legacy-quote; JsonStringKind -> not legacy-quote; JsonArrayKind -> True; JsonObjectKind -> True; other -> False in
-    if reject && invalid then Err (JsonSemanticError (json-semantic-info-with-value "marshal" 0 "" (bytes-new 0) (json-type-label descriptor) 0 (bytes-new 0)) (JsonEncodingError 0 "invalid use of `string` tag option"))
+    if reject && invalid then Err (JsonSemanticError (json-semantic-info-with-value "marshal" 0 "" (new 0) (json-type-label descriptor) 0 (new 0)) (JsonEncodingError 0 "invalid use of `string` tag option"))
     else if legacy-quote then
       case category of
         JsonNumberKind -> scalar-quote-value descriptor options value
@@ -1412,7 +1415,7 @@ field-encode-value descriptor quoted options value =
 scalar-quote-value: forall b. JsonType b -> JsonWriteOptions -> b -> Result JsonError Bytes
 scalar-quote-value descriptor options value = case marshal-fragment descriptor (json-write-with-stringify-numbers options False) value of
   Err error -> Err error
-  Ok output -> if bytes-len output > 0 && bytes-get output 0 == 110 then Ok output else Ok (json-quote-bytes output (json-write-html options))
+  Ok output -> if len output > 0 && get output 0 == 110 then Ok output else Ok (json-quote-bytes output (json-write-html options))
 
 -- | Replace a quoted primitive conversion's local offset with its original source token end.
 field-error-position: Nat -> JsonError -> JsonError
@@ -1431,7 +1434,7 @@ scalar-quoted-update descriptor options source prior = case json-value-kind sour
   JsonNullKind -> json-update-value descriptor (json-read-with-stringify-numbers options False) source prior
   other -> case json-value-string source of
     None -> json-decoded-with-error prior (JsonValueError (json-type-label descriptor) "quoted field requires a JSON string")
-    Some text -> case json-document (string-to-bytes text) of
+    Some text -> case json-document (to-bytes text) of
       Err error -> json-decoded-with-error prior (JsonValueError (json-type-label descriptor) "quoted field contains an invalid scalar spelling")
       Ok document -> case json-update-value descriptor (json-read-with-stringify-numbers options False) (json-document-value document) prior of
         Decoded value error fatal -> Decoded value (case error of None -> None; Some cause -> Some (field-error-position (json-value-end source) cause)) fatal
@@ -1456,7 +1459,7 @@ field-update-record descriptor project install-field quoted options source prior
 -- | Construct one typed field using explicit projection and functional replacement capabilities.
 json-field-with: forall a b. String -> JsonFieldOptions -> JsonType b -> (a -> b) -> (b -> a -> a) -> JsonField a
 json-field-with name options descriptor project install-field = case options of
-  FieldOptions omit-empty omit-zero quoted depth named matching -> Field name (string-to-bytes name) options
+  FieldOptions omit-empty omit-zero quoted depth named matching -> Field name (to-bytes name) options
     (\record-value -> json-type-is-zero descriptor (project record-value))
     (\record-value -> json-type-is-empty descriptor (project record-value))
     (\write-options record-value -> field-encode-value descriptor quoted write-options (project record-value))
@@ -1491,13 +1494,13 @@ record-candidates fields ordinal candidates = case fields of
   Nil -> candidates
   Cons first rest ->
     let name = json-field-name first in
-    record-candidates rest (ordinal + 1) (tree-put string-compare name (choose-field ordinal first (tree-get string-compare name candidates)) candidates)
+    record-candidates rest (ordinal + 1) (tree-put string/compare name (choose-field ordinal first (tree-get string/compare name candidates)) candidates)
 
 -- | Preserve declaration order while omitting shadowed and ambiguous embedded fields.
 record-visible-fields: forall a. List (JsonField a) -> Nat -> JsonTree String (FieldCandidate a) -> List (JsonField a) -> List (JsonField a)
 record-visible-fields fields ordinal candidates reversed = case fields of
   Nil -> reverse reversed
-  Cons first rest -> case tree-get string-compare (json-field-name first) candidates of
+  Cons first rest -> case tree-get string/compare (json-field-name first) candidates of
     None -> record-visible-fields rest (ordinal + 1) candidates reversed
     Some candidate -> case candidate of
       Candidate depth named selected field ambiguous -> record-visible-fields rest (ordinal + 1) candidates (if selected == ordinal && not ambiguous then Cons first reversed else reversed)
@@ -1505,9 +1508,9 @@ record-visible-fields fields ordinal candidates reversed = case fields of
 -- | Whether a compact encoded value is null or an empty JSON string/object/array.
 encoded-empty: Bytes -> Bool
 encoded-empty output =
-  if bytes-len output == 4 then bytes-get output 0 == 110 && bytes-get output 1 == 117 && bytes-get output 2 == 108 && bytes-get output 3 == 108
-  else if bytes-len output == 2 then
-    let first = bytes-get output 0 in let last = bytes-get output 1 in
+  if len output == 4 then get output 0 == 110 && get output 1 == 117 && get output 2 == 108 && get output 3 == 108
+  else if len output == 2 then
+    let first = get output 0 in let last = get output 1 in
     (first == 34 && last == 34) || (first == 91 && last == 93) || (first == 123 && last == 125)
   else False
 
@@ -1524,24 +1527,24 @@ record-field-output field options value = case field of
 -- | Render visible record fields without copying the growing object prefix.
 record-encode-from: forall a. List (JsonField a) -> JsonWriteOptions -> a -> Nat -> List Bytes -> Result JsonError Bytes
 record-encode-from fields options value count pieces = case fields of
-  Nil -> Ok (join-fragments (reverse (Cons (string-to-bytes "}") pieces)))
+  Nil -> Ok (join-fragments (reverse (Cons (to-bytes "}") pieces)))
   Cons first rest -> case record-field-output first options value of
     Err error -> case first of
       Field name name-bytes field-options zero empty encode update ->
-        let prefix = if count > 0 then Cons (string-to-bytes ",") pieces else pieces in
+        let prefix = if count > 0 then Cons (to-bytes ",") pieces else pieces in
         let key = json-quote-bytes name-bytes (json-write-html options) in
-        Err (write-next-error (Cons key prefix) (string-to-bytes ":") error)
+        Err (write-next-error (Cons key prefix) (to-bytes ":") error)
     Ok absent -> case absent of
       None -> record-encode-from rest options value count pieces
       Some output -> case first of
         Field name name-bytes field-options zero empty encode update ->
-          let prefix = if count > 0 then Cons (string-to-bytes ",") pieces else pieces in
+          let prefix = if count > 0 then Cons (to-bytes ",") pieces else pieces in
           let key = json-quote-bytes name-bytes (json-write-html options) in
-          record-encode-from rest options value (count + 1) (Cons output (Cons (string-to-bytes ":") (Cons key prefix)))
+          record-encode-from rest options value (count + 1) (Cons output (Cons (to-bytes ":") (Cons key prefix)))
 
 -- | Begin encoding an explicitly described application record as one JSON object.
 record-encode: forall a. List (JsonField a) -> JsonWriteOptions -> a -> Result JsonError Bytes
-record-encode fields options value = record-encode-from fields options value 0 (Cons (string-to-bytes "{") Nil)
+record-encode fields options value = record-encode-from fields options value 0 (Cons (to-bytes "{") Nil)
 
 
 -- | Compare sixteen ASCII name bytes after simple case folding; zero requests scalar Unicode/delimiter handling.
@@ -1564,8 +1567,8 @@ folded-ascii16 left right preserve =
 #[diverges]
 folded-name-from: Bytes -> Nat -> Bytes -> Nat -> Bool -> Bool
 folded-name-from left li right ri preserve =
-  if li + 16 <= bytes-len left && ri + 16 <= bytes-len right then
-    let result = folded-ascii16 (bytes-load-u128 left li) (bytes-load-u128 right ri) preserve in
+  if li + 16 <= len left && ri + 16 <= len right then
+    let result = folded-ascii16 (load-u128 left li) (load-u128 right ri) preserve in
     if eq-u8 result 2 then folded-name-from left (li + 16) right (ri + 16) preserve
     else if eq-u8 result 1 then False else folded-name-scalar left li right ri preserve
   else folded-name-scalar left li right ri preserve
@@ -1573,9 +1576,9 @@ folded-name-from left li right ri preserve =
 -- | Compare complete Unicode scalar names while optionally ignoring ASCII name delimiters.
 folded-name-scalar: Bytes -> Nat -> Bytes -> Nat -> Bool -> Bool
 folded-name-scalar left li right ri preserve =
-  if li < bytes-len left && not preserve && (bytes-get left li == 45 || bytes-get left li == 95) then folded-name-from left (li + 1) right ri preserve
-  else if ri < bytes-len right && not preserve && (bytes-get right ri == 45 || bytes-get right ri == 95) then folded-name-from left li right (ri + 1) preserve
-  else if li < bytes-len left && ri < bytes-len right then
+  if li < len left && not preserve && (get left li == 45 || get left li == 95) then folded-name-from left (li + 1) right ri preserve
+  else if ri < len right && not preserve && (get right ri == 45 || get right ri == 95) then folded-name-from left li right (ri + 1) preserve
+  else if li < len left && ri < len right then
     case utf8-at left li of
       None -> False
       Some lp -> case lp of
@@ -1583,7 +1586,7 @@ folded-name-scalar left li right ri preserve =
           None -> False
           Some rp -> case rp of
             (rc, rw) -> if unicode-equal-fold lc rc then folded-name-from left (li + lw) right (ri + rw) preserve else False
-  else li == bytes-len left && ri == bytes-len right
+  else li == len left && ri == len right
 
 -- | Search eligible fields in declaration order only after an exact-name lookup has failed.
 record-folded-field: forall a. List (JsonField a) -> Bytes -> Bool -> Option (JsonField a)
@@ -1596,10 +1599,10 @@ record-folded-field fields name preserve = case fields of
 -- | Resolve exact names first, then the configured Unicode simple-fold fallback.
 record-find-field: forall a. JsonTree String (FieldCandidate a) -> List (JsonField a) -> JsonReadOptions -> String -> Option (JsonField a)
 record-find-field candidates fields options name =
-  case tree-get string-compare name candidates of
+  case tree-get string/compare name candidates of
     Some candidate -> case candidate of
-      Candidate depth named ordinal field ambiguous -> if not ambiguous then Some field else record-folded-field fields (string-to-bytes name) (json-policy-enabled (json-read-policies options) JsonPreserveNameDelimiters)
-    None -> record-folded-field fields (string-to-bytes name) (json-policy-enabled (json-read-policies options) JsonPreserveNameDelimiters)
+      Candidate depth named ordinal field ambiguous -> if not ambiguous then Some field else record-folded-field fields (to-bytes name) (json-policy-enabled (json-read-policies options) JsonPreserveNameDelimiters)
+    None -> record-folded-field fields (to-bytes name) (json-policy-enabled (json-read-policies options) JsonPreserveNameDelimiters)
 
 -- | Combine nested member/index path context without discarding an existing conversion cause.
 record-member-path: String -> JsonError -> JsonError
@@ -1611,7 +1614,7 @@ record-member-path name error = case error of
     None ->
       let inner = json-error-path error in
       let escaped = method-pointer-component (unpack name) Nil in
-      let path = if inner == "" then escaped else case string-char-at inner 0 of Some character -> if char-code character == 91 then string-concat escaped inner else string-concat-all [escaped, ".", inner]; None -> escaped in
+      let path = if inner == "" then escaped else case char-at inner 0 of Some character -> if code character == 91 then string/concat escaped inner else concat-all [escaped, ".", inner]; None -> escaped in
       JsonPathError path error
 
 -- | Apply each object member in source order, preserving later duplicate updates and the first error.
@@ -1661,20 +1664,20 @@ decimal-eight word =
 -- | Accumulate unsigned decimal digits with eight-lane SWAR blocks and explicit overflow refusal.
 unsigned-digits: Bytes -> Nat -> U64 -> Option U64
 unsigned-digits input at total =
-  if at + 8 <= bytes-len input then
-    let group = decimal-eight (bytes-read-le64 input (nat-to-i64 at)) in
+  if at + 8 <= len input then
+    let group = decimal-eight (bytes-read-le64 input (nat/to-i64 at)) in
     if lt-u64 group 100000000 && (lt-u64 total 184467440737 || (eq-u64 total 184467440737 && le-u64 group 9551615)) then unsigned-digits input (at + 8) (wrapping-add-u64 (wrapping-mul-u64 total 100000000) group) else None
-  else if at < bytes-len input then
-    let byte = bytes-get input at in
+  else if at < len input then
+    let byte = get input at in
     if byte >= 48 && byte <= 57 then
-      let digit = wrapping-i64-to-u64 (nat-to-i64 (byte - 48)) in
+      let digit = wrapping-i64-to-u64 (nat/to-i64 (byte - 48)) in
       if lt-u64 total 1844674407370955161 || (eq-u64 total 1844674407370955161 && le-u64 digit 5) then unsigned-digits input (at + 1) (wrapping-add-u64 (wrapping-mul-u64 total 10) digit) else None
     else None
   else Some total
 
 -- | Parse a nonempty unsigned decimal spelling; signs and fractional/exponent forms are refused.
 unsigned-text: String -> Option U64
-unsigned-text text = let input = string-to-bytes text in if bytes-len input > 0 then unsigned-digits input 0 0 else None
+unsigned-text text = let input = to-bytes text in if len input > 0 then unsigned-digits input 0 0 else None
 
 -- | Convert an unsigned machine value exactly through two bounded mathematical halves.
 unsigned-natural: U64 -> Nat
@@ -1689,12 +1692,12 @@ uint64-update: JsonReadOptions -> JsonValue -> U64 -> JsonDecoded U64
 uint64-update options source prior = case json-value-kind source of
   JsonNullKind -> null-scalar options prior 0
   other -> case numeric-source options source of
-    Err error -> json-decoded-with-error prior (JsonTypeError "U64" (case json-value-string source of Some text -> string-concat "number " text; None -> source-description source) (source-error-offset source) "")
+    Err error -> json-decoded-with-error prior (JsonTypeError "U64" (case json-value-string source of Some text -> string/concat "number " text; None -> source-description source) (source-error-offset source) "")
     Ok token -> case json-value-number token of
       None -> type-mismatch "U64" source prior
       Some number -> case unsigned-text (json-number-text number) of
         Some value -> json-decoded-ok value
-        None -> json-decoded-with-error prior (JsonTypeError "U64" (string-concat "number " (json-number-text number)) (json-value-end source) "")
+        None -> json-decoded-with-error prior (JsonTypeError "U64" (string/concat "number " (json-number-text number)) (json-value-end source) "")
 
 -- | Full-range unsigned64 numbers with checked parsing and SWAR decimal blocks.
 json-uint64-type: JsonType U64
@@ -1713,7 +1716,7 @@ narrow-range-error: String -> JsonReadOptions -> JsonValue -> JsonError
 narrow-range-error label options source = case numeric-source options source of
   Err error -> numeric-error-label label error
   Ok token -> case json-value-number token of
-    Some number -> JsonTypeError label (string-concat "number " (json-number-text number)) (json-value-end source) ""
+    Some number -> JsonTypeError label (string/concat "number " (json-number-text number)) (json-value-end source) ""
     None -> JsonTypeError label (source-description source) (source-error-offset source) ""
 
 -- | Apply exact signed parsing before a supplied checked application-width conversion.
@@ -1765,7 +1768,7 @@ json-usize-type = narrow-unsigned-type "Usize" 0 wrapping-usize-to-u64 checked-u
 
 -- | Enumerate unsigned byte values with a tail traversal and no recursive constructor producer.
 byte-list-from: Bytes -> Nat -> List U8 -> List U8
-byte-list-from input at reversed = if at < bytes-len input then byte-list-from input (at + 1) (Cons (wrapping-i64-to-u8 (nat-to-i64 (bytes-get input at))) reversed) else reverse reversed
+byte-list-from input at reversed = if at < len input then byte-list-from input (at + 1) (Cons (wrapping-i64-to-u8 (nat/to-i64 (get input at))) reversed) else reverse reversed
 
 -- | Read caller-owned bytes as independent immutable numeric elements.
 byte-list: Bytes -> List U8
@@ -1779,41 +1782,41 @@ byte-list-length values count = case values of Nil -> count; Cons first rest -> 
 byte-list-write: List U8 -> Bytes -> Nat -> Unit
 byte-list-write values out at = case values of
   Nil -> ()
-  Cons first rest -> if at < bytes-len out then let written = bytes-set out at (u8-to-nat first) in byte-list-write rest out (at + 1) else ()
+  Cons first rest -> if at < len out then let written = set out at (u8-to-nat first) in byte-list-write rest out (at + 1) else ()
 
 -- | Allocate an owned byte buffer once for a completely converted numeric sequence.
 byte-list-buffer: List U8 -> Bytes
-byte-list-buffer values = let out = bytes-new (byte-list-length values 0) in let written = byte-list-write values out 0 in out
+byte-list-buffer values = let out = new (byte-list-length values 0) in let written = byte-list-write values out 0 in out
 
 -- | Whether every byte is zero, using complete word loads followed by a bounded fringe.
 bytes-zero-from: Bytes -> Nat -> Bool
 bytes-zero-from input at =
-  if at + 8 <= bytes-len input then if eq-u64 (bytes-read-le64 input (nat-to-i64 at)) 0 then bytes-zero-from input (at + 8) else False
-  else if at < bytes-len input then if bytes-get input at == 0 then bytes-zero-from input (at + 1) else False
+  if at + 8 <= len input then if eq-u64 (bytes-read-le64 input (nat/to-i64 at)) 0 then bytes-zero-from input (at + 8) else False
+  else if at < len input then if get input at == 0 then bytes-zero-from input (at + 1) else False
   else True
 
 -- | Compute the binary reservation from text length after removing only trailing padding bytes.
 binary-unpadded-end: Bytes -> Nat -> Nat
-binary-unpadded-end input end = if end > 0 && end <= bytes-len input then if bytes-get input (end - 1) == 61 then binary-unpadded-end input (end - 1) else end else end
+binary-unpadded-end input end = if end > 0 && end <= len input then if get input (end - 1) == 61 then binary-unpadded-end input (end - 1) else end else end
 
 -- | Compute an exact upper allocation requirement without assuming hidden spare capacity.
 binary-reservation: Bytes -> Nat
-binary-reservation input = let size = binary-unpadded-end input (bytes-len input) in nat-div size 4 * 3 + nat-div (nat-rem size 4 * 6) 8
+binary-reservation input = let size = binary-unpadded-end input (len input) in nat/div size 4 * 3 + nat/div (nat/rem size 4 * 6) 8
 
 -- | Return a fresh prefix-overlaid prior value only when the decode reservation fits its owned logical buffer.
 -- Prior aliases are never mutated; no unobservable spare capacity is inferred.
 binary-error-value: Bytes -> Bytes -> Bytes -> Bytes
 binary-error-value input prefix prior =
-  if bytes-len prefix > 0 && binary-reservation input <= bytes-len prior && bytes-len prefix <= bytes-len prior then
-    let output = bytes-new (bytes-len prior) in let copied = bytes-copy-range output prior 0 0 (bytes-len prior) in
-    let overlaid = bytes-copy-range output prefix 0 0 (bytes-len prefix) in output
+  if len prefix > 0 && binary-reservation input <= len prior && len prefix <= len prior then
+    let output = new (len prior) in let copied = copy-range output prior 0 0 (len prior) in
+    let overlaid = copy-range output prefix 0 0 (len prefix) in output
   else prior
 
 -- | Scan remaining scalar bytes for CR or LF within a checked binary text buffer.
 binary-linebreak-tail: Bytes -> I64 -> I64
 binary-linebreak-tail input at =
-  if 0 <= at && at < bytes-len-i64 input then
-    let b = bytes-get-u8-at input at in
+  if 0 <= at && at < len-i64 input then
+    let b = get-u8-at input at in
     if eq-u8 b 13 || eq-u8 b 10 then at
     else binary-linebreak-tail input (wrapping-add-i64 at 1)
   else -1
@@ -1821,12 +1824,12 @@ binary-linebreak-tail input at =
 -- | Scan complete sixteen-byte SIMD blocks for CR or LF before checking the scalar fringe.
 binary-linebreak-blocks: Bytes -> I64 -> I64
 binary-linebreak-blocks input at =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 16 <= n && 0 <= at then
-    let nn = nat-from-i64 n in
-    let ni = nat-from-i64 at in
+    let nn = nat/from-i64 n in
+    let ni = nat/from-i64 at in
     if 16 <= nn && ni <= nn - 16 then
-      let chunk = bytes-load-u128 input ni in
+      let chunk = load-u128 input ni in
       let crlf = bit-or-u128 (simd-u8x16-cmpeq chunk (simd-u8x16-splat 13)) (simd-u8x16-cmpeq chunk (simd-u8x16-splat 10)) in
       let mask = simd-u8x16-movemask crlf in
       if eq-u32 mask 0 then binary-linebreak-blocks input (wrapping-add-i64 at 16)
@@ -1837,9 +1840,9 @@ binary-linebreak-blocks input at =
 -- | Skip complete line-break-free blocks before inspecting the bounded scalar fringe.
 binary-linebreak-at: Bytes -> Nat -> Option Nat
 binary-linebreak-at input at =
-  if at <= bytes-len input then
-    let found = binary-linebreak-blocks input (nat-to-i64 at) in
-    if 0 <= found then Some (nat-from-i64 found) else None
+  if at <= len input then
+    let found = binary-linebreak-blocks input (nat/to-i64 at) in
+    if 0 <= found then Some (nat/from-i64 found) else None
   else None
 
 -- | Encode binary bytes through the shared SIMD Base64 implementation and JSON string quoting.
@@ -1854,7 +1857,7 @@ binary-input-error label source error = JsonTypeCause label "string" (json-value
 binary-text-update: JsonReadOptions -> JsonValue -> Bytes -> JsonDecoded Bytes
 binary-text-update options source prior = case json-value-string source of
   None -> type-mismatch "Bytes" source prior
-  Some text -> let input = string-to-bytes text in
+  Some text -> let input = to-bytes text in
     case base64-decode-prefix base64-standard-encoding input of
       (output, error) -> case error of
         Some cause -> json-decoded-with-error (binary-error-value input output prior) (binary-input-error "Bytes" source cause)
@@ -1866,7 +1869,7 @@ binary-text-update options source prior = case json-value-string source of
 -- | Decode binary text or numeric arrays with explicit partial-update ownership semantics.
 binary-update: JsonReadOptions -> JsonValue -> Bytes -> JsonDecoded Bytes
 binary-update options source prior = case json-value-kind source of
-  JsonNullKind -> json-decoded-ok (bytes-new 0)
+  JsonNullKind -> json-decoded-ok (new 0)
   JsonStringKind -> binary-text-update options source prior
   JsonArrayKind -> case list-update json-uint8-type options source (byte-list prior) of
     Decoded values error fatal -> Decoded (byte-list-buffer values) error fatal
@@ -1874,19 +1877,19 @@ binary-update options source prior = case json-value-kind source of
 
 -- | Empty non-null byte buffers are both zero and empty application values.
 bytes-empty: Bytes -> Bool
-bytes-empty value = bytes-len value == 0
+bytes-empty value = len value == 0
 
 -- | Non-null binary bytes; null clears to an empty buffer and marshaling always emits binary text.
 json-bytes-type: JsonType Bytes
-json-bytes-type = Type "Bytes" "" (\options -> JsonStringKind) JsonStringKind (\unit -> bytes-new 0) bytes-empty bytes-empty binary-encode (aggregate-update binary-update)
+json-bytes-type = Type "Bytes" "" (\options -> JsonStringKind) JsonStringKind (\unit -> new 0) bytes-empty bytes-empty binary-encode (aggregate-update binary-update)
 
 -- | Distinguish an absent byte slice from a present empty slice during marshaling.
 byte-slice-encode: JsonWriteOptions -> Option Bytes -> Result JsonError Bytes
-byte-slice-encode options value = case value of None -> Ok (string-to-bytes "null"); Some present -> binary-encode options present
+byte-slice-encode options value = case value of None -> Ok (to-bytes "null"); Some present -> binary-encode options present
 
 -- | Lift a text update without changing an absent slice into a present buffer on failure.
 byte-slice-text-update: JsonReadOptions -> JsonValue -> Option Bytes -> JsonDecoded (Option Bytes)
-byte-slice-text-update options source prior = case binary-text-update options source (case prior of None -> bytes-new 0; Some value -> value) of
+byte-slice-text-update options source prior = case binary-text-update options source (case prior of None -> new 0; Some value -> value) of
   Decoded output error fatal -> case error of
     None -> json-decoded-ok (Some output)
     Some cause -> Decoded (case prior of None -> None; Some value -> Some output) error fatal
@@ -1896,7 +1899,7 @@ byte-slice-update: JsonReadOptions -> JsonValue -> Option Bytes -> JsonDecoded (
 byte-slice-update options source prior = case json-value-kind source of
   JsonNullKind -> json-decoded-ok None
   JsonStringKind -> byte-slice-text-update options source prior
-  JsonArrayKind -> case binary-update options source (case prior of None -> bytes-new 0; Some value -> value) of
+  JsonArrayKind -> case binary-update options source (case prior of None -> new 0; Some value -> value) of
     Decoded values error fatal -> Decoded (Some values) error fatal
   other -> type-mismatch "Bytes" source prior
 
@@ -1906,7 +1909,7 @@ byte-slice-zero value = case value of None -> True; Some present -> False
 
 -- | Both absent and present empty byte slices participate in empty-field omission.
 byte-slice-empty: Option Bytes -> Bool
-byte-slice-empty value = case value of None -> True; Some present -> bytes-len present == 0
+byte-slice-empty value = case value of None -> True; Some present -> len present == 0
 
 -- | Nullable binary byte slices preserve the null/empty distinction and numeric-array update behavior.
 json-byte-slice-type: JsonType (Option Bytes)
@@ -1915,26 +1918,26 @@ json-byte-slice-type = Type "Bytes" "" (\options -> JsonStringKind) JsonStringKi
 -- | Encode a fixed byte array using explicit numeric-array or binary-text policy.
 fixed-bytes-encode: Nat -> JsonWriteOptions -> Bytes -> Result JsonError Bytes
 fixed-bytes-encode size options value =
-  if bytes-len value /= size then Err (JsonValueError "FixedBytes" "application buffer length differs from the declared fixed byte length")
+  if len value /= size then Err (JsonValueError "FixedBytes" "application buffer length differs from the declared fixed byte length")
   else if json-policy-enabled (json-write-policies options) JsonByteArrayNumbers then list-encode json-uint8-type options (byte-list value)
   else binary-encode options value
 
 -- | Copy decoded bytes into an exactly sized fresh buffer, truncating or zero-filling explicitly.
 fixed-binary-buffer: Nat -> Bytes -> Bytes
 fixed-binary-buffer size input =
-  let output = bytes-new size in let count = if bytes-len input < size then bytes-len input else size in
-  if count <= bytes-len input && count <= bytes-len output then let copied = bytes-copy-range output input 0 0 count in output else output
+  let output = new size in let count = if len input < size then len input else size in
+  if count <= len input && count <= len output then let copied = copy-range output input 0 0 count in output else output
 
 -- | Preserve fixed-array progress and apply the configured decoded-length acceptance policy.
 fixed-binary-update: Nat -> JsonReadOptions -> JsonValue -> Bytes -> JsonDecoded Bytes
 fixed-binary-update size options source prior = case json-value-kind source of
-  JsonNullKind -> null-scalar options prior (bytes-new size)
+  JsonNullKind -> null-scalar options prior (new size)
   JsonStringKind -> case binary-text-update options source prior of
     Decoded output error fatal -> case error of
       Some cause -> Decoded output (Some (numeric-error-label "FixedBytes" cause)) fatal
       None -> let value = fixed-binary-buffer size output in
-        if bytes-len output == size || json-policy-enabled (json-read-policies options) JsonAllowArrayLengthMismatch then json-decoded-ok value
-        else json-decoded-with-error value (JsonTypeError "FixedBytes" (string-concat "binary string of length " (nat-to-string (bytes-len output))) (json-value-end source) "")
+        if len output == size || json-policy-enabled (json-read-policies options) JsonAllowArrayLengthMismatch then json-decoded-ok value
+        else json-decoded-with-error value (JsonTypeError "FixedBytes" (string/concat "binary string of length " (nat-to-string (len output))) (json-value-end source) "")
   other -> type-mismatch "FixedBytes" source prior
 
 -- | Decode fixed byte arrays through checked elements or policy-controlled binary text.
@@ -1947,7 +1950,7 @@ fixed-bytes-update size options source prior =
 
 -- | Fixed-size owned byte buffers, numeric by default, with explicit binary-string alternate policy.
 json-fixed-bytes-type: Nat -> JsonType Bytes
-json-fixed-bytes-type size = Type (string-concat "FixedBytes " (nat-to-string size)) "" (\options -> JsonArrayKind) JsonArrayKind (\unit -> bytes-new size) (\value -> bytes-len value == size && bytes-zero-from value 0) bytes-empty (fixed-bytes-encode size) (aggregate-update (fixed-bytes-update size))
+json-fixed-bytes-type size = Type (string/concat "FixedBytes " (nat-to-string size)) "" (\options -> JsonArrayKind) JsonArrayKind (\unit -> new size) (\value -> len value == size && bytes-zero-from value 0) bytes-empty (fixed-bytes-encode size) (aggregate-update (fixed-bytes-update size))
 
 -- | Private key results distinguish scalar text from caller-owned arbitrary encoded bytes.
 data JsonKeyName
@@ -1984,20 +1987,20 @@ json-byte-key label compare encode decode = KeySpec label compare (key-encode-by
 -- | Finish one bounded scalar ASCII fringe using bounded byte reads.
 key-ascii-fringe: Bytes -> I64 -> I64 -> I64
 key-ascii-fringe input start at =
-  if 0 <= at && at < bytes-len-i64 input then
-    if lt-u8 (bytes-get-u8-at input at) 128 then key-ascii-fringe input start (wrapping-add-i64 at 1)
+  if 0 <= at && at < len-i64 input then
+    if lt-u8 (get-u8-at input at) 128 then key-ascii-fringe input start (wrapping-add-i64 at 1)
     else wrapping-sub-i64 at start
   else wrapping-sub-i64 at start
 
 -- | Traverse complete sixteen-byte ASCII SIMD blocks and jump straight to the first non-ASCII lane.
 key-ascii-distance: Bytes -> I64 -> I64 -> I64
 key-ascii-distance input start at =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 16 <= n && 0 <= at then
-    let nn = nat-from-i64 n in
-    let ni = nat-from-i64 at in
+    let nn = nat/from-i64 n in
+    let ni = nat/from-i64 at in
     if 16 <= nn && ni <= nn - 16 then
-      let mask = simd-u8x16-movemask (bytes-load-u128 input ni) in
+      let mask = simd-u8x16-movemask (load-u128 input ni) in
       if eq-u32 mask 0 then key-ascii-distance input start (wrapping-add-i64 at 16)
       else wrapping-sub-i64 (wrapping-add-i64 at (u32-to-i64 (trailing-zeros-u32 mask))) start
     else key-ascii-fringe input start at
@@ -2005,14 +2008,14 @@ key-ascii-distance input start at =
 
 -- | Validate scalar UTF-8 after bulk ASCII intervals without allocating a temporary string.
 key-valid-utf8-from: Bytes -> Nat -> Bool
-key-valid-utf8-from input at = if at <= bytes-len input then
-  let start = nat-to-i64 at in
+key-valid-utf8-from input at = if at <= len input then
+  let start = nat/to-i64 at in
   let dist = key-ascii-distance input start start in
   if 0 <= dist then
-    let skipped = nat-from-i64 dist in
-    if skipped <= bytes-len input - at then
+    let skipped = nat/from-i64 dist in
+    if skipped <= len input - at then
       let next = at + skipped in
-      if next < bytes-len input then case utf8-at input next of
+      if next < len input then case utf8-at input next of
         None -> False
         Some scalar -> case scalar of (character, width) -> if width > 0 then key-valid-utf8-from input (next + width) else False
       else True
@@ -2022,17 +2025,17 @@ key-valid-utf8-from input at = if at <= bytes-len input then
 
 -- | Normalize malformed name bytes once before caching their UTF-8 sorting and quoting representation.
 key-normalized-bytes: Bytes -> Result JsonError Bytes
-key-normalized-bytes input = if key-valid-utf8-from input 0 then Ok (codec-part input 0 (bytes-len input))
+key-normalized-bytes input = if key-valid-utf8-from input 0 then Ok (codec-part input 0 (len input))
   else case json-document (json-quote-bytes input False) of
     Err error -> Err error
     Ok document -> case json-value-string (json-document-value document) of
       None -> Err (JsonInvalidValueError "an object member name could not be normalized")
-      Some text -> Ok (string-to-bytes text)
+      Some text -> Ok (to-bytes text)
 
 -- | Retain a normalized private UTF-8 name before invoking later callbacks.
 key-name-bytes: JsonKeyName -> Result JsonError Bytes
 key-name-bytes name = case name of
-  TextKeyName text -> Ok (string-to-bytes text)
+  TextKeyName text -> Ok (to-bytes text)
   ByteKeyName bytes -> key-normalized-bytes bytes
   InvalidKeyName error -> Err error
 
@@ -2113,7 +2116,7 @@ json-map-from-list key entries = map-entries-insert entries (json-map-empty key)
 
 -- | String keys preserve exact decoded spelling and sort by their encoded UTF-8 bytes.
 json-string-key: JsonKey String
-json-string-key = json-key "String" string-compare (\options value -> Ok value) (\options member -> Ok (json-member-name member))
+json-string-key = json-key "String" string/compare (\options value -> Ok value) (\options member -> Ok (json-member-name member))
 
 -- | Locate an original quoted object-key token's end without copying the complete input document.
 member-key-end: JsonMember -> Nat
@@ -2121,16 +2124,16 @@ member-key-end member = case json-member-key member of Some source -> json-value
 
 -- | Preserve an integer-key spelling and source position on type or range refusal.
 integer-key-error: String -> JsonMember -> JsonError
-integer-key-error label member = JsonTypeError label (string-concat "number " (json-member-name member)) (member-key-end member) ""
+integer-key-error label member = JsonTypeError label (string/concat "number " (json-member-name member)) (member-key-end member) ""
 
 -- | Parse signed decimal key text, allowing a leading sign and leading zeros with checked signed bounds.
 signed-key-text: String -> Option I64
 signed-key-text text =
-  let input = string-to-bytes text in
-  let negative = bytes-len input > 0 && bytes-get input 0 == 45 in
-  let signed = bytes-len input > 0 && (negative || bytes-get input 0 == 43) in
+  let input = to-bytes text in
+  let negative = len input > 0 && get input 0 == 45 in
+  let signed = len input > 0 && (negative || get input 0 == 43) in
   let begin = if signed then (1: Nat) else 0 in
-  if begin < bytes-len input then case unsigned-digits input begin 0 of
+  if begin < len input then case unsigned-digits input begin 0 of
     None -> None
     Some magnitude -> if negative then if le-u64 magnitude 9223372036854775808 then Some (wrapping-sub-i64 0 (wrapping-u64-to-i64 magnitude)) else None
       else if le-u64 magnitude 9223372036854775807 then Some (wrapping-u64-to-i64 magnitude) else None
@@ -2143,7 +2146,7 @@ unsigned-key-text text = unsigned-text text
 -- | Signed64 keys use exact decimal text and original member-name range diagnostics.
 json-int64-key: JsonKey I64
 json-int64-key = json-key "I64" (\left right -> if lt-i64 left right then -1 else if gt-i64 left right then 1 else 0)
-  (\options value -> Ok (int-to-string (int-from-i64 value)))
+  (\options value -> Ok (int-to-string (from-i64 value)))
   (\options member -> case signed-key-text (json-member-name member) of Some value -> Ok value; None -> Err (integer-key-error "I64" member))
 
 -- | Unsigned64 keys use full-range decimal text and eight-digit SWAR conversion blocks.
@@ -2161,7 +2164,7 @@ data MapNameKey
 map-name-compare: MapNameKey -> MapNameKey -> I64
 map-name-compare left right = case left of
   NameKey left-bytes left-at -> case right of
-    NameKey right-bytes right-at -> let order = bytes-compare left-bytes right-bytes in if eq-i64 order 0 then nat-cmp left-at right-at else order
+    NameKey right-bytes right-at -> let order = bytes/compare left-bytes right-bytes in if eq-i64 order 0 then nat/cmp left-at right-at else order
 
 -- | Snapshot every converted name and sort it before invoking any value-encoding callback.
 map-name-index: forall k v. JsonKey k -> JsonWriteOptions -> List (k, v) -> Nat -> JsonTree MapNameKey v -> Result JsonError (JsonTree MapNameKey v)
@@ -2169,7 +2172,7 @@ map-name-index descriptor options entries at tree = case entries of
   Nil -> Ok tree
   Cons first rest -> case first of
     (key, value) -> case descriptor of
-      UnsupportedKey label compare -> Err (JsonUnsupportedType (string-concat "object key " label))
+      UnsupportedKey label compare -> Err (JsonUnsupportedType (string/concat "object key " label))
       KeySpec label compare encode decode -> case encode (json-write-with-addressability options False) key of
         Err error -> Err (JsonCustomError label error)
         Ok name -> case key-name-bytes name of
@@ -2179,26 +2182,26 @@ map-name-index descriptor options entries at tree = case entries of
 -- | Encode sorted map members without copying the growing object prefix.
 map-encode-entries: forall v. JsonType v -> JsonWriteOptions -> List (MapNameKey, v) -> Nat -> List Bytes -> Result JsonError Bytes
 map-encode-entries descriptor options entries count pieces = case entries of
-  Nil -> Ok (join-fragments (reverse (Cons (string-to-bytes "}") pieces)))
+  Nil -> Ok (join-fragments (reverse (Cons (to-bytes "}") pieces)))
   Cons first rest -> case first of
     (key, value) -> case key of
       NameKey name ordinal -> case marshal-fragment descriptor (json-write-with-addressability options False) value of
         Err error ->
-          let before = if count == 0 then pieces else Cons (string-to-bytes ",") pieces in
+          let before = if count == 0 then pieces else Cons (to-bytes ",") pieces in
           let key = json-quote-bytes name (json-write-html options) in
-          let label = case string-from-bytes name of Some text -> text; None -> "" in
-          Err (write-next-error (Cons key before) (string-to-bytes ":") (record-member-path label error))
-        Ok output -> let before = if count == 0 then pieces else Cons (string-to-bytes ",") pieces in
-          map-encode-entries descriptor options rest (count + 1) (Cons output (Cons (string-to-bytes ":") (Cons (json-quote-bytes name (json-write-html options)) before)))
+          let label = case from-bytes name of Some text -> text; None -> "" in
+          Err (write-next-error (Cons key before) (to-bytes ":") (record-member-path label error))
+        Ok output -> let before = if count == 0 then pieces else Cons (to-bytes ",") pieces in
+          map-encode-entries descriptor options rest (count + 1) (Cons output (Cons (to-bytes ":") (Cons (json-quote-bytes name (json-write-html options)) before)))
 
 -- | Render null or UTF-8-name-sorted objects through explicit key and value descriptors.
 map-encode: forall k v. JsonKey k -> JsonType v -> JsonWriteOptions -> JsonMap k v -> Result JsonError Bytes
 map-encode key descriptor options value = case key of
   UnsupportedKey label compare -> Err (JsonUnsupportedType (map-type-label key descriptor))
-  KeySpec label compare encode decode -> if json-map-is-null value then Ok (string-to-bytes "null")
+  KeySpec label compare encode decode -> if json-map-is-null value then Ok (to-bytes "null")
     else case map-name-index key options (json-map-entries value) 0 TreeEmpty of
       Err error -> Err error
-      Ok names -> map-encode-entries descriptor options (tree-entries names) 0 (Cons (string-to-bytes "{") Nil)
+      Ok names -> map-encode-entries descriptor options (tree-entries names) 0 (Cons (to-bytes "{") Nil)
 
 -- | Select fresh map-element defaults or explicit object-merging behavior without aliasing application state.
 map-element-initial: forall k v. JsonType v -> JsonReadOptions -> k -> JsonMap k v -> v
@@ -2219,7 +2222,7 @@ map-update-members: forall k v. JsonKey k -> JsonType v -> JsonReadOptions -> Js
 map-update-members key descriptor options members prior error = case json-next-member members of
   None -> Decoded prior error False
   Some (first, rest) -> case key of
-    UnsupportedKey label compare -> Decoded prior (first-error error (Some (JsonUnsupportedType (string-concat "object key " label)))) True
+    UnsupportedKey label compare -> Decoded prior (first-error error (Some (JsonUnsupportedType (string/concat "object key " label)))) True
     KeySpec label compare encode decode -> case decode options first of
       Err cause -> let saved = first-error error (Some (key-member-error first cause)) in
         if json-policy-enabled (json-read-policies options) JsonContinueAfterTypeErrors then map-update-members key descriptor options rest prior saved else Decoded prior saved False
@@ -2243,7 +2246,7 @@ map-empty value = json-map-size value == 0
 
 -- | Construct a precise native map type label from its explicit key/value capabilities.
 map-type-label: forall k v. JsonKey k -> JsonType v -> String
-map-type-label key descriptor = string-concat-all ["JsonMap ",json-key-label key," ",json-type-label descriptor]
+map-type-label key descriptor = concat-all ["JsonMap ",json-key-label key," ",json-type-label descriptor]
 
 -- | Compose a map descriptor with explicit key capabilities, sorted encoding and logarithmic updates.
 -- The same application ordering must be used to construct prior map values.

@@ -43,21 +43,21 @@ import category/functor
 import category/applicative
 import category/monad
 import category/alternative
-import category/foldable
+import category/foldable hiding (sum)
 import category/traversable
 
-export List (..), (:), map, foldr, length, sum-list
-export reverse, take, drop, nth, replicate, list-length, is-empty
+export List (..), (:), map, foldr, length, sum
+export reverse, take, drop, nth, replicate, length-nat, is-empty
 export head, tail, last, init
 export zip, zip-with, unzip, split-at, span, break, partition
 export find, find-index, elem-index, lookup
 export filter, filter-map, concat-map, concat, foldl, any, all, elem, not-elem
-export find-map, count, indexed, map-accum, fold-m, zip3, delete-at
+export find-map, count, indexed, map-accum, foldl-monadic, zip3, delete-at
 export iterate, unfold, cycle, scanl, scanr, fold-left1, fold-right1
 export transpose, sort, sort-by, group-by
 export intersperse, intercalate, nub, subsequences
-export append-list, append-list-left-identity, append-list-right-identity, append-list-associative, join-lists-append
-export is-empty-cons, append-list-cons, head-cons, tail-cons
+export append, append-left-identity, append-right-identity, append-associative, join-lists-append
+export is-empty-cons, append-cons, head-cons, tail-cons
 
 
 -- `List`, `Nil` and `Cons` are declared in `Data.Core` and re-exported
@@ -89,10 +89,10 @@ length xs = case xs of
 -- that works in `Nat` (`take`/`drop`/`nth` below, offsets, widths).
 -- `length` stays `Int` because the prelude surface has always
 -- returned `Int` there.
-list-length: forall a. List a -> Nat
-list-length xs = case xs of
+length-nat: forall a. List a -> Nat
+length-nat xs = case xs of
   Nil -> 0
-  Cons _ ys -> 1 + list-length ys
+  Cons _ ys -> 1 + length-nat ys
 
 -- Reversal (the accumulator is the reverse built so far, so the walk
 -- is linear; `reverse-into` is the private twin every accumulator
@@ -306,7 +306,7 @@ filter-map f xs = case xs of
 concat-map: forall a b. (a -> List b) -> List a -> List b
 concat-map f xs = case xs of
   Nil -> Nil
-  Cons y ys -> append-list (f y) (concat-map f ys)
+  Cons y ys -> append (f y) (concat-map f ys)
 
 -- The lists joined in order.
 concat: forall a. List (List a) -> List a
@@ -380,10 +380,10 @@ map-accum f acc xs = case xs of
 
 -- The left fold in a monad (`base`'s `foldM`): at `Option` and
 -- `Result` the first `None` or error ends it.
-fold-m: forall m a b. (mon: Monad m, app: Applicative m) => (b -> a -> m b) -> b -> List a -> m b
-fold-m f acc xs = case xs of
+foldl-monadic: forall m a b. (mon: Monad m, app: Applicative m) => (b -> a -> m b) -> b -> List a -> m b
+foldl-monadic f acc xs = case xs of
   Nil -> pure acc
-  Cons y ys -> f acc y >>= \next -> fold-m f next ys
+  Cons y ys -> f acc y >>= \next -> foldl-monadic f next ys
 
 -- Three lists zipped, to the length of the shortest.
 zip3: forall a b c. List a -> List b -> List c -> List (a, b, c)
@@ -435,7 +435,7 @@ cycle n xs = case n == 0 of
   True -> Nil
   False -> case xs of
     Nil -> Nil
-    Cons _ _ -> append-list xs (cycle (n - 1) xs)
+    Cons _ _ -> append xs (cycle (n - 1) xs)
 
 -- The successive reductions from the left, the seed first: `scanl f z
 -- xs` has one element more than `xs` (`base`'s `scanl`).
@@ -550,7 +550,7 @@ merge-by cmp xs ys = case xs of
 -- halves are non-empty for a list of two or more, the only shape the
 -- sort splits.
 split-half: forall a. List a -> (List a, List a)
-split-half xs = split-at (list-length xs / 2) xs
+split-half xs = split-at (length-nat xs / 2) xs
 
 -- The list in ascending order under `Ord` (a stable merge sort).
 sort: forall a. (ord: Ord a) => List a -> List a
@@ -604,7 +604,7 @@ intercalate sep xss = join-lists (intersperse sep xss)
 join-lists: forall a. List (List a) -> List a
 join-lists xss = case xss of
   Nil -> Nil
-  Cons ys yss -> append-list ys (join-lists yss)
+  Cons ys yss -> append ys (join-lists yss)
 
 -- The list with later duplicates removed, keeping the first
 -- occurrence of each element (`base`'s `nub`; the `Eq` constraint is
@@ -646,8 +646,8 @@ subs-with x subs = case subs of
   Nil -> Nil
   Cons ys rest -> Cons ys (Cons (Cons x ys) (subs-with x rest))
 
-sum-list: forall a. (add: Add a) => a -> List a -> a
-sum-list z xs = foldr (\x acc -> x + acc) z xs
+sum: forall a. (add: Add a) => a -> List a -> a
+sum z xs = foldr (\x acc -> x + acc) z xs
 
 instance FromList_List e: FromList (List e) e
   from-list xs = xs
@@ -655,48 +655,48 @@ instance FromList_List e: FromList (List e) e
 -- List append: `xs <> ys` is xs followed by ys (the helper the
 -- instance family below shares; it moved here from
 -- Category.Applicative at the prelude split).
-append-list: forall a. List a -> List a -> List a
-append-list xs ys = case xs of
+append: forall a. List a -> List a -> List a
+append xs ys = case xs of
   Nil -> ys
-  Cons z zs -> Cons z (append-list zs ys)
+  Cons z zs -> Cons z (append zs ys)
 
 -- These laws recurse over the live append implementation, without a
 -- length bound or a finite sample domain. In particular a List Bytes
 -- may contain arbitrarily many variable-length record fragments.
 #[simp]
-proof append-list-left-identity: forall a. (xs: List a) -> append-list Nil xs == xs
-append-list-left-identity xs = refl
+proof append-left-identity: forall a. (xs: List a) -> append Nil xs == xs
+append-left-identity xs = refl
 
 #[simp]
-proof append-list-right-identity: forall a. (xs: List a) -> append-list xs Nil == xs
-append-list-right-identity xs = case xs of
+proof append-right-identity: forall a. (xs: List a) -> append xs Nil == xs
+append-right-identity xs = case xs of
   Nil -> refl
-  Cons x rest -> by simp [append-list-right-identity rest]
+  Cons x rest -> by simp [append-right-identity rest]
 
 #[simp]
-proof append-list-associative: forall a. (xs: List a) -> (ys: List a) -> (zs: List a) ->
-  append-list (append-list xs ys) zs == append-list xs (append-list ys zs)
-append-list-associative xs ys zs = case xs of
+proof append-associative: forall a. (xs: List a) -> (ys: List a) -> (zs: List a) ->
+  append (append xs ys) zs == append xs (append ys zs)
+append-associative xs ys zs = case xs of
   Nil -> refl
-  Cons x rest -> by simp [append-list-associative rest ys zs]
+  Cons x rest -> by simp [append-associative rest ys zs]
 
 -- Reassembling a fragmented stream commutes with appending its fragment
 -- lists. This is structural induction on an unbounded List (List a).
 #[simp]
 proof join-lists-append: forall a. (left: List (List a)) -> (right: List (List a)) ->
-  join-lists (append-list left right) == append-list (join-lists left) (join-lists right)
+  join-lists (append left right) == append (join-lists left) (join-lists right)
 join-lists-append left right = case left of
   Nil -> refl
-  Cons chunk rest -> by simp [join-lists-append rest right, append-list-associative chunk (join-lists rest) (join-lists right)]
+  Cons chunk rest -> by simp [join-lists-append rest right, append-associative chunk (join-lists rest) (join-lists right)]
 
 #[simp]
 proof is-empty-cons: forall a. (x: a) -> (xs: List a) -> is-empty (Cons x xs) == False
 is-empty-cons x xs = refl
 
 #[simplify]
-proof append-list-cons: forall a. (x: a) -> (xs: List a) -> (ys: List a) ->
-  append-list (Cons x xs) ys == Cons x (append-list xs ys)
-append-list-cons x xs ys = refl
+proof append-cons: forall a. (x: a) -> (xs: List a) -> (ys: List a) ->
+  append (Cons x xs) ys == Cons x (append xs ys)
+append-cons x xs ys = refl
 
 #[simplify]
 proof head-cons: forall a. (x: a) -> (xs: List a) -> head (Cons x xs) == Some x
@@ -732,7 +732,7 @@ instance Applicative_List: Applicative List
   pure x = Cons x Nil
   (<*>) fs xs = case fs of
     Nil -> Nil
-    Cons g gs -> append-list (map g xs) ((<*>) gs xs)
+    Cons g gs -> append (map g xs) ((<*>) gs xs)
   lift-a2 f xs ys = (<*>) (map f xs) ys
 
 -- Bind is flatMap: every element's continuation result, in order
@@ -740,15 +740,15 @@ instance Applicative_List: Applicative List
 instance Monad_List: Monad List
   (>>=) xs k = case xs of
     Nil -> Nil
-    Cons y ys -> append-list (k y) ((>>=) ys k)
+    Cons y ys -> append (k y) ((>>=) ys k)
   join xss = case xss of
     Nil -> Nil
-    Cons ys yss -> append-list ys (join yss)
+    Cons ys yss -> append ys (join yss)
 
 -- Choice is concatenation (moved from Category.Alternative).
 instance Alternative_List: Alternative List
   empty = Nil
-  (<|>) xs ys = append-list xs ys
+  (<|>) xs ys = append xs ys
 
 list-until: forall a b ef. (b -> a -> [..ef] FoldStep b) -> b -> List a -> [..ef] b
 list-until f acc xs = case xs of

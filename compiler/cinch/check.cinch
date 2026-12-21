@@ -39,10 +39,13 @@
 -- whose type cannot be inferred syntactically (a lambda with no expected
 -- function type) is refused by name rather than guessed at.
 
-import text/lex (span-start, span-end, span-line, span-col)
+import data/list as list
+import data/string as string
+import cinch/ast as ast
+import text/lex (span-start, span-end, line, span-col)
 import text/lex/token (Span)
 import algebra/semigroup
-import cinch/ast
+import cinch/ast hiding (Expr)
 import cinch/report
 import cinch/document
 import cinch/infer/body (ContractCache, empty-contract-cache)
@@ -58,29 +61,29 @@ export check-program, check-and-retain, check-and-retain-with-interfaces, check-
 export check-and-retain-with-interfaces-tuned, check-and-retain-with-admitted-interfaces-tuned
 export prepare-admitted-check, prepare-admitted-check-tuned, prepare-admitted-check-cached, prepare-admitted-check-dynamic
 
-check-and-retain: Program -> Result (List Diagnostic) CheckedProgram
+check-and-retain: Program -> Result (list/List Diagnostic) CheckedProgram
 check-and-retain program = check-and-retain-with-interfaces [] program
-check-and-retain-with-interfaces: List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram
+check-and-retain-with-interfaces: list/List LoadedInterface -> Program -> Result (list/List Diagnostic) CheckedProgram
 check-and-retain-with-interfaces known program = check-and-retain-with-interfaces-tuned default-tuning known program
-check-and-retain-with-interfaces-tuned: CompileTuning -> List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram
+check-and-retain-with-interfaces-tuned: CompileTuning -> list/List LoadedInterface -> Program -> Result (list/List Diagnostic) CheckedProgram
 check-and-retain-with-interfaces-tuned tuning known program = check-and-retain-using (elaborate-with-interfaces-tuned tuning known rung) program
-check-and-retain-with-admitted-interfaces: ValidatedInterfaces -> Program -> Result (List Diagnostic) CheckedProgram
+check-and-retain-with-admitted-interfaces: ValidatedInterfaces -> Program -> Result (list/List Diagnostic) CheckedProgram
 check-and-retain-with-admitted-interfaces admitted program = check-and-retain-with-admitted-interfaces-tuned default-tuning admitted program
-check-and-retain-with-admitted-interfaces-tuned: CompileTuning -> ValidatedInterfaces -> Program -> Result (List Diagnostic) CheckedProgram
+check-and-retain-with-admitted-interfaces-tuned: CompileTuning -> ValidatedInterfaces -> Program -> Result (list/List Diagnostic) CheckedProgram
 check-and-retain-with-admitted-interfaces-tuned tuning admitted program = check-and-retain-using (elaborate-with-admitted-interfaces-tuned tuning admitted rung) program
-prepare-admitted-check: ValidatedInterfaces -> (Bool -> Program -> Result (List Diagnostic) CheckedProgram)
+prepare-admitted-check: ValidatedInterfaces -> (Bool -> Program -> Result (list/List Diagnostic) CheckedProgram)
 prepare-admitted-check admitted = prepare-admitted-check-tuned default-tuning admitted
-prepare-admitted-check-tuned: CompileTuning -> ValidatedInterfaces -> (Bool -> Program -> Result (List Diagnostic) CheckedProgram)
+prepare-admitted-check-tuned: CompileTuning -> ValidatedInterfaces -> (Bool -> Program -> Result (list/List Diagnostic) CheckedProgram)
 prepare-admitted-check-tuned tuning admitted =
   let elaborate = prepare-admitted-elaboration-tuned tuning admitted rung in
   \retained program -> check-and-retain-using (elaborate retained) program
-prepare-admitted-check-dynamic: ValidatedInterfaces -> (CompileTuning -> Bool -> Program -> Result (List Diagnostic) CheckedProgram)
+prepare-admitted-check-dynamic: ValidatedInterfaces -> (CompileTuning -> Bool -> Program -> Result (list/List Diagnostic) CheckedProgram)
 prepare-admitted-check-dynamic admitted = prepare-admitted-check-cached empty-contract-cache admitted
-prepare-admitted-check-cached: ContractCache -> ValidatedInterfaces -> (CompileTuning -> Bool -> Program -> Result (List Diagnostic) CheckedProgram)
+prepare-admitted-check-cached: ContractCache -> ValidatedInterfaces -> (CompileTuning -> Bool -> Program -> Result (list/List Diagnostic) CheckedProgram)
 prepare-admitted-check-cached cache admitted =
   let elaborate = prepare-admitted-elaboration-cached cache admitted rung in
   \tuning retained program -> check-and-retain-using (elaborate tuning retained) program
-check-and-retain-using: (Program -> Elaboration) -> Program -> Result (List Diagnostic) CheckedProgram
+check-and-retain-using: (Program -> Elaboration) -> Program -> Result (list/List Diagnostic) CheckedProgram
 check-and-retain-using elaborate program =
   let legacy = if needs-inference program then [] else case program of Program s modules -> check-modules modules in
   case legacy of
@@ -104,7 +107,7 @@ zero-span: Span
 zero-span = Span 0 0 0 0
 
 -- One failure, at `s`, with `msg`.
-fail: Span -> String -> List Diagnostic
+fail: Span -> String -> list/List Diagnostic
 fail s msg = [Diagnostic rung s msg]
 
 -- ------------------------------------------------------------------ types
@@ -137,7 +140,7 @@ data Registry = {
 
 }
 data Environment = {
-  locals: List (String, Ty),
+  locals: list/List (String, Ty),
   globals: HashMap String Ty,
 
 }
@@ -152,17 +155,17 @@ ty-text t = case t of
   TyStr -> "String"
   TyChr -> "Char"
   TyHole -> "_"
-  TyFun a b -> string-concat "(" (string-concat (ty-text a) (string-concat " -> " (string-concat (ty-text b) ")")))
-  TyCon n args -> string-concat n (ty-args-text args)
-  TyTuple args -> string-concat "(" (string-concat (ty-args-text args) ")")
-  TyArg s x rest -> string-concat " " (string-concat (ty-text x) (ty-args-text rest))
-  TyArgsEnd s -> empty-string
+  TyFun a b -> string/concat "(" (string/concat (ty-text a) (string/concat " -> " (string/concat (ty-text b) ")")))
+  TyCon n args -> string/concat n (ty-args-text args)
+  TyTuple args -> string/concat "(" (string/concat (ty-args-text args) ")")
+  TyArg s x rest -> string/concat " " (string/concat (ty-text x) (ty-args-text rest))
+  TyArgsEnd s -> string/empty
 
 ty-args-text: Ty -> String
 ty-args-text t = case t of
-  TyArgsEnd s -> empty-string
-  TyArg s x rest -> string-concat " " (string-concat (ty-text x) (ty-args-text rest))
-  other -> empty-string
+  TyArgsEnd s -> string/empty
+  TyArg s x rest -> string/concat " " (string/concat (ty-text x) (ty-args-text rest))
+  other -> string/empty
 
 -- ----------------------------------------------------------- type equality
 
@@ -247,7 +250,7 @@ ty-arity t = case t of
   other -> 0
 
 -- The argument types, left to right.
-ty-arg-types: Ty -> List Ty
+ty-arg-types: Ty -> list/List Ty
 ty-arg-types t = case t of
   TyFun a b -> a : (ty-arg-types b)
   other -> []
@@ -279,7 +282,7 @@ ty-comparable t = case t of
   other -> True
 
 -- A spine of the argument types collected so far.
-ty-spine-of-list: List Ty -> Ty
+ty-spine-of-list: list/List Ty -> Ty
 ty-spine-of-list ts = case ts of
   [] -> TyArgsEnd zero-span
   t : rest -> TyArg zero-span t (ty-spine-of-list rest)
@@ -293,10 +296,10 @@ ctor-ty owner args = case args of
   other -> TyCon owner (TyArgsEnd zero-span)
 
 -- A mismatch at `s`, when the two types really differ.
-ty-compare: Span -> Ty -> Ty -> List Diagnostic
+ty-compare: Span -> Ty -> Ty -> list/List Diagnostic
 ty-compare s found expected =
   if ty-equal found expected then []
-  else fail s (string-concat "type mismatch: expected " (string-concat (ty-text expected) (string-concat ", found " (ty-text found))))
+  else fail s (string/concat "type mismatch: expected " (string/concat (ty-text expected) (string/concat ", found " (ty-text found))))
 
 -- ----------------------------------------------------------- TypeExpr -> Ty
 
@@ -313,13 +316,13 @@ prim-ty n =
   "Char" -> TyChr
   _ -> TyCon n (TyArgsEnd zero-span)
 
-type-head-name: TypeExpr -> Option String
+type-head-name: ast/Expr -> Option String
 type-head-name t = case t of
   TName s n -> Some n
   TApp s h args -> type-head-name h
   other -> None
 
-type-to-ty: TypeExpr -> (Ty, List Diagnostic)
+type-to-ty: ast/Expr -> (Ty, list/List Diagnostic)
 type-to-ty t = case t of
   TName s n -> (prim-ty n, [])
   TIndex s n -> (TyHole, fail s "unsupported type: index literal")
@@ -356,16 +359,16 @@ type-to-ty t = case t of
   TAttrField s attr ty -> (TyHole, fail s "field attributes require checked nominal elaboration")
   TMultishotOp s ty -> (TyHole, fail s "multishot attribute is valid only on effect operations")
   TNamed s name fields rest -> (TyHole, fail s "unresolved named type application")
-  TUnmodeled s text -> (TyHole, fail s (string-concat "unmodeled type: " text))
+  TUnmodeled s text -> (TyHole, fail s (string/concat "unmodeled type: " text))
 
-type-app-to-ty: TypeExpr -> TypeExpr -> (Ty, List Diagnostic)
+type-app-to-ty: ast/Expr -> ast/Expr -> (Ty, list/List Diagnostic)
 type-app-to-ty h args = case type-head-name h of
   None -> (TyHole, fail (type-expr-span h) "unsupported type: application of a non-constructor type")
   Some name -> case ty-spine-to-ty args of
     (spine, ds) -> (TyCon name spine, ds)
 
 -- An argument spine of `TypeExpr` as a spine of `Ty`.
-ty-spine-to-ty: TypeExpr -> (Ty, List Diagnostic)
+ty-spine-to-ty: ast/Expr -> (Ty, list/List Diagnostic)
 ty-spine-to-ty t = case t of
   TArgsEnd s -> (TyArgsEnd s, [])
   TArg s x rest -> case type-to-ty x of
@@ -408,7 +411,7 @@ env-lookup: String -> Environment -> Option Ty
 env-lookup name env = case env of
   Environment locals globals -> lookup-local-or-global name locals globals
 
-lookup-local-or-global: String -> List (String, Ty) -> HashMap String Ty -> Option Ty
+lookup-local-or-global: String -> list/List (String, Ty) -> HashMap String Ty -> Option Ty
 lookup-local-or-global name locals globals = case lookup name locals of
   Some ty -> Some ty
   None -> hash-map-lookup name globals
@@ -416,7 +419,7 @@ lookup-local-or-global name locals globals = case lookup name locals of
 -- ------------------------------------------------------------- expressions
 
 #[diverges]
-check-expr: Environment -> Expr -> Ty -> List Diagnostic
+check-expr: Environment -> Expr -> Ty -> list/List Diagnostic
 check-expr env e expected = case e of
   ELam s ps body -> check-lam env s ps body expected
   EIf s c t f -> check-if env s c t f expected
@@ -429,10 +432,10 @@ check-expr env e expected = case e of
     (t, ds) -> ds <> (ty-compare (expr-span other) t expected)
 
 #[diverges]
-infer-expr: Environment -> Expr -> (Ty, List Diagnostic)
+infer-expr: Environment -> Expr -> (Ty, list/List Diagnostic)
 infer-expr env e = case e of
   EVar s n -> case env-lookup n env of
-    None -> (TyHole, fail s (string-concat "unbound variable: " n))
+    None -> (TyHole, fail s (string/concat "unbound variable: " n))
     Some t -> (t, [])
   EFamilyCon s fallback candidate args -> infer-con env s fallback args
   ECon s n args -> infer-con env s n args
@@ -503,9 +506,9 @@ infer-expr env e = case e of
   EArgumentScope s body -> (TyHole, fail s "unresolved macro scope reached type checking")
   EMacroCall s path tokens -> (TyHole, fail s "a macro invocation requires compile-time expansion")
   EForget s atoms x -> (TyHole, fail s "named conjunct weakening needs the refinement checker")
-  EUnmodeled s text -> (TyHole, fail s (string-concat "unmodeled expression: " text))
+  EUnmodeled s text -> (TyHole, fail s (string/concat "unmodeled expression: " text))
 
-infer-tuple-fields: Environment -> List Expr -> (Ty, List Diagnostic)
+infer-tuple-fields: Environment -> list/List Expr -> (Ty, list/List Diagnostic)
 infer-tuple-fields env xs = case xs of
   [] -> (TyArgsEnd zero-span, [])
   x : rest -> case infer-expr env x of
@@ -514,33 +517,33 @@ infer-tuple-fields env xs = case xs of
 
 -- `f a`: the domain is the argument's expected type, the codomain the
 -- result. A head whose type is unknown does not add a failure.
-infer-app: Environment -> Span -> Expr -> Expr -> (Ty, List Diagnostic)
+infer-app: Environment -> Span -> Expr -> Expr -> (Ty, list/List Diagnostic)
 infer-app env s f a = case infer-expr env f of
   (tf, df) -> case tf of
     TyFun d c -> (c, df <> (check-expr env a d))
     TyHole -> (TyHole, df)
-    other -> (TyHole, df <> (fail s (string-concat "cannot apply a value of type " (ty-text other))))
+    other -> (TyHole, df <> (fail s (string/concat "cannot apply a value of type " (ty-text other))))
 
 -- Constructor values may retain unapplied arrows, just like functions.
 -- Check supplied arguments and return the remaining function type;
 -- over-application remains an arity error. Patterns still require every
 -- declared argument and use the exact ctor-arity-diag below.
-infer-con: Environment -> Span -> String -> Expr -> (Ty, List Diagnostic)
+infer-con: Environment -> Span -> String -> Expr -> (Ty, list/List Diagnostic)
 infer-con env s n args = case env-lookup n env of
-  None -> (TyHole, fail s (string-concat "unknown constructor: " n))
+  None -> (TyHole, fail s (string/concat "unknown constructor: " n))
   Some ty -> case spine-ok-exprs args of
     False -> (TyHole, fail s "malformed argument spine")
-    True -> let count = list-length (exprs-of args) in
+    True -> let count = length-nat (exprs-of args) in
       case check-args env (ty-arg-types ty) (exprs-of args) (ty-after-args ty count) of
         (r, ds) -> (r, ds <> (if count <= ty-arity ty then [] else fail s (ctor-arity-message n count (ty-arity ty))))
 
 -- The arity failure for a constructor used with the wrong number of
 -- arguments, empty when the count matches its declaration.
-ctor-arity-diag: Span -> String -> Nat -> Ty -> List Diagnostic
+ctor-arity-diag: Span -> String -> Nat -> Ty -> list/List Diagnostic
 ctor-arity-diag s n given ty =
   if given == ty-arity ty then [] else fail s (ctor-arity-message n given (ty-arity ty))
 
-check-args: Environment -> List Ty -> List Expr -> Ty -> (Ty, List Diagnostic)
+check-args: Environment -> list/List Ty -> list/List Expr -> Ty -> (Ty, list/List Diagnostic)
 check-args env tys es result = case tys of
   [] -> check-extra-args env es result
   t : trest -> case es of
@@ -552,7 +555,7 @@ check-args env tys es result = case tys of
 -- Arguments past the declared arity are still checked, against the error
 -- type: the arity failure is the report, and a form outside the fragment
 -- inside one of them is still named.
-check-extra-args: Environment -> List Expr -> Ty -> (Ty, List Diagnostic)
+check-extra-args: Environment -> list/List Expr -> Ty -> (Ty, list/List Diagnostic)
 check-extra-args env es result = case es of
   [] -> (result, [])
   e : rest -> case check-expr env e TyHole of
@@ -584,33 +587,33 @@ is-eq-op op =
 
 -- The natural frames: `Int -> Int -> Int` for arithmetic, `Int -> Int ->
 -- Bool` for the ordering comparisons, and same-type comparison for `==`.
-infer-bin: Environment -> Span -> String -> Expr -> Expr -> (Ty, List Diagnostic)
+infer-bin: Environment -> Span -> String -> Expr -> Expr -> (Ty, list/List Diagnostic)
 infer-bin env s op l r =
   if is-arith-op op then (TyInt, (check-expr env l TyInt) <> (check-expr env r TyInt))
   else if is-rel-op op then (TyBool, (check-expr env l TyInt) <> (check-expr env r TyInt))
   else if is-eq-op op then infer-equality env s op l r
-  else (TyHole, fail s (string-concat "unsupported operator: " op))
+  else (TyHole, fail s (string/concat "unsupported operator: " op))
 
-infer-equality: Environment -> Span -> String -> Expr -> Expr -> (Ty, List Diagnostic)
+infer-equality: Environment -> Span -> String -> Expr -> Expr -> (Ty, list/List Diagnostic)
 infer-equality env s op l r = case infer-expr env l of
   (tl, dl) -> case infer-expr env r of
     (tr, dr) -> case ty-equal tl tr of
       False -> (TyHole, dl <> dr <> (fail s (equality-mismatch-message op tl tr)))
       True -> case ty-comparable tl of
-        False -> (TyHole, dl <> dr <> (fail s (string-concat "cannot compare values of type " (ty-text tl))))
+        False -> (TyHole, dl <> dr <> (fail s (string/concat "cannot compare values of type " (ty-text tl))))
         True -> (TyBool, dl <> dr)
 
 equality-mismatch-message: String -> Ty -> Ty -> String
 equality-mismatch-message op a b =
-  string-concat "the two sides of " (string-concat op (string-concat " have different types: " (string-concat (ty-text a) (string-concat " and " (ty-text b)))))
+  string/concat "the two sides of " (string/concat op (string/concat " have different types: " (string/concat (ty-text a) (string/concat " and " (ty-text b)))))
 
 -- --------------------------------------------------------------- branches
 
-check-if: Environment -> Span -> Expr -> Expr -> Expr -> Ty -> List Diagnostic
+check-if: Environment -> Span -> Expr -> Expr -> Expr -> Ty -> list/List Diagnostic
 check-if env s c t f expected =
   (check-expr env c TyBool) <> ((check-expr env t expected) <> (check-expr env f expected))
 
-infer-if: Environment -> Span -> Expr -> Expr -> Expr -> (Ty, List Diagnostic)
+infer-if: Environment -> Span -> Expr -> Expr -> Expr -> (Ty, list/List Diagnostic)
 infer-if env s c t f = case infer-expr env t of
   (tt, dt) -> case infer-expr env f of
     (tf, df) -> case ty-equal tt tf of
@@ -619,7 +622,7 @@ infer-if env s c t f = case infer-expr env t of
 
 branch-mismatch-message: Ty -> Ty -> String
 branch-mismatch-message a b =
-  string-concat "the two branches of this if have different types: " (string-concat (ty-text a) (string-concat " and " (ty-text b)))
+  string/concat "the two branches of this if have different types: " (string/concat (ty-text a) (string/concat " and " (ty-text b)))
 
 -- ------------------------------------------------------------ case matching
 
@@ -627,31 +630,31 @@ branch-mismatch-message a b =
 -- admits one is the elaborator's decision: this fragment's `Ty` has no
 -- constructor sets, while `cinch/infer`'s coverage check accepts an
 -- empty match exactly on an empty data family.
-check-case: Environment -> Span -> Expr -> Expr -> Ty -> List Diagnostic
+check-case: Environment -> Span -> Expr -> Expr -> Ty -> list/List Diagnostic
 check-case env s scrut alts expected = case infer-expr env scrut of
   (ts, ds) -> case alts-of alts of
     [] -> ds
     a : rest -> ds <> (check-alts env ts (a : rest) expected)
 
-check-alts: Environment -> Ty -> List (Pat, Expr) -> Ty -> List Diagnostic
+check-alts: Environment -> Ty -> list/List (Pat, Expr) -> Ty -> list/List Diagnostic
 check-alts env ts alts expected = case alts of
   [] -> []
   a : rest -> case a of
     (p, body) -> case check-pat env p ts of
       (env2, dp) -> (dp <> (check-alt-body env2 body expected)) <> (check-alts env ts rest expected)
 
-check-alt-body: Environment -> Expr -> Ty -> List Diagnostic
+check-alt-body: Environment -> Expr -> Ty -> list/List Diagnostic
 check-alt-body env body expected = case body of
   EGuarded s guard rhs -> check-expr env guard TyBool <> check-expr env rhs expected
   other -> check-expr env other expected
 
-infer-alt-body: Environment -> Expr -> (Ty, List Diagnostic)
+infer-alt-body: Environment -> Expr -> (Ty, list/List Diagnostic)
 infer-alt-body env body = case body of
   EGuarded s guard rhs -> case infer-expr env rhs of
     (ty, ds) -> (ty, check-expr env guard TyBool <> ds)
   other -> infer-expr env other
 
-infer-case: Environment -> Span -> Expr -> Expr -> (Ty, List Diagnostic)
+infer-case: Environment -> Span -> Expr -> Expr -> (Ty, list/List Diagnostic)
 infer-case env s scrut alts = case infer-expr env scrut of
   (ts, ds) -> case alts-of alts of
     [] -> (TyHole, ds)
@@ -662,7 +665,7 @@ infer-case env s scrut alts = case infer-expr env scrut of
 
 -- --------------------------------------------------------------- let binding
 
-bind-let: Environment -> Expr -> (Environment, List Diagnostic)
+bind-let: Environment -> Expr -> (Environment, list/List Diagnostic)
 bind-let env bs = case bs of
   EBindingsEnd s -> (env, [])
   EBinding s n rhs rest -> case spine-ok-bindings rest of
@@ -678,11 +681,11 @@ spine-ok-bindings e = case e of
   EBinding s n rhs rest -> spine-ok-bindings rest
   other -> False
 
-check-let: Environment -> Span -> Expr -> Expr -> Ty -> List Diagnostic
+check-let: Environment -> Span -> Expr -> Expr -> Ty -> list/List Diagnostic
 check-let env s bs body expected = case bind-let env bs of
   (env2, ds) -> ds <> (check-expr env2 body expected)
 
-infer-let: Environment -> Span -> Expr -> Expr -> (Ty, List Diagnostic)
+infer-let: Environment -> Span -> Expr -> Expr -> (Ty, list/List Diagnostic)
 infer-let env s bs body = case bind-let env bs of
   (env2, ds) -> case infer-expr env2 body of
     (t, d) -> (t, ds <> d)
@@ -690,11 +693,11 @@ infer-let env s bs body = case bind-let env bs of
 -- ----------------------------------------------------------- annotations
 
 -- An annotation is checked against the expression and fixes its type.
-check-ann: Environment -> Span -> Expr -> TypeExpr -> (Ty, List Diagnostic)
+check-ann: Environment -> Span -> Expr -> ast/Expr -> (Ty, list/List Diagnostic)
 check-ann env s x t = case type-to-ty t of
   (ty, dt) -> (ty, dt <> (check-expr env x ty))
 
-check-ann-against: Environment -> Span -> Expr -> TypeExpr -> Ty -> List Diagnostic
+check-ann-against: Environment -> Span -> Expr -> ast/Expr -> Ty -> list/List Diagnostic
 check-ann-against env s x t expected = case type-to-ty t of
   (ty, dt) -> dt <> ((check-expr env x ty) <> (ty-compare s ty expected))
 
@@ -704,24 +707,24 @@ check-ann-against env s x t expected = case type-to-ty t of
 -- parameter's type has to come from somewhere, and this rung has no
 -- unifier to invent it. Once the parameters are bound (one arrow each),
 -- the body is checked against what is left of the type.
-check-lam: Environment -> Span -> List Pat -> Expr -> Ty -> List Diagnostic
+check-lam: Environment -> Span -> list/List Pat -> Expr -> Ty -> list/List Diagnostic
 check-lam env s ps body expected = case expected of
   TyHole -> fail s "cannot infer the type of this lambda: give it a type annotation"
   other -> case bind-lam env s ps expected of
     (env2, ds) -> ds <> (check-expr env2 body (lam-result ps expected))
 
 -- The lambda's parameters, bound against the arrows of its type.
-bind-lam: Environment -> Span -> List Pat -> Ty -> (Environment, List Diagnostic)
+bind-lam: Environment -> Span -> list/List Pat -> Ty -> (Environment, list/List Diagnostic)
 bind-lam env s ps expected = case ps of
   [] -> (env, [])
   p : rest -> case expected of
     TyFun d c -> case check-pat env p d of
       (env2, dp) -> case bind-lam env2 s rest c of
         (env3, d2) -> (env3, dp <> d2)
-    other -> (env, fail s (string-concat "this lambda cannot be checked against " (string-concat (ty-text expected) ", which is not a function type")))
+    other -> (env, fail s (string/concat "this lambda cannot be checked against " (string/concat (ty-text expected) ", which is not a function type")))
 
 -- The type left after one arrow per parameter.
-lam-result: List Pat -> Ty -> Ty
+lam-result: list/List Pat -> Ty -> Ty
 lam-result ps t = case ps of
   [] -> t
   p : rest -> case t of
@@ -731,7 +734,7 @@ lam-result ps t = case ps of
 -- --------------------------------------------------------------- patterns
 
 #[diverges]
-check-pat: Environment -> Pat -> Ty -> (Environment, List Diagnostic)
+check-pat: Environment -> Pat -> Ty -> (Environment, list/List Diagnostic)
 check-pat env p expected = case p of
   PWild s -> (env, [])
   PVar s n -> (extend-env n expected env, [])
@@ -750,26 +753,26 @@ check-pat env p expected = case p of
   PAnn s inner t -> (env, fail s "unsupported pattern: type annotation")
   PArg s x rest -> (env, fail s "unsupported pattern: pattern spine cell")
   PArgsEnd s -> (env, fail s "unsupported pattern: pattern spine end")
-  PUnmodeled s text -> (env, fail s (string-concat "unmodeled pattern: " text))
+  PUnmodeled s text -> (env, fail s (string/concat "unmodeled pattern: " text))
 
-tuple-field-types: Ty -> List Ty
+tuple-field-types: Ty -> list/List Ty
 tuple-field-types fields = case fields of
   TyArg s x rest -> x : (tuple-field-types rest)
   other -> []
 
 #[diverges]
-check-tuple-pat: Environment -> Span -> Pat -> Ty -> (Environment, List Diagnostic)
+check-tuple-pat: Environment -> Span -> Pat -> Ty -> (Environment, list/List Diagnostic)
 check-tuple-pat env s xs expected = case spine-ok-pats xs of
   False -> (env, fail s "malformed tuple pattern spine")
   True -> case expected of
     TyTuple fields -> let expected-fields = tuple-field-types fields in
       let patterns = pats-of xs
-          expected-count = list-length expected-fields
-          actual-count = list-length patterns
+          expected-count = length-nat expected-fields
+          actual-count = length-nat patterns
       in case bind-pats env expected-fields patterns of
         (bound, ds) ->
           if expected-count == actual-count then (bound, ds)
-          else (bound, ds <> fail s (string-concat-all ["tuple pattern has ", nat-to-string actual-count,
+          else (bound, ds <> fail s (concat-all ["tuple pattern has ", nat-to-string actual-count,
             " components but the tuple type has ", nat-to-string expected-count]))
     TyUnit -> case pats-of xs of
       [] -> (env, [])
@@ -781,20 +784,20 @@ check-tuple-pat env s xs expected = case spine-ok-pats xs of
 -- The pattern's arguments are bound even when the count is wrong, so the
 -- arity failure does not drag an unbound variable along with it.
 #[diverges]
-check-con-pat: Environment -> Span -> String -> Pat -> Ty -> (Environment, List Diagnostic)
+check-con-pat: Environment -> Span -> String -> Pat -> Ty -> (Environment, list/List Diagnostic)
 check-con-pat env s n args expected = case env-lookup n env of
-  None -> (env, fail s (string-concat "unknown constructor: " n))
+  None -> (env, fail s (string/concat "unknown constructor: " n))
   Some ty ->
     let d0 = con-pat-type-diag s ty expected in
     case spine-ok-pats args of
       False -> (env, d0 <> (fail s "malformed argument spine"))
       True -> case bind-pats env (ty-arg-types ty) (pats-of args) of
-        (env2, dp) -> (env2, d0 <> dp <> (ctor-arity-diag s n (list-length (pats-of args)) ty))
+        (env2, dp) -> (env2, d0 <> dp <> (ctor-arity-diag s n (length-nat (pats-of args)) ty))
 
 -- The pattern's expected type must be the type the constructor builds
 -- (compared by head name: the arguments a declared type is applied to are
 -- not tracked inside a data declaration).
-con-pat-type-diag: Span -> Ty -> Ty -> List Diagnostic
+con-pat-type-diag: Span -> Ty -> Ty -> list/List Diagnostic
 con-pat-type-diag s ctor-ty-here expected = case ty-head-name ctor-ty-here of
   None -> []
   Some owner -> case ty-head-name expected of
@@ -802,7 +805,7 @@ con-pat-type-diag s ctor-ty-here expected = case ty-head-name ctor-ty-here of
     Some eo -> if owner == eo then [] else ty-compare s (TyCon owner (TyArgsEnd zero-span)) expected
 
 #[diverges]
-bind-pats: Environment -> List Ty -> List Pat -> (Environment, List Diagnostic)
+bind-pats: Environment -> list/List Ty -> list/List Pat -> (Environment, list/List Diagnostic)
 bind-pats env tys pats = case tys of
   [] -> bind-extra-pats env pats
   t : trest -> case pats of
@@ -814,7 +817,7 @@ bind-pats env tys pats = case tys of
 -- Patterns past the declared arity are still bound (against the error
 -- type), so the arity failure is the only report.
 #[diverges]
-bind-extra-pats: Environment -> List Pat -> (Environment, List Diagnostic)
+bind-extra-pats: Environment -> list/List Pat -> (Environment, list/List Diagnostic)
 bind-extra-pats env pats = case pats of
   [] -> (env, [])
   p : rest -> case check-pat env p TyHole of
@@ -844,7 +847,7 @@ pat-covers a b = case a of
   other -> False
 
 #[diverges]
-pat-spine-covers: List Pat -> List Pat -> Bool
+pat-spine-covers: list/List Pat -> list/List Pat -> Bool
 pat-spine-covers a b = case a of
   [] -> case b of
     [] -> True
@@ -855,7 +858,7 @@ pat-spine-covers a b = case a of
 
 -- Whether `a` matches every list `b` matches (same length, every
 -- position covered).
-clause-covers: List Pat -> List Pat -> Bool
+clause-covers: list/List Pat -> list/List Pat -> Bool
 clause-covers a b = case a of
   [] -> case b of
     [] -> True
@@ -864,14 +867,14 @@ clause-covers a b = case a of
     [] -> False
     pb : restb -> if pat-covers pa pb then clause-covers resta restb else False
 
-covered: List (List Pat) -> List Pat -> Bool
+covered: list/List (list/List Pat) -> list/List Pat -> Bool
 covered earlier pats = case earlier of
   [] -> False
   e : rest -> if clause-covers e pats then True else covered rest pats
 
 -- A clause an earlier clause already matches is unreachable: the check
 -- this rung's non-overlap requirement comes down to.
-check-overlap: List (List Pat, Expr) -> List (List Pat) -> List Diagnostic
+check-overlap: list/List (list/List Pat, Expr) -> list/List (list/List Pat) -> list/List Diagnostic
 check-overlap clauses earlier = case clauses of
   [] -> []
   c : rest -> case c of
@@ -879,65 +882,65 @@ check-overlap clauses earlier = case clauses of
       True -> (fail (clause-span pats) "unreachable clause: an earlier clause already matches these patterns") <> (check-overlap rest (pats : earlier))
       False -> check-overlap rest (pats : earlier)
 
-clause-span: List Pat -> Span
+clause-span: list/List Pat -> Span
 clause-span pats = case pats of
   [] -> zero-span
   p : rest -> pat-span p
 
 -- --------------------------------------------------------------- functions
 
-check-fun: HashMap String Ty -> Environment -> Span -> String -> List (List Pat, Expr) -> List Diagnostic
+check-fun: HashMap String Ty -> Environment -> Span -> String -> list/List (list/List Pat, Expr) -> list/List Diagnostic
 check-fun signatures env s name clauses = case hash-map-lookup name signatures of
-  None -> fail s (string-concat "no signature for " name)
+  None -> fail s (string/concat "no signature for " name)
   Some ty -> case clauses of
-    [] -> fail s (string-concat "a function declaration with no clauses: " name)
+    [] -> fail s (string/concat "a function declaration with no clauses: " name)
     c : rest -> check-clauses name env ty (ty-arity ty) clauses
 
-check-clauses: String -> Environment -> Ty -> Nat -> List (List Pat, Expr) -> List Diagnostic
+check-clauses: String -> Environment -> Ty -> Nat -> list/List (list/List Pat, Expr) -> list/List Diagnostic
 check-clauses name env ty arity clauses =
   (check-clause-list name env ty arity clauses) <> (check-overlap clauses [])
 
-check-clause-list: String -> Environment -> Ty -> Nat -> List (List Pat, Expr) -> List Diagnostic
+check-clause-list: String -> Environment -> Ty -> Nat -> list/List (list/List Pat, Expr) -> list/List Diagnostic
 check-clause-list name env ty arity clauses = case clauses of
   [] -> []
   c : rest -> case c of
     (pats, body) -> (check-clause name env ty arity pats body) <> (check-clause-list name env ty arity rest)
 
-check-clause: String -> Environment -> Ty -> Nat -> List Pat -> Expr -> List Diagnostic
-check-clause name env ty arity pats body = case list-length pats <= arity of
-  False -> fail (clause-span pats) (arity-mismatch-message name (list-length pats) arity)
+check-clause: String -> Environment -> Ty -> Nat -> list/List Pat -> Expr -> list/List Diagnostic
+check-clause name env ty arity pats body = case length-nat pats <= arity of
+  False -> fail (clause-span pats) (arity-mismatch-message name (length-nat pats) arity)
   True -> case bind-pats env (ty-arg-types ty) pats of
-    (env2, dp) -> dp <> (check-expr env2 body (ty-after-args ty (list-length pats)))
+    (env2, dp) -> dp <> (check-expr env2 body (ty-after-args ty (length-nat pats)))
 
 arity-mismatch-message: String -> Nat -> Nat -> String
 arity-mismatch-message name given expected =
-  string-concat "arity mismatch: " (string-concat name (string-concat ": signature arity " (string-concat (nat-to-string expected) (string-concat ", clause arity " (nat-to-string given)))))
+  string/concat "arity mismatch: " (string/concat name (string/concat ": signature arity " (string/concat (nat-to-string expected) (string/concat ", clause arity " (nat-to-string given)))))
 
 ctor-arity-message: String -> Nat -> Nat -> String
 ctor-arity-message name given expected =
-  string-concat "arity mismatch: constructor " (string-concat name (string-concat ": declared arity " (string-concat (nat-to-string expected) (string-concat ", used arity " (nat-to-string given)))))
+  string/concat "arity mismatch: constructor " (string/concat name (string/concat ": declared arity " (string/concat (nat-to-string expected) (string/concat ", used arity " (nat-to-string given)))))
 
 ctor-return-message: String -> String -> String
 ctor-return-message name owner =
-  string-concat "constructor " (string-concat name (string-concat " must return " owner))
+  string/concat "constructor " (string/concat name (string/concat " must return " owner))
 
 -- --------------------------------------------------------------- the scan
 
 -- Pass one: register every signature and constructor, and report the
 -- duplicates. Declaration order within a module is not required for the
 -- registry, so top-level functions may be mutually recursive.
-push-diagnostics: List Diagnostic -> List Diagnostic -> List Diagnostic
+push-diagnostics: list/List Diagnostic -> list/List Diagnostic -> list/List Diagnostic
 push-diagnostics diagnostics acc = case diagnostics of
   [] -> acc
   first : rest -> push-diagnostics rest (first : acc)
 
-scan-signature: Span -> String -> Ty -> List Diagnostic -> Registry -> List Diagnostic -> (Registry, List Diagnostic)
+scan-signature: Span -> String -> Ty -> list/List Diagnostic -> Registry -> list/List Diagnostic -> (Registry, list/List Diagnostic)
 scan-signature at name ty diagnostics registry acc = case registry of
   Registry signatures constructors globals -> case hash-map-lookup name signatures of
-    Some prior -> (registry, push-diagnostics (fail at (string-concat "duplicate signature for " name)) acc)
+    Some prior -> (registry, push-diagnostics (fail at (string/concat "duplicate signature for " name)) acc)
     None -> (Registry (hash-map-insert name ty signatures) constructors (hash-map-insert name ty globals), push-diagnostics diagnostics acc)
 
-scan-decl: Decl -> Registry -> List Diagnostic -> (Registry, List Diagnostic)
+scan-decl: Decl -> Registry -> list/List Diagnostic -> (Registry, list/List Diagnostic)
 scan-decl d registry acc = case d of
   DExternal s name kind (Some t) metadata ->
     if kind == "value" then case type-to-ty t of
@@ -945,7 +948,7 @@ scan-decl d registry acc = case d of
         (entries, errors) ->
           let word-errors = if external-word-type t then [] else fail s "imported value needs quantified, nominal or effect-aware checking" in
           let arity-errors = (case external-field "arity" metadata of
-            JNum arity -> if arity == nat-to-int (ty-arity ty) then [] else fail s "imported value arity disagrees with its checked scheme"
+            JNum arity -> if arity == to-int (ty-arity ty) then [] else fail s "imported value arity disagrees with its checked scheme"
             other -> fail s "imported value has no arity metadata") in
           (entries, push-diagnostics arity-errors (push-diagnostics word-errors errors))
     else (registry, acc)
@@ -961,31 +964,31 @@ external-field name metadata = case metadata of
   JObj key value rest -> if key == name then value else external-field name rest
   other -> JNull
 
-external-word-type: TypeExpr -> Bool
+external-word-type: ast/Expr -> Bool
 external-word-type ty = case ty of
   TName s name -> name == "Int" || name == "Bool" || name == "Unit" || name == "()"
   TFun s a b -> external-word-type a && external-word-type b
   other -> False
 
-scan-ctors: String -> List (String, TypeExpr) -> Registry -> List Diagnostic -> (Registry, List Diagnostic)
+scan-ctors: String -> list/List (String, ast/Expr) -> Registry -> list/List Diagnostic -> (Registry, list/List Diagnostic)
 scan-ctors owner ctors registry acc = case ctors of
   [] -> (registry, acc)
   (name, texpr) : rest -> case registry of
     Registry signatures constructors globals -> case hash-map-lookup name constructors of
-      Some prior -> scan-ctors owner rest registry (push-diagnostics (fail (type-expr-span texpr) (string-concat "duplicate constructor: " name)) acc)
+      Some prior -> scan-ctors owner rest registry (push-diagnostics (fail (type-expr-span texpr) (string/concat "duplicate constructor: " name)) acc)
       None -> case constructor-type name owner texpr of
         (ty, diagnostics) -> scan-ctors owner rest
           (Registry signatures (hash-map-insert name () constructors) (hash-map-insert name ty globals))
           (push-diagnostics diagnostics acc)
 
-constructor-type: String -> String -> TypeExpr -> (Ty, List Diagnostic)
+constructor-type: String -> String -> ast/Expr -> (Ty, list/List Diagnostic)
 constructor-type name owner texpr = case type-to-ty texpr of
   (ty, diagnostics) ->
     let value = ctor-ty owner (ty-spine-of-list (ty-arg-types ty)) in
     let valid = (case ty-result ty of TyCon n spine -> n == owner; other -> False) in
     (value, if valid then diagnostics else diagnostics <> fail (type-expr-span texpr) (ctor-return-message name owner))
 
-scan-decls: List Decl -> Registry -> List Diagnostic -> (Registry, List Diagnostic)
+scan-decls: list/List Decl -> Registry -> list/List Diagnostic -> (Registry, list/List Diagnostic)
 scan-decls ds registry acc = case ds of
   [] -> (registry, reverse acc)
   d : rest -> case scan-decl d registry acc of
@@ -993,18 +996,18 @@ scan-decls ds registry acc = case ds of
 
 -- ------------------------------------------------------- pass two: checking
 
-check-decl: HashMap String Ty -> Environment -> Decl -> List Diagnostic
+check-decl: HashMap String Ty -> Environment -> Decl -> list/List Diagnostic
 check-decl signatures env d = case d of
   DSource s name metadata -> []
   DInterface s name hash metadata -> []
   DExternal s name kind scheme metadata ->
-    if kind == "builtin" then fail s (string-concat "builtin needs region, capability and effect elaboration: " name)
-    else if kind == "builtin-syntax" then fail s (string-concat "builtin syntax needs dependent predicate elaboration: " name)
-    else if kind == "builtin-constructor" then fail s (string-concat "builtin constructor needs proposition instantiation and erasure checking: " name)
+    if kind == "builtin" then fail s (string/concat "builtin needs region, capability and effect elaboration: " name)
+    else if kind == "builtin-syntax" then fail s (string/concat "builtin syntax needs dependent predicate elaboration: " name)
+    else if kind == "builtin-constructor" then fail s (string/concat "builtin constructor needs proposition instantiation and erasure checking: " name)
     else if kind == "value" then case scheme of
       Some ty -> []
       None -> fail s "imported value has no parsed type metadata"
-    else fail s (string-concat-all ["imported ", kind, " needs kind, constructor or dictionary elaboration: ", name])
+    else fail s (concat-all ["imported ", kind, " needs kind, constructor or dictionary elaboration: ", name])
   DSig s n t -> []
   DLaw s name syntax -> fail s "class laws require checked proposition elaboration"
   DRewrite s name syntax -> fail s "a rewrite needs a checked equation and justification"
@@ -1081,9 +1084,9 @@ check-decl signatures env d = case d of
   DOpenData s name kind params ctors -> []
   DExtend s name ctors -> []
   DMeta s decl -> []
-  DUnmodeled s text -> fail s (string-concat "unmodeled declaration: " text)
+  DUnmodeled s text -> fail s (string/concat "unmodeled declaration: " text)
 
-check-modules: List Module -> List Diagnostic
+check-modules: list/List Module -> list/List Diagnostic
 check-modules ms = case ms of
   [] -> []
   m : rest -> case scan-decls (module-decls m) (Registry hash-map-empty hash-map-empty hash-map-empty) [] of
@@ -1094,6 +1097,6 @@ check-modules ms = case ms of
 -- Each module owns its registry. Private names from another module
 -- cannot satisfy a reference or collide with a local declaration.
 -- Imported interfaces must be resolved before extending that registry.
-check-program: Program -> List Diagnostic
+check-program: Program -> list/List Diagnostic
 check-program p = if needs-inference p then infer-program rung p else case p of
   Program s ms -> check-modules ms

@@ -9,9 +9,9 @@ import data/bool
 import data/bytes
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import effect/stream
 import text/flate
 
@@ -34,40 +34,40 @@ flate-default-limit = 1073741824
 -- | Copy an owned slice [start .. start + count) from a buffer.
 slice-part: Bytes -> Nat -> Nat -> Bytes
 slice-part input start count =
-  if start + count <= bytes-len input then
-    let out = bytes-new count in
-    let copied = bytes-copy-range out input 0 start count in
+  if start + count <= len input then
+    let out = new count in
+    let copied = copy-range out input 0 start count in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Concatenate two buffers into fresh owned storage.
 join-bytes: Bytes -> Bytes -> Bytes
 join-bytes a b =
-  let na = bytes-len a in
-  let nb = bytes-len b in
-  let out = bytes-new (na + nb) in
-  let c1 = bytes-copy-range out a 0 0 na in
-  let c2 = bytes-copy-range out b na 0 nb in
+  let na = len a in
+  let nb = len b in
+  let out = new (na + nb) in
+  let c1 = copy-range out a 0 0 na in
+  let c2 = copy-range out b na 0 nb in
   out
 
 -- | Retain at most the last 32 KiB of a buffer as a sliding-window history.
 tail-window: Bytes -> Bytes
 tail-window b =
-  let n = bytes-len b in
+  let n = len b in
   if n <= flate-window-size then slice-part b 0 n
   else slice-part b (n - flate-window-size) flate-window-size
 
 -- | Append newly produced bytes to the sliding window and retain its last 32 KiB.
 advance-window: Bytes -> Bytes -> Bytes
 advance-window win added =
-  let wlen = bytes-len win in
-  let alen = bytes-len added in
+  let wlen = len win in
+  let alen = len added in
   if alen >= flate-window-size then slice-part added (alen - flate-window-size) flate-window-size
   else
     let keep = if wlen < flate-window-size - alen then wlen else flate-window-size - alen in
-    let out = bytes-new (keep + alen) in
-    let c1 = if wlen >= keep && keep <= bytes-len out then bytes-copy-range out win 0 (wlen - keep) keep else () in
-    let c2 = if keep + alen <= bytes-len out then bytes-copy-range out added keep 0 alen else () in
+    let out = new (keep + alen) in
+    let c1 = if wlen >= keep && keep <= len out then copy-range out win 0 (wlen - keep) keep else () in
+    let c2 = if keep + alen <= len out then copy-range out added keep 0 alen else () in
     out
 
 -- | Saturating natural subtraction.
@@ -76,22 +76,22 @@ sub-clamped a b = if b <= a then a - b else 0
 
 -- | Convert a Nat to U64, clamping above max-bound-u64.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None ->
     let trimmed = saturating-sub n 9223372036854775808 in
-    case checked-nat-to-i64 trimmed of
+    case checked-to-i64 trimmed of
       Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
       None -> max-bound-u64
 
 -- | Convert U64 to Nat exactly.
 u64-to-nat-exact: U64 -> Nat
 u64-to-nat-exact w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    add (mul hi 4294967296) lo
 
 -- | Translate a Text.Flate error into an Effect.Stream encoding error.
 to-stream-error: Nat -> FlateError -> StreamError
@@ -117,17 +117,17 @@ data FlateWriter
 -- | Create a streaming raw DEFLATE writer at the given compression level.
 -- Returns FlateBadLevel if the requested level is out of range.
 flate-writer: FlateCompression -> ByteWriter -> Result FlateError FlateWriter
-flate-writer level sink = flate-writer-dict level (bytes-new 0) sink
+flate-writer level sink = flate-writer-dict level (new 0) sink
 
 -- | Create a streaming raw DEFLATE writer seeded with a preset dictionary (last 32 KiB).
 -- Returns FlateBadLevel if the requested level is out of range.
 flate-writer-dict: FlateCompression -> Bytes -> ByteWriter -> Result FlateError FlateWriter
 flate-writer-dict level dict sink =
-  case flate-compress level (bytes-new 0) of
+  case flate-compress level (new 0) of
     Err e -> Err e
     Ok _ ->
       let init-dict = tail-window dict in
-      Ok (ActiveWriter level init-dict init-dict (bytes-new 0) 0 0 sink)
+      Ok (ActiveWriter level init-dict init-dict (new 0) 0 0 sink)
 
 -- | Inspect the advanced underlying sink, including after flush, finish, or failure.
 flate-writer-sink: FlateWriter -> ByteWriter
@@ -140,31 +140,31 @@ flate-writer-sink writer = case writer of
 -- its validated compression level and initial preset dictionary.
 flate-writer-reset: FlateWriter -> ByteWriter -> FlateWriter
 flate-writer-reset writer new-sink = case writer of
-  ActiveWriter level init-dict _ _ _ _ _ -> ActiveWriter level init-dict init-dict (bytes-new 0) 0 0 new-sink
-  FinishedWriter level init-dict _ -> ActiveWriter level init-dict init-dict (bytes-new 0) 0 0 new-sink
-  FailedWriter level init-dict _ _ -> ActiveWriter level init-dict init-dict (bytes-new 0) 0 0 new-sink
+  ActiveWriter level init-dict _ _ _ _ _ -> ActiveWriter level init-dict init-dict (new 0) 0 0 new-sink
+  FinishedWriter level init-dict _ -> ActiveWriter level init-dict init-dict (new 0) 0 0 new-sink
+  FailedWriter level init-dict _ _ -> ActiveWriter level init-dict init-dict (new 0) 0 0 new-sink
 
 -- | Buffer input bytes and emit complete non-final DEFLATE blocks whenever the
 -- pending buffer reaches 32 KiB. Reports accepted input bytes on success.
 flate-write: FlateWriter -> Bytes -> [IO] (Result StreamError Nat, FlateWriter)
 flate-write writer input =
-  if bytes-len input == 0 then (Ok 0, writer)
+  if len input == 0 then (Ok 0, writer)
   else case writer of
     FinishedWriter _ _ _ -> (Err (StreamClosed "flate"), writer)
     FailedWriter _ _ err _ -> (Err err, writer)
     ActiveWriter level init-dict window pending bitbuf nbits sink ->
-      let combined = if bytes-len pending == 0 then slice-part input 0 (bytes-len input) else join-bytes pending input in
-      drain-full-blocks level init-dict window combined bitbuf nbits sink (bytes-len input)
+      let combined = if len pending == 0 then slice-part input 0 (len input) else join-bytes pending input in
+      drain-full-blocks level init-dict window combined bitbuf nbits sink (len input)
 
 -- | Emit full 32 KiB non-final blocks while pending input meets the block threshold.
 #[diverges]
 drain-full-blocks: FlateCompression -> Bytes -> Bytes -> Bytes -> U64 -> Nat -> ByteWriter -> Nat -> [IO] (Result StreamError Nat, FlateWriter)
 drain-full-blocks level init-dict window pending bitbuf nbits sink accepted =
-  if bytes-len pending < flate-window-size then
+  if len pending < flate-window-size then
     (Ok accepted, ActiveWriter level init-dict window pending bitbuf nbits sink)
   else
     let chunk = slice-part pending 0 flate-window-size in
-    let rest = slice-part pending flate-window-size (bytes-len pending - flate-window-size) in
+    let rest = slice-part pending flate-window-size (len pending - flate-window-size) in
     case flate-compress-chunk level window chunk bitbuf nbits False of
       Err fe ->
         let se = to-stream-error 0 fe in
@@ -181,11 +181,11 @@ flate-flush writer = case writer of
   FinishedWriter _ _ _ -> (Err (StreamClosed "flate"), writer)
   FailedWriter _ _ err _ -> (Err err, writer)
   ActiveWriter level init-dict window pending bitbuf nbits sink ->
-    if bytes-len pending == 0 then
+    if len pending == 0 then
       let (sync-out, _, _) = flate-sync-flush bitbuf nbits in
       case stream-write-all sink sync-out of
         (Err se, advanced) -> (Err se, FailedWriter level init-dict se advanced)
-        (Ok _, advanced) -> (Ok (), ActiveWriter level init-dict window (bytes-new 0) 0 0 advanced)
+        (Ok _, advanced) -> (Ok (), ActiveWriter level init-dict window (new 0) 0 0 advanced)
     else case flate-compress-chunk level window pending bitbuf nbits False of
       Err fe ->
         let se = to-stream-error 0 fe in
@@ -195,7 +195,7 @@ flate-flush writer = case writer of
         let combined = join-bytes blk-out sync-out in
         case stream-write-all sink combined of
           (Err se, advanced) -> (Err se, FailedWriter level init-dict se advanced)
-          (Ok _, advanced) -> (Ok (), ActiveWriter level init-dict win1 (bytes-new 0) 0 0 advanced)
+          (Ok _, advanced) -> (Ok (), ActiveWriter level init-dict win1 (new 0) 0 0 advanced)
 
 -- | Compress any remaining buffered input as the final DEFLATE block (BFINAL=1),
 -- pad to a byte boundary, write it to the sink, and transition to finished state.
@@ -226,11 +226,11 @@ failed-flate-reader err = stream-reader (\n -> (Err err, failed-flate-reader err
 -- | An exhausted reader returning EOF on all subsequent reads.
 #[diverges]
 eof-flate-reader: ByteReader
-eof-flate-reader = stream-reader (\n -> (Ok (bytes-new 0), eof-flate-reader))
+eof-flate-reader = stream-reader (\n -> (Ok (new 0), eof-flate-reader))
 
 -- | Decompress a raw DEFLATE byte stream incrementally without a preset dictionary.
 flate-reader: ByteReader -> ByteReader
-flate-reader source = flate-reader-limit flate-default-limit (bytes-new 0) source
+flate-reader source = flate-reader-limit flate-default-limit (new 0) source
 
 -- | Decompress a raw DEFLATE byte stream incrementally using a preset dictionary.
 flate-reader-dict: Bytes -> ByteReader -> ByteReader
@@ -240,7 +240,7 @@ flate-reader-dict dict source = flate-reader-limit flate-default-limit dict sour
 -- byte bound and preset dictionary (up to its last 32 KiB).
 flate-reader-limit: Nat -> Bytes -> ByteReader -> ByteReader
 flate-reader-limit limit dict source =
-  decoding-flate-reader source (bytes-new 0) 0 False (tail-window dict) (bytes-new 0) 0 limit False 0
+  decoding-flate-reader source (new 0) 0 False (tail-window dict) (new 0) 0 limit False 0
 
 -- | Internal incremental reader continuation holding buffered compressed input,
 -- current bit cursor, EOF status, 32 KiB sliding window, decoded surplus, and limit.
@@ -254,41 +254,41 @@ decoding-flate-reader source in-buf in-bit in-eof window pending ppos rem-limit 
 read-flate-step: ByteReader -> Bytes -> Nat -> Bool -> Bytes -> Bytes -> Nat -> Nat -> Bool -> Nat -> Nat -> [IO] (Result StreamError Bytes, ByteReader)
 read-flate-step source in-buf in-bit in-eof window pending ppos rem-limit done in-base n =
   if n == 0 then
-    (Ok (bytes-new 0), decoding-flate-reader source in-buf in-bit in-eof window pending ppos rem-limit done in-base)
-  else if ppos < bytes-len pending then
-    let avail = bytes-len pending - ppos in
+    (Ok (new 0), decoding-flate-reader source in-buf in-bit in-eof window pending ppos rem-limit done in-base)
+  else if ppos < len pending then
+    let avail = len pending - ppos in
     let take = if n < avail then n else avail in
     let chunk = slice-part pending ppos take in
     let next-pos = ppos + take in
-    let next-reader = (if next-pos >= bytes-len pending && done then eof-flate-reader
+    let next-reader = (if next-pos >= len pending && done then eof-flate-reader
       else decoding-flate-reader source in-buf in-bit in-eof window pending next-pos rem-limit done in-base) in
     (Ok chunk, next-reader)
   else if done then
-    (Ok (bytes-new 0), eof-flate-reader)
-  else if bytes-len in-buf == 0 && not in-eof then
+    (Ok (new 0), eof-flate-reader)
+  else if len in-buf == 0 && not in-eof then
     pull-more-input source in-buf in-bit window rem-limit in-base n
   else case flate-decompress-block rem-limit window in-buf in-bit of
     Ok (block-out, next-bit, is-final) ->
-      let consumed-bytes = nat-div next-bit 8 in
-      let next-in-buf = (if consumed-bytes < bytes-len in-buf then
-        slice-part in-buf consumed-bytes (bytes-len in-buf - consumed-bytes)
-      else bytes-new 0) in
-      let next-in-bit = nat-rem next-bit 8 in
+      let consumed-bytes = div next-bit 8 in
+      let next-in-buf = (if consumed-bytes < len in-buf then
+        slice-part in-buf consumed-bytes (len in-buf - consumed-bytes)
+      else new 0) in
+      let next-in-bit = rem next-bit 8 in
       let next-base = in-base + consumed-bytes in
       let next-win = advance-window window block-out in
-      let next-limit = sub-clamped rem-limit (bytes-len block-out) in
-      if bytes-len block-out == 0 then
-        if is-final then (Ok (bytes-new 0), eof-flate-reader)
-        else read-flate-step source next-in-buf next-in-bit in-eof next-win (bytes-new 0) 0 next-limit False next-base n
+      let next-limit = sub-clamped rem-limit (len block-out) in
+      if len block-out == 0 then
+        if is-final then (Ok (new 0), eof-flate-reader)
+        else read-flate-step source next-in-buf next-in-bit in-eof next-win (new 0) 0 next-limit False next-base n
       else
-        let take = if n < bytes-len block-out then n else bytes-len block-out in
+        let take = if n < len block-out then n else len block-out in
         let out = slice-part block-out 0 take in
-        let next-reader = (if take >= bytes-len block-out && is-final then eof-flate-reader
+        let next-reader = (if take >= len block-out && is-final then eof-flate-reader
           else decoding-flate-reader source next-in-buf next-in-bit in-eof next-win block-out take next-limit is-final next-base) in
         (Ok out, next-reader)
     Err FlateUnexpectedEof ->
       if in-eof then
-        let err = StreamEncodingError "flate" (nat-to-u64-clamped (in-base + bytes-len in-buf)) (flate-error-message FlateUnexpectedEof) in
+        let err = StreamEncodingError "flate" (nat-to-u64-clamped (in-base + len in-buf)) (flate-error-message FlateUnexpectedEof) in
         (Err err, failed-flate-reader err)
       else pull-more-input source in-buf in-bit window rem-limit in-base n
     Err fe ->
@@ -303,8 +303,8 @@ pull-more-input source in-buf in-bit window rem-limit in-base n =
   case stream-read source 16384 of
     (Err se, _) -> (Err se, failed-flate-reader se)
     (Ok more, advanced) ->
-      if bytes-len more == 0 then
-        read-flate-step advanced in-buf in-bit True window (bytes-new 0) 0 rem-limit False in-base n
+      if len more == 0 then
+        read-flate-step advanced in-buf in-bit True window (new 0) 0 rem-limit False in-base n
       else
-        let combined = if bytes-len in-buf == 0 then more else join-bytes in-buf more in
-        read-flate-step advanced combined in-bit False window (bytes-new 0) 0 rem-limit False in-base n
+        let combined = if len in-buf == 0 then more else join-bytes in-buf more in
+        read-flate-step advanced combined in-bit False window (new 0) 0 rem-limit False in-base n

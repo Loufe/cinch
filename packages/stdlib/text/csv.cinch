@@ -76,17 +76,17 @@
 -- still total (it prints the terminator alone, which reads back as one
 -- empty field).
 
-import text/lex (Span, span-start, span-line, span-col)
+import text/lex (Span, span-start, line, span-col)
 import text/parse (ParseError, EFail, Bundle, render-bundle)
 import text/show (int-to-string)
 import data/bool
-import data/char (char-code, eq-char)
+import data/char (code, eq)
 import data/list (List, Nil, Cons, map, length, reverse)
 import data/machine (max-bound-u64, wrapping-i64-to-u64)
-import data/nat (checked-nat-to-i64)
+import data/nat (checked-to-i64)
 import data/option (Option, None, Some)
 import data/result (Result, Ok, Err)
-import data/string (String, empty-string, pack, string-concat, string-concat-all, string-to-bytes, unpack, utf8-encode-width)
+import data/string (String, empty, pack, concat, concat-all, to-bytes, unpack, utf8-encode-width)
 
 export CsvError, CsvUnterminatedQuote, CsvStrayQuote, CsvTextAfterQuote
 export CsvBareCarriageReturn, CsvRowArity
@@ -125,9 +125,9 @@ csv-error-message e = case e of
   CsvTextAfterQuote s -> "only a comma, a row terminator or the end of input may follow a closing quotation mark"
   CsvBareCarriageReturn s -> "a carriage return must be followed by a line feed"
   CsvRowArity s expected actual ->
-    string-concat "the header has "
-      (string-concat (int-to-string expected)
-        (string-concat " fields; this row has " (string-concat (int-to-string actual) " fields")))
+    concat "the header has "
+      (concat (int-to-string expected)
+        (concat " fields; this row has " (concat (int-to-string actual) " fields")))
 
 -- Every variant is a fancy error at its own span (nothing is an
 -- `EUnexpected`: the scanner's refusals are statements about the
@@ -140,7 +140,7 @@ csv-error-to-parse-error e = EFail (csv-error-span e) (csv-error-message e)
 -- renders in.
 render-csv-error: String -> String -> CsvError -> String
 render-csv-error name src e =
-  render-bundle (Bundle name (string-to-bytes src) (Cons (csv-error-to-parse-error e) Nil))
+  render-bundle (Bundle name (to-bytes src) (Cons (csv-error-to-parse-error e) Nil))
 
 
 -- ---------------------------------------------------------------------------
@@ -179,7 +179,7 @@ scan-offset s = case s of
   Scan cs off l c -> off
 
 csv-nat-to-u64: Nat -> U64
-csv-nat-to-u64 n = case checked-nat-to-i64 n of
+csv-nat-to-u64 n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None -> max-bound-u64
 
@@ -192,7 +192,7 @@ scan-span s = case s of
 -- One scalar's width in UTF-8, so the byte offset a span reports
 -- stays exact for non-ASCII text.
 char-width: Char -> Nat
-char-width ch = utf8-encode-width (char-code ch)
+char-width ch = utf8-encode-width (code ch)
 
 -- Step past the head, advancing line and column with it. Every call
 -- site has just read the head with `scan-char`; the `Nil` arm is the
@@ -202,7 +202,7 @@ scan-take s = case s of
   Scan cs off l c -> case cs of
     Nil -> s
     Cons ch rest ->
-      if eq-char ch '\n' then Scan rest (off + char-width ch) (l + 1) 1
+      if eq ch '\n' then Scan rest (off + char-width ch) (l + 1) 1
       else Scan rest (off + char-width ch) l (c + 1)
 
 
@@ -280,13 +280,13 @@ scan-row-rest start stop s acc = case stop of
 scan-crlf: Scan -> Result CsvError Scan
 scan-crlf s = case scan-char (scan-take s) of
   None -> Err (CsvBareCarriageReturn (scan-span s))
-  Some ch -> if eq-char ch '\n' then Ok (scan-take (scan-take s))
+  Some ch -> if eq ch '\n' then Ok (scan-take (scan-take s))
     else Err (CsvBareCarriageReturn (scan-span s))
 
 -- The row's span: from the row's start position to the cursor after
 -- its terminator.
 row-ended: Span -> Scan -> Span
-row-ended start end = Span (span-start start) (csv-nat-to-u64 (scan-offset end)) (span-line start) (span-col start)
+row-ended start end = Span (span-start start) (csv-nat-to-u64 (scan-offset end)) (line start) (span-col start)
 
 -- Key one row against the header; `None` when the counts differ (the
 -- caller reports the arity at the row's span).
@@ -319,8 +319,8 @@ key-row headers fields = case headers of
 -- field, included) is a bare one.
 scan-field: Scan -> Result CsvError (String, FieldStop, Scan)
 scan-field s0 = case scan-char s0 of
-  None -> Ok (empty-string, StopEof, s0)
-  Some ch -> if eq-char ch '"' then scan-quoted s0 (scan-take s0) Nil
+  None -> Ok (empty, StopEof, s0)
+  Some ch -> if eq ch '"' then scan-quoted s0 (scan-take s0) Nil
     else scan-bare s0 Nil
 
 -- A quoted field: every scalar is literal except a quotation mark,
@@ -331,9 +331,9 @@ scan-field s0 = case scan-char s0 of
 scan-quoted: Scan -> Scan -> List Char -> Result CsvError (String, FieldStop, Scan)
 scan-quoted origin s acc = case scan-char s of
   None -> Err (CsvUnterminatedQuote (scan-span origin))
-  Some ch -> if eq-char ch '"' then
+  Some ch -> if eq ch '"' then
       case scan-char (scan-take s) of
-        Some ch2 -> if eq-char ch2 '"' then scan-quoted origin (scan-take (scan-take s)) (Cons '"' acc)
+        Some ch2 -> if eq ch2 '"' then scan-quoted origin (scan-take (scan-take s)) (Cons '"' acc)
           else close-quoted (scan-take s) acc
         None -> close-quoted (scan-take s) acc
     else scan-quoted origin (scan-take s) (Cons ch acc)
@@ -344,9 +344,9 @@ close-quoted: Scan -> List Char -> Result CsvError (String, FieldStop, Scan)
 close-quoted after acc = case scan-char after of
   None -> Ok (finish-field acc, StopEof, after)
   Some ch ->
-    if eq-char ch ',' then Ok (finish-field acc, StopComma, after)
-    else if eq-char ch '\n' then Ok (finish-field acc, StopLf, after)
-    else if eq-char ch '\r' then Ok (finish-field acc, StopCr, after)
+    if eq ch ',' then Ok (finish-field acc, StopComma, after)
+    else if eq ch '\n' then Ok (finish-field acc, StopLf, after)
+    else if eq ch '\r' then Ok (finish-field acc, StopCr, after)
     else Err (CsvTextAfterQuote (scan-span after))
 
 -- A bare field: scalars up to the delimiter, a terminator or the end
@@ -357,10 +357,10 @@ scan-bare: Scan -> List Char -> Result CsvError (String, FieldStop, Scan)
 scan-bare s acc = case scan-char s of
   None -> Ok (finish-field acc, StopEof, s)
   Some ch ->
-    if eq-char ch ',' then Ok (finish-field acc, StopComma, s)
-    else if eq-char ch '\n' then Ok (finish-field acc, StopLf, s)
-    else if eq-char ch '\r' then Ok (finish-field acc, StopCr, s)
-    else if eq-char ch '"' then Err (CsvStrayQuote (scan-span s))
+    if eq ch ',' then Ok (finish-field acc, StopComma, s)
+    else if eq ch '\n' then Ok (finish-field acc, StopLf, s)
+    else if eq ch '\r' then Ok (finish-field acc, StopCr, s)
+    else if eq ch '"' then Err (CsvStrayQuote (scan-span s))
     else scan-bare (scan-take s) (Cons ch acc)
 
 finish-field: List Char -> String
@@ -376,7 +376,7 @@ finish-field acc = pack (reverse acc)
 -- `string-concat` would re-copy the rest of the document at every row
 -- and field.
 csv-print: List (List String) -> String
-csv-print rows = string-concat-all (row-pieces rows)
+csv-print rows = concat-all (row-pieces rows)
 
 row-pieces: List (List String) -> List String
 row-pieces rows = case rows of
@@ -403,18 +403,18 @@ print-field f = case quoted-form (unpack f) of
 quoted-form: List Char -> Option String
 quoted-form cs = case walk-chars cs False Nil of
   (needs, acc) ->
-    if needs then Some (string-concat "\"" (string-concat (pack (reverse acc)) "\""))
+    if needs then Some (concat "\"" (concat (pack (reverse acc)) "\""))
     else None
 
 walk-chars: List Char -> Bool -> List Char -> (Bool, List Char)
 walk-chars cs needs acc = case cs of
   Nil -> (needs, acc)
   Cons c rest ->
-    if eq-char c '"' then walk-chars rest True (Cons c (Cons c acc))
+    if eq c '"' then walk-chars rest True (Cons c (Cons c acc))
     else if bare-hazard c then walk-chars rest True (Cons c acc)
     else walk-chars rest needs (Cons c acc)
 
 -- The scalars that force a field into quotation marks (the quotation
 -- mark itself is handled by `walk-chars`, which doubles it).
 bare-hazard: Char -> Bool
-bare-hazard c = eq-char c ',' || eq-char c '\n' || eq-char c '\r'
+bare-hazard c = eq c ',' || eq c '\n' || eq c '\r'

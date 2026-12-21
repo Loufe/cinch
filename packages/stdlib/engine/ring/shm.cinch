@@ -20,7 +20,7 @@ import data/option
 import engine/ring/spsc
 import engine/types
 import prim/atomic
-import prim/sys/io
+import prim/sys/io hiding (errno)
 
 -- Versioned SHM header constants & handle
 export shm-magic, shm-version, shm-slot-bytes, shm-header-bytes
@@ -131,18 +131,18 @@ shm-ring-init base region-bytes cap =
     else do
       let mask-u = wrapping-sub-u64 cap 1
       -- Clear magic first while initializing header & cursors
-      _ <- atomic-store-relaxed-u64 (wrapping-add-i64 base off-magic) 0
+      _ <- store-relaxed-u64 (wrapping-add-i64 base off-magic) 0
       _ <- raw-store-u64 (wrapping-add-i64 base off-version) shm-version
       _ <- raw-store-u64 (wrapping-add-i64 base off-cap) cap
       _ <- raw-store-u64 (wrapping-add-i64 base off-mask) mask-u
       _ <- raw-store-u64 (wrapping-add-i64 base off-slot-bytes) shm-slot-bytes
       _ <- raw-store-u64 (wrapping-add-i64 base off-total-bytes) needed
-      _ <- atomic-store-relaxed-i64 (wrapping-add-i64 base off-head) 0
+      _ <- store-relaxed-i64 (wrapping-add-i64 base off-head) 0
       _ <- raw-store-i64 (wrapping-add-i64 base off-cached-tail) 0
-      _ <- atomic-store-relaxed-i64 (wrapping-add-i64 base off-tail) 0
+      _ <- store-relaxed-i64 (wrapping-add-i64 base off-tail) 0
       _ <- raw-store-i64 (wrapping-add-i64 base off-cached-head) 0
       -- Publish magic with release ordering so attachers observe full header
-      _ <- atomic-store-release-u64 (wrapping-add-i64 base off-magic) shm-magic
+      _ <- store-release-u64 (wrapping-add-i64 base off-magic) shm-magic
       Some (ShmRing base (wrapping-u64-to-i64 mask-u) (wrapping-u64-to-i64 cap) region-bytes)
 
 -- | Attach to an already-initialized shared-memory ring mapped at `base`
@@ -153,7 +153,7 @@ shm-ring-attach base region-bytes =
   if eq-i64 base 0 then None
   else if lt-u64 region-bytes shm-header-bytes then None
   else do
-    magic <- atomic-load-acquire-u64 (wrapping-add-i64 base off-magic)
+    magic <- load-acquire-u64 (wrapping-add-i64 base off-magic)
     case ne-u64 magic shm-magic of
       True -> None
       False -> do
@@ -179,21 +179,21 @@ shm-ring-map-fd fd region-bytes cap create =
   else if lt-u64 region-bytes shm-header-bytes then None
   else do
     let prot = bit-or-i64 prot-read prot-write
-    addr <- sys-mmap 0 (wrapping-u64-to-i64 region-bytes) prot map-shared (i32-to-i64 fd.fd-raw) 0
-    case io-is-err addr || eq-i64 addr 0 of
+    addr <- mmap 0 (wrapping-u64-to-i64 region-bytes) prot map-shared (i32-to-i64 fd.fd-raw) 0
+    case is-err addr || eq-i64 addr 0 of
       True -> None
       False -> do
         res <- if create then shm-ring-init addr region-bytes cap else shm-ring-attach addr region-bytes
         case res of
           None -> do
-            _ <- sys-munmap addr (wrapping-u64-to-i64 region-bytes)
+            _ <- munmap addr (wrapping-u64-to-i64 region-bytes)
             None
           Some ring -> Some ring
 
 -- | Unmap the shared-memory region mapped for `ring`.
 shm-ring-detach: ShmRing -> [IO] IoError
 shm-ring-detach ring = do
-  rc <- sys-munmap ring.shm-base (wrapping-u64-to-i64 ring.shm-bytes)
+  rc <- munmap ring.shm-base (wrapping-u64-to-i64 ring.shm-bytes)
   if eq-i64 rc 0 then IoOk else IoOther
 
 -- =========================================================================
@@ -206,13 +206,13 @@ shm-ring-try-push ring msg = do
   let base = ring.shm-base
   let head-addr = wrapping-add-i64 base off-head
   let ctail-addr = wrapping-add-i64 base off-cached-tail
-  head <- atomic-load-relaxed-i64 head-addr
+  head <- load-relaxed-i64 head-addr
   ctail <- raw-load-i64 ctail-addr
   let used0 = wrapping-sub-i64 head ctail
   used <- case lt-i64 used0 ring.shm-cap of
     True -> used0
     False -> do
-      fresh-tail <- atomic-load-acquire-i64 (wrapping-add-i64 base off-tail)
+      fresh-tail <- load-acquire-i64 (wrapping-add-i64 base off-tail)
       _ <- raw-store-i64 ctail-addr fresh-tail
       wrapping-sub-i64 head fresh-tail
   case ge-i64 used ring.shm-cap of
@@ -220,7 +220,7 @@ shm-ring-try-push ring msg = do
     False -> do
       let slot = shm-slot-addr base ring.shm-mask head
       _ <- store-msg-envelope slot msg
-      _ <- atomic-store-release-i64 head-addr (wrapping-add-i64 head 1)
+      _ <- store-release-i64 head-addr (wrapping-add-i64 head 1)
       eq-u32 0 0
 
 -- | Pop one 64-byte `MsgEnvelope` from the shared-memory ring (unboxed, zero alloc).
@@ -229,12 +229,12 @@ shm-ring-try-pop-unboxed ring = do
   let base = ring.shm-base
   let tail-addr = wrapping-add-i64 base off-tail
   let chead-addr = wrapping-add-i64 base off-cached-head
-  tail <- atomic-load-relaxed-i64 tail-addr
+  tail <- load-relaxed-i64 tail-addr
   chead <- raw-load-i64 chead-addr
   avail <- case lt-i64 tail chead of
     True -> chead
     False -> do
-      fresh-head <- atomic-load-acquire-i64 (wrapping-add-i64 base off-head)
+      fresh-head <- load-acquire-i64 (wrapping-add-i64 base off-head)
       _ <- raw-store-i64 chead-addr fresh-head
       fresh-head
   case ge-i64 tail avail of
@@ -249,7 +249,7 @@ shm-ring-try-pop-unboxed ring = do
       w3 <- raw-load-u64 (wrapping-add-i64 slot 40)
       w4 <- raw-load-u64 (wrapping-add-i64 slot 48)
       w5 <- raw-load-u64 (wrapping-add-i64 slot 56)
-      _ <- atomic-store-release-i64 tail-addr (wrapping-add-i64 tail 1)
+      _ <- store-release-i64 tail-addr (wrapping-add-i64 tail 1)
       PopEnvelope 1 (wrapping-u64-to-u32 hdr) (wrapping-u64-to-u16 (wrapping-shr-u64 hdr 32)) (wrapping-u64-to-u16 (wrapping-shr-u64 hdr 48)) seq w0 w1 w2 w3 w4 w5
 
 -- | Pop one 64-byte `MsgEnvelope` from the shared-memory ring.
@@ -262,8 +262,8 @@ shm-ring-try-pop ring = do
 shm-ring-len: ShmRing -> [MVar] U64
 shm-ring-len ring = do
   let base = ring.shm-base
-  head <- atomic-load-acquire-i64 (wrapping-add-i64 base off-head)
-  tail <- atomic-load-acquire-i64 (wrapping-add-i64 base off-tail)
+  head <- load-acquire-i64 (wrapping-add-i64 base off-head)
+  tail <- load-acquire-i64 (wrapping-add-i64 base off-tail)
   let diff = wrapping-sub-i64 head tail
   if lt-i64 diff 0 then 0 else wrapping-i64-to-u64 diff
 

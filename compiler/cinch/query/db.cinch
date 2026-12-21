@@ -22,6 +22,8 @@
 --     structural hash (`new-hash == old-hash`), `changed_at` stays backdated
 --     to its previous revision so downstream dependents remain GREEN.
 
+import data/bool as bool
+import data/list as list
 import cinch/query/singleflight-kernel (SfRole, SfOwner, SfWaiter, sf-role-for-owner, sf-resolve-wait)
 import cinch/query/types
 import data/list (reverse)
@@ -450,7 +452,7 @@ query-db-is-fresh db key = case db of
             Some _ -> True
             None -> False
           else
-            if not (any-dep-changed db metas cur-rev (metadata.meta-deps) (metadata.meta-verified-at)) then
+            if bool/not (any-dep-changed db metas cur-rev (metadata.meta-deps) (metadata.meta-verified-at)) then
               case payload-cache-get payloads k of
                 Some _ -> True
                 None -> False
@@ -477,7 +479,7 @@ any-dep-changed db metas cur-rev deps verified-at = case deps of
 -- backdating.
 --
 -- `compute` returns `(value, value-hash, recorded-dep-keys, min-durability)`.
-query-db-eval: forall r a. QueryDb a -> List String -> QueryKey -> ( [Cancel r, MVar] (a, String, List String, Durability)) -> [Cancel r, MVar] QueryOutcome a
+query-db-eval: forall a. QueryDb a -> list/List String -> QueryKey -> ( [MVar] (a, String, list/List String, Durability)) -> [MVar] QueryOutcome a
 query-db-eval db active-stack key compute =
   if query-db-is-canceled db || pollCancel () then QueryCanceled
   else
@@ -497,7 +499,7 @@ query-db-eval db active-stack key compute =
                   recompute-singleflight dirty next-id metas payloads inflight k cur-rev (Some metadata) compute
               else
                 -- 2. Red-green dependency check: if all deps are verified and unchanged, stay GREEN!
-                if not (any-dep-changed db metas cur-rev (metadata.meta-deps) (metadata.meta-verified-at)) then
+                if bool/not (any-dep-changed db metas cur-rev (metadata.meta-deps) (metadata.meta-verified-at)) then
                   case payload-cache-get payloads k of
                     Some cached -> do
                       _ <- str-table-insert metas k (MemoMeta (metadata.meta-value-hash) cur-rev (metadata.meta-changed-at) (metadata.meta-durability) (metadata.meta-deps))
@@ -520,7 +522,7 @@ recompute-singleflight: forall r a.
   -> String
   -> U64
   -> Option MemoMeta
-  -> ( [Cancel r, MVar] (a, String, List String, Durability))
+  -> ( [MVar] (a, String, list/List String, Durability))
   -> [Cancel r, MVar] QueryOutcome a
 recompute-singleflight dirty next-id metas payloads inflight k cur-rev prev compute = do
   my-id <- atomic-fetch-add next-id (1: U64) Relaxed
@@ -571,6 +573,8 @@ query-db-payload-count: forall a. QueryDb a -> [MVar] Nat
 query-db-payload-count (MkQueryDb _ _ _ _ _ _ _ _ payloads _) = payload-cache-size payloads
 
 collect-snap-entries: forall a. PayloadCache a -> List (String, MemoMeta) -> List (String, MemoMeta, Option a) -> [MVar] List (String, MemoMeta, Option a)
+  snap-entries: list/List (String, MemoMeta, Option a),
+collect-snap-entries: forall a. ConcurrentLru String a -> list/List (String, MemoMeta) -> list/List (String, MemoMeta, Option a) -> [MVar] list/List (String, MemoMeta, Option a)
 collect-snap-entries payloads items acc = case items of
   [] -> acc
   (k, metadata) : rest -> do

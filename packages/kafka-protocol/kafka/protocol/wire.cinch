@@ -5,14 +5,16 @@
 -- `Result WireError` diagnostics. All fixed-width integers use big-endian
 -- (network byte order) as specified by the Apache Kafka protocol.
 
+import data/string as string
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (get-u8, len)
 import data/bytes-builder
 import data/core
 import data/machine
 import data/nat
 import data/result
-import data/string
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 
 export WireError, WireUnexpectedEof, WireVarintOverflow, WireInvalidUtf8
 export WireInvalidLength, WireUnsupportedVersion, WireInvalidData
@@ -42,14 +44,14 @@ data WireError
 
 wire-error-message: WireError -> String
 wire-error-message err = case err of
-  WireUnexpectedEof msg -> string-concat "wire unexpected EOF: " msg
-  WireVarintOverflow msg -> string-concat "wire varint overflow: " msg
-  WireInvalidUtf8 msg -> string-concat "wire invalid UTF-8: " msg
-  WireInvalidLength msg -> string-concat "wire invalid length: " msg
+  WireUnexpectedEof msg -> concat "wire unexpected EOF: " msg
+  WireVarintOverflow msg -> concat "wire varint overflow: " msg
+  WireInvalidUtf8 msg -> concat "wire invalid UTF-8: " msg
+  WireInvalidLength msg -> concat "wire invalid length: " msg
   WireUnsupportedVersion msg ver ->
-    string-concat (string-concat "wire unsupported version " (string-from-i64 (i16-to-i64 ver)))
-      (string-concat " for " msg)
-  WireInvalidData msg -> string-concat "wire invalid data: " msg
+    concat (concat "wire unsupported version " (string/from-i64 (i16-to-i64 ver)))
+      (concat " for " msg)
+  WireInvalidData msg -> concat "wire invalid data: " msg
 
 -- ---------------------------------------------------------------------------
 -- Linear BytesBuilder writers
@@ -156,8 +158,8 @@ run-wire-put-with f x = bb-finish (f (bb-with-capacity 64) x)
 
 get-u8: Bytes -> I64 -> I64 -> Result WireError (U8, I64)
 get-u8 buf pos end =
-  if 0 <= pos && pos < end && end <= bytes-len-i64 buf then
-    Ok (bytes-get-u8-at buf pos, wrapping-add-i64 pos 1)
+  if 0 <= pos && pos < end && end <= len-i64 buf then
+    Ok (get-u8-at buf pos, wrapping-add-i64 pos 1)
   else
     Err (WireUnexpectedEof "u8")
 
@@ -173,11 +175,11 @@ get-i8 buf pos end = case get-u8 buf pos end of
 
 get-u16-be: Bytes -> I64 -> I64 -> Result WireError (U16, I64)
 get-u16-be buf pos end =
-  if 0 <= pos && 0 <= end && end <= bytes-len-i64 buf then
+  if 0 <= pos && 0 <= end && end <= len-i64 buf then
     let p1 = wrapping-add-i64 pos 1 in
     if pos < end && 0 <= p1 && p1 < end then
-      let b0 = u8-to-u16 (bytes-get-u8-at buf pos) in
-      let b1 = u8-to-u16 (bytes-get-u8-at buf p1) in
+      let b0 = u8-to-u16 (get-u8-at buf pos) in
+      let b1 = u8-to-u16 (get-u8-at buf p1) in
       let val = bit-or-u16 (wrapping-shl-u16 b0 8) b1 in
       Ok (val, wrapping-add-i64 pos 2)
     else
@@ -193,10 +195,10 @@ get-i16-be buf pos end = case get-u16-be buf pos end of
 get-u32-be: Bytes -> I64 -> I64 -> Result WireError (U32, I64)
 get-u32-be buf pos end =
   if 0 <= pos && 0 <= end then
-    let npos = nat-from-i64 pos in
-    let nend = nat-from-i64 end in
-    if npos + 4 <= nend && nend <= bytes-len buf then
-      let le = bytes-load-le32 buf npos in
+    let npos = from-i64 pos in
+    let nend = from-i64 end in
+    if npos + 4 <= nend && nend <= bytes/len buf then
+      let le = load-le32 buf npos in
       Ok (swap-bytes-u32 le, wrapping-add-i64 pos 4)
     else
       Err (WireUnexpectedEof "u32")
@@ -211,10 +213,10 @@ get-i32-be buf pos end = case get-u32-be buf pos end of
 get-u64-be: Bytes -> I64 -> I64 -> Result WireError (U64, I64)
 get-u64-be buf pos end =
   if 0 <= pos && 0 <= end then
-    let npos = nat-from-i64 pos in
-    let nend = nat-from-i64 end in
-    if npos + 8 <= nend && nend <= bytes-len buf then
-      let le = bytes-load-le64 buf npos in
+    let npos = from-i64 pos in
+    let nend = from-i64 end in
+    if npos + 8 <= nend && nend <= bytes/len buf then
+      let le = load-le64 buf npos in
       Ok (swap-bytes-u64 le, wrapping-add-i64 pos 8)
     else
       Err (WireUnexpectedEof "u64")
@@ -233,8 +235,8 @@ get-f64-be buf pos end = case get-u64-be buf pos end of
 
 get-uvarint-loop: Bytes -> I64 -> I64 -> U32 -> U32 -> Result WireError (U32, I64)
 get-uvarint-loop buf pos end shift acc =
-  if 0 <= pos && pos < end && end <= bytes-len-i64 buf then
-    let b = bytes-get-u8-at buf pos in
+  if 0 <= pos && pos < end && end <= len-i64 buf then
+    let b = get-u8-at buf pos in
     let next-pos = wrapping-add-i64 pos 1 in
     if eq-u32 shift 28 && gt-u8 b 15 then
       Err (WireVarintOverflow "uvarint exceeds 32 bits")
@@ -263,8 +265,8 @@ get-varint buf pos end = case get-uvarint buf pos end of
 
 get-uvarlong-loop: Bytes -> I64 -> I64 -> U32 -> U64 -> Result WireError (U64, I64)
 get-uvarlong-loop buf pos end shift acc =
-  if 0 <= pos && pos < end && end <= bytes-len-i64 buf then
-    let b = bytes-get-u8-at buf pos in
+  if 0 <= pos && pos < end && end <= len-i64 buf then
+    let b = get-u8-at buf pos in
     let next-pos = wrapping-add-i64 pos 1 in
     if eq-u32 shift 63 && gt-u8 b 1 then
       Err (WireVarintOverflow "uvarlong exceeds 64 bits")
@@ -296,13 +298,13 @@ get-raw-bytes buf pos end len =
   if len < 0 then
     Err (WireInvalidLength "negative raw bytes length")
   else if eq-i64 len 0 then
-    Ok (bytes-new 0, pos)
-  else if 0 <= pos && pos <= end && end <= bytes-len-i64 buf && le-i64 len (wrapping-sub-i64 end pos) then
-    let nlen = nat-from-i64 len in
-    let npos = nat-from-i64 pos in
-    let out = bytes-new nlen in
-    if npos + nlen <= bytes-len buf && nlen <= bytes-len out then
-      let _ = bytes-copy-range out buf 0 npos nlen in
+    Ok (new 0, pos)
+  else if 0 <= pos && pos <= end && end <= len-i64 buf && le-i64 len (wrapping-sub-i64 end pos) then
+    let nlen = from-i64 len in
+    let npos = from-i64 pos in
+    let out = new nlen in
+    if npos + nlen <= bytes/len buf && nlen <= bytes/len out then
+      let _ = copy-range out buf 0 npos nlen in
       Ok (out, wrapping-add-i64 pos len)
     else
       Err (WireUnexpectedEof "raw bytes")
@@ -315,4 +317,4 @@ run-wire-get-range reader buf start end = case reader buf start end of
   Ok (v, _) -> Ok v
 
 run-wire-get: forall a. (Bytes -> I64 -> I64 -> Result WireError (a, I64)) -> Bytes -> Result WireError a
-run-wire-get reader buf = run-wire-get-range reader buf 0 (bytes-len-i64 buf)
+run-wire-get reader buf = run-wire-get-range reader buf 0 (len-i64 buf)

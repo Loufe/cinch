@@ -12,6 +12,9 @@
 -- All state transitions are pure and immutable; callers supply explicit entropy and
 -- timestamps and drive network I/O externally (see `Effect.Tls` for sockets).
 
+import data/nat as nat
+import data/string as string
+import data/bytes as bytes
 import crypto/aes
 import crypto/chacha20-poly1305
 import crypto/cipher
@@ -29,16 +32,16 @@ import crypto/tls/kernel
 import crypto/x25519
 import crypto/x509
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/bytes/build
-import data/int
+import data/int hiding (rem)
 import data/list
 import data/machine
-import data/nat
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/net-ip
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice, empty)
 import text/pem
 import text/sha256
 import text/sha512
@@ -403,7 +406,7 @@ tls-alert-code alert = case alert of
   AlertUnrecognizedName -> 112
   AlertCertificateRequired -> 116
   AlertNoApplicationProtocol -> 120
-  AlertOther n -> nat-rem n 256
+  AlertOther n -> nat/rem n 256
 
 -- | Decode an 8-bit wire alert description code into a `TlsAlert`.
 tls-alert-from-code: Nat -> TlsAlert
@@ -459,7 +462,7 @@ tls-alert-message alert = case alert of
   AlertUnrecognizedName -> "unrecognized name"
   AlertCertificateRequired -> "certificate required"
   AlertNoApplicationProtocol -> "no application protocol"
-  AlertOther n -> string-concat "alert " (nat-to-string n)
+  AlertOther n -> string/concat "alert " (nat-to-string n)
 
 -- | Structured errors returned by TLS 1.3 key schedule, record, and handshake operations.
 data TlsError
@@ -503,10 +506,10 @@ data TlsError
 -- | Render a readable diagnostic for a `TlsError`.
 tls-error-message: TlsError -> String
 tls-error-message err = case err of
-  TlsProtocolError alert msg -> string-concat "tls: " (string-concat (tls-alert-message alert) (string-concat ": " msg))
-  TlsAlertReceived alert -> string-concat "tls: peer alert: " (tls-alert-message alert)
+  TlsProtocolError alert msg -> string/concat "tls: " (string/concat (tls-alert-message alert) (string/concat ": " msg))
+  TlsAlertReceived alert -> string/concat "tls: peer alert: " (tls-alert-message alert)
   TlsBadRecordMac -> "tls: bad record MAC"
-  TlsRecordOverflow n -> string-concat "tls: record overflow (" (string-concat (nat-to-string n) " bytes)")
+  TlsRecordOverflow n -> string/concat "tls: record overflow (" (string/concat (nat-to-string n) " bytes)")
   TlsSeqOverflow -> "tls: record sequence number limit reached"
   TlsUnsupportedVersion -> "tls: peer does not support an enabled TLS version"
   TlsDowngradeDetected -> "tls: RFC 8446 downgrade sentinel detected in ServerHello"
@@ -515,12 +518,12 @@ tls-error-message err = case err of
   TlsNoCommonSignatureScheme -> "tls: no common signature scheme"
   TlsBadSignature -> "tls: invalid CertificateVerify signature"
   TlsVerifyDataMismatch -> "tls: invalid Finished verify_data"
-  TlsCertVerifyFailed xe -> string-concat "tls: certificate verification failed: " (x509-error-message xe)
-  TlsInvalidConfig msg -> string-concat "tls: invalid configuration: " msg
-  TlsInvalidEntropy n -> string-concat "tls: expected at least 32 entropy bytes, got " (nat-to-string n)
+  TlsCertVerifyFailed xe -> string/concat "tls: certificate verification failed: " (x509-error-message xe)
+  TlsInvalidConfig msg -> string/concat "tls: invalid configuration: " msg
+  TlsInvalidEntropy n -> string/concat "tls: expected at least 32 entropy bytes, got " (nat-to-string n)
   TlsHandshakeNotComplete -> "tls: handshake not complete"
   TlsConnectionClosed -> "tls: connection closed"
-  TlsKeyExchangeFailed msg -> string-concat "tls: key exchange failed: " msg
+  TlsKeyExchangeFailed msg -> string/concat "tls: key exchange failed: " msg
 
 -- | Map a `TlsError` to the RFC 8446 alert description suitable for notifying a peer.
 tls-error-alert: TlsError -> TlsAlert
@@ -602,7 +605,7 @@ decode-private-key-pem: Bytes -> Result TlsError PrivateKey
 decode-private-key-pem raw = case pem-decode raw of
   (None, _) -> Err (TlsInvalidConfig "private key PEM contains no PEM block")
   (Some blk, rest) ->
-    let btype = (case string-from-bytes (pem-block-type blk) of Some s -> s; None -> "") in
+    let btype = (case from-bytes (pem-block-type blk) of Some s -> s; None -> "") in
     let der = pem-block-bytes blk in
     if btype == "PRIVATE KEY" then
       case parse-pkcs8-private-key der of
@@ -618,8 +621,8 @@ decode-private-key-pem raw = case pem-decode raw of
       case parse-pkcs1-private-key der of
         Ok k -> Ok (PrivRsa k)
         Err xe -> Err (TlsCertVerifyFailed xe)
-    else if bytes-len rest > 0 then decode-private-key-pem rest
-    else Err (TlsInvalidConfig (string-concat "unsupported private key PEM block: " btype))
+    else if bytes/len rest > 0 then decode-private-key-pem rest
+    else Err (TlsInvalidConfig (string/concat "unsupported private key PEM block: " btype))
 
 -- | Futureproof feature and cryptographic hardening policy for TLS connections.
 data TlsFeaturePolicy = {
@@ -1104,7 +1107,7 @@ tls-config-validate cfg =
         Cons _ _ -> case sigs of
           Nil -> Err (TlsInvalidConfig "signature schemes list cannot be empty")
           Cons _ _ ->
-            let key-size = bytes-len (tls-config-session-ticket-key cfg) in
+            let key-size = bytes/len (tls-config-session-ticket-key cfg) in
             if key-size /= 0 && key-size /= 32 then
               Err (TlsInvalidConfig "session ticket key must be 32 bytes")
             else if not (all-versions-have-suites vers suites) then
@@ -1219,21 +1222,21 @@ tls-tkm-rx-seq m = case m of MkTlsTrafficKeyMaterial _ _ _ _ _ _ _ _ _ seq -> se
 
 -- | Empty byte buffer with unrefined `Bytes` type.
 empty-bytes: Bytes
-empty-bytes = bytes-new 0
+empty-bytes = new 0
 
 -- | Read a byte at index `i`, or `0` past the end.
 at: Bytes -> Nat -> Nat
-at buf i = if i < bytes-len buf then bytes-get buf i else 0
+at buf i = if i < bytes/len buf then get buf i else 0
 
 -- | Copy slice `[start, stop)` into a fresh byte buffer.
 slice: Bytes -> Nat -> Nat -> Bytes
 slice buf start stop =
-  if start <= stop && stop <= bytes-len buf then
+  if start <= stop && stop <= bytes/len buf then
     let len = stop - start in
-    let out = bytes-new len in
-    let u = bytes-copy-range out buf 0 start len in
+    let out = new len in
+    let u = copy-range out buf 0 start len in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Saturating natural subtraction.
 sub-sat: Nat -> Nat -> Nat
@@ -1241,58 +1244,58 @@ sub-sat a b = if b <= a then a - b else 0
 
 -- | Convert a natural number modulo 256 to `U8`.
 nat-u8: Nat -> U8
-nat-u8 n = wrapping-i64-to-u8 (nat-to-i64 (nat-rem n 256))
+nat-u8 n = wrapping-i64-to-u8 (nat/to-i64 (nat/rem n 256))
 
 -- | Encode a single byte from a natural value modulo 256.
 u8-byte: Nat -> Bytes
-u8-byte n = bytes-from-u8s [nat-u8 n]
+u8-byte n = from-u8s [nat-u8 n]
 
 -- | Encode a 16-bit big-endian unsigned integer.
 u16-be: Nat -> Bytes
-u16-be n = bytes-from-u8s [nat-u8 (nat-div n 256), nat-u8 n]
+u16-be n = from-u8s [nat-u8 (nat/div n 256), nat-u8 n]
 
 -- | Encode a 24-bit big-endian unsigned integer.
 u24-be: Nat -> Bytes
-u24-be n = bytes-from-u8s [nat-u8 (nat-div n 65536), nat-u8 (nat-div n 256), nat-u8 n]
+u24-be n = from-u8s [nat-u8 (nat/div n 65536), nat-u8 (nat/div n 256), nat-u8 n]
 
 -- | Encode a 64-bit big-endian unsigned integer.
 u64-be: Nat -> Bytes
 u64-be n =
-  let out = bytes-new 8 in
+  let out = new 8 in
   let u = put-u64-be out 7 n in
   out
 
 -- | Fill big-endian bytes of a 64-bit value from least-significant to most-significant.
 put-u64-be: Bytes -> Nat -> Nat -> Unit
 put-u64-be out idx v =
-  let s = if idx < bytes-len out then bytes-set out idx (nat-rem v 256) else () in
+  let s = if idx < bytes/len out then set out idx (nat/rem v 256) else () in
   if idx == 0 then ()
-  else put-u64-be out (sub-sat idx 1) (nat-div v 256)
+  else put-u64-be out (sub-sat idx 1) (nat/div v 256)
 
 -- | Decode a 16-bit big-endian unsigned integer at offset `pos`.
 read-u16-be: Bytes -> Nat -> Nat
-read-u16-be buf pos = nat-add (nat-mul (at buf pos) 256) (at buf (pos + 1))
+read-u16-be buf pos = nat/add (nat/mul (at buf pos) 256) (at buf (pos + 1))
 
 -- | Decode a 24-bit big-endian unsigned integer at offset `pos`.
 read-u24-be: Bytes -> Nat -> Nat
 read-u24-be buf pos =
-  nat-add (nat-mul (at buf pos) 65536) (nat-add (nat-mul (at buf (pos + 1)) 256) (at buf (pos + 2)))
+  nat/add (nat/mul (at buf pos) 65536) (nat/add (nat/mul (at buf (pos + 1)) 256) (at buf (pos + 2)))
 
 -- | Prefix `b` with an 8-bit big-endian length.
 vec-u8: Bytes -> Bytes
-vec-u8 b = bytes-concat [u8-byte (bytes-len b), b]
+vec-u8 b = bytes-concat [u8-byte (bytes/len b), b]
 
 -- | Prefix `b` with a 16-bit big-endian length.
 vec-u16: Bytes -> Bytes
-vec-u16 b = bytes-concat [u16-be (bytes-len b), b]
+vec-u16 b = bytes-concat [u16-be (bytes/len b), b]
 
 -- | Prefix `b` with a 24-bit big-endian length.
 vec-u24: Bytes -> Bytes
-vec-u24 b = bytes-concat [u24-be (bytes-len b), b]
+vec-u24 b = bytes-concat [u24-be (bytes/len b), b]
 
 -- | Exact byte-buffer equality.
 bytes-eq: Bytes -> Bytes -> Bool
-bytes-eq a b = eq-i64 (bytes-compare a b) 0
+bytes-eq a b = eq-i64 (compare a b) 0
 
 -- | Check whether a `Nat` appears in a `List Nat`.
 nat-in-list: Nat -> List Nat -> Bool
@@ -1355,8 +1358,8 @@ rev-list xs = rev-acc xs Nil
 -- | Concatenate byte chunks in order.
 join2: Bytes -> Bytes -> Bytes
 join2 a b =
-  if bytes-len a == 0 then b
-  else if bytes-len b == 0 then a
+  if bytes/len a == 0 then b
+  else if bytes/len b == 0 then a
   else bytes-concat [a, b]
 
 -- | Return `True` if `host` is a literal IPv4 or IPv6 address (which RFC 6066 excludes from SNI).
@@ -1430,7 +1433,7 @@ transcript-digest hash = case hash of
 -- | RFC 2104 HMAC-SHA-384 with 128-byte block size.
 hmac-sha384: Bytes -> Bytes -> Bytes
 hmac-sha384 key message =
-  let k = if bytes-len key > 128 then sha384-sum key else key in
+  let k = if bytes/len key > 128 then sha384-sum key else key in
   let inner = xor-pad128 k 54 in
   let outer = xor-pad128 k 92 in
   sha384-sum (bytes-concat [outer, sha384-sum (bytes-concat [inner, message])])
@@ -1438,7 +1441,7 @@ hmac-sha384 key message =
 -- | Produce a 128-byte zero-padded key block XORed with constant byte `c`.
 xor-pad128: Bytes -> Nat -> Bytes
 xor-pad128 key c =
-  let out = bytes-new 128 in
+  let out = new 128 in
   let u = xor-pad128-from key (nat-u8 c) out 0 in
   out
 
@@ -1448,7 +1451,7 @@ xor-pad128-from key cu out i =
   if i >= 128 then ()
   else
     let v = u8-to-nat (bit-xor-u8 (nat-u8 (at key i)) cu) in
-    let s = if i < bytes-len out then bytes-set out i v else () in
+    let s = if i < bytes/len out then set out i v else () in
     xor-pad128-from key cu out (i + 1)
 
 -- | Compute HMAC using the cipher suite's hash function.
@@ -1469,7 +1472,7 @@ suite-kdf-prf suite =
 -- | RFC 5869 `HKDF-Extract(salt, ikm)` using the cipher suite's hash function.
 tls-hkdf-extract: TlsCipherSuite -> Bytes -> Bytes -> Bytes
 tls-hkdf-extract suite salt ikm =
-  if bytes-len salt == 0 then suite-hmac suite (bytes-new (suite-hash-len suite)) ikm
+  if bytes/len salt == 0 then suite-hmac suite (new (suite-hash-len suite)) ikm
   else suite-hmac suite salt ikm
 
 -- | Pack the RFC 8446 §7.1 `HkdfLabel` length-prefix header `(out_len, label_len, context_len)`
@@ -1493,39 +1496,39 @@ tls-hkdf-label-header-injective l1 n1 c1 l2 n2 c2 h = by bv_decide
 
 -- | Encode the complete RFC 8446 HkdfLabel, including the "tls13 " prefix.
 #[inline(always)]
-tls-hkdf-label-encode: (bytes-len label <= 249, bytes-len context <= 255) =>
+tls-hkdf-label-encode: (bytes/len label <= 249, bytes/len context <= 255) =>
   (out-len: U16) -> (label: Bytes) -> (context: Bytes) -> Nat -> Bytes
 tls-hkdf-label-encode out-len label context extra = do
   let
-    n = 6 + bytes-len label
-    m = bytes-len context
+    n = 6 + bytes/len label
+    m = bytes/len context
     hdr = tls-hkdf-label-header-u32 out-len (nat-u8 n) (nat-u8 m)
     size = 4 + n + m
-    out = bytes-new (4 + n + m + extra)
-  bytes-set-u8 out 0 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 24))
-  bytes-set-u8 out 1 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 16))
-  bytes-set-u8 out 2 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 8))
-  bytes-store-le32 out 3 0x31736c74
-  bytes-set out 7 51
-  bytes-set out 8 32
-  bytes-copy-range out label 9 0 (bytes-len label)
-  bytes-set-u8 out (3 + n) (wrapping-u32-to-u8 hdr)
-  bytes-copy-range out context (4 + n) 0 m
+    out = new (4 + n + m + extra)
+  set-u8 out 0 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 24))
+  set-u8 out 1 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 16))
+  set-u8 out 2 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 8))
+  store-le32 out 3 0x31736c74
+  set out 7 51
+  set out 8 32
+  copy-range out label 9 0 (bytes/len label)
+  set-u8 out (3 + n) (wrapping-u32-to-u8 hdr)
+  copy-range out context (4 + n) 0 m
   -- For a single block RFC 5869 needs only HMAC(secret, info || 0x01).
-  if size < bytes-len out then bytes-set out size 1 else ()
+  if size < bytes/len out then set out size 1 else ()
   out
 
 -- | RFC 8446 section 7.1 `HKDF-Expand-Label(secret, label, context, length)`.
 tls-hkdf-expand-label: TlsCipherSuite -> Bytes -> String -> Bytes -> Nat -> Result TlsError Bytes
 tls-hkdf-expand-label suite secret label context out-len =
-  let label-bytes = string-to-bytes label in
-  if bytes-len label-bytes > 249 || bytes-len context > 255 || out-len > 65535 then
+  let label-bytes = to-bytes label in
+  if bytes/len label-bytes > 249 || bytes/len context > 255 || out-len > 65535 then
     Err (TlsProtocolError AlertInternalError "HKDF label or context exceeds RFC 8446 bounds")
   else
     let
       width = suite-hash-len suite
-      one-block = out-len <= width && bytes-len secret >= width
-      info = tls-hkdf-label-encode (wrapping-i64-to-u16 (nat-to-i64 out-len)) label-bytes context (if one-block then 1 else 0)
+      one-block = out-len <= width && bytes/len secret >= width
+      info = tls-hkdf-label-encode (wrapping-i64-to-u16 (nat/to-i64 out-len)) label-bytes context (if one-block then 1 else 0)
     in if one-block then
       let digest = suite-hmac suite secret info in
       Ok (if out-len == width then digest else slice digest 0 out-len)
@@ -1541,7 +1544,7 @@ tls-derive-secret suite secret label transcript-hash =
 -- | Derive the `(key, iv)` pair from a TLS 1.3 traffic secret (RFC 8446 section 7.3).
 tls-traffic-keys: TlsCipherSuite -> Bytes -> Result TlsError (Bytes, Bytes)
 tls-traffic-keys suite secret =
-  let empty = bytes-new 0 in
+  let empty = new 0 in
   case tls-hkdf-expand-label suite secret "key" empty (suite-key-len suite) of
     Err e -> Err e
     Ok k -> case tls-hkdf-expand-label suite secret "iv" empty 12 of
@@ -1551,19 +1554,19 @@ tls-traffic-keys suite secret =
 -- | Compute the RFC 8446 section 4.4.4 `Finished` verify_data from a traffic secret and transcript hash.
 tls-finished-verify-data: TlsCipherSuite -> Bytes -> Bytes -> Result TlsError Bytes
 tls-finished-verify-data suite base-secret transcript-hash =
-  case tls-hkdf-expand-label suite base-secret "finished" (bytes-new 0) (suite-hash-len suite) of
+  case tls-hkdf-expand-label suite base-secret "finished" (new 0) (suite-hash-len suite) of
     Err e -> Err e
     Ok fin-key -> Ok (suite-hmac suite fin-key transcript-hash)
 
 -- | Advance an application traffic secret via `HKDF-Expand-Label(secret, "traffic upd", "", Hash.length)`.
 tls-update-traffic-secret: TlsCipherSuite -> Bytes -> Result TlsError Bytes
 tls-update-traffic-secret suite secret =
-  tls-hkdf-expand-label suite secret "traffic upd" (bytes-new 0) (suite-hash-len suite)
+  tls-hkdf-expand-label suite secret "traffic upd" (new 0) (suite-hash-len suite)
 
 -- | Derive RFC 8446 section 7.5 TLS-Exporter keying material from an exporter master secret.
 tls-export-keying-material: TlsCipherSuite -> Bytes -> String -> Bytes -> Nat -> Result TlsError Bytes
 tls-export-keying-material suite exporter-secret label context out-len =
-  let empty-hash = suite-hash suite (bytes-new 0) in
+  let empty-hash = suite-hash suite (new 0) in
   case tls-hkdf-expand-label suite exporter-secret label empty-hash (suite-hash-len suite) of
     Err e -> Err e
     Ok derived ->
@@ -1573,7 +1576,7 @@ tls-export-keying-material suite exporter-secret label context out-len =
 -- | Derive the handshake secret and both handshake traffic secrets from an ECDHE shared secret and `H(CH..SH)`.
 derive-handshake-secrets: TlsCipherSuite -> Bytes -> Bytes -> Result TlsError (Bytes, Bytes, Bytes)
 derive-handshake-secrets suite shared-secret ch-sh-hash =
-  derive-handshake-secrets-from suite (bytes-new (suite-hash-len suite)) shared-secret ch-sh-hash
+  derive-handshake-secrets-from suite (new (suite-hash-len suite)) shared-secret ch-sh-hash
 
 -- | The same derivation with a pre-shared key as the input of the early
 -- secret (RFC 8446 section 7.1). A handshake without one uses a hash length
@@ -1581,7 +1584,7 @@ derive-handshake-secrets suite shared-secret ch-sh-hash =
 derive-handshake-secrets-from: TlsCipherSuite -> Bytes -> Bytes -> Bytes -> Result TlsError (Bytes, Bytes, Bytes)
 derive-handshake-secrets-from suite psk shared-secret ch-sh-hash =
   let
-    zeros = bytes-new (suite-hash-len suite)
+    zeros = new (suite-hash-len suite)
     empty-hash = suite-hash suite empty-bytes
     early = tls-hkdf-extract suite zeros psk
   in case tls-derive-secret suite early "derived" empty-hash of
@@ -1598,7 +1601,7 @@ derive-handshake-secrets-from suite psk shared-secret ch-sh-hash =
 derive-application-secrets: TlsCipherSuite -> Bytes -> Bytes -> Result TlsError (Bytes, Bytes, Bytes, Bytes)
 derive-application-secrets suite hs-secret ch-sf-hash =
   let
-    zeros = bytes-new (suite-hash-len suite)
+    zeros = new (suite-hash-len suite)
     empty-hash = suite-hash suite empty-bytes
   in case tls-derive-secret suite hs-secret "derived" empty-hash of
     Err e -> Err e
@@ -1624,22 +1627,22 @@ p-hash-loop use-sha384 secret seed prev-a produced out-len acc =
   else
     let next-a = if use-sha384 then hmac-sha384 secret prev-a else hmac-tag (hmac-key HmacSha256 secret) prev-a in
     let block = if use-sha384 then hmac-sha384 secret (join2 next-a seed) else hmac-tag (hmac-key HmacSha256 secret) (join2 next-a seed) in
-    p-hash-loop use-sha384 secret seed next-a (produced + bytes-len block) out-len (Cons block acc)
+    p-hash-loop use-sha384 secret seed next-a (produced + bytes/len block) out-len (Cons block acc)
 
 -- | RFC 5246 section 5 TLS 1.2 PRF with HMAC-SHA-256 (`P_SHA256(secret, label || seed)`).
 tls12-prf-sha256: Bytes -> String -> Bytes -> Nat -> Bytes
 tls12-prf-sha256 secret label seed out-len =
-  if out-len == 0 then bytes-new 0
+  if out-len == 0 then new 0
   else
-    let full-seed = join2 (string-to-bytes label) seed in
+    let full-seed = join2 (to-bytes label) seed in
     p-hash-loop False secret full-seed full-seed 0 out-len Nil
 
 -- | RFC 5246 section 5 TLS 1.2 PRF with HMAC-SHA-384 (`P_SHA384(secret, label || seed)`).
 tls12-prf-sha384: Bytes -> String -> Bytes -> Nat -> Bytes
 tls12-prf-sha384 secret label seed out-len =
-  if out-len == 0 then bytes-new 0
+  if out-len == 0 then new 0
   else
-    let full-seed = join2 (string-to-bytes label) seed in
+    let full-seed = join2 (to-bytes label) seed in
     p-hash-loop True secret full-seed full-seed 0 out-len Nil
 
 -- | Dispatch the RFC 5246 TLS 1.2 PRF matching the cipher suite's hash function.
@@ -1679,7 +1682,7 @@ tls12-finished-verify-data suite master is-server transcript-hash =
 tls12-export-keying-material: TlsCipherSuite -> Bytes -> Bytes -> Bytes -> String -> Bytes -> Nat -> Bytes
 tls12-export-keying-material suite master ch-rand sh-rand label context out-len =
   let base-seed = join2 ch-rand sh-rand in
-  let seed = if bytes-len context == 0 then base-seed else bytes-concat [base-seed, u16-be (bytes-len context), context] in
+  let seed = if bytes/len context == 0 then base-seed else bytes-concat [base-seed, u16-be (bytes/len context), context] in
   tls12-prf suite master label seed out-len
 
 -- ---------------------------------------------------------------------
@@ -1703,7 +1706,7 @@ tls-max-record-seq = 18446744073709551615
 tls-record-nonce: Bytes -> Nat -> Bytes
 tls-record-nonce iv seq =
   let seq-be = u64-be seq in
-  let out = bytes-new 12 in
+  let out = new 12 in
   let u = fill-nonce out iv seq-be 0 in
   out
 
@@ -1714,7 +1717,7 @@ fill-nonce out iv seq-be i =
   else
     let v = (if i < 4 then at iv i
       else u8-to-nat (bit-xor-u8 (nat-u8 (at iv i)) (nat-u8 (at seq-be (sub-sat i 4))))) in
-    let s = if i < bytes-len out then bytes-set out i (nat-rem v 256) else () in
+    let s = if i < bytes/len out then set out i (nat/rem v 256) else () in
     fill-nonce out iv seq-be (i + 1)
 
 -- | Active AEAD traffic key state for one direction (read or write).
@@ -1739,7 +1742,7 @@ make-traffic-cipher suite secret = case tls-traffic-keys suite secret of
 -- | Construct an active TLS 1.2 `TlsTrafficCipher` from a cipher suite, key, fixed IV, and starting sequence number.
 make-traffic-cipher-tls12: TlsCipherSuite -> Bytes -> Bytes -> Nat -> Result TlsError TlsTrafficCipher
 make-traffic-cipher-tls12 suite key fixed-iv seq =
-  if bytes-len key /= suite-key-len suite || bytes-len fixed-iv /= suite-tls12-iv-len suite then
+  if bytes/len key /= suite-key-len suite || bytes/len fixed-iv /= suite-tls12-iv-len suite then
     Err (TlsInvalidConfig "invalid TLS 1.2 traffic key or IV length")
   else if suite-is-chacha20 suite then
     Ok (TrafficAead12 suite key None fixed-iv seq)
@@ -1759,7 +1762,7 @@ update-traffic-cipher tc = case tc of
 -- | Build the 13-byte TLS 1.2 AEAD additional data: `seq (8B BE) || type (1B) || 0x03 0x03 || plaintext_len (2B BE)`.
 tls12-aead-aad: Nat -> Nat -> Nat -> Bytes
 tls12-aead-aad seq ctype pt-len =
-  bytes-concat [u64-be seq, bytes-from-u8s [nat-u8 ctype, 3, 3], u16-be pt-len]
+  bytes-concat [u64-be seq, from-u8s [nat-u8 ctype, 3, 3], u16-be pt-len]
 
 -- | Seal a plaintext record with a cached `TlsTrafficCipher`, returning the updated cipher and wire record.
 seal-with-cipher: TlsTrafficCipher -> Nat -> Bytes -> Result TlsError (TlsTrafficCipher, Bytes)
@@ -1769,11 +1772,11 @@ seal-with-cipher tc inner-type plaintext = case tc of
     if seq >= tls-max-record-seq then Err TlsSeqOverflow
     else if inner-type == 0 || inner-type > 255 then
       Err (TlsProtocolError AlertInternalError "invalid inner record content type")
-    else if bytes-len plaintext > tls-record-max-plaintext then Err (TlsRecordOverflow (bytes-len plaintext))
+    else if bytes/len plaintext > tls-record-max-plaintext then Err (TlsRecordOverflow (bytes/len plaintext))
     else
       let inner = bytes-concat [plaintext, u8-byte inner-type] in
-      let ct-len = bytes-len inner + 16 in
-      let aad = bytes-concat [bytes-from-u8s [23, 3, 3], u16-be ct-len] in
+      let ct-len = bytes/len inner + 16 in
+      let aad = bytes-concat [from-u8s [23, 3, 3], u16-be ct-len] in
       let nonce = tls-record-nonce iv seq in
       case aead-seal-cached suite key maybe-gcm nonce inner aad of
         Err e -> Err e
@@ -1784,16 +1787,16 @@ seal-with-cipher tc inner-type plaintext = case tc of
     if seq >= tls-max-record-seq then Err TlsSeqOverflow
     else if inner-type == 0 || inner-type > 255 then
       Err (TlsProtocolError AlertInternalError "invalid record content type")
-    else if bytes-len plaintext > tls-record-max-plaintext then Err (TlsRecordOverflow (bytes-len plaintext))
+    else if bytes/len plaintext > tls-record-max-plaintext then Err (TlsRecordOverflow (bytes/len plaintext))
     else
-      let pt-len = bytes-len plaintext in
+      let pt-len = bytes/len plaintext in
       let aad = tls12-aead-aad seq inner-type pt-len in
       if suite-is-chacha20 suite then
         let nonce = tls-record-nonce fixed-iv seq in
         case aead-seal-cached suite key maybe-gcm nonce plaintext aad of
           Err e -> Err e
           Ok ct ->
-            let hdr = bytes-concat [bytes-from-u8s [nat-u8 inner-type, 3, 3], u16-be (bytes-len ct)] in
+            let hdr = bytes-concat [from-u8s [nat-u8 inner-type, 3, 3], u16-be (bytes/len ct)] in
             let next-tc = TrafficAead12 suite key maybe-gcm fixed-iv (seq + 1) in
             Ok (next-tc, bytes-concat [hdr, ct])
       else
@@ -1803,7 +1806,7 @@ seal-with-cipher tc inner-type plaintext = case tc of
           Err e -> Err e
           Ok ct ->
             let wire-body = join2 explicit-nonce ct in
-            let hdr = bytes-concat [bytes-from-u8s [nat-u8 inner-type, 3, 3], u16-be (bytes-len wire-body)] in
+            let hdr = bytes-concat [from-u8s [nat-u8 inner-type, 3, 3], u16-be (bytes/len wire-body)] in
             let next-tc = TrafficAead12 suite key maybe-gcm fixed-iv (seq + 1) in
             Ok (next-tc, bytes-concat [hdr, wire-body])
 
@@ -1813,18 +1816,18 @@ open-with-cipher tc aad ct = case tc of
   TrafficPlain -> Err (TlsProtocolError AlertInternalError "decrypt requested in plaintext state")
   TrafficAead suite secret key maybe-gcm iv seq ->
     if seq >= tls-max-record-seq then Err TlsSeqOverflow
-    else if bytes-len ct < 17 then Err TlsBadRecordMac
-    else if bytes-len ct > tls-record-max-ciphertext then Err (TlsRecordOverflow (bytes-len ct))
+    else if bytes/len ct < 17 then Err TlsBadRecordMac
+    else if bytes/len ct > tls-record-max-ciphertext then Err (TlsRecordOverflow (bytes/len ct))
     else
       let nonce = tls-record-nonce iv seq in
       case aead-open-cached suite key maybe-gcm nonce ct aad of
         Err e -> Err e
         Ok inner ->
-          if bytes-len inner > 16624 then Err (TlsRecordOverflow (bytes-len inner))
+          if bytes/len inner > 16624 then Err (TlsRecordOverflow (bytes/len inner))
           else case unpad-inner-plaintext inner of
             Err e -> Err e
             Ok (inner-type, content) ->
-              if bytes-len content > tls-record-max-plaintext then Err (TlsRecordOverflow (bytes-len content))
+              if bytes/len content > tls-record-max-plaintext then Err (TlsRecordOverflow (bytes/len content))
               else
                 let next-tc = TrafficAead suite secret key maybe-gcm iv (seq + 1) in
                 Ok (next-tc, inner-type, content)
@@ -1833,9 +1836,9 @@ open-with-cipher tc aad ct = case tc of
     else
       let ctype = at aad 0 in
       if suite-is-chacha20 suite then
-        if bytes-len ct < 16 then Err TlsBadRecordMac
+        if bytes/len ct < 16 then Err TlsBadRecordMac
         else
-          let pt-len = sub-sat (bytes-len ct) 16 in
+          let pt-len = sub-sat (bytes/len ct) 16 in
           if pt-len > tls-record-max-plaintext then Err (TlsRecordOverflow pt-len)
           else
             let aad13 = tls12-aead-aad seq ctype pt-len in
@@ -1846,13 +1849,13 @@ open-with-cipher tc aad ct = case tc of
                 let next-tc = TrafficAead12 suite key maybe-gcm fixed-iv (seq + 1) in
                 Ok (next-tc, ctype, pt)
       else
-        if bytes-len ct < 24 then Err TlsBadRecordMac
+        if bytes/len ct < 24 then Err TlsBadRecordMac
         else
-          let pt-len = sub-sat (bytes-len ct) 24 in
+          let pt-len = sub-sat (bytes/len ct) 24 in
           if pt-len > tls-record-max-plaintext then Err (TlsRecordOverflow pt-len)
           else
             let explicit-nonce = slice ct 0 8 in
-            let enc-and-tag = slice ct 8 (bytes-len ct) in
+            let enc-and-tag = slice ct 8 (bytes/len ct) in
             let aad13 = tls12-aead-aad seq ctype pt-len in
             let nonce = join2 fixed-iv explicit-nonce in
             case aead-open-cached suite key maybe-gcm nonce enc-and-tag aad13 of
@@ -1890,7 +1893,7 @@ aead-open-cached suite key maybe-gcm nonce ct aad =
 -- | Strip RFC 8446 section 5.4 trailing zero padding and extract `(inner_content_type, content)`.
 unpad-inner-plaintext: Bytes -> Result TlsError (Nat, Bytes)
 unpad-inner-plaintext inner =
-  let n = bytes-len inner in
+  let n = bytes/len inner in
   if n == 0 then Err (TlsProtocolError AlertUnexpectedMessage "empty TLSInnerPlaintext")
   else find-inner-type inner (sub-sat n 1)
 
@@ -1914,29 +1917,29 @@ tls-record-seal suite key iv seq inner-type plaintext =
 -- | Open a single TLS 1.3 encrypted record (5-byte header + ciphertext + tag), returning `(inner_content_type, plaintext)`.
 tls-record-open: TlsCipherSuite -> Bytes -> Bytes -> Nat -> Bytes -> Result TlsError (Nat, Bytes)
 tls-record-open suite key iv seq wire =
-  if bytes-len wire < 22 then Err (TlsProtocolError AlertDecodeError "encrypted record too short")
+  if bytes/len wire < 22 then Err (TlsProtocolError AlertDecodeError "encrypted record too short")
   else if at wire 0 /= 23 then Err (TlsProtocolError AlertUnexpectedMessage "expected application_data outer record type")
   else if at wire 1 /= 3 || at wire 2 /= 3 then Err (TlsProtocolError AlertIllegalParameter "invalid outer record version")
   else
     let declared = read-u16-be wire 3 in
-    let body-len = sub-sat (bytes-len wire) 5 in
+    let body-len = sub-sat (bytes/len wire) 5 in
     if declared /= body-len then Err (TlsProtocolError AlertDecodeError "record length mismatch")
     else case build-one-shot-cipher suite key iv seq of
       Err e -> Err e
-      Ok tc -> case open-with-cipher tc (slice wire 0 5) (slice wire 5 (bytes-len wire)) of
+      Ok tc -> case open-with-cipher tc (slice wire 0 5) (slice wire 5 (bytes/len wire)) of
         Err e -> Err e
         Ok (_, inner-type, content) -> Ok (inner-type, content)
 
 -- | Build a one-shot TLS 1.3 `TlsTrafficCipher` for standalone `tls-record-seal` / `tls-record-open`.
 build-one-shot-cipher: TlsCipherSuite -> Bytes -> Bytes -> Nat -> Result TlsError TlsTrafficCipher
 build-one-shot-cipher suite key iv seq =
-  if bytes-len key /= suite-key-len suite || bytes-len iv /= 12 then
+  if bytes/len key /= suite-key-len suite || bytes/len iv /= 12 then
     Err (TlsInvalidConfig "invalid traffic key or IV length")
   else if suite-is-chacha20 suite then
-    Ok (TrafficAead suite (bytes-new 0) key None iv seq)
+    Ok (TrafficAead suite (new 0) key None iv seq)
   else case aes-key key of
     Err _ -> Err (TlsInvalidConfig "invalid AES key")
-    Ok ak -> Ok (TrafficAead suite (bytes-new 0) key (Some (gcm (aes-cipher ak))) iv seq)
+    Ok ak -> Ok (TrafficAead suite (new 0) key (Some (gcm (aes-cipher ak))) iv seq)
 
 -- | Seal a single TLS 1.2 AEAD record (RFC 5288 AES-GCM with 8B explicit nonce, or RFC 7905 ChaCha20-Poly1305).
 tls12-record-seal: TlsCipherSuite -> Bytes -> Bytes -> Nat -> Nat -> Bytes -> Result TlsError Bytes
@@ -1950,23 +1953,23 @@ tls12-record-seal suite key fixed-iv seq content-type plaintext =
 -- | Open a single TLS 1.2 AEAD record (5-byte header + optional 8B explicit nonce + ciphertext + 16B tag).
 tls12-record-open: TlsCipherSuite -> Bytes -> Bytes -> Nat -> Bytes -> Result TlsError (Nat, Bytes)
 tls12-record-open suite key fixed-iv seq wire =
-  if bytes-len wire < 21 then Err (TlsProtocolError AlertDecodeError "encrypted TLS 1.2 record too short")
+  if bytes/len wire < 21 then Err (TlsProtocolError AlertDecodeError "encrypted TLS 1.2 record too short")
   else if at wire 1 /= 3 || at wire 2 /= 3 then Err (TlsProtocolError AlertIllegalParameter "invalid TLS 1.2 record version")
   else
     let declared = read-u16-be wire 3 in
-    let body-len = sub-sat (bytes-len wire) 5 in
+    let body-len = sub-sat (bytes/len wire) 5 in
     if declared /= body-len then Err (TlsProtocolError AlertDecodeError "TLS 1.2 record length mismatch")
     else case make-traffic-cipher-tls12 suite key fixed-iv seq of
       Err e -> Err e
-      Ok tc -> case open-with-cipher tc (slice wire 0 5) (slice wire 5 (bytes-len wire)) of
+      Ok tc -> case open-with-cipher tc (slice wire 0 5) (slice wire 5 (bytes/len wire)) of
         Err e -> Err e
         Ok (_, ctype, content) -> Ok (ctype, content)
 
 -- | Seal an arbitrary-length payload into one or more `<= 16384`-byte encrypted TLS records.
 seal-chunked: TlsTrafficCipher -> Nat -> Bytes -> Result TlsError (TlsTrafficCipher, Bytes)
 seal-chunked tc inner-type payload =
-  if bytes-len payload == 0 then
-    if inner-type == 23 then Ok (tc, bytes-new 0)
+  if bytes/len payload == 0 then
+    if inner-type == 23 then Ok (tc, new 0)
     else seal-with-cipher tc inner-type payload
   else seal-chunked-loop tc inner-type payload 0 Nil
 
@@ -1978,7 +1981,7 @@ min-nat a b = if a <= b then a else b
 #[diverges]
 seal-chunked-loop: TlsTrafficCipher -> Nat -> Bytes -> Nat -> List Bytes -> Result TlsError (TlsTrafficCipher, Bytes)
 seal-chunked-loop tc inner-type payload pos acc =
-  let total = bytes-len payload in
+  let total = bytes/len payload in
   if pos >= total then Ok (tc, bytes-concat (rev-list acc))
   else
     let rem = sub-sat total pos in
@@ -1995,15 +1998,15 @@ seal-chunked-loop tc inner-type payload pos acc =
 -- | Derive `len` independent pseudorandom bytes for `label` from caller-provided entropy (at least 32 bytes).
 derive-entropy: Bytes -> String -> Nat -> Result TlsError Bytes
 derive-entropy seed label len =
-  if bytes-len seed < 32 then Err (TlsInvalidEntropy (bytes-len seed))
+  if bytes/len seed < 32 then Err (TlsInvalidEntropy (bytes/len seed))
   else expand-entropy (entropy-key seed) label len
 
 entropy-key: Bytes -> Bytes
-entropy-key seed = tls-hkdf-extract TlsAes128GcmSha256 (string-to-bytes "cinch-tls13-entropy") seed
+entropy-key seed = tls-hkdf-extract TlsAes128GcmSha256 (to-bytes "cinch-tls13-entropy") seed
 
 expand-entropy: Bytes -> String -> Nat -> Result TlsError Bytes
 expand-entropy prk label len =
-  case hkdf-expand kdf-hmac-sha256 prk (string-to-bytes label) len of
+  case hkdf-expand kdf-hmac-sha256 prk (to-bytes label) len of
     Ok out -> Ok out
     Err _ -> Err (TlsProtocolError AlertInternalError "entropy expansion failed")
 
@@ -2056,7 +2059,7 @@ make-p256-private raw32 = case p256-private-key raw32 of
   Ok kp -> Ok kp
   Err _ ->
     let reduced = p256-scalar-reduce raw32 in
-    let safe = if p256-scalar-is-zero reduced then bytes-concat [bytes-new 31, bytes-from-u8s [1]] else p256-scalar-bytes reduced in
+    let safe = if p256-scalar-is-zero reduced then bytes-concat [new 31, from-u8s [1]] else p256-scalar-bytes reduced in
     case p256-private-key safe of
       Ok kp -> Ok kp
       Err _ -> Err (TlsKeyExchangeFailed "P-256 key generation failed")
@@ -2067,7 +2070,7 @@ make-p384-private raw48 = case p384-private-key raw48 of
   Ok kp -> Ok kp
   Err _ ->
     let reduced = p384-scalar-reduce raw48 in
-    let safe = if p384-scalar-is-zero reduced then bytes-concat [bytes-new 47, bytes-from-u8s [1]] else p384-scalar-bytes reduced in
+    let safe = if p384-scalar-is-zero reduced then bytes-concat [new 47, from-u8s [1]] else p384-scalar-bytes reduced in
     case p384-private-key safe of
       Ok kp -> Ok kp
       Err _ -> Err (TlsKeyExchangeFailed "P-384 key generation failed")
@@ -2124,14 +2127,14 @@ keypair-ecdh kp peer-bytes = case kp of
     Ok ss -> Ok ss
     Err me -> Err (TlsKeyExchangeFailed (mlkem-error-message me))
   KeyPairX25519MlKem768 dk xpriv ->
-    if bytes-len peer-bytes /= 1120 then Err (TlsKeyExchangeFailed "X25519MLKEM768 server share must be 1120 bytes")
+    if bytes/len peer-bytes /= 1120 then Err (TlsKeyExchangeFailed "X25519MLKEM768 server share must be 1120 bytes")
     else case mlkem-decapsulate dk (slice peer-bytes 0 1088) of
       Err me -> Err (TlsKeyExchangeFailed (mlkem-error-message me))
       Ok ss-kem -> case x25519-shared xpriv (slice peer-bytes 1088 1120) of
         Err xe -> Err (TlsKeyExchangeFailed (x25519-error-message xe))
         Ok ss-x -> Ok (join2 ss-kem ss-x)
   KeyPairSecP384r1MlKem1024 ppriv dk ->
-    if bytes-len peer-bytes /= 1665 then Err (TlsKeyExchangeFailed "SecP384r1MLKEM1024 server share must be 1665 bytes")
+    if bytes/len peer-bytes /= 1665 then Err (TlsKeyExchangeFailed "SecP384r1MLKEM1024 server share must be 1665 bytes")
     else case p384-public-key (slice peer-bytes 0 97) of
       Err pe -> Err (TlsKeyExchangeFailed (p384-error-message pe))
       Ok peer-p -> case p384-ecdh ppriv peer-p of
@@ -2151,7 +2154,7 @@ server-key-share-entropy curve = case curve of
 -- | Server-side TLS 1.3 key exchange using the handshake's extracted entropy key.
 server-key-exchange: Curve25519Base -> TlsCurve -> Bytes -> Bytes -> Result TlsError (Bytes, Bytes)
 server-key-exchange base curve client-share prk =
-  case expand-entropy prk (string-concat "srv-kex-" (nat-to-string (tls-curve-id curve))) (server-key-share-entropy curve) of
+  case expand-entropy prk (string/concat "srv-kex-" (nat-to-string (tls-curve-id curve))) (server-key-share-entropy curve) of
     Err e -> Err e
     Ok raw -> case curve of
       CurveX25519 -> case x25519-private-key-with base raw of
@@ -2184,7 +2187,7 @@ server-key-exchange base curve client-share prk =
           Err me -> Err (TlsKeyExchangeFailed (mlkem-error-message me))
           Ok (ss, ct) -> Ok (ct, ss)
       CurveX25519MlKem768 ->
-        if bytes-len client-share /= 1216 then Err (TlsKeyExchangeFailed "X25519MLKEM768 client share must be 1216 bytes")
+        if bytes/len client-share /= 1216 then Err (TlsKeyExchangeFailed "X25519MLKEM768 client share must be 1216 bytes")
         else case mlkem-encapsulation-key MlKem768 (slice client-share 0 1184) of
           Err me -> Err (TlsKeyExchangeFailed (mlkem-error-message me))
           Ok ek -> case mlkem-encapsulate-with ek (slice raw 0 32) of
@@ -2195,7 +2198,7 @@ server-key-exchange base curve client-share prk =
                 Err xe -> Err (TlsKeyExchangeFailed (x25519-error-message xe))
                 Ok ss-x -> Ok (join2 ct (x25519-public-key xpriv), join2 ss-kem ss-x)
       CurveSecP384r1MlKem1024 ->
-        if bytes-len client-share /= 1665 then Err (TlsKeyExchangeFailed "SecP384r1MLKEM1024 client share must be 1665 bytes")
+        if bytes/len client-share /= 1665 then Err (TlsKeyExchangeFailed "SecP384r1MLKEM1024 client share must be 1665 bytes")
         else case p384-public-key (slice client-share 0 97) of
           Err pe -> Err (TlsKeyExchangeFailed (p384-error-message pe))
           Ok peer-p -> case make-p384-private (slice raw 0 48) of
@@ -2214,7 +2217,7 @@ generate-keypairs: List TlsCurve -> Bytes -> String -> List TlsKeyPair -> Result
 generate-keypairs curves seed tag acc = case curves of
   Nil -> Ok (rev-list acc)
   Cons c rest ->
-    let label = string-concat tag (nat-to-string (tls-curve-id c)) in
+    let label = string/concat tag (nat-to-string (tls-curve-id c)) in
     case derive-entropy seed label 128 of
       Err e -> Err e
       Ok raw -> case generate-keypair c raw of
@@ -2251,9 +2254,9 @@ default-signature-schemes =
 -- | Build the RFC 8446 section 4.4.3 signed content: 64 spaces || context || 0x00 || transcript_hash.
 cert-verify-content: Bool -> Bytes -> Bytes
 cert-verify-content is-server transcript-hash =
-  let spaces = bytes-repeat 64 (bytes-from-u8s [32]) in
-  let ctx = string-to-bytes (if is-server then "TLS 1.3, server CertificateVerify" else "TLS 1.3, client CertificateVerify") in
-  bytes-concat [spaces, ctx, bytes-from-u8s [0], transcript-hash]
+  let spaces = bytes-repeat 64 (from-u8s [32]) in
+  let ctx = to-bytes (if is-server then "TLS 1.3, server CertificateVerify" else "TLS 1.3, client CertificateVerify") in
+  bytes-concat [spaces, ctx, from-u8s [0], transcript-hash]
 
 -- | Map an ML-DSA parameter set to its TLS 1.3 `TlsSignatureScheme`.
 mldsa-scheme-for: MlDsaParameters -> TlsSignatureScheme
@@ -2372,7 +2375,7 @@ sign-mldsa-cv: MlDsaPrivateKey -> TlsSignatureScheme -> Bytes -> Bytes -> Result
 sign-mldsa-cv priv scheme content rand32 =
   if not (tls-signature-scheme-equal (mldsa-scheme-for (mldsa-private-key-parameters priv)) scheme) then
     Err TlsNoCommonSignatureScheme
-  else case mldsa-sign-with priv content (bytes-new 0) rand32 of
+  else case mldsa-sign-with priv content (new 0) rand32 of
     Ok sig -> Ok sig
     Err _ -> Err (TlsProtocolError AlertInternalError "ML-DSA CertificateVerify signing failed")
 
@@ -2380,7 +2383,7 @@ sign-mldsa-cv priv scheme content rand32 =
 verify-mldsa-cv: MlDsaPublicKey -> TlsSignatureScheme -> Bytes -> Bytes -> Bool
 verify-mldsa-cv pub scheme content sig =
   if not (tls-signature-scheme-equal (mldsa-scheme-for (mldsa-public-key-parameters pub)) scheme) then False
-  else mldsa-verify pub content (bytes-new 0) sig
+  else mldsa-verify pub content (new 0) sig
 
 -- | Sign a `CertificateVerify` transcript hash with `priv` under `scheme`.
 sign-cert-verify: PrivateKey -> TlsSignatureScheme -> Bool -> Bytes -> Bytes -> Result TlsError Bytes
@@ -2444,20 +2447,20 @@ verify-cert-verify pub scheme is-server transcript-hash sig =
 
 -- | Special 32-byte `ServerHello.random` identifying a `HelloRetryRequest` (RFC 8446 section 4.1.3).
 hrr-magic: Bytes
-hrr-magic = bytes-from-u8s [207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145, 194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156]
+hrr-magic = from-u8s [207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145, 194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156]
 
 -- | Frame a TLS handshake message: `msg_type (1) || length (3) || body`.
 make-handshake-msg: Nat -> Bytes -> Bytes
-make-handshake-msg msg-type body = bytes-concat [u8-byte msg-type, u24-be (bytes-len body), body]
+make-handshake-msg msg-type body = bytes-concat [u8-byte msg-type, u24-be (bytes/len body), body]
 
 -- | Frame a plaintext TLS record: `content_type (1) || 0x03 || ver_lo || length (2) || payload`.
 make-plain-record: Nat -> Nat -> Bytes -> Bytes
 make-plain-record ctype ver-lo payload =
-  bytes-concat [bytes-from-u8s [nat-u8 ctype, 3, nat-u8 ver-lo], u16-be (bytes-len payload), payload]
+  bytes-concat [from-u8s [nat-u8 ctype, 3, nat-u8 ver-lo], u16-be (bytes/len payload), payload]
 
 -- | Middlebox compatibility dummy `ChangeCipherSpec` record (`14 03 03 00 01 01`).
 dummy-ccs-record: Bytes
-dummy-ccs-record = bytes-from-u8s [20, 3, 3, 0, 1, 1]
+dummy-ccs-record = from-u8s [20, 3, 3, 0, 1, 1]
 
 -- | Encode a single TLS extension: `ext_type (2) || len (2) || body`.
 make-ext: Nat -> Bytes -> Bytes
@@ -2466,8 +2469,8 @@ make-ext ext-type body = bytes-concat [u16-be ext-type, vec-u16 body]
 -- | Encode the SNI `server_name` extension (`0x0000`) for a DNS hostname.
 encode-sni-ext: String -> Bytes
 encode-sni-ext host =
-  let host-bytes = string-to-bytes host in
-  let entry = bytes-concat [bytes-from-u8s [0], vec-u16 host-bytes] in
+  let host-bytes = to-bytes host in
+  let entry = bytes-concat [from-u8s [0], vec-u16 host-bytes] in
   make-ext 0 (vec-u16 entry)
 
 -- | Encode the ALPN extension (`0x0010`) from a non-empty list of protocol names.
@@ -2480,7 +2483,7 @@ encode-alpn-ext protos =
 encode-alpn-entries: List String -> List Bytes -> Bytes
 encode-alpn-entries protos acc = case protos of
   Nil -> bytes-concat (rev-list acc)
-  Cons p rest -> encode-alpn-entries rest (Cons (vec-u8 (string-to-bytes p)) acc)
+  Cons p rest -> encode-alpn-entries rest (Cons (vec-u8 (to-bytes p)) acc)
 
 -- | Encode a list of 16-bit IDs prefixed by a 16-bit byte length.
 encode-u16-list: List Nat -> List Bytes -> Bytes
@@ -2526,7 +2529,7 @@ encode-ch-supported-versions-ext vers = make-ext 43 (map-version-ids vers Nil)
 
 -- | Encode `ec_point_formats` extension (`0x000b`) advertising uncompressed points (RFC 4492).
 encode-ec-point-formats-ext: Bytes
-encode-ec-point-formats-ext = make-ext 11 (bytes-from-u8s [1, 0])
+encode-ec-point-formats-ext = make-ext 11 (from-u8s [1, 0])
 
 -- | Encode RFC 7627 `extended_master_secret` extension (`0x0017`, empty payload).
 encode-ems-ext: Bytes
@@ -2534,7 +2537,7 @@ encode-ems-ext = make-ext 23 empty-bytes
 
 -- | Encode RFC 5746 `renegotiation_info` extension (`0xff01`, empty renegotiated_connection).
 encode-reneg-info-ext: Bytes
-encode-reneg-info-ext = make-ext 65281 (bytes-from-u8s [0])
+encode-reneg-info-ext = make-ext 65281 (from-u8s [0])
 
 -- | Filter cipher suites to those belonging to any version in `vers`.
 suites-for-versions: List TlsVersion -> List TlsCipherSuite -> List TlsCipherSuite
@@ -2543,7 +2546,7 @@ suites-for-versions vers suites =
 
 -- | Encode ServerHello `supported_versions` extension (`0x002b`) selecting TLS 1.3.
 encode-sh-supported-versions-ext: Bytes
-encode-sh-supported-versions-ext = make-ext 43 (bytes-from-u8s [3, 4])
+encode-sh-supported-versions-ext = make-ext 43 (from-u8s [3, 4])
 
 -- | Encode ClientHello `key_share` extension (`0x0033`) from ephemeral key pairs.
 encode-ch-key-share-ext: List TlsKeyPair -> Bytes
@@ -2584,7 +2587,7 @@ build-client-hello cfg ch-random session-id kps =
     else if has13 then filter-list scheme-allowed-in-tls13 (tls-config-signature-schemes cfg) Nil
     else filter-list scheme-allowed-in-tls12 (tls-config-signature-schemes cfg) Nil) in
   let alpn = tls-config-alpn cfg in
-  let sni-ext = if bytes-len (string-to-bytes sni) > 0 && not (is-ip-literal sni) then [encode-sni-ext sni] else Nil in
+  let sni-ext = if bytes/len (to-bytes sni) > 0 && not (is-ip-literal sni) then [encode-sni-ext sni] else Nil in
   let ks-ext = if has13 then [encode-ch-key-share-ext kps] else Nil in
   let tls12-exts = if has12 then [encode-ec-point-formats-ext, encode-ems-ext, encode-reneg-info-ext] else Nil in
   let alpn-ext = case alpn of Nil -> Nil; Cons _ _ -> [encode-alpn-ext alpn] in
@@ -2598,11 +2601,11 @@ build-client-hello cfg ch-random session-id kps =
     bytes-concat alpn-ext
   ] in
   let body = bytes-concat [
-    bytes-from-u8s [3, 3],
+    from-u8s [3, 3],
     ch-random,
     vec-u8 session-id,
     encode-u16-list (map-suite-ids suites Nil) Nil,
-    bytes-from-u8s [1, 0],
+    from-u8s [1, 0],
     vec-u16 exts
   ] in
   make-handshake-msg 1 body
@@ -2611,11 +2614,11 @@ build-client-hello cfg ch-random session-id kps =
 build-server-hello: Bytes -> Bytes -> TlsCipherSuite -> Bytes -> Bytes
 build-server-hello sh-random session-id suite exts =
   let body = bytes-concat [
-    bytes-from-u8s [3, 3],
+    from-u8s [3, 3],
     sh-random,
     vec-u8 session-id,
     u16-be (tls-cipher-suite-id suite),
-    bytes-from-u8s [0],
+    from-u8s [0],
     vec-u16 exts
   ] in
   make-handshake-msg 2 body
@@ -2623,7 +2626,7 @@ build-server-hello sh-random session-id suite exts =
 -- | Build an `EncryptedExtensions` handshake message (with optional ALPN selection).
 build-encrypted-extensions: String -> Bytes
 build-encrypted-extensions negotiated-alpn =
-  let exts = if bytes-len (string-to-bytes negotiated-alpn) > 0 then encode-alpn-ext [negotiated-alpn] else empty-bytes in
+  let exts = if bytes/len (to-bytes negotiated-alpn) > 0 then encode-alpn-ext [negotiated-alpn] else empty-bytes in
   make-handshake-msg 8 (vec-u16 exts)
 
 -- | Build a TLS 1.3 `Certificate` handshake message from a request context and certificate list.
@@ -2637,7 +2640,7 @@ encode-cert-entries: List Certificate -> List Bytes -> Bytes
 encode-cert-entries certs acc = case certs of
   Nil -> bytes-concat (rev-list acc)
   Cons c rest ->
-    let entry = bytes-concat [vec-u24 (cert-raw c), bytes-from-u8s [0, 0]] in
+    let entry = bytes-concat [vec-u24 (cert-raw c), from-u8s [0, 0]] in
     encode-cert-entries rest (Cons entry acc)
 
 -- | Build a TLS 1.3 `CertificateVerify` handshake message.
@@ -2652,7 +2655,7 @@ build-finished-msg verify-data = make-handshake-msg 20 verify-data
 -- | Build a TLS 1.3 `KeyUpdate` handshake message (`request_update`: `1` or `0`).
 build-key-update-msg: Bool -> Bytes
 build-key-update-msg request-update =
-  make-handshake-msg 24 (bytes-from-u8s [if request-update then 1 else 0])
+  make-handshake-msg 24 (from-u8s [if request-update then 1 else 0])
 
 -- | Encode individual TLS 1.2 DER certificate entries (`u24-be len || der`).
 encode-tls12-cert-entries: List Certificate -> List Bytes -> Bytes
@@ -2668,7 +2671,7 @@ build-tls12-certificate-msg certs =
 -- | Build RFC 8422 `ServerECDHParams` (`named_curve(3) || curve_id(2) || pubkey(u8-vec)`).
 build-tls12-ecdh-params: TlsKeyPair -> Bytes
 build-tls12-ecdh-params kp =
-  bytes-concat [bytes-from-u8s [3], u16-be (tls-curve-id (keypair-curve kp)), vec-u8 (keypair-public-bytes kp)]
+  bytes-concat [from-u8s [3], u16-be (tls-curve-id (keypair-curve kp)), vec-u8 (keypair-public-bytes kp)]
 
 -- | Build a TLS 1.2 `ServerKeyExchange` handshake message (type `12`).
 build-tls12-ske-msg: Bytes -> TlsSignatureScheme -> Bytes -> Bytes
@@ -2686,10 +2689,10 @@ build-tls12-cke-msg kp = make-handshake-msg 16 (vec-u8 (keypair-public-bytes kp)
 -- | Parse a TLS 1.2 `Certificate` message body into a list of parsed `Certificate` values.
 parse-tls12-certificate-msg: Bytes -> Result TlsError (List Certificate)
 parse-tls12-certificate-msg body =
-  if bytes-len body < 3 then Err (TlsProtocolError AlertDecodeError "truncated TLS 1.2 Certificate message")
+  if bytes/len body < 3 then Err (TlsProtocolError AlertDecodeError "truncated TLS 1.2 Certificate message")
   else
     let list-len = read-u24-be body 0 in
-    if 3 + list-len /= bytes-len body then Err (TlsProtocolError AlertDecodeError "malformed TLS 1.2 Certificate list length")
+    if 3 + list-len /= bytes/len body then Err (TlsProtocolError AlertDecodeError "malformed TLS 1.2 Certificate list length")
     else parse-tls12-cert-entries body 3 (3 + list-len) Nil
 
 -- | Tail-recursive TLS 1.2 DER certificate entry parser.
@@ -2709,7 +2712,7 @@ parse-tls12-cert-entries body pos end acc =
 -- | Parse a TLS 1.2 ECDHE `ServerKeyExchange` body into `(ecdh_params_raw, curve, peer_pub, scheme, signature)`.
 parse-tls12-ske-msg: Bytes -> Result TlsError (Bytes, TlsCurve, Bytes, TlsSignatureScheme, Bytes)
 parse-tls12-ske-msg body =
-  let n = bytes-len body in
+  let n = bytes/len body in
   if n < 8 then Err (TlsProtocolError AlertDecodeError "truncated TLS 1.2 ServerKeyExchange")
   else if at body 0 /= 3 then Err (TlsProtocolError AlertIllegalParameter "ServerKeyExchange must use named_curve")
   else
@@ -2731,10 +2734,10 @@ parse-tls12-ske-msg body =
 -- | Parse a TLS 1.2 ECDHE `ClientKeyExchange` body into the client's raw ephemeral public key bytes.
 parse-tls12-cke-msg: Bytes -> Result TlsError Bytes
 parse-tls12-cke-msg body =
-  if bytes-len body < 2 then Err (TlsProtocolError AlertDecodeError "truncated ClientKeyExchange")
+  if bytes/len body < 2 then Err (TlsProtocolError AlertDecodeError "truncated ClientKeyExchange")
   else
     let plen = at body 0 in
-    if plen == 0 || 1 + plen /= bytes-len body then Err (TlsProtocolError AlertDecodeError "malformed ClientKeyExchange length")
+    if plen == 0 || 1 + plen /= bytes/len body then Err (TlsProtocolError AlertDecodeError "malformed ClientKeyExchange length")
     else Ok (slice body 1 (1 + plen))
 
 -- ---------------------------------------------------------------------
@@ -2753,7 +2756,7 @@ parse-extensions buf = parse-ext-loop buf 0 Nil Nil
 -- | Tail-recursive extension parser checking bounds and duplicate extension types.
 parse-ext-loop: Bytes -> Nat -> List Nat -> List RawExt -> Result TlsError (List RawExt)
 parse-ext-loop buf pos seen acc =
-  let n = bytes-len buf in
+  let n = bytes/len buf in
   if pos == n then Ok (rev-list acc)
   else if pos + 4 > n then Err (TlsProtocolError AlertDecodeError "truncated extension header")
   else
@@ -2773,10 +2776,10 @@ find-ext etype exts = case exts of
 -- | Parse a sequence of 16-bit unsigned integers from a length-prefixed buffer.
 parse-u16-vec: Bytes -> Result TlsError (List Nat)
 parse-u16-vec buf =
-  if bytes-len buf < 2 then Err (TlsProtocolError AlertDecodeError "truncated u16 vector length")
+  if bytes/len buf < 2 then Err (TlsProtocolError AlertDecodeError "truncated u16 vector length")
   else
     let vlen = read-u16-be buf 0 in
-    if vlen + 2 /= bytes-len buf || nat-rem vlen 2 /= 0 then
+    if vlen + 2 /= bytes/len buf || nat/rem vlen 2 /= 0 then
       Err (TlsProtocolError AlertDecodeError "malformed u16 vector")
     else parse-u16-items buf 2 (2 + vlen) Nil
 
@@ -2789,10 +2792,10 @@ parse-u16-items buf pos end acc =
 -- | Parse the SNI `server_name` extension payload into an optional hostname string.
 parse-sni-ext: Bytes -> Result TlsError String
 parse-sni-ext buf =
-  if bytes-len buf < 2 then Err (TlsProtocolError AlertDecodeError "truncated SNI list")
+  if bytes/len buf < 2 then Err (TlsProtocolError AlertDecodeError "truncated SNI list")
   else
     let llen = read-u16-be buf 0 in
-    if llen + 2 /= bytes-len buf || llen == 0 then Err (TlsProtocolError AlertDecodeError "malformed SNI list")
+    if llen + 2 /= bytes/len buf || llen == 0 then Err (TlsProtocolError AlertDecodeError "malformed SNI list")
     else parse-sni-entries buf 2 (2 + llen)
 
 -- | Scan SNI entries for `host_name(0)`.
@@ -2806,7 +2809,7 @@ parse-sni-entries buf pos end =
     let next = pos + 3 + nlen in
     if next > end || nlen == 0 then Err (TlsProtocolError AlertDecodeError "invalid SNI entry length")
     else if ntype == 0 then
-      case string-from-bytes (slice buf (pos + 3) next) of
+      case from-bytes (slice buf (pos + 3) next) of
         Some s -> Ok s
         None -> Err (TlsProtocolError AlertIllegalParameter "non-UTF-8 SNI hostname")
     else parse-sni-entries buf next end
@@ -2814,10 +2817,10 @@ parse-sni-entries buf pos end =
 -- | Parse the ALPN extension payload (`0x0010`) into a list of protocol strings.
 parse-alpn-ext: Bytes -> Result TlsError (List String)
 parse-alpn-ext buf =
-  if bytes-len buf < 2 then Err (TlsProtocolError AlertDecodeError "truncated ALPN list")
+  if bytes/len buf < 2 then Err (TlsProtocolError AlertDecodeError "truncated ALPN list")
   else
     let llen = read-u16-be buf 0 in
-    if llen + 2 /= bytes-len buf || llen == 0 then Err (TlsProtocolError AlertDecodeError "malformed ALPN list")
+    if llen + 2 /= bytes/len buf || llen == 0 then Err (TlsProtocolError AlertDecodeError "malformed ALPN list")
     else parse-alpn-entries buf 2 (2 + llen) Nil
 
 -- | Tail-recursive ALPN protocol string parser.
@@ -2828,17 +2831,17 @@ parse-alpn-entries buf pos end acc =
     let plen = at buf pos in
     let next = pos + 1 + plen in
     if plen == 0 || next > end then Err (TlsProtocolError AlertDecodeError "malformed ALPN entry")
-    else case string-from-bytes (slice buf (pos + 1) next) of
+    else case from-bytes (slice buf (pos + 1) next) of
       None -> Err (TlsProtocolError AlertIllegalParameter "non-UTF-8 ALPN protocol")
       Some s -> parse-alpn-entries buf next end (Cons s acc)
 
 -- | Parse a ClientHello `supported_versions` extension (`0x002b`) into its offered 16-bit version list.
 parse-ch-supported-versions-list: Bytes -> Result TlsError (List Nat)
 parse-ch-supported-versions-list buf =
-  if bytes-len buf < 3 then Err (TlsProtocolError AlertDecodeError "truncated supported_versions")
+  if bytes/len buf < 3 then Err (TlsProtocolError AlertDecodeError "truncated supported_versions")
   else
     let vlen = at buf 0 in
-    if vlen + 1 /= bytes-len buf || nat-rem vlen 2 /= 0 || vlen == 0 then
+    if vlen + 1 /= bytes/len buf || nat/rem vlen 2 /= 0 || vlen == 0 then
       Err (TlsProtocolError AlertDecodeError "malformed supported_versions")
     else parse-u16-items buf 1 (1 + vlen) Nil
 
@@ -2863,10 +2866,10 @@ data RawKeyShare
 -- | Parse ClientHello `key_share` extension (`0x0033`).
 parse-ch-key-shares: Bytes -> Result TlsError (List RawKeyShare)
 parse-ch-key-shares buf =
-  if bytes-len buf < 2 then Err (TlsProtocolError AlertDecodeError "truncated client key_share")
+  if bytes/len buf < 2 then Err (TlsProtocolError AlertDecodeError "truncated client key_share")
   else
     let llen = read-u16-be buf 0 in
-    if llen + 2 /= bytes-len buf then Err (TlsProtocolError AlertDecodeError "malformed client key_share length")
+    if llen + 2 /= bytes/len buf then Err (TlsProtocolError AlertDecodeError "malformed client key_share length")
     else parse-key-share-loop buf 2 (2 + llen) Nil Nil
 
 -- | Tail-recursive ClientHello `KeyShareEntry` parser rejecting duplicate groups.
@@ -2885,16 +2888,16 @@ parse-key-share-loop buf pos end seen acc =
 -- | Parse a TLS 1.3 `Certificate` message body into `(context, certificates)`.
 parse-certificate-msg: Bytes -> Result TlsError (Bytes, List Certificate)
 parse-certificate-msg body =
-  if bytes-len body < 4 then Err (TlsProtocolError AlertDecodeError "truncated Certificate message")
+  if bytes/len body < 4 then Err (TlsProtocolError AlertDecodeError "truncated Certificate message")
   else
     let ctx-len = at body 0 in
     let list-hdr = 1 + ctx-len in
-    if list-hdr + 3 > bytes-len body then Err (TlsProtocolError AlertDecodeError "truncated Certificate context")
+    if list-hdr + 3 > bytes/len body then Err (TlsProtocolError AlertDecodeError "truncated Certificate context")
     else
       let ctx = slice body 1 list-hdr in
       let list-len = read-u24-be body list-hdr in
       let start = list-hdr + 3 in
-      if start + list-len /= bytes-len body then Err (TlsProtocolError AlertDecodeError "malformed Certificate list length")
+      if start + list-len /= bytes/len body then Err (TlsProtocolError AlertDecodeError "malformed Certificate list length")
       else case parse-cert-entries body start (start + list-len) Nil of
         Err e -> Err e
         Ok certs -> Ok (ctx, certs)
@@ -2920,11 +2923,11 @@ parse-cert-entries body pos end acc =
 -- | Parse a `CertificateVerify` message body into `(scheme, signature_bytes)`.
 parse-cert-verify-msg: Bytes -> Result TlsError (TlsSignatureScheme, Bytes)
 parse-cert-verify-msg body =
-  if bytes-len body < 4 then Err (TlsProtocolError AlertDecodeError "truncated CertificateVerify")
+  if bytes/len body < 4 then Err (TlsProtocolError AlertDecodeError "truncated CertificateVerify")
   else
     let scheme-id = read-u16-be body 0 in
     let slen = read-u16-be body 2 in
-    if 4 + slen /= bytes-len body || slen == 0 then Err (TlsProtocolError AlertDecodeError "malformed CertificateVerify length")
+    if 4 + slen /= bytes/len body || slen == 0 then Err (TlsProtocolError AlertDecodeError "malformed CertificateVerify length")
     else case tls-signature-scheme-from-id scheme-id of
       None -> Err TlsNoCommonSignatureScheme
       Some scheme -> Ok (scheme, slice body 4 (4 + slen))
@@ -2932,15 +2935,15 @@ parse-cert-verify-msg body =
 -- | Parse a `CertificateRequest` message body into `(context, offered_schemes)`.
 parse-cert-request-msg: Bytes -> Result TlsError (Bytes, List TlsSignatureScheme)
 parse-cert-request-msg body =
-  if bytes-len body < 3 then Err (TlsProtocolError AlertDecodeError "truncated CertificateRequest")
+  if bytes/len body < 3 then Err (TlsProtocolError AlertDecodeError "truncated CertificateRequest")
   else
     let ctx-len = at body 0 in
     let ext-pos = 1 + ctx-len in
-    if ext-pos + 2 > bytes-len body then Err (TlsProtocolError AlertDecodeError "truncated CertificateRequest extensions")
+    if ext-pos + 2 > bytes/len body then Err (TlsProtocolError AlertDecodeError "truncated CertificateRequest extensions")
     else
       let ctx = slice body 1 ext-pos in
       let ext-len = read-u16-be body ext-pos in
-      if ext-pos + 2 + ext-len /= bytes-len body then Err (TlsProtocolError AlertDecodeError "malformed CertificateRequest extensions")
+      if ext-pos + 2 + ext-len /= bytes/len body then Err (TlsProtocolError AlertDecodeError "malformed CertificateRequest extensions")
       else case parse-extensions (slice body (ext-pos + 2) (ext-pos + 2 + ext-len)) of
         Err e -> Err e
         Ok exts -> case find-ext 13 exts of
@@ -2960,7 +2963,7 @@ decode-schemes ids acc = case ids of
 -- | Validate a `NewSessionTicket` message body structure (RFC 8446 section 4.6.1).
 validate-new-session-ticket: Bytes -> Result TlsError Unit
 validate-new-session-ticket body =
-  let n = bytes-len body in
+  let n = bytes/len body in
   if n < 13 then Err (TlsProtocolError AlertDecodeError "truncated NewSessionTicket")
   else
     let nonce-len = at body 8 in
@@ -3009,7 +3012,7 @@ verify-server-cert-chain cfg certs =
           let with-eku = verify-with-key-usages with-inters [ExtKeyUsageServerAuth] in
           let with-pol = verify-with-pqc-only (verify-with-min-rsa-bits (verify-with-reject-ecc256 with-eku fp.fp-reject-ecc256) min-rsa) fp.fp-pqc-only in
           let sni = tls-config-server-name cfg in
-          let opts = if bytes-len (string-to-bytes sni) > 0 then verify-with-dns-name with-pol sni else with-pol in
+          let opts = if bytes/len (to-bytes sni) > 0 then verify-with-dns-name with-pol sni else with-pol in
           case verify-certificate opts leaf of
             Ok _ -> Ok ()
             Err xe -> Err (TlsCertVerifyFailed xe)
@@ -3131,7 +3134,7 @@ tls-client-start cfg entropy =
                   Ok kps ->
                     let ch = build-client-hello cfg ch-rand sess-id kps in
                     let rec = make-plain-record 22 1 ch in
-                    let empty = bytes-new 0 in
+                    let empty = new 0 in
                     let crypto = MkClientCrypto entropy ch-rand sess-id kps False init-ver default-suite empty empty empty empty None empty False empty None empty TrafficPlain in
                     let cli = MkTlsClient cfg ClientWaitServerHello crypto TrafficPlain TrafficPlain empty empty ch "" Nil False in
                     Ok (cli, rec)
@@ -3171,13 +3174,13 @@ tls-client-key-update cli request-update = case cli of
 tls-client-close: TlsClient -> Result TlsError (TlsClient, Bytes)
 tls-client-close cli = case cli of
   MkTlsClient cfg phase crypto rd wr rx hs tr alpn certs eof -> case phase of
-    ClientClosed -> Ok (cli, bytes-new 0)
+    ClientClosed -> Ok (cli, new 0)
     ClientEstablished ->
-      case seal-with-cipher wr 21 (bytes-from-u8s [1, 0]) of
+      case seal-with-cipher wr 21 (from-u8s [1, 0]) of
         Err e -> Err e
         Ok (wr2, wire) -> Ok (MkTlsClient cfg ClientClosed crypto rd wr2 rx hs tr alpn certs eof, wire)
     _ ->
-      let wire = make-plain-record 21 3 (bytes-from-u8s [1, 0]) in
+      let wire = make-plain-record 21 3 (from-u8s [1, 0]) in
       Ok (MkTlsClient cfg ClientClosed crypto rd wr rx hs tr alpn certs eof, wire)
 
 -- | Feed incoming wire bytes into a `TlsClient`, processing all complete TLS records.
@@ -3192,7 +3195,7 @@ tls-client-feed cli incoming = case cli of
 client-record-loop: TlsClient -> List Bytes -> List Bytes -> Result TlsError (TlsOutput TlsClient)
 client-record-loop cli wire-acc app-acc = case cli of
   MkTlsClient cfg phase crypto rd wr rx hs tr alpn certs eof ->
-    let n = bytes-len rx in
+    let n = bytes/len rx in
     if n < 5 then
       Ok (MkTlsOutput cli (bytes-concat (rev-list wire-acc)) (bytes-concat (rev-list app-acc)) eof)
     else
@@ -3212,8 +3215,8 @@ client-record-loop cli wire-acc app-acc = case cli of
         case client-handle-record cli1 rtype hdr body of
           Err e -> Err e
           Ok (cli2, w-out, a-out) ->
-            let w-acc2 = if bytes-len w-out > 0 then Cons w-out wire-acc else wire-acc in
-            let a-acc2 = if bytes-len a-out > 0 then Cons a-out app-acc else app-acc in
+            let w-acc2 = if bytes/len w-out > 0 then Cons w-out wire-acc else wire-acc in
+            let a-acc2 = if bytes/len a-out > 0 then Cons a-out app-acc else app-acc in
             client-record-loop cli2 w-acc2 a-acc2
 
 -- | Return `True` when `phase` is a TLS 1.2 handshake phase.
@@ -3231,15 +3234,15 @@ client-handle-record: TlsClient -> Nat -> Bytes -> Bytes -> Result TlsError (Tls
 client-handle-record cli rtype hdr body = case cli of
   MkTlsClient cfg phase crypto rd wr rx hs tr alpn certs eof ->
     if rtype == 20 then
-      if bytes-len body /= 1 || at body 0 /= 1 then
+      if bytes/len body /= 1 || at body 0 /= 1 then
         Err (TlsProtocolError AlertUnexpectedMessage "malformed ChangeCipherSpec")
       else case phase of
         Client12WaitCcs ->
-          if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing plaintext handshake bytes before ChangeCipherSpec")
+          if bytes/len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing plaintext handshake bytes before ChangeCipherSpec")
           else case crypto of
             MkClientCrypto seed ch-rand sess-id kps hrr ver suite hs-sec c-hs s-hs exp-sec cert-req sh-rand ems master12 sc sp pending-rd ->
               let crypto2 = MkClientCrypto seed ch-rand sess-id kps hrr ver suite hs-sec c-hs s-hs exp-sec cert-req sh-rand ems master12 sc sp TrafficPlain in
-              Ok (MkTlsClient cfg Client12WaitFinished crypto2 pending-rd wr rx hs tr alpn certs eof, bytes-new 0, bytes-new 0)
+              Ok (MkTlsClient cfg Client12WaitFinished crypto2 pending-rd wr rx hs tr alpn certs eof, new 0, new 0)
         ClientEstablished -> Err (TlsProtocolError AlertUnexpectedMessage "ChangeCipherSpec after handshake")
         ClientClosed -> Err (TlsProtocolError AlertUnexpectedMessage "ChangeCipherSpec after close")
         _ ->
@@ -3247,10 +3250,10 @@ client-handle-record cli rtype hdr body = case cli of
             Err (TlsProtocolError AlertUnexpectedMessage "unexpected ChangeCipherSpec during TLS 1.2 handshake")
           else
             -- Middlebox compatibility ChangeCipherSpec (RFC 8446 section 5)
-            Ok (cli, bytes-new 0, bytes-new 0)
+            Ok (cli, new 0, new 0)
     else case rd of
       TrafficPlain ->
-        if bytes-len body > 16384 then Err (TlsRecordOverflow (bytes-len body))
+        if bytes/len body > 16384 then Err (TlsRecordOverflow (bytes/len body))
         else if rtype == 21 then client-handle-alert cli body
         else if rtype == 22 then client-feed-handshake cli body
         else Err (TlsProtocolError AlertUnexpectedMessage "unexpected plaintext record type")
@@ -3270,7 +3273,7 @@ client-handle-record cli rtype hdr body = case cli of
             else if inner-type == 22 then client-feed-handshake cli2 content
             else if inner-type == 23 then
               if tls-client-handshake-complete cli2 then
-                Ok (cli2, bytes-new 0, content)
+                Ok (cli2, new 0, content)
               else Err (TlsProtocolError AlertUnexpectedMessage "application data before handshake complete")
             else Err (TlsProtocolError AlertUnexpectedMessage "unknown inner record content type")
       TrafficAead12 _ _ _ _ _ ->
@@ -3286,28 +3289,28 @@ client-handle-record cli rtype hdr body = case cli of
             else if ctype == 22 then client-feed-handshake cli2 content
             else if ctype == 23 then
               if tls-client-handshake-complete cli2 then
-                Ok (cli2, bytes-new 0, content)
+                Ok (cli2, new 0, content)
               else Err (TlsProtocolError AlertUnexpectedMessage "application data before TLS 1.2 handshake complete")
             else Err (TlsProtocolError AlertUnexpectedMessage "unknown TLS 1.2 record content type")
 
 -- | Process a 2-byte TLS alert payload on the client.
 client-handle-alert: TlsClient -> Bytes -> Result TlsError (TlsClient, Bytes, Bytes)
 client-handle-alert cli body =
-  if bytes-len body /= 2 then Err (TlsProtocolError AlertDecodeError "alert record must be 2 bytes")
+  if bytes/len body /= 2 then Err (TlsProtocolError AlertDecodeError "alert record must be 2 bytes")
   else
     let desc = tls-alert-from-code (at body 1) in
     case desc of
       AlertCloseNotify -> case cli of
         MkTlsClient cfg phase crypto rd wr rx hs tr alpn certs _ ->
-          Ok (MkTlsClient cfg phase crypto rd wr rx hs tr alpn certs True, bytes-new 0, bytes-new 0)
-      AlertUserCanceled -> Ok (cli, bytes-new 0, bytes-new 0)
+          Ok (MkTlsClient cfg phase crypto rd wr rx hs tr alpn certs True, new 0, new 0)
+      AlertUserCanceled -> Ok (cli, new 0, new 0)
       _ -> Err (TlsAlertReceived desc)
 
 -- | Append handshake bytes to the client reassembly buffer and process all complete handshake messages.
 client-feed-handshake: TlsClient -> Bytes -> Result TlsError (TlsClient, Bytes, Bytes)
 client-feed-handshake cli chunk = case cli of
   MkTlsClient cfg phase crypto rd wr rx hs tr alpn certs eof ->
-    if bytes-len chunk == 0 then Err (TlsProtocolError AlertUnexpectedMessage "empty handshake fragment")
+    if bytes/len chunk == 0 then Err (TlsProtocolError AlertUnexpectedMessage "empty handshake fragment")
     else
       let cli1 = MkTlsClient cfg phase crypto rd wr rx (join2 hs chunk) tr alpn certs eof in
       client-hs-loop cli1 Nil
@@ -3317,13 +3320,13 @@ client-feed-handshake cli chunk = case cli of
 client-hs-loop: TlsClient -> List Bytes -> Result TlsError (TlsClient, Bytes, Bytes)
 client-hs-loop cli wire-acc = case cli of
   MkTlsClient cfg phase crypto rd wr rx hs tr alpn certs eof ->
-    let n = bytes-len hs in
-    if n < 4 then Ok (cli, bytes-concat (rev-list wire-acc), bytes-new 0)
+    let n = bytes/len hs in
+    if n < 4 then Ok (cli, bytes-concat (rev-list wire-acc), new 0)
     else
       let mtype = at hs 0 in
       let mlen = read-u24-be hs 1 in
       let mend = 4 + mlen in
-      if mend > n then Ok (cli, bytes-concat (rev-list wire-acc), bytes-new 0)
+      if mend > n then Ok (cli, bytes-concat (rev-list wire-acc), new 0)
       else
         let raw-msg = slice hs 0 mend in
         let body = slice hs 4 mend in
@@ -3332,7 +3335,7 @@ client-hs-loop cli wire-acc = case cli of
         case client-handle-hs-msg cli1 mtype raw-msg body of
           Err e -> Err e
           Ok (cli2, w-out) ->
-            let w-acc2 = if bytes-len w-out > 0 then Cons w-out wire-acc else wire-acc in
+            let w-acc2 = if bytes/len w-out > 0 then Cons w-out wire-acc else wire-acc in
             client-hs-loop cli2 w-acc2
 
 -- | Map internal `ClientPhase` to the canonical `Crypto.Tls.Kernel` TLS 1.3 phase code.
@@ -3352,7 +3355,7 @@ client-phase-code p = case p of
 nat-to-mtype-u8: Nat -> U8
 nat-to-mtype-u8 n =
   if n > 255 then 255
-  else case checked-nat-to-i64 n of
+  else case nat/checked-to-i64 n of
     Some v -> wrapping-i64-to-u8 v
     None -> 255
 
@@ -3371,13 +3374,13 @@ client-handle-hs-msg cli mtype raw-msg body = case cli of
         else client-on-tls12-ske cli raw-msg body
       Client12WaitServerHelloDone ->
         if mtype /= 14 then Err (TlsProtocolError AlertUnexpectedMessage "expected TLS 1.2 ServerHelloDone")
-        else if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after ServerHelloDone")
+        else if bytes/len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after ServerHelloDone")
         else client-on-tls12-shd cli raw-msg body
       Client12WaitCcs ->
         Err (TlsProtocolError AlertUnexpectedMessage "expected ChangeCipherSpec before TLS 1.2 server Finished")
       Client12WaitFinished ->
         if mtype /= 20 then Err (TlsProtocolError AlertUnexpectedMessage "expected TLS 1.2 server Finished")
-        else if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after TLS 1.2 Finished")
+        else if bytes/len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after TLS 1.2 Finished")
         else client-on-tls12-finished cli raw-msg body
       ClientEstablished -> case ver of
         Tls12 ->
@@ -3389,7 +3392,7 @@ client-handle-hs-msg cli mtype raw-msg body = case cli of
           else if mtype == 4 then
             case validate-new-session-ticket body of
               Err e -> Err e
-              Ok _ -> Ok (cli, bytes-new 0)
+              Ok _ -> Ok (cli, new 0)
           else if mtype == 24 then
             if not (tls-config-feature-policy cfg).fp-allow-key-update then
               Err (TlsProtocolError AlertUnexpectedMessage "KeyUpdate disabled by feature policy")
@@ -3400,7 +3403,7 @@ client-handle-hs-msg cli mtype raw-msg body = case cli of
         Tls13 ->
           if eq-u8 (tls-kernel-step-client-hs (client-phase-code phase) (nat-to-mtype-u8 mtype)) tls-cli-alert then
             Err (TlsProtocolError AlertUnexpectedMessage "handshake message after close")
-          else if mtype == 4 then Ok (cli, bytes-new 0)
+          else if mtype == 4 then Ok (cli, new 0)
           else Err (TlsProtocolError AlertUnexpectedMessage "handshake message after close")
       _ ->
         if eq-u8 (tls-kernel-step-client-hs (client-phase-code phase) (nat-to-mtype-u8 mtype)) tls-cli-alert then
@@ -3424,23 +3427,23 @@ client-handle-hs-msg cli mtype raw-msg body = case cli of
             else client-on-cert-verify cli raw-msg body
           ClientWaitFinished ->
             if mtype /= 20 then Err (TlsProtocolError AlertUnexpectedMessage "expected server Finished")
-            else if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after Finished")
+            else if bytes/len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after Finished")
             else client-on-finished cli raw-msg body
           _ -> Err (TlsProtocolError AlertUnexpectedMessage "unexpected client handshake phase")
 
 -- | RFC 8446 section 4.1.3 TLS 1.2 downgrade protection sentinel (`"DOWNGRD\x01"`).
 downgrade-tls12-sentinel: Bytes
-downgrade-tls12-sentinel = bytes-from-u8s [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01]
+downgrade-tls12-sentinel = from-u8s [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01]
 
 -- | RFC 8446 section 4.1.3 TLS 1.1/1.0 downgrade protection sentinel (`"DOWNGRD\x00"`).
 downgrade-tls11-sentinel: Bytes
-downgrade-tls11-sentinel = bytes-from-u8s [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00]
+downgrade-tls11-sentinel = from-u8s [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00]
 
 -- | Return `True` when a 32-byte `ServerHello.random` carries an RFC 8446 section 4.1.3 downgrade sentinel,
 -- checked directly by the LRAT-verified `Crypto.Tls.Kernel.tls-check-downgrade-canary`.
 has-downgrade-sentinel: Bytes -> Bool
 has-downgrade-sentinel sh-rand =
-  if bytes-len sh-rand < 32 then False
+  if bytes/len sh-rand < 32 then False
   else tls-check-downgrade-canary (read-u64-be sh-rand 24)
 
 -- | Validate that every extension in a TLS 1.3 `ServerHello` (or `HelloRetryRequest`) is allowed by RFC 8446 section 4.2.
@@ -3458,15 +3461,15 @@ validate-tls12-sh-extensions cfg exts has-ems has-reneg alpn = case exts of
   Nil -> Ok (has-ems, has-reneg, alpn)
   Cons (MkRawExt etype edata) rest ->
     if etype == 23 then
-      if bytes-len edata /= 0 then Err (TlsProtocolError AlertDecodeError "non-empty extended_master_secret in ServerHello")
+      if bytes/len edata /= 0 then Err (TlsProtocolError AlertDecodeError "non-empty extended_master_secret in ServerHello")
       else validate-tls12-sh-extensions cfg rest True has-reneg alpn
     else if etype == 65281 then
-      if bytes-len edata /= 1 || at edata 0 /= 0 then Err (TlsProtocolError AlertIllegalParameter "non-empty renegotiation_info in ServerHello")
+      if bytes/len edata /= 1 || at edata 0 /= 0 then Err (TlsProtocolError AlertIllegalParameter "non-empty renegotiation_info in ServerHello")
       else validate-tls12-sh-extensions cfg rest has-ems True alpn
     else if etype == 11 then
       validate-tls12-sh-extensions cfg rest has-ems has-reneg alpn
     else if etype == 0 then
-      if bytes-len edata /= 0 then Err (TlsProtocolError AlertIllegalParameter "non-empty server_name in TLS 1.2 ServerHello")
+      if bytes/len edata /= 0 then Err (TlsProtocolError AlertIllegalParameter "non-empty server_name in TLS 1.2 ServerHello")
       else validate-tls12-sh-extensions cfg rest has-ems has-reneg alpn
     else if etype == 16 then
       case parse-alpn-ext edata of
@@ -3489,7 +3492,7 @@ client-on-server-hello: TlsClient -> Bytes -> Bytes -> Result TlsError (TlsClien
 client-on-server-hello cli raw-msg body = case cli of
   MkTlsClient cfg _ crypto _ _ rx hs tr alpn certs eof -> case crypto of
     MkClientCrypto seed ch-rand sess-id kps hrr-done _ _ _ _ _ _ _ _ _ _ _ _ _ ->
-      let n = bytes-len body in
+      let n = bytes/len body in
       if n < 38 then Err (TlsProtocolError AlertDecodeError "truncated ServerHello")
       else if at body 0 /= 3 || at body 1 /= 3 then Err (TlsProtocolError AlertProtocolVersion "invalid ServerHello legacy_version")
       else
@@ -3520,7 +3523,7 @@ client-on-server-hello cli raw-msg body = case cli of
                 let ver-res = (case find-ext 43 exts of
                   None -> Ok Tls12
                   Some sv ->
-                    if bytes-len sv == 2 && at sv 0 == 3 && at sv 1 == 4 then Ok Tls13
+                    if bytes/len sv == 2 && at sv 0 == 3 && at sv 1 == 4 then Ok Tls13
                     else Err TlsUnsupportedVersion) in
                 case ver-res of
                   Err e -> Err e
@@ -3533,7 +3536,7 @@ client-on-server-hello cli raw-msg body = case cli of
                           Err TlsNoCommonCipherSuite
                         else case neg-ver of
                           Tls13 ->
-                            if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after ServerHello")
+                            if bytes/len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after ServerHello")
                             else if not (bytes-eq sh-sid sess-id) then Err (TlsProtocolError AlertIllegalParameter "ServerHello session ID mismatch")
                             else case validate-sh-extensions is-hrr exts of
                               Err e -> Err e
@@ -3543,11 +3546,11 @@ client-on-server-hello cli raw-msg body = case cli of
                                 else case find-ext 51 exts of
                                   None -> Err (TlsProtocolError AlertMissingExtension "ServerHello missing key_share")
                                   Some ks-buf ->
-                                    if bytes-len ks-buf < 4 then Err (TlsProtocolError AlertDecodeError "truncated ServerHello key_share")
+                                    if bytes/len ks-buf < 4 then Err (TlsProtocolError AlertDecodeError "truncated ServerHello key_share")
                                     else
                                       let gid = read-u16-be ks-buf 0 in
                                       let klen = read-u16-be ks-buf 2 in
-                                      if 4 + klen /= bytes-len ks-buf then Err (TlsProtocolError AlertDecodeError "malformed ServerHello key_share")
+                                      if 4 + klen /= bytes/len ks-buf then Err (TlsProtocolError AlertDecodeError "malformed ServerHello key_share")
                                       else case tls-curve-from-id gid of
                                         None -> Err TlsNoCommonCurve
                                         Some curve -> case find-keypair curve kps of
@@ -3564,10 +3567,10 @@ client-on-server-hello cli raw-msg body = case cli of
                                                   Ok rd-hs -> case make-traffic-cipher suite c-hs of
                                                     Err e -> Err e
                                                     Ok wr-hs ->
-                                                      let empty = bytes-new 0 in
+                                                      let empty = new 0 in
                                                       let crypto2 = MkClientCrypto seed ch-rand sess-id kps hrr-done Tls13 suite hs-sec c-hs s-hs empty None empty False empty None empty TrafficPlain in
                                                       let cli2 = MkTlsClient cfg ClientWaitEncryptedExtensions crypto2 rd-hs wr-hs rx hs tr2 alpn certs eof in
-                                                      Ok (cli2, bytes-new 0)
+                                                      Ok (cli2, new 0)
                           Tls12 ->
                             if is-hrr then Err (TlsProtocolError AlertIllegalParameter "HelloRetryRequest not valid in TLS 1.2")
                             else case validate-tls12-sh-extensions cfg exts False False "" of
@@ -3577,14 +3580,14 @@ client-on-server-hello cli raw-msg body = case cli of
                                   Err (TlsProtocolError AlertHandshakeFailure "TLS 1.2 server did not negotiate extended_master_secret")
                                 else if fp.fp-require-reneg-info && not has-reneg then
                                   Err (TlsProtocolError AlertHandshakeFailure "TLS 1.2 server did not negotiate renegotiation_info")
-                                else if fp.fp-require-alpn && str-list-non-empty (tls-config-alpn cfg) && bytes-len (string-to-bytes negotiated-alpn) == 0 then
+                                else if fp.fp-require-alpn && str-list-non-empty (tls-config-alpn cfg) && bytes/len (to-bytes negotiated-alpn) == 0 then
                                   Err (TlsProtocolError AlertNoApplicationProtocol "server did not negotiate required ALPN protocol")
                                 else
-                                  let empty = bytes-new 0 in
+                                  let empty = new 0 in
                                   let tr2 = join2 tr raw-msg in
                                   let crypto2 = MkClientCrypto seed ch-rand sess-id kps False Tls12 suite empty empty empty empty None sh-rand has-ems empty None empty TrafficPlain in
                                   let cli2 = MkTlsClient cfg Client12WaitCert crypto2 TrafficPlain TrafficPlain rx hs tr2 negotiated-alpn certs eof in
-                                  Ok (cli2, bytes-new 0)
+                                  Ok (cli2, new 0)
 
 -- | Handle a `HelloRetryRequest` on the client: replace transcript with synthetic `message_hash` and send `ClientHello2`.
 client-on-hrr: TlsConfig -> ClientCrypto -> Bytes -> Bytes -> Bytes -> String -> List Certificate -> Bool -> Bytes -> TlsCipherSuite -> List RawExt -> Result TlsError (TlsClient, Bytes)
@@ -3595,12 +3598,12 @@ client-on-hrr cfg crypto rx hs tr alpn certs eof raw-hrr suite exts = case crypt
     else case find-ext 51 exts of
       None -> Err (TlsProtocolError AlertMissingExtension "HelloRetryRequest missing key_share")
       Some ks-buf ->
-        if bytes-len ks-buf /= 2 then Err (TlsProtocolError AlertDecodeError "malformed HelloRetryRequest key_share")
+        if bytes/len ks-buf /= 2 then Err (TlsProtocolError AlertDecodeError "malformed HelloRetryRequest key_share")
         else case tls-curve-from-id (read-u16-be ks-buf 0) of
           None -> Err TlsNoCommonCurve
           Some curve ->
             if not (curve-in-list curve (tls-config-curves cfg)) then Err TlsNoCommonCurve
-            else case derive-entropy seed (string-concat "cli-hrr-" (nat-to-string (tls-curve-id curve))) 128 of
+            else case derive-entropy seed (string/concat "cli-hrr-" (nat-to-string (tls-curve-id curve))) 128 of
               Err e -> Err e
               Ok raw -> case generate-keypair curve raw of
                 Err e -> Err e
@@ -3609,8 +3612,8 @@ client-on-hrr cfg crypto rx hs tr alpn certs eof raw-hrr suite exts = case crypt
                   let synth = make-handshake-msg 254 ch1-hash in
                   let ch2 = build-client-hello cfg ch-rand sess-id [kp] in
                   let tr2 = bytes-concat [synth, raw-hrr, ch2] in
-                  let wire = bytes-concat [if bytes-len sess-id > 0 then dummy-ccs-record else empty-bytes, make-plain-record 22 3 ch2] in
-                  let empty = bytes-new 0 in
+                  let wire = bytes-concat [if bytes/len sess-id > 0 then dummy-ccs-record else empty-bytes, make-plain-record 22 3 ch2] in
+                  let empty = new 0 in
                   let crypto2 = MkClientCrypto seed ch-rand sess-id [kp] True Tls13 suite empty empty empty empty None empty False empty None empty TrafficPlain in
                   let cli2 = MkTlsClient cfg ClientWaitServerHello crypto2 TrafficPlain TrafficPlain rx hs tr2 alpn certs eof in
                   Ok (cli2, wire)
@@ -3619,21 +3622,21 @@ client-on-hrr cfg crypto rx hs tr alpn certs eof raw-hrr suite exts = case crypt
 client-on-encrypted-extensions: TlsClient -> Bytes -> Bytes -> Result TlsError (TlsClient, Bytes)
 client-on-encrypted-extensions cli raw-msg body = case cli of
   MkTlsClient cfg _ crypto rd wr rx hs tr _ certs eof ->
-    if bytes-len body < 2 then Err (TlsProtocolError AlertDecodeError "truncated EncryptedExtensions")
+    if bytes/len body < 2 then Err (TlsProtocolError AlertDecodeError "truncated EncryptedExtensions")
     else
       let ext-len = read-u16-be body 0 in
-      if 2 + ext-len /= bytes-len body then Err (TlsProtocolError AlertDecodeError "malformed EncryptedExtensions length")
+      if 2 + ext-len /= bytes/len body then Err (TlsProtocolError AlertDecodeError "malformed EncryptedExtensions length")
       else case parse-extensions (slice body 2 (2 + ext-len)) of
         Err e -> Err e
         Ok exts -> case validate-ee-extensions cfg exts "" of
           Err e -> Err e
           Ok negotiated-alpn ->
             let fp = tls-config-feature-policy cfg in
-            if fp.fp-require-alpn && str-list-non-empty (tls-config-alpn cfg) && bytes-len (string-to-bytes negotiated-alpn) == 0 then
+            if fp.fp-require-alpn && str-list-non-empty (tls-config-alpn cfg) && bytes/len (to-bytes negotiated-alpn) == 0 then
               Err (TlsProtocolError AlertNoApplicationProtocol "server did not negotiate required ALPN protocol")
             else
               let cli2 = MkTlsClient cfg ClientWaitCertOrRequest crypto rd wr rx hs (join2 tr raw-msg) negotiated-alpn certs eof in
-              Ok (cli2, bytes-new 0)
+              Ok (cli2, new 0)
 
 -- | Validate `EncryptedExtensions` entries and extract any negotiated ALPN protocol.
 validate-ee-extensions: TlsConfig -> List RawExt -> String -> Result TlsError String
@@ -3641,7 +3644,7 @@ validate-ee-extensions cfg exts alpn = case exts of
   Nil -> Ok alpn
   Cons (MkRawExt etype edata) rest ->
     if etype == 0 then
-      if bytes-len edata /= 0 then Err (TlsProtocolError AlertIllegalParameter "non-empty server_name in EncryptedExtensions")
+      if bytes/len edata /= 0 then Err (TlsProtocolError AlertIllegalParameter "non-empty server_name in EncryptedExtensions")
       else validate-ee-extensions cfg rest alpn
     else if etype == 16 then
       case parse-alpn-ext edata of
@@ -3666,7 +3669,7 @@ client-on-cert-request cli raw-msg body = case cli of
         Ok (req-ctx, req-schemes) ->
           let crypto2 = MkClientCrypto seed ch-rand sess-id kps hrr ver suite hs-sec c-hs s-hs exp-sec (Some (req-ctx, req-schemes)) sh-rand ems m12 sc sp prd in
           let cli2 = MkTlsClient cfg ClientWaitCert crypto2 rd wr rx hs (join2 tr raw-msg) alpn certs eof in
-          Ok (cli2, bytes-new 0)
+          Ok (cli2, new 0)
 
 -- | Handle server `Certificate` message on the client (TLS 1.3).
 client-on-certificate: TlsClient -> Bytes -> Bytes -> Result TlsError (TlsClient, Bytes)
@@ -3675,14 +3678,14 @@ client-on-certificate cli raw-msg body = case cli of
     case parse-certificate-msg body of
       Err e -> Err e
       Ok (ctx, peer-certs) ->
-        if bytes-len ctx /= 0 then Err (TlsProtocolError AlertIllegalParameter "non-empty context in server Certificate")
+        if bytes/len ctx /= 0 then Err (TlsProtocolError AlertIllegalParameter "non-empty context in server Certificate")
         else case peer-certs of
           Nil -> Err (TlsProtocolError AlertDecodeError "empty server certificate list")
           Cons _ _ -> case verify-server-cert-chain cfg peer-certs of
             Err e -> Err e
             Ok _ ->
               let cli2 = MkTlsClient cfg ClientWaitCertVerify crypto rd wr rx hs (join2 tr raw-msg) alpn peer-certs eof in
-              Ok (cli2, bytes-new 0)
+              Ok (cli2, new 0)
 
 -- | Handle server `CertificateVerify` message on the client (TLS 1.3).
 client-on-cert-verify: TlsClient -> Bytes -> Bytes -> Result TlsError (TlsClient, Bytes)
@@ -3700,7 +3703,7 @@ client-on-cert-verify cli raw-msg body = case cli of
             if not (verify-cert-verify (cert-public-key leaf) scheme True th sig) then Err TlsBadSignature
             else
               let cli2 = MkTlsClient cfg ClientWaitFinished crypto rd wr rx hs (join2 tr raw-msg) alpn peer-certs eof in
-              Ok (cli2, bytes-new 0)
+              Ok (cli2, new 0)
 
 -- | Handle server `Finished` message on the client (TLS 1.3), emit client Finished flight, and switch to application traffic keys.
 client-on-finished: TlsClient -> Bytes -> Bytes -> Result TlsError (TlsClient, Bytes)
@@ -3735,7 +3738,7 @@ client-on-finished cli raw-msg body = case cli of
                             Ok rd-ap -> case make-traffic-cipher suite c-ap of
                               Err e -> Err e
                               Ok wr-ap ->
-                                let ccs = if bytes-len sess-id > 0 && not hrr then dummy-ccs-record else empty-bytes in
+                                let ccs = if bytes/len sess-id > 0 && not hrr then dummy-ccs-record else empty-bytes in
                                 let out-wire = join2 ccs enc-flight in
                                 let crypto2 = MkClientCrypto seed ch-rand sess-id kps hrr ver suite hs-sec c-hs s-hs exp-master None sh-rand ems m12 sc sp prd in
                                 let cli2 = MkTlsClient cfg ClientEstablished crypto2 rd-ap wr-ap rx hs tr-final alpn peer-certs eof in
@@ -3753,7 +3756,7 @@ client-on-tls12-certificate cli raw-msg body = case cli of
           Err e -> Err e
           Ok _ ->
             let cli2 = MkTlsClient cfg Client12WaitServerKeyExchange crypto rd wr rx hs (join2 tr raw-msg) alpn peer-certs eof in
-            Ok (cli2, bytes-new 0)
+            Ok (cli2, new 0)
 
 -- | Verify that a TLS 1.2 `ServerKeyExchange` signature scheme matches the negotiated cipher suite's auth family.
 tls12-scheme-matches-suite: TlsCipherSuite -> TlsSignatureScheme -> Bool
@@ -3780,18 +3783,18 @@ client-on-tls12-ske cli raw-msg body = case cli of
               else
                 let crypto2 = MkClientCrypto seed ch-rand sess-id kps hrr ver suite hs-sec c-hs s-hs exp-sec cert-req sh-rand ems m12 (Some curve) peer-pub prd in
                 let cli2 = MkTlsClient cfg Client12WaitServerHelloDone crypto2 rd wr rx hs (join2 tr raw-msg) alpn peer-certs eof in
-                Ok (cli2, bytes-new 0)
+                Ok (cli2, new 0)
 
 -- | Handle TLS 1.2 `ServerHelloDone` on the client: emit `ClientKeyExchange` + `ChangeCipherSpec` + encrypted `Finished`.
 client-on-tls12-shd: TlsClient -> Bytes -> Bytes -> Result TlsError (TlsClient, Bytes)
 client-on-tls12-shd cli raw-msg body = case cli of
   MkTlsClient cfg _ crypto rd _ rx hs tr alpn peer-certs eof ->
-    if bytes-len body /= 0 then Err (TlsProtocolError AlertDecodeError "non-empty ServerHelloDone")
+    if bytes/len body /= 0 then Err (TlsProtocolError AlertDecodeError "non-empty ServerHelloDone")
     else case crypto of
       MkClientCrypto seed ch-rand sess-id kps hrr ver suite hs-sec c-hs s-hs exp-sec cert-req sh-rand ems _ maybe-curve srv-pub _ ->
         case maybe-curve of
           None -> Err (TlsProtocolError AlertInternalError "missing ServerKeyExchange curve")
-          Some curve -> case derive-entropy seed (string-concat "cli12-kp-" (nat-to-string (tls-curve-id curve))) 128 of
+          Some curve -> case derive-entropy seed (string/concat "cli12-kp-" (nat-to-string (tls-curve-id curve))) 128 of
             Err e -> Err e
             Ok raw -> case generate-keypair curve raw of
               Err e -> Err e
@@ -3826,18 +3829,18 @@ client-on-tls12-finished: TlsClient -> Bytes -> Bytes -> Result TlsError (TlsCli
 client-on-tls12-finished cli raw-msg body = case cli of
   MkTlsClient cfg _ crypto rd wr rx hs tr alpn peer-certs eof -> case crypto of
     MkClientCrypto _ _ _ _ _ _ suite _ _ _ _ _ _ _ master _ _ _ ->
-      if bytes-len body /= 12 then Err (TlsProtocolError AlertDecodeError "TLS 1.2 Finished verify_data must be 12 bytes")
+      if bytes/len body /= 12 then Err (TlsProtocolError AlertDecodeError "TLS 1.2 Finished verify_data must be 12 bytes")
       else
         let expected = tls12-finished-verify-data suite master True (suite-hash suite tr) in
         if not (constant-bytes-equal expected body) then Err TlsVerifyDataMismatch
         else
           let cli2 = MkTlsClient cfg ClientEstablished crypto rd wr rx hs (join2 tr raw-msg) alpn peer-certs eof in
-          Ok (cli2, bytes-new 0)
+          Ok (cli2, new 0)
 
 -- | Build optional client `Certificate` + `CertificateVerify` messages if the server sent `CertificateRequest`.
 build-client-auth-flight: TlsConfig -> Bytes -> Option (Bytes, List TlsSignatureScheme) -> TlsCipherSuite -> Bytes -> Result TlsError (Bytes, Bytes)
 build-client-auth-flight cfg seed cert-req suite tr-sf = case cert-req of
-  None -> Ok (bytes-new 0, tr-sf)
+  None -> Ok (new 0, tr-sf)
   Some (req-ctx, req-schemes) -> case tls-config-certificate cfg of
     None ->
       let empty-cert = build-certificate-msg req-ctx Nil in
@@ -3864,7 +3867,7 @@ build-client-auth-flight cfg seed cert-req suite tr-sf = case cert-req of
 client-on-key-update: TlsClient -> Bytes -> Result TlsError (TlsClient, Bytes)
 client-on-key-update cli body = case cli of
   MkTlsClient cfg phase crypto rd wr rx hs tr alpn certs eof ->
-    if bytes-len body /= 1 then Err (TlsProtocolError AlertDecodeError "KeyUpdate must be 1 byte")
+    if bytes/len body /= 1 then Err (TlsProtocolError AlertDecodeError "KeyUpdate must be 1 byte")
     else
       let req = at body 0 in
       if req > 1 then Err (TlsProtocolError AlertIllegalParameter "invalid KeyUpdate request_update value")
@@ -3872,7 +3875,7 @@ client-on-key-update cli body = case cli of
         Err e -> Err e
         Ok rd2 ->
           if req == 0 then
-            Ok (MkTlsClient cfg phase crypto rd2 wr rx hs tr alpn certs eof, bytes-new 0)
+            Ok (MkTlsClient cfg phase crypto rd2 wr rx hs tr alpn certs eof, new 0)
           else
             let reply = build-key-update-msg False in
             case seal-with-cipher wr 22 reply of
@@ -3956,7 +3959,7 @@ tls-server-traffic-keys srv = case srv of
 -- | Create a new sans-I/O TLS server ready to accept a `ClientHello`.
 tls-server-new: TlsConfig -> Bytes -> Result TlsError TlsServer
 tls-server-new cfg entropy =
-  if bytes-len entropy < 32 then Err (TlsInvalidEntropy (bytes-len entropy))
+  if bytes/len entropy < 32 then Err (TlsInvalidEntropy (bytes/len entropy))
   else case tls-config-validate cfg of
     Err e -> Err e
     Ok _ -> case tls-config-certificate cfg of
@@ -3969,7 +3972,7 @@ tls-server-new cfg entropy =
           case tls-config-cipher-suites cfg of
             Nil -> Err (TlsInvalidConfig "cipher suites list cannot be empty")
             Cons default-suite _ ->
-              let empty = bytes-new 0 in
+              let empty = new 0 in
               let crypto = MkServerCrypto entropy None init-ver default-suite empty empty empty empty empty empty False None empty TrafficPlain TrafficPlain in
               Ok (MkTlsServer cfg ServerWaitClientHello crypto TrafficPlain TrafficPlain empty empty empty "" "" False)
 
@@ -4008,13 +4011,13 @@ tls-server-key-update srv request-update = case srv of
 tls-server-close: TlsServer -> Result TlsError (TlsServer, Bytes)
 tls-server-close srv = case srv of
   MkTlsServer cfg phase crypto rd wr rx hs tr sni alpn eof -> case phase of
-    ServerClosed -> Ok (srv, bytes-new 0)
+    ServerClosed -> Ok (srv, new 0)
     ServerEstablished ->
-      case seal-with-cipher wr 21 (bytes-from-u8s [1, 0]) of
+      case seal-with-cipher wr 21 (from-u8s [1, 0]) of
         Err e -> Err e
         Ok (wr2, wire) -> Ok (MkTlsServer cfg ServerClosed crypto rd wr2 rx hs tr sni alpn eof, wire)
     _ ->
-      let wire = make-plain-record 21 3 (bytes-from-u8s [1, 0]) in
+      let wire = make-plain-record 21 3 (from-u8s [1, 0]) in
       Ok (MkTlsServer cfg ServerClosed crypto rd wr rx hs tr sni alpn eof, wire)
 
 -- | Feed incoming wire bytes into a `TlsServer`, processing all complete TLS records.
@@ -4029,7 +4032,7 @@ tls-server-feed srv incoming = case srv of
 server-record-loop: TlsServer -> List Bytes -> List Bytes -> Result TlsError (TlsOutput TlsServer)
 server-record-loop srv wire-acc app-acc = case srv of
   MkTlsServer cfg phase crypto rd wr rx hs tr sni alpn eof ->
-    let n = bytes-len rx in
+    let n = bytes/len rx in
     if n < 5 then
       Ok (MkTlsOutput srv (bytes-concat (rev-list wire-acc)) (bytes-concat (rev-list app-acc)) eof)
     else
@@ -4049,8 +4052,8 @@ server-record-loop srv wire-acc app-acc = case srv of
         case server-handle-record srv1 rtype hdr body of
           Err e -> Err e
           Ok (srv2, w-out, a-out) ->
-            let w-acc2 = if bytes-len w-out > 0 then Cons w-out wire-acc else wire-acc in
-            let a-acc2 = if bytes-len a-out > 0 then Cons a-out app-acc else app-acc in
+            let w-acc2 = if bytes/len w-out > 0 then Cons w-out wire-acc else wire-acc in
+            let a-acc2 = if bytes/len a-out > 0 then Cons a-out app-acc else app-acc in
             server-record-loop srv2 w-acc2 a-acc2
 
 -- | Return `True` when `phase` is a TLS 1.2 server handshake phase.
@@ -4066,24 +4069,24 @@ server-handle-record: TlsServer -> Nat -> Bytes -> Bytes -> Result TlsError (Tls
 server-handle-record srv rtype hdr body = case srv of
   MkTlsServer cfg phase crypto rd wr rx hs tr sni alpn eof ->
     if rtype == 20 then
-      if bytes-len body /= 1 || at body 0 /= 1 then
+      if bytes/len body /= 1 || at body 0 /= 1 then
         Err (TlsProtocolError AlertUnexpectedMessage "malformed ChangeCipherSpec")
       else case phase of
         Server12WaitCcs ->
-          if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing plaintext handshake bytes before ChangeCipherSpec")
+          if bytes/len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing plaintext handshake bytes before ChangeCipherSpec")
           else case crypto of
             MkServerCrypto seed hrr ver suite c-hs c-ap exp-sec sid ch-rand sh-rand ems kp master12 pending-rd pending-wr ->
               let crypto2 = MkServerCrypto seed hrr ver suite c-hs c-ap exp-sec sid ch-rand sh-rand ems kp master12 TrafficPlain pending-wr in
-              Ok (MkTlsServer cfg Server12WaitFinished crypto2 pending-rd wr rx hs tr sni alpn eof, bytes-new 0, bytes-new 0)
+              Ok (MkTlsServer cfg Server12WaitFinished crypto2 pending-rd wr rx hs tr sni alpn eof, new 0, new 0)
         ServerEstablished -> Err (TlsProtocolError AlertUnexpectedMessage "ChangeCipherSpec after handshake")
         ServerClosed -> Err (TlsProtocolError AlertUnexpectedMessage "ChangeCipherSpec after close")
         _ ->
           if server-phase-is-tls12 phase then
             Err (TlsProtocolError AlertUnexpectedMessage "unexpected ChangeCipherSpec during TLS 1.2 handshake")
-          else Ok (srv, bytes-new 0, bytes-new 0)
+          else Ok (srv, new 0, new 0)
     else case rd of
       TrafficPlain ->
-        if bytes-len body > 16384 then Err (TlsRecordOverflow (bytes-len body))
+        if bytes/len body > 16384 then Err (TlsRecordOverflow (bytes/len body))
         else if rtype == 21 then server-handle-alert srv body
         else if rtype == 22 then server-feed-handshake srv body
         else Err (TlsProtocolError AlertUnexpectedMessage "unexpected plaintext record type")
@@ -4102,7 +4105,7 @@ server-handle-record srv rtype hdr body = case srv of
             else if inner-type == 22 then server-feed-handshake srv2 content
             else if inner-type == 23 then
               if tls-server-handshake-complete srv2 then
-                Ok (srv2, bytes-new 0, content)
+                Ok (srv2, new 0, content)
               else Err (TlsProtocolError AlertUnexpectedMessage "application data before handshake complete")
             else Err (TlsProtocolError AlertUnexpectedMessage "unknown inner record content type")
       TrafficAead12 _ _ _ _ _ ->
@@ -4118,28 +4121,28 @@ server-handle-record srv rtype hdr body = case srv of
             else if ctype == 22 then server-feed-handshake srv2 content
             else if ctype == 23 then
               if tls-server-handshake-complete srv2 then
-                Ok (srv2, bytes-new 0, content)
+                Ok (srv2, new 0, content)
               else Err (TlsProtocolError AlertUnexpectedMessage "application data before TLS 1.2 handshake complete")
             else Err (TlsProtocolError AlertUnexpectedMessage "unknown TLS 1.2 record content type")
 
 -- | Process a 2-byte TLS alert payload on the server.
 server-handle-alert: TlsServer -> Bytes -> Result TlsError (TlsServer, Bytes, Bytes)
 server-handle-alert srv body =
-  if bytes-len body /= 2 then Err (TlsProtocolError AlertDecodeError "alert record must be 2 bytes")
+  if bytes/len body /= 2 then Err (TlsProtocolError AlertDecodeError "alert record must be 2 bytes")
   else
     let desc = tls-alert-from-code (at body 1) in
     case desc of
       AlertCloseNotify -> case srv of
         MkTlsServer cfg phase crypto rd wr rx hs tr sni alpn _ ->
-          Ok (MkTlsServer cfg phase crypto rd wr rx hs tr sni alpn True, bytes-new 0, bytes-new 0)
-      AlertUserCanceled -> Ok (srv, bytes-new 0, bytes-new 0)
+          Ok (MkTlsServer cfg phase crypto rd wr rx hs tr sni alpn True, new 0, new 0)
+      AlertUserCanceled -> Ok (srv, new 0, new 0)
       _ -> Err (TlsAlertReceived desc)
 
 -- | Append handshake bytes to the server reassembly buffer and process all complete messages.
 server-feed-handshake: TlsServer -> Bytes -> Result TlsError (TlsServer, Bytes, Bytes)
 server-feed-handshake srv chunk = case srv of
   MkTlsServer cfg phase crypto rd wr rx hs tr sni alpn eof ->
-    if bytes-len chunk == 0 then Err (TlsProtocolError AlertUnexpectedMessage "empty handshake fragment")
+    if bytes/len chunk == 0 then Err (TlsProtocolError AlertUnexpectedMessage "empty handshake fragment")
     else
       let srv1 = MkTlsServer cfg phase crypto rd wr rx (join2 hs chunk) tr sni alpn eof in
       server-hs-loop srv1 Nil
@@ -4149,13 +4152,13 @@ server-feed-handshake srv chunk = case srv of
 server-hs-loop: TlsServer -> List Bytes -> Result TlsError (TlsServer, Bytes, Bytes)
 server-hs-loop srv wire-acc = case srv of
   MkTlsServer cfg phase crypto rd wr rx hs tr sni alpn eof ->
-    let n = bytes-len hs in
-    if n < 4 then Ok (srv, bytes-concat (rev-list wire-acc), bytes-new 0)
+    let n = bytes/len hs in
+    if n < 4 then Ok (srv, bytes-concat (rev-list wire-acc), new 0)
     else
       let mtype = at hs 0 in
       let mlen = read-u24-be hs 1 in
       let mend = 4 + mlen in
-      if mend > n then Ok (srv, bytes-concat (rev-list wire-acc), bytes-new 0)
+      if mend > n then Ok (srv, bytes-concat (rev-list wire-acc), new 0)
       else
         let raw-msg = slice hs 0 mend in
         let body = slice hs 4 mend in
@@ -4164,7 +4167,7 @@ server-hs-loop srv wire-acc = case srv of
         case server-handle-hs-msg srv1 mtype raw-msg body of
           Err e -> Err e
           Ok (srv2, w-out) ->
-            let w-acc2 = if bytes-len w-out > 0 then Cons w-out wire-acc else wire-acc in
+            let w-acc2 = if bytes/len w-out > 0 then Cons w-out wire-acc else wire-acc in
             server-hs-loop srv2 w-acc2
 
 -- | Map internal `ServerPhase` to the canonical `Crypto.Tls.Kernel` TLS 1.3 phase code.
@@ -4186,13 +4189,13 @@ server-handle-hs-msg srv mtype raw-msg body = case srv of
     case phase of
       Server12WaitClientKeyExchange ->
         if mtype /= 16 then Err (TlsProtocolError AlertUnexpectedMessage "expected TLS 1.2 ClientKeyExchange")
-        else if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after ClientKeyExchange")
+        else if bytes/len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after ClientKeyExchange")
         else server-on-tls12-cke srv raw-msg body
       Server12WaitCcs ->
         Err (TlsProtocolError AlertUnexpectedMessage "expected ChangeCipherSpec before client Finished")
       Server12WaitFinished ->
         if mtype /= 20 then Err (TlsProtocolError AlertUnexpectedMessage "expected TLS 1.2 client Finished")
-        else if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after TLS 1.2 client Finished")
+        else if bytes/len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after TLS 1.2 client Finished")
         else server-on-tls12-finished srv raw-msg body
       ServerEstablished -> case ver of
         Tls12 -> Err (TlsProtocolError AlertNoRenegotiation "TLS 1.2 renegotiation is forbidden")
@@ -4211,15 +4214,15 @@ server-handle-hs-msg srv mtype raw-msg body = case srv of
         else case phase of
           ServerWaitClientHello ->
             if mtype /= 1 then Err (TlsProtocolError AlertUnexpectedMessage "expected ClientHello")
-            else if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after ClientHello")
+            else if bytes/len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after ClientHello")
             else server-on-client-hello srv raw-msg body False
           ServerWaitClientHello2 ->
             if mtype /= 1 then Err (TlsProtocolError AlertUnexpectedMessage "expected second ClientHello after HelloRetryRequest")
-            else if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after ClientHello2")
+            else if bytes/len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after ClientHello2")
             else server-on-client-hello srv raw-msg body True
           ServerWaitClientFinished hash-sf ->
             if mtype /= 20 then Err (TlsProtocolError AlertUnexpectedMessage "expected client Finished")
-            else if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after client Finished")
+            else if bytes/len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after client Finished")
             else server-on-client-finished srv hash-sf raw-msg body
           _ -> Err (TlsProtocolError AlertUnexpectedMessage "unexpected server handshake phase")
 
@@ -4231,7 +4234,7 @@ data ParsedClientHello
 -- | Parse a TLS 1.3 / TLS 1.2 `ClientHello` body.
 parse-client-hello: Bytes -> Result TlsError ParsedClientHello
 parse-client-hello body =
-  let n = bytes-len body in
+  let n = bytes/len body in
   if n < 39 then Err (TlsProtocolError AlertDecodeError "truncated ClientHello")
   else if at body 0 /= 3 || at body 1 /= 3 then Err (TlsProtocolError AlertProtocolVersion "invalid ClientHello legacy_version")
   else
@@ -4243,7 +4246,7 @@ parse-client-hello body =
       let sess-id = slice body 35 cs-pos in
       let cs-len = read-u16-be body cs-pos in
       let comp-pos = cs-pos + 2 + cs-len in
-      if cs-len == 0 || nat-rem cs-len 2 /= 0 || comp-pos + 1 > n then
+      if cs-len == 0 || nat/rem cs-len 2 /= 0 || comp-pos + 1 > n then
         Err (TlsProtocolError AlertDecodeError "malformed ClientHello cipher_suites")
       else
         let comp-len = at body comp-pos in
@@ -4317,13 +4320,13 @@ extract-ch-extensions ch-rand sess-id cs-ids exts =
                         Ok alpn ->
                           let ems-res = (case find-ext 23 exts of
                             None -> Ok False
-                            Some b -> if bytes-len b == 0 then Ok True else Err (TlsProtocolError AlertDecodeError "non-empty extended_master_secret")) in
+                            Some b -> if bytes/len b == 0 then Ok True else Err (TlsProtocolError AlertDecodeError "non-empty extended_master_secret")) in
                           case ems-res of
                             Err e -> Err e
                             Ok has-ems ->
                               let reneg-res = (case find-ext 65281 exts of
                                 None -> Ok (nat-in-list 255 cs-ids)
-                                Some b -> if bytes-len b == 1 && at b 0 == 0 then Ok True else Err (TlsProtocolError AlertHandshakeFailure "non-empty renegotiation_info in initial ClientHello")) in
+                                Some b -> if bytes/len b == 1 && at b 0 == 0 then Ok True else Err (TlsProtocolError AlertHandshakeFailure "non-empty renegotiation_info in initial ClientHello")) in
                               case reneg-res of
                                 Err e -> Err e
                                 Ok has-reneg ->
@@ -4402,7 +4405,7 @@ server-on-client-hello srv raw-ch body is-second = case srv of
               Some neg-ver ->
                 let fp = tls-config-feature-policy cfg in
                 let negotiated-alpn = select-alpn (tls-config-alpn cfg) client-alpn in
-                if fp.fp-require-alpn && str-list-non-empty (tls-config-alpn cfg) && bytes-len (string-to-bytes negotiated-alpn) == 0 then
+                if fp.fp-require-alpn && str-list-non-empty (tls-config-alpn cfg) && bytes/len (to-bytes negotiated-alpn) == 0 then
                   Err (TlsProtocolError AlertNoApplicationProtocol "no common ALPN protocol")
                 else case neg-ver of
                   Tls13 ->
@@ -4424,8 +4427,8 @@ server-on-client-hello srv raw-ch body is-second = case srv of
                                   Err e -> Err e
                                   Ok (dhe, offer) ->
                                     let
-                                      tickets = dhe && fp.fp-allow-session-tickets && gt-i64 (tls-config-now cfg) 0 && bytes-len (tls-config-session-ticket-key cfg) == 32
-                                      active = if tickets || bytes-len (tls-config-session-ticket-key cfg) == 0 then cfg else tls-config-with-session-tickets empty-bytes cfg
+                                      tickets = dhe && fp.fp-allow-session-tickets && gt-i64 (tls-config-now cfg) 0 && bytes/len (tls-config-session-ticket-key cfg) == 32
+                                      active = if tickets || bytes/len (tls-config-session-ticket-key cfg) == 0 then cfg else tls-config-with-session-tickets empty-bytes cfg
                                     in
                                     -- After a retry, decline PSK rather than check a binder
                                     -- against a transcript missing the first ClientHello.
@@ -4442,9 +4445,9 @@ server-on-client-hello srv raw-ch body is-second = case srv of
                                     let hrr-msg = build-server-hello hrr-magic sess-id suite hrr-exts in
                                     let synth = make-handshake-msg 254 (suite-hash suite raw-ch) in
                                     let tr-hrr = join2 synth hrr-msg in
-                                    let ccs = if bytes-len sess-id > 0 then dummy-ccs-record else empty-bytes in
+                                    let ccs = if bytes/len sess-id > 0 then dummy-ccs-record else empty-bytes in
                                     let wire = join2 (make-plain-record 22 3 hrr-msg) ccs in
-                                    let empty = bytes-new 0 in
+                                    let empty = new 0 in
                                     let crypto2 = MkServerCrypto seed (Some wanted) Tls13 suite empty empty empty sess-id empty empty False None empty TrafficPlain TrafficPlain in
                                     let srv2 = MkTlsServer cfg ServerWaitClientHello2 crypto2 TrafficPlain TrafficPlain rx hs tr-hrr sni negotiated-alpn eof in
                                     Ok (srv2, wire)
@@ -4479,9 +4482,9 @@ server-complete-tls12-flight cfg seed rx hs tr-ch eof tc suite curve sig-scheme 
       let sh-rand = (if supports13 then
           join2 (slice sh-rand-raw 0 24) downgrade-tls12-sentinel
         else if has-downgrade-sentinel sh-rand-raw then
-          join2 (slice sh-rand-raw 0 31) (bytes-from-u8s [2])
+          join2 (slice sh-rand-raw 0 31) (from-u8s [2])
         else sh-rand-raw) in
-      case derive-entropy seed (string-concat "srv12-kp-" (nat-to-string (tls-curve-id curve))) 128 of
+      case derive-entropy seed (string/concat "srv12-kp-" (nat-to-string (tls-curve-id curve))) 128 of
         Err e -> Err e
         Ok kp-raw -> case generate-keypair curve kp-raw of
           Err e -> Err e
@@ -4489,7 +4492,7 @@ server-complete-tls12-flight cfg seed rx hs tr-ch eof tc suite curve sig-scheme 
             let reneg-ext = if use-reneg then [encode-reneg-info-ext] else Nil in
             let ems-ext = if use-ems then [encode-ems-ext] else Nil in
             let ecpf-ext = if use-ecpf then [encode-ec-point-formats-ext] else Nil in
-            let alpn-ext = if bytes-len (string-to-bytes alpn) > 0 then [encode-alpn-ext [alpn]] else Nil in
+            let alpn-ext = if bytes/len (to-bytes alpn) > 0 then [encode-alpn-ext [alpn]] else Nil in
             let sh-exts = bytes-concat [bytes-concat reneg-ext, bytes-concat ems-ext, bytes-concat ecpf-ext, bytes-concat alpn-ext] in
             let sh-msg = build-server-hello sh-rand empty-bytes suite sh-exts in
             let cert-msg = build-tls12-certificate-msg (tls-certificate-chain tc) in
@@ -4510,7 +4513,7 @@ server-complete-tls12-flight cfg seed rx hs tr-ch eof tc suite curve sig-scheme 
                     make-plain-record 22 3 ske-msg,
                     make-plain-record 22 3 shd-msg
                   ] in
-                  let empty = bytes-new 0 in
+                  let empty = new 0 in
                   let crypto2 = MkServerCrypto seed None Tls12 suite empty empty empty empty ch-rand sh-rand use-ems (Some srv-kp) empty TrafficPlain TrafficPlain in
                   let srv2 = MkTlsServer cfg Server12WaitClientKeyExchange crypto2 TrafficPlain TrafficPlain rx hs tr-shd sni alpn eof in
                   Ok (srv2, wire)
@@ -4539,14 +4542,14 @@ server-on-tls12-cke srv raw-msg body = case srv of
                       Ok wr0 ->
                         let crypto2 = MkServerCrypto seed hrr ver suite c-hs c-ap exp-sec sid ch-rand sh-rand ems None master rd0 wr0 in
                         let srv2 = MkTlsServer cfg Server12WaitCcs crypto2 rd wr rx hs tr-cke sni alpn eof in
-                        Ok (srv2, bytes-new 0)
+                        Ok (srv2, new 0)
 
 -- | Handle encrypted TLS 1.2 client `Finished` on the server, emit server `ChangeCipherSpec` + encrypted `Finished`, and enter `ServerEstablished`.
 server-on-tls12-finished: TlsServer -> Bytes -> Bytes -> Result TlsError (TlsServer, Bytes)
 server-on-tls12-finished srv raw-msg body = case srv of
   MkTlsServer cfg _ crypto rd _ rx hs tr sni alpn eof -> case crypto of
     MkServerCrypto seed hrr ver suite c-hs c-ap exp-sec sid ch-rand sh-rand ems kp master _ pending-wr ->
-      if bytes-len body /= 12 then Err (TlsProtocolError AlertDecodeError "TLS 1.2 client Finished verify_data must be 12 bytes")
+      if bytes/len body /= 12 then Err (TlsProtocolError AlertDecodeError "TLS 1.2 client Finished verify_data must be 12 bytes")
       else
         let expected = tls12-finished-verify-data suite master False (suite-hash suite tr) in
         if not (constant-bytes-equal expected body) then Err TlsVerifyDataMismatch
@@ -4579,7 +4582,7 @@ ticket-offer exts modes = case exts of
     None -> Ok (False, None)
     Some dhe -> Ok (dhe, None)
   Cons (MkRawExt kind buf) rest ->
-    let n = bytes-len buf in
+    let n = bytes/len buf in
     if kind == 45 then
       if n < 2 || at buf 0 + 1 /= n then Err (TlsProtocolError AlertDecodeError "invalid PSK modes")
       else ticket-offer rest (Some (has-byte-in-slice buf 1 n 1))
@@ -4626,10 +4629,10 @@ ticket-context cfg suite sni alpn =
       Some cert -> case tls-certificate-chain cert of
         Nil -> empty-bytes
         Cons first _ -> sha256-sum (cert-raw first)
-  in bytes-concat [leaf, u16-be (tls-cipher-suite-id suite), vec-u16 (string-to-bytes sni), vec-u8 (string-to-bytes alpn)]
+  in bytes-concat [leaf, u16-be (tls-cipher-suite-id suite), vec-u16 (to-bytes sni), vec-u8 (to-bytes alpn)]
 
 seal-ticket: TlsConfig -> Bytes -> Bytes -> Bytes -> Result TlsError Bytes
-seal-ticket cfg nonce aad psk = case checked-nat-from-i64 (tls-config-now cfg) of
+seal-ticket cfg nonce aad psk = case checked-from-i64 (tls-config-now cfg) of
   None -> Err (TlsInvalidConfig "invalid ticket timestamp")
   Some now ->
     let plain = join2 (u64-be now) psk in
@@ -4639,7 +4642,7 @@ seal-ticket cfg nonce aad psk = case checked-nat-from-i64 (tls-config-now cfg) o
 
 open-ticket: TlsConfig -> Bytes -> Bytes -> Nat -> Option Bytes
 open-ticket cfg ticket aad width =
-  let n = bytes-len ticket in
+  let n = bytes/len ticket in
   if n /= 36 + width then None
   else case chacha20poly1305-open (tls-config-session-ticket-key cfg) (slice ticket 0 12) (slice ticket 12 n) aad of
     Err _ -> None
@@ -4655,7 +4658,7 @@ open-ticket cfg ticket aad width =
 -- ClientHello up to its binders (section 4.2.11.2).
 psk-binder: TlsCipherSuite -> Bytes -> Bytes -> Result TlsError Bytes
 psk-binder suite psk truncated-hash =
-  let early = tls-hkdf-extract suite (bytes-new (suite-hash-len suite)) psk in
+  let early = tls-hkdf-extract suite (new (suite-hash-len suite)) psk in
   case tls-derive-secret suite early "res binder" (suite-hash suite empty-bytes) of
     Err e -> Err e
     Ok binder-key -> tls-finished-verify-data suite binder-key truncated-hash
@@ -4671,7 +4674,7 @@ resumed-psk cfg suite raw-ch offer sni alpn = case offer of
     case open-ticket cfg ticket (ticket-context cfg suite sni alpn) (suite-hash-len suite) of
       None -> Ok None
       Some psk ->
-        let cut = sub-sat (bytes-len raw-ch) trim in
+        let cut = sub-sat (bytes/len raw-ch) trim in
         case psk-binder suite psk (suite-hash suite (slice raw-ch 0 cut)) of
           Err e -> Err e
           Ok expected ->
@@ -4683,10 +4686,10 @@ resumed-psk cfg suite raw-ch offer sni alpn = case offer of
 -- master secret, which covers the transcript through the client's Finished.
 new-session-ticket: TlsConfig -> Bytes -> TlsCipherSuite -> Bytes -> TranscriptHash -> Bytes -> String -> String -> Result TlsError Bytes
 new-session-ticket cfg seed suite master hash-sf raw-msg sni alpn =
-  if bytes-len master == 0 then Ok empty-bytes
+  if bytes/len master == 0 then Ok empty-bytes
   else case tls-derive-secret suite master "res master" (transcript-digest (transcript-append hash-sf raw-msg)) of
     Err e -> Err e
-    Ok resumption -> case tls-hkdf-expand-label suite resumption "resumption" (bytes-from-u8s [0]) (suite-hash-len suite) of
+    Ok resumption -> case tls-hkdf-expand-label suite resumption "resumption" (from-u8s [0]) (suite-hash-len suite) of
       Err e -> Err e
       Ok psk -> case derive-entropy seed "srv-ticket" 16 of
         Err e -> Err e
@@ -4695,7 +4698,7 @@ new-session-ticket cfg seed suite master hash-sf raw-msg sni alpn =
           Ok ticket ->
             -- A lifetime of two hours, the age obfuscator, a one-byte nonce,
             -- the ticket and no extensions (so no early data).
-            Ok (make-handshake-msg 4 (bytes-concat [bytes-from-u8s [0, 0, 28, 32], slice random 12 16, bytes-from-u8s [1, 0], vec-u16 ticket, u16-be 0]))
+            Ok (make-handshake-msg 4 (bytes-concat [from-u8s [0, 0, 28, 32], slice random 12 16, from-u8s [1, 0], vec-u16 ticket, u16-be 0]))
 
 -- | Build and encrypt the server's TLS 1.3 handshake flight (`SH`, `EE`, `Cert`, `CV`, `Finished`).
 -- A handshake resumed from a pre-shared key says so in its ServerHello and
@@ -4712,7 +4715,7 @@ server-complete-flight cfg seed rx hs tr-ch eof tc suite curve peer-pub sig-sche
       Ok (srv-share, shared) ->
         let
           resumed = is-some psk
-          early-key = (case psk of Some key -> key; None -> bytes-new (suite-hash-len suite))
+          early-key = (case psk of Some key -> key; None -> new (suite-hash-len suite))
           psk-ext = if resumed then make-ext 41 (u16-be 0) else empty-bytes
           sh-exts = bytes-concat [encode-sh-supported-versions-ext, encode-sh-key-share-raw curve srv-share, psk-ext]
           sh-msg = build-server-hello sh-rand sess-id suite sh-exts
@@ -4748,10 +4751,10 @@ server-complete-flight cfg seed rx hs tr-ch eof tc suite curve peer-pub sig-sche
                                 Err e -> Err e
                                 Ok wr-ap ->
                                   let
-                                    ccs = if bytes-len sess-id > 0 && not after-hrr then dummy-ccs-record else empty-bytes
+                                    ccs = if bytes/len sess-id > 0 && not after-hrr then dummy-ccs-record else empty-bytes
                                     wire = bytes-concat [make-plain-record 22 3 sh-msg, ccs, enc-flight]
                                     -- Only ticket derivation needs entropy and the master secret after this flight.
-                                    tickets = bytes-len (tls-config-session-ticket-key cfg) == 32
+                                    tickets = bytes/len (tls-config-session-ticket-key cfg) == 32
                                     retained = if tickets then master else empty-bytes
                                     ticket-seed = if tickets then seed else empty-bytes
                                     crypto2 = MkServerCrypto ticket-seed None Tls13 suite c-hs c-ap exp-master sess-id empty-bytes empty-bytes False None retained TrafficPlain TrafficPlain
@@ -4793,7 +4796,7 @@ server-on-client-finished srv hash-sf raw-msg body = case srv of
               Err e -> Err e
               Ok ticket-msg ->
                 -- The ticket is the first record under the application keys.
-                case (if bytes-len ticket-msg == 0 then Ok (wr-ap, empty-bytes) else seal-with-cipher wr-ap 22 ticket-msg) of
+                case (if bytes/len ticket-msg == 0 then Ok (wr-ap, empty-bytes) else seal-with-cipher wr-ap 22 ticket-msg) of
                   Err e -> Err e
                   Ok (wr-next, wire) ->
                     -- The master secret has served its purpose and is dropped.
@@ -4806,7 +4809,7 @@ server-on-client-finished srv hash-sf raw-msg body = case srv of
 server-on-key-update: TlsServer -> Bytes -> Result TlsError (TlsServer, Bytes)
 server-on-key-update srv body = case srv of
   MkTlsServer cfg phase crypto rd wr rx hs tr sni alpn eof ->
-    if bytes-len body /= 1 then Err (TlsProtocolError AlertDecodeError "KeyUpdate must be 1 byte")
+    if bytes/len body /= 1 then Err (TlsProtocolError AlertDecodeError "KeyUpdate must be 1 byte")
     else
       let req = at body 0 in
       if req > 1 then Err (TlsProtocolError AlertIllegalParameter "invalid KeyUpdate request_update value")
@@ -4814,7 +4817,7 @@ server-on-key-update srv body = case srv of
         Err e -> Err e
         Ok rd2 ->
           if req == 0 then
-            Ok (MkTlsServer cfg phase crypto rd2 wr rx hs tr sni alpn eof, bytes-new 0)
+            Ok (MkTlsServer cfg phase crypto rd2 wr rx hs tr sni alpn eof, new 0)
           else
             let reply = build-key-update-msg False in
             case seal-with-cipher wr 22 reply of

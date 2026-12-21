@@ -1,23 +1,25 @@
 -- | cinch/meta/eval: pure meta function, relational `do`-rule, and
 -- template quotation evaluator.
 
+import data/nat as nat
+import data/char as char
 import cinch/soa/index (u64-to-nat-clamped)
 import algebra/semigroup ((<>))
 import cinch/ast (DData, DFun, DGeneratedGroup, DMeta, DRecord, Decl, EAnn, EApp, EAlt, EAltsEnd, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECase, ECon, EDo, EDoLet, EGuarded, EIf, ELam, ELet, ELetScope, EList, ELitChar, ELitFloat, ELitInt, ELitStr, ELitSym, ELocalEnd, ELocalGroup, ELocalMemo, ELocalSignature, ELocalStrict, ENeg, EOptic, EOpticEnd, EProject, EQuote, ERecord, ERecordField, ERecordInit, ERecordSpread, ESplice, ETuple, EUnit, EVar, Expr, MetaFnEq, Module, OpticField, PAnn, PArg, PArgsEnd, PAs, PCon, PCons, PList, PLitChar, PLitInt, PLitStr, PRecord, PRecordField, PTuple, PVar, PWild, Pat, Program, decls-of, expr-span, exprs-of, module-decls)
 import cinch/meta/types (MetaSiteCtx, MetaTableStore, MetaVal, MVBool, MVBuiltin, MVChar, MVClo, MVCon, MVDeclAst, MVExprAst, MVInstanceDeclAst, MVInt, MVLam, MVList, MVModulePath, MVNat, MVOption, MVRecord, MVSpan, MVString, MVSymbol, MVTuple, MVTypeDeclAst, MVTypeExpr, MVUnit, MVValueDeclAst, meta-val-cmp, meta-val-eq, meta-val-render, normalize-table-name, table-insert-row, table-rows)
 import data/bool (not)
-import data/char (char-code, is-ascii-alpha-numeric, is-ascii-digit, is-ascii-lower, is-ascii-upper, to-lower-ascii, to-upper-ascii)
+import data/char (code, is-ascii-alpha-numeric, is-ascii-digit, is-ascii-lower, is-ascii-upper, to-lower-ascii, to-upper-ascii)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/int
+import data/int hiding (neg)
 import data/list (List, Nil, Cons, map, reverse, any, find, lookup)
-import data/nat (checked-nat-to-i64, nat-from-int, nat-to-int, saturating-sub)
+import data/nat (checked-to-i64, from-int, to-int, saturating-sub)
 import data/option (Option, None, Some)
 import data/ordering (Ordering, LT, EQ, GT)
-import data/string (pack, string-concat-all, string-length, unpack)
-import text/lex (span-col, span-line)
+import data/string (pack, concat-all, length, unpack)
+import text/lex (span-col, line)
 import text/lex/token (Span)
 import text/parse (Parsed)
-import text/scan (string-contains, string-drop, string-index-of, string-join, string-split-on, string-starts-with, string-strip, string-take)
+import text/scan (string-contains, string-drop, string-index-of, join, string-split-on, string-starts-with, string-strip, string-take)
 import text/show (int-to-string, nat-to-string)
 import data/machine (wrapping-add-u64, wrapping-i64-to-u64)
 
@@ -36,15 +38,15 @@ data MetaEvalState = {
 }
 
 eval-nat-u64: Nat -> U64
-eval-nat-u64 n = case checked-nat-to-i64 n of
+eval-nat-u64 n = case nat/checked-to-i64 n of
   Some i -> if i >= 0 then wrapping-i64-to-u64 i else 0
   None -> 0
 
 safe-int-nat: Int -> Nat
-safe-int-nat i = if i >= 0 then nat-from-int i else 0
+safe-int-nat i = if i >= 0 then from-int i else 0
 
 span-of-site: Span -> MetaVal
-span-of-site sp = MVSpan (u64-to-nat-clamped (span-line sp)) (u64-to-nat-clamped (span-col sp))
+span-of-site sp = MVSpan (u64-to-nat-clamped (line sp)) (u64-to-nat-clamped (span-col sp))
 
 -- | Collect both `meta fn` equations and ordinary top-level functions/values
 -- so compile-time rules can call helpers defined in their module or imports.
@@ -133,12 +135,12 @@ kebab-chars cs after-word out = case cs of
 dash-ch: List Char -> List Char
 dash-ch out = case out of
   [] -> []
-  c : _ -> if char-code c == 45 then out else ('-' : out)
+  c : _ -> if char/code c == 45 then out else ('-' : out)
 
 drop-dash: List Char -> List Char
 drop-dash out = case out of
   [] -> []
-  c : rest -> if char-code c == 45 then rest else out
+  c : rest -> if char/code c == 45 then rest else out
 
 pascal-case-str: String -> String
 pascal-case-str s = pack (reverse (pascal-chars (unpack s) True []))
@@ -169,7 +171,7 @@ match-pat pat val env = case pat of
       Some k -> if n == k then Some env else None
       None -> None
     MVNat n -> case parse-int-literal s of
-      Some k -> if nat-to-int n == k then Some env else None
+      Some k -> if to-int n == k then Some env else None
       None -> None
     _ -> None
   PLitStr _ s -> case val of
@@ -246,17 +248,17 @@ parse-int-chars: List Char -> Bool -> Int -> Option Int
 parse-int-chars cs neg acc = case cs of
   [] -> None
   c : rest ->
-    if char-code c == 45 && acc == 0 && not neg then parse-int-digits rest True 0 False
+    if char/code c == 45 && acc == 0 && not neg then parse-int-digits rest True 0 False
     else parse-int-digits cs neg 0 False
 
 parse-int-digits: List Char -> Bool -> Int -> Bool -> Option Int
 parse-int-digits cs neg acc saw = case cs of
   [] -> if saw then Some (if neg then 0 - acc else acc) else None
   c : rest ->
-    let code = char-code c in
+    let code = char/code c in
     if code >= 48 && code <= 57 then
       let d = saturating-sub code 48 in
-      parse-int-digits rest neg (acc * 10 + nat-to-int d) True
+      parse-int-digits rest neg (acc * 10 + to-int d) True
     else None
 
 -- ---------------------------------------------------------------------------
@@ -275,7 +277,7 @@ eval-meta-expr fuel st env expr =
     ELitSym _ s -> (MVSymbol s, st)
     ENeg _ inner -> case eval-meta-expr f st env inner of
       (MVInt n, s1) -> (MVInt (0 - n), s1)
-      (MVNat n, s1) -> (MVInt (0 - nat-to-int n), s1)
+      (MVNat n, s1) -> (MVInt (0 - to-int n), s1)
       (v, s1) -> (v, s1)
     EAnn _ inner _ -> eval-meta-expr f st env inner
     EVar _ name -> eval-var f st env name
@@ -294,7 +296,7 @@ eval-meta-expr fuel st env expr =
       case v of
         MVRecord fvals -> case lookup field fvals of
           Some fv -> (fv, s1)
-          None -> case lookup (string-join "_" (string-split-on "-" field)) fvals of
+          None -> case lookup (join "_" (string-split-on "-" field)) fvals of
             Some fv2 -> (fv2, s1)
             None -> (MVUnit, s1)
         MVSpan ln col ->
@@ -370,8 +372,8 @@ eval-var fuel st env raw =
 
 strip-paren-var: String -> String
 strip-paren-var s =
-  if string-starts-with "(" s && string-length s >= 2 then
-    let n = string-length s in
+  if string-starts-with "(" s && length s >= 2 then
+    let n = length s in
     string-drop 1 (string-take (eval-nat-u64 (saturating-sub n 1)) s)
   else s
 
@@ -526,7 +528,7 @@ eval-binary-op op a b =
   else MVUnit
 
 as-int: MetaVal -> Int
-as-int v = case v of MVInt i -> i; MVNat n -> nat-to-int n; _ -> 0
+as-int v = case v of MVInt i -> i; MVNat n -> to-int n; _ -> 0
 
 -- ---------------------------------------------------------------------------
 -- Function & builtin application
@@ -668,7 +670,7 @@ apply-builtin fuel st name args =
     [MVString s] -> (MVString s, st)
     _ -> (MVUnit, st)
   else if name == "string-concat-all" then case args of
-    [MVList xs] -> (MVString (string-concat-all (map meta-val-render xs)), st)
+    [MVList xs] -> (MVString (concat-all (map meta-val-render xs)), st)
     _ -> (MVString "", st)
   else if name == "module-path" then case args of [MVString s] -> (MVModulePath s, st); _ -> (MVUnit, st)
   else if name == "module-path-name" then case args of [MVModulePath s] -> (MVString s, st); _ -> (MVString "", st)
@@ -704,7 +706,7 @@ apply-builtin fuel st name args =
   else if name == "is-ascii-alpha-numeric" then case args of [MVChar c] -> (MVBool (is-ascii-alpha-numeric c), st); _ -> (MVBool False, st)
   else if name == "to-lower-ascii" then case args of [MVChar c] -> (MVChar (to-lower-ascii c), st); _ -> (MVUnit, st)
   else if name == "to-upper-ascii" then case args of [MVChar c] -> (MVChar (to-upper-ascii c), st); _ -> (MVUnit, st)
-  else if name == "eq-char" then case args of [MVChar a, MVChar b] -> (MVBool (char-code a == char-code b), st); _ -> (MVBool False, st)
+  else if name == "eq-char" then case args of [MVChar a, MVChar b] -> (MVBool (char/code a == char/code b), st); _ -> (MVBool False, st)
   else if name == "not" then case args of [MVBool b] -> (MVBool (not b), st); _ -> (MVBool False, st)
   else if name == "is-some" then case args of [MVOption (Some _)] -> (MVBool True, st); _ -> (MVBool False, st)
   else if name == "is-none" then case args of [MVOption None] -> (MVBool True, st); _ -> (MVBool False, st)
@@ -724,7 +726,7 @@ apply-builtin fuel st name args =
   else if name == "reverse" then case args of [MVList xs] -> (MVList (reverse xs), st); _ -> (MVList [], st)
   else if name == "list-length" || name == "length" then case args of
     [MVList xs] -> (MVNat (len-vals xs), st)
-    [MVString s] -> (MVNat (string-length s), st)
+    [MVString s] -> (MVNat (length s), st)
     _ -> (MVNat 0, st)
   else if name == "array-from-list" then case args of [MVList xs] -> (MVList xs, st); _ -> (MVList [], st)
   else if name == "to-list" then case args of [v] -> (v, st); _ -> (MVList [], st)
@@ -751,8 +753,8 @@ apply-builtin fuel st name args =
     _ -> (MVUnit, st)
   else if name == "string-concat" then case args of [MVString a, MVString b] -> (MVString (a <> b), st); _ -> (MVString "", st)
   else if name == "string-join" then case args of
-    [MVList xs, MVString sep] -> (MVString (string-join sep (map meta-val-render xs)), st)
-    [MVString sep, MVList xs] -> (MVString (string-join sep (map meta-val-render xs)), st)
+    [MVList xs, MVString sep] -> (MVString (join sep (map meta-val-render xs)), st)
+    [MVString sep, MVList xs] -> (MVString (join sep (map meta-val-render xs)), st)
     _ -> (MVString "", st)
   else if name == "string-has-prefix" || name == "string-starts-with" then case args of [MVString p, MVString s] -> (MVBool (string-starts-with p s), st); _ -> (MVBool False, st)
   else if name == "string-ends-with" then case args of [MVString suf, MVString s] -> (MVBool (string-ends-with-check suf s), st); _ -> (MVBool False, st)
@@ -910,7 +912,7 @@ escape-str-chars: List Char -> List Char
 escape-str-chars cs = case cs of
   [] -> []
   c : rest ->
-    let code = char-code c in
+    let code = char/code c in
     if code == 34 then '\\' : '"' : escape-str-chars rest
     else if code == 92 then '\\' : '\\' : escape-str-chars rest
     else if code == 10 then '\\' : 'n' : escape-str-chars rest
@@ -931,8 +933,8 @@ vals-to-chars vs = case vs of
 
 string-ends-with-check: String -> String -> Bool
 string-ends-with-check suf s =
-  let sl = string-length s
-      tl = string-length suf
+  let sl = length s
+      tl = length suf
   in sl >= tl && string-drop (eval-nat-u64 (saturating-sub sl tl)) s == suf
 
 zip-meta: List MetaVal -> List MetaVal -> List MetaVal
@@ -1079,7 +1081,7 @@ eval-quote-payload fuel st env payload = case payload of
     ELitStr _ kind : ELitInt _ col-s : items ->
       let base-col = case parse-int-literal col-s of Some c -> safe-int-nat c; None -> 0 in
       let (chunks, s1) = render-quote-items fuel st env items [] "" in
-      let raw-text = string-concat-all chunks
+      let raw-text = concat-all chunks
           text = dedent-quote-text base-col raw-text
       in (classify-quote-result ((st.eval-site).site-module) kind base-col text, s1)
     _ -> (MVExprAst "", st)
@@ -1104,9 +1106,9 @@ render-quoted-pat p = case p of
     let xs = pat-args-of args in
     case xs of
       [] -> n
-      _ -> "(" <> n <> " " <> string-join " " (map render-quoted-pat xs) <> ")"
-  PTuple _ args -> "(" <> string-join ", " (map render-quoted-pat (pat-args-of args)) <> ")"
-  PList _ args -> "[" <> string-join ", " (map render-quoted-pat (pat-args-of args)) <> "]"
+      _ -> "(" <> n <> " " <> join " " (map render-quoted-pat xs) <> ")"
+  PTuple _ args -> "(" <> join ", " (map render-quoted-pat (pat-args-of args)) <> ")"
+  PList _ args -> "[" <> join ", " (map render-quoted-pat (pat-args-of args)) <> "]"
   PCons _ a b -> "(" <> render-quoted-pat a <> " : " <> render-quoted-pat b <> ")"
   PAs _ n inner -> "(" <> n <> "@" <> render-quoted-pat inner <> ")"
   _ -> "_"
@@ -1119,7 +1121,7 @@ escape-quoted-chars cs = case cs of
   [] -> []
   c : rest ->
     let tail = escape-quoted-chars rest
-        code = char-code c
+        code = char/code c
     in if code == 92 then '\\' : '\\' : tail
     else if code == 34 then '\\' : '"' : tail
     else if code == 10 then '\\' : 'n' : tail
@@ -1162,7 +1164,7 @@ render-quoted-expr fuel st env expr =
       let (xs, s1) = render-quoted-expr-list f st env (exprs-of args) [] in
       case xs of
         [] -> (n, s1)
-        _ -> ("(" <> n <> " " <> string-join " " xs <> ")", s1)
+        _ -> ("(" <> n <> " " <> join " " xs <> ")", s1)
     EApp _ fn arg ->
       let (sf, s1) = render-quoted-expr f st env fn in
       let (sa, s2) = render-quoted-expr f s1 env arg in
@@ -1173,10 +1175,10 @@ render-quoted-expr fuel st env expr =
       ("(" <> sl <> " " <> op <> " " <> sr <> ")", s2)
     ETuple _ items ->
       let (xs, s1) = render-quoted-expr-list f st env (exprs-of items) [] in
-      ("(" <> string-join ", " xs <> ")", s1)
+      ("(" <> join ", " xs <> ")", s1)
     EList _ items ->
       let (xs, s1) = render-quoted-expr-list f st env (exprs-of items) [] in
-      ("[" <> string-join ", " xs <> "]", s1)
+      ("[" <> join ", " xs <> "]", s1)
     EIf _ cond yes no ->
       let (sc, s1) = render-quoted-expr f st env cond in
       let (sy, s2) = render-quoted-expr f s1 env yes in
@@ -1185,23 +1187,23 @@ render-quoted-expr fuel st env expr =
     ECase _ scrut alts ->
       let (ss, s1) = render-quoted-expr f st env scrut in
       let (alts-s, s2) = render-quoted-alts f s1 env alts [] in
-      ("(case " <> ss <> " of { " <> string-join "; " alts-s <> " })", s2)
+      ("(case " <> ss <> " of { " <> join "; " alts-s <> " })", s2)
     ELam _ pats body ->
-      let ps = string-join " " (map render-quoted-pat pats) in
+      let ps = join " " (map render-quoted-pat pats) in
       let (sb, s1) = render-quoted-expr f st env body in
       ("(\\" <> ps <> " -> " <> sb <> ")", s1)
     ELet _ bindings body ->
       let (bs, s1) = render-quoted-bindings f st env bindings [] in
       let (sb, s2) = render-quoted-expr f s1 env body in
-      ("(let { " <> string-join "; " bs <> " } in " <> sb <> ")", s2)
+      ("(let { " <> join "; " bs <> " } in " <> sb <> ")", s2)
     ELetScope _ inner -> render-quoted-expr f st env inner
     ELocalGroup _ bindings body ->
       let (bs, s1) = render-quoted-bindings f st env bindings [] in
       let (sb, s2) = render-quoted-expr f s1 env body in
-      ("(let { " <> string-join "; " bs <> " } in " <> sb <> ")", s2)
+      ("(let { " <> join "; " bs <> " } in " <> sb <> ")", s2)
     ERecord _ rname fields ->
       let (fs, s1) = render-quoted-rec-fields f st env fields [] in
-      (rname <> " { " <> string-join ", " fs <> " }", s1)
+      (rname <> " { " <> join ", " fs <> " }", s1)
     _ -> ("()", st)
 
 #[diverges]
@@ -1266,7 +1268,7 @@ strip-leading-spaces s = pack (drop-all-spaces (unpack s))
 drop-all-spaces: List Char -> List Char
 drop-all-spaces cs = case cs of
   [] -> []
-  c : rest -> if char-code c == 32 then drop-all-spaces rest else cs
+  c : rest -> if char/code c == 32 then drop-all-spaces rest else cs
 
 strip-leading-fat-arrow: List Expr -> List Expr
 strip-leading-fat-arrow rest = case rest of
@@ -1313,7 +1315,7 @@ indent-splice-rest indent s =
     [] -> ""
     first : rest -> case rest of
       [] -> first
-      _ -> string-join ("\n" <> indent) (first : rest)
+      _ -> join ("\n" <> indent) (first : rest)
 
 leading-spaces: String -> String
 leading-spaces s = pack (take-space-chars (unpack s))
@@ -1321,13 +1323,13 @@ leading-spaces s = pack (take-space-chars (unpack s))
 take-space-chars: List Char -> List Char
 take-space-chars cs = case cs of
   [] -> []
-  c : rest -> if char-code c == 32 then c : take-space-chars rest else []
+  c : rest -> if char/code c == 32 then c : take-space-chars rest else []
 
 paren-closes-at-end: List Char -> Nat -> Bool
 paren-closes-at-end cs depth = case cs of
   [] -> False
   c : rest ->
-    let code = char-code c in
+    let code = char/code c in
     if code == 40 then paren-closes-at-end rest (depth + 1)
     else if code == 41 then
       if depth == 1 then (case rest of [] -> True; _ -> False)
@@ -1336,7 +1338,7 @@ paren-closes-at-end cs depth = case cs of
 
 is-outer-parens: String -> Bool
 is-outer-parens s = case unpack s of
-  c : rest | char-code c == 40 -> paren-closes-at-end rest 1
+  c : rest | char/code c == 40 -> paren-closes-at-end rest 1
   _ -> False
 
 wrap-compound-type: String -> String
@@ -1354,7 +1356,7 @@ bracket-closes-at-end: List Char -> Nat -> Bool
 bracket-closes-at-end cs depth = case cs of
   [] -> False
   c : rest ->
-    let code = char-code c in
+    let code = char/code c in
     if code == 91 then bracket-closes-at-end rest (depth + 1)
     else if code == 93 then
       if depth == 1 then (case rest of [] -> True; _ -> False)
@@ -1363,7 +1365,7 @@ bracket-closes-at-end cs depth = case cs of
 
 is-outer-brackets: String -> Bool
 is-outer-brackets s = case unpack s of
-  c : rest | char-code c == 91 -> bracket-closes-at-end rest 1
+  c : rest | char/code c == 91 -> bracket-closes-at-end rest 1
   _ -> False
 
 wrap-compound-expr: String -> String
@@ -1393,7 +1395,7 @@ render-scalar-splice v = case v of
   MVValueDeclAst _ s -> s
   MVInstanceDeclAst _ s -> s
   MVDeclAst _ s -> s
-  MVList xs -> "[" <> string-join ", " (map render-scalar-splice xs) <> "]"
+  MVList xs -> "[" <> join ", " (map render-scalar-splice xs) <> "]"
   _ -> meta-val-render v
 
 render-constraint-item: MetaVal -> String
@@ -1414,27 +1416,27 @@ filter-nonempty-strs xs = case xs of
 render-alt-block: String -> MetaVal -> String
 render-alt-block indent v =
   let body = extract-alt-body v in
-  string-join ("\n" <> indent) (string-split-on "\n" body)
+  join ("\n" <> indent) (string-split-on "\n" body)
 
 render-slot-splice: String -> String -> MetaVal -> String
 render-slot-splice slot indent v =
   let xs = case v of MVList rs -> rs; _ -> [v] in
   if slot == "ctors" then
-    string-join ("\n" <> indent <> "| ") (map extract-ctor-body xs)
+    join ("\n" <> indent <> "| ") (map extract-ctor-body xs)
   else if slot == "fields" then
-    string-join (",\n" <> indent) (map extract-field-body xs)
+    join (",\n" <> indent) (map extract-field-body xs)
   else if slot == "alts" then
-    string-join ("\n" <> indent) (map (\x -> render-alt-block indent x) xs)
+    join ("\n" <> indent) (map (\x -> render-alt-block indent x) xs)
   else if slot == "args" then
-    string-join " " (map render-atom-splice xs)
+    join " " (map render-atom-splice xs)
   else if slot == "constraints" then
     let cs = filter-nonempty-strs (map render-constraint-item xs) in
     case cs of
       [] -> ""
       [single] -> single
-      _ -> "(" <> string-join ", " cs <> ")"
+      _ -> "(" <> join ", " cs <> ")"
   else if slot == "stmts" then
-    string-join ("\n" <> indent) (map render-scalar-splice xs)
+    join ("\n" <> indent) (map render-scalar-splice xs)
   else render-scalar-splice v
 
 render-atom-splice: MetaVal -> String
@@ -1465,7 +1467,7 @@ extract-field-body v =
 drop-until-rbrace: List Char -> List Char
 drop-until-rbrace cs = case cs of
   [] -> []
-  c : rest -> if char-code c == 125 then rest else drop-until-rbrace rest
+  c : rest -> if char/code c == 125 then rest else drop-until-rbrace rest
 
 find-of-body-start: String -> Option U64
 find-of-body-start raw = case (string-index-of "of\n" raw, string-index-of "of " raw) of
@@ -1485,7 +1487,7 @@ trim-blank-lines ls = reverse (drop-leading-blank-lines (reverse (drop-leading-b
 count-lead-spaces: List Char -> Nat
 count-lead-spaces cs = case cs of
   [] -> 0
-  c : rest -> if char-code c == 32 then 1 + count-lead-spaces rest else 0
+  c : rest -> if char/code c == 32 then 1 + count-lead-spaces rest else 0
 
 min-nonempty-indent: List String -> Option Nat -> Nat
 min-nonempty-indent ls best = case ls of
@@ -1501,7 +1503,7 @@ dedent-block-lines: String -> String
 dedent-block-lines txt =
   let ls = trim-blank-lines (string-split-on "\n" txt)
       min-ind = min-nonempty-indent ls None
-  in string-join "\n" (map (strip-up-to-spaces min-ind) ls)
+  in join "\n" (map (strip-up-to-spaces min-ind) ls)
 
 extract-alt-body: MetaVal -> String
 extract-alt-body v =
@@ -1519,7 +1521,7 @@ dedent-quote-text base-col raw =
       [] -> ""
       first : rest ->
         let tail = map (strip-up-to-spaces drop-n) rest in
-        string-join "\n" (first : tail)
+        join "\n" (first : tail)
 
 strip-up-to-spaces: Nat -> String -> String
 strip-up-to-spaces n line = pack (drop-space-n n (unpack line))
@@ -1528,7 +1530,7 @@ drop-space-n: Nat -> List Char -> List Char
 drop-space-n n cs =
   if n == 0 then cs
   else case cs of
-    c : rest | char-code c == 32 -> drop-space-n (saturating-sub n 1) rest
+    c : rest | char/code c == 32 -> drop-space-n (saturating-sub n 1) rest
     _ -> cs
 
 -- ---------------------------------------------------------------------------

@@ -5,42 +5,42 @@ import data/bytes
 import data/list
 import data/machine
 import data/nat
-import data/result
+import data/result hiding (map)
 import engine/types
 import net/tls/fast
 import prim/atomic
 
 make-pattern: Nat -> U8 -> Bytes
 make-pattern n seed =
-  let b = bytes-new n in
+  let b = new n in
   let _ = fill-pat b 0 n seed in
   b
 
 fill-pat: Bytes -> Nat -> Nat -> U8 -> Unit
 fill-pat b i n seed =
   if i >= n then ()
-  else if i < bytes-len b then
-    let v = wrapping-add-u8 (wrapping-mul-u8 (wrapping-i64-to-u8 (nat-to-i64 i)) 37) seed in
-    let _ = bytes-set-u8 b i v in
+  else if i < len b then
+    let v = wrapping-add-u8 (wrapping-mul-u8 (wrapping-i64-to-u8 (to-i64 i)) 37) seed in
+    let _ = set-u8 b i v in
     fill-pat b (i + 1) n seed
   else ()
 
 copy-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-to-dma src i dst n =
   if i >= n then ()
-  else case i < bytes-len src of
+  else case i < len src of
     True -> do
-      _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i)
+      _ <- raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 src i)
       copy-to-dma src (i + 1) dst n
     False -> ()
 
 dma-eq-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Bool
 dma-eq-bytes addr expected i n =
   if i >= n then True
-  else case i < bytes-len expected of
+  else case i < len expected of
     True -> do
-      got <- raw-load-u8 (wrapping-add-i64 addr (nat-to-i64 i))
-      let exp = bytes-get-u8 expected i
+      got <- raw-load-u8 (wrapping-add-i64 addr (to-i64 i))
+      let exp = get-u8 expected i
       if eq-u8 got exp then dma-eq-bytes addr expected (i + 1) n
         else False
     False -> False
@@ -50,7 +50,7 @@ dma-all-zero addr i n =
   if i >= n then True
   else case i <= 9223372036854775807 of
     True -> do
-      b <- raw-load-u8 (wrapping-add-i64 addr (nat-to-i64 i))
+      b <- raw-load-u8 (wrapping-add-i64 addr (to-i64 i))
       if eq-u8 b 0 then dma-all-zero addr (i + 1) n
         else False
     False -> False
@@ -59,16 +59,16 @@ check-one-case: TlsCipherSuite -> TlsAeadKey -> Bytes -> Bytes -> I64 -> Nat -> 
 check-one-case suite fast-key raw-key iv dma-buf seq-nat plen inner-type =
   if seq-nat > 100000 || plen > 16384 then False
   else
-    let pt = make-pattern plen (wrapping-i64-to-u8 (nat-to-i64 (seq-nat + plen + 11))) in
+    let pt = make-pattern plen (wrapping-i64-to-u8 (to-i64 (seq-nat + plen + 11))) in
     case tls-record-seal suite raw-key iv seq-nat (u8-to-nat inner-type) pt of
       Err _ -> False
       Ok ref-wire -> do
         _ <- copy-to-dma pt 0 (wrapping-add-i64 dma-buf 5) plen
-        let seq-u64 = wrapping-i64-to-u64 (nat-to-i64 seq-nat)
-        let plen-u32 = wrapping-i64-to-u32 (nat-to-i64 plen)
+        let seq-u64 = wrapping-i64-to-u64 (to-i64 seq-nat)
+        let plen-u32 = wrapping-i64-to-u32 (to-i64 plen)
         wire-len <- tls-fast-record-seal-in-place fast-key seq-u64 dma-buf plen-u32 inner-type
         let expected-wire-len = plen + 22
-        case u32-to-nat wire-len /= expected-wire-len || bytes-len ref-wire /= expected-wire-len of
+        case u32-to-nat wire-len /= expected-wire-len || len ref-wire /= expected-wire-len of
           True -> False
           False -> do
             eq-wire <- dma-eq-bytes dma-buf ref-wire 0 expected-wire-len

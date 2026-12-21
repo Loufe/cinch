@@ -1,16 +1,16 @@
 -- Test-process-only controls for the native single-owner wire broker.
 
 import data/bool
-import data/bytes
+import data/bytes hiding (get-u8)
 import data/bytes-builder as BB
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/nat
-import data/option
+import data/option hiding (from-list, map)
 import data/path
-import data/result
-import data/string
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/process
 import kafka/common
 import kafka/errors
@@ -53,7 +53,7 @@ mock-control-string body pos end =
   wire-next (get-i16-be body pos end) (\(size, start) ->
     if lt-i16 size 0 then Err (WireInvalidLength "null control string")
     else wire-next (get-raw-bytes body start end (i16-to-i64 size)) (\(raw, next) ->
-      case string-from-bytes raw of
+      case from-bytes raw of
         None -> Err (WireInvalidUtf8 "control string")
         Some value -> Ok (value, next)))
 
@@ -63,7 +63,7 @@ finish-control end pos request =
 
 decode-mock-control: Bytes -> Result WireError MockControlRequest
 decode-mock-control body =
-  let end = bytes-len-i64 body in
+  let end = len-i64 body in
   wire-next (get-i16-be body 0 end) (\(opcode, pos) ->
     if eq-i16 opcode 0 then
       wire-next (mock-control-string body pos end) (\(cluster, p1) ->
@@ -96,7 +96,7 @@ decode-mock-control body =
     else Err (WireInvalidData "unknown control opcode"))
 
 valid-string: String -> Bool
-valid-string value = le-i64 (bytes-len-i64 (string-to-bytes value)) 32767
+valid-string value = le-i64 (len-i64 (to-bytes value)) 32767
 
 invalid-control: Result KafkaError Unit
 invalid-control = Err (kafka-error-from-code 42 "invalid native Mock control argument")
@@ -105,7 +105,7 @@ send-control: forall (r: Region). BrokerConnection r -> Bytes -> [IO, Mut r, Can
 send-control conn body = case conn-send-rpc conn control-meta 0 body of
   Err error -> Err error
   Ok response ->
-    let end = bytes-len-i64 response in
+    let end = len-i64 response in
     case get-i16-be response 0 end of
       Err error -> Err (mk-kafka-error NetworkError (wire-error-message error))
       Ok (code, pos) -> case mock-control-string response pos end of
@@ -113,7 +113,7 @@ send-control conn body = case conn-send-rpc conn control-meta 0 body of
         Ok (message, next) ->
           if ne-i64 next end then Err (mk-kafka-error NetworkError "trailing control response")
           else if ne-i16 code 0 then Err (kafka-error-from-code code message)
-          else if ne-i64 (bytes-len-i64 (string-to-bytes message)) 0 then Err (mk-kafka-error NetworkError "nonempty control success message")
+          else if ne-i64 (len-i64 (to-bytes message)) 0 then Err (mk-kafka-error NetworkError "nonempty control success message")
           else Ok ()
 
 put-mock-control: BB/BytesBuilder %1 -> MockControlRequest -> BB/BytesBuilder
@@ -149,7 +149,7 @@ put-mock-control bb request = case request of
 
 mock-control-reset: forall (r: Region). BrokerConnection r -> String -> BrokerAddress -> [IO, Mut r, Cancel r] Result KafkaError Unit
 mock-control-reset conn cluster address =
-  if not (valid-string cluster && valid-string address.host) || le-i32 address.port 0 || gt-i32 address.port 65535 || eq-i64 (bytes-len-i64 (string-to-bytes address.host)) 0 then invalid-control
+  if not (valid-string cluster && valid-string address.host) || le-i32 address.port 0 || gt-i32 address.port 65535 || eq-i64 (len-i64 (to-bytes address.host)) 0 then invalid-control
   else send-control conn (run-wire-put-with put-mock-control (MockReset cluster address.host address.port))
 
 mock-control-add-topic: forall (r: Region). BrokerConnection r -> String -> I32 -> [IO, Mut r, Cancel r] Result KafkaError Unit
@@ -206,25 +206,25 @@ read-native-env name = case process-run (command (path-from-string "/usr/bin/pri
 
 parse-env-host: Bytes -> Bytes -> Nat -> Result KafkaError BrokerAddress
 parse-env-host output port pos =
-  if pos >= bytes-len output then Err (mk-kafka-error ConnectError "invalid native Mock host")
-  else if bytes-get output pos == 10 then
-    if pos == 0 || not (pos + 1 == bytes-len output) then Err (mk-kafka-error ConnectError "invalid native Mock host")
+  if pos >= len output then Err (mk-kafka-error ConnectError "invalid native Mock host")
+  else if get output pos == 10 then
+    if pos == 0 || not (pos + 1 == len output) then Err (mk-kafka-error ConnectError "invalid native Mock host")
     else
-      let raw = bytes-new pos in
-      let copied = bytes-copy-range raw output 0 0 pos in
-      case string-from-bytes raw of
+      let raw = new pos in
+      let copied = copy-range raw output 0 0 pos in
+      case from-bytes raw of
         None -> Err (mk-kafka-error ConnectError "native Mock host is not UTF-8")
         Some host -> parse-env-port host port 0 0 0
   else parse-env-host output port (pos + 1)
 
 parse-env-port: String -> Bytes -> Nat -> I32 -> Nat -> Result KafkaError BrokerAddress
 parse-env-port host output pos port digits =
-  if pos >= bytes-len output then Err (mk-kafka-error ConnectError "unterminated native Mock port")
-  else let byte = bytes-get output pos in
+  if pos >= len output then Err (mk-kafka-error ConnectError "unterminated native Mock port")
+  else let byte = get output pos in
     if byte == 10 then
-      if digits == 0 || not (pos + 1 == bytes-len output) || le-i32 port 0 then Err (mk-kafka-error ConnectError "invalid native Mock port")
+      if digits == 0 || not (pos + 1 == len output) || le-i32 port 0 then Err (mk-kafka-error ConnectError "invalid native Mock port")
       else Ok (BrokerAddress { host = host, port = port })
     else if byte < 48 || byte > 57 || digits >= 5 then Err (mk-kafka-error ConnectError "invalid native Mock port")
-    else let next = wrapping-add-i32 (wrapping-mul-i32 port 10) (wrapping-i64-to-i32 (nat-to-i64 (byte - 48))) in
+    else let next = wrapping-add-i32 (wrapping-mul-i32 port 10) (wrapping-i64-to-i32 (to-i64 (byte - 48))) in
       if gt-i32 next 65535 then Err (mk-kafka-error ConnectError "native Mock port out of range")
       else parse-env-port host output (pos + 1) next (digits + 1)

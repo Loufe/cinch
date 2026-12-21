@@ -2,6 +2,7 @@
 -- Built-in tokens are fresh. Custom callbacks receive a private own-span and their
 -- returned tokens are snapshotted before retention. Empty nonterminal direct calls
 -- request more input; they never inspect storage outside the logical byte span.
+import data/nat as nat
 import effect/buffered/core
 import effect/buffered/internal/scan as Scan
 import data/bool
@@ -10,9 +11,9 @@ import data/bytes/utf8 as Utf8
 import data/char
 import data/int
 import data/machine
-import data/nat
-import data/option
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import data/unicode/kernel
 
 export ScanError, ScanTooLong, ScanNegativeAdvance, ScanAdvanceTooFar, ScanBadReadCount
@@ -76,65 +77,65 @@ scan-split callback = Splitter callback
 
 -- | Copy one validated input interval into independent token storage.
 part: Bytes -> Nat -> Nat -> Bytes
-part input at count = if at + count <= bytes-len input then
-  let output = bytes-new count in let copied = bytes-copy-range output input 0 at count in output
-  else bytes-new 0
+part input at count = if at + count <= len input then
+  let output = new count in let copied = copy-range output input 0 at count in output
+  else new 0
 
 -- | Invoke a split capability with a fresh input own-span and own-span any mutable returned token.
 scan-apply: ScanSplit -> Bytes -> Bool -> ScanStep
-scan-apply split input terminal = scan-apply-between split input 0 (bytes-len input) terminal
+scan-apply split input terminal = scan-apply-between split input 0 (len input) terminal
 
 -- | Invoke a splitter over a checked owner span with exactly one callback-input own-span and one retained-token own-span.
 -- Offsets are absolute and invalid bounds return a checked error without invoking the callback.
 scan-apply-between: ScanSplit -> Bytes -> Nat -> Nat -> Bool -> ScanStep
-scan-apply-between split input start end terminal = if start <= end && end <= bytes-len input then
+scan-apply-between split input start end terminal = if start <= end && end <= len input then
   case split of
     Splitter callback -> let own-span = part input start (end - start) in
       case callback own-span terminal of
         ScanStep advance token status -> case token of
           None -> ScanStep advance None status
-          Some payload -> ScanStep advance (Some (part payload 0 (bytes-len payload))) status
+          Some payload -> ScanStep advance (Some (part payload 0 (len payload))) status
   else ScanStep 0 None (Some (ScanCustomError "invalid split input interval"))
 
 -- | Split one arbitrary byte; an empty input safely requests more data or completes at end-of-input.
 scan-bytes: Bytes -> Bool -> ScanStep
-scan-bytes input terminal = if bytes-len input > 0 then ScanStep 1 (Some (part input 0 1)) None
+scan-bytes input terminal = if len input > 0 then ScanStep 1 (Some (part input 0 1)) None
   else ScanStep 0 None None
 
 -- | Split one shortest-form Unicode scalar, replacing each malformed input byte with encoded U+FFFD.
 -- An incomplete nonterminal encoding requests more input; invalid and truncated terminal bytes consume one byte each.
 scan-runes: Bytes -> Bool -> ScanStep
-scan-runes input terminal = if bytes-len input == 0 then ScanStep 0 None None
+scan-runes input terminal = if len input == 0 then ScanStep 0 None None
   else if not terminal && not (Utf8/utf8-full-rune input) then ScanStep 0 None None
   else let step = Utf8/utf8-first input in let width = Utf8/utf8-step-width step in
     case Utf8/utf8-step-status step of
       Utf8/Utf8Invalid -> ScanStep 1 (Some (Utf8/utf8-encode-rune 65533)) None
-      other -> ScanStep (nat-to-int width) (Some (part input 0 width)) None
+      other -> ScanStep (to-int width) (Some (part input 0 width)) None
 
 -- | Drop one optional terminal carriage return while retaining a fresh complete token.
 drop-cr: Bytes -> Bytes
-drop-cr input = let size = bytes-len input in
+drop-cr input = let size = len input in
   if size > 0 then let at = size - 1 in
-    if at < bytes-len input && bytes-get input at == 13 then part input 0 at else input
+    if at < len input && get input at == 13 then part input 0 at else input
   else input
 
 -- | Convert an unsigned 64-bit word to its exact mathematical natural number.
 u64-to-nat-exact: U64 -> Nat
 u64-to-nat-exact w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then nat/from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    nat/add (nat/mul hi 4294967296) lo
 
 -- | Convert a natural number to an unsigned 64-bit word, clamping at max-bound-u64.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case nat/checked-to-i64 n of
   Some i -> if le-i64 0 i then wrapping-i64-to-u64 i else 0
   None ->
-    let hi-nat = nat-div n 4294967296 in
-    let lo-nat = nat-rem n 4294967296 in
-    case (checked-nat-to-i64 hi-nat, checked-nat-to-i64 lo-nat) of
+    let hi-nat = nat/div n 4294967296 in
+    let lo-nat = nat/rem n 4294967296 in
+    case (nat/checked-to-i64 hi-nat, nat/checked-to-i64 lo-nat) of
       (Some h, Some l) ->
         if lt-i64 h 0 || gt-i64 h 4294967295 || lt-i64 l 0 then max-bound-u64
         else bit-or-u64 (wrapping-shl-u64 (wrapping-i64-to-u64 h) 32) (wrapping-i64-to-u64 l)
@@ -142,35 +143,35 @@ nat-to-u64-clamped n = case checked-nat-to-i64 n of
 
 -- | Split LF-terminated lines, remove one optional preceding CR, and return a final nonempty unterminated line.
 scan-lines: Bytes -> Bool -> ScanStep
-scan-lines input terminal = case Scan/find-byte input 0 (wrapping-i64-to-u64 (bytes-len-i64 input)) 10 of
+scan-lines input terminal = case Scan/find-byte input 0 (wrapping-i64-to-u64 (len-i64 input)) 10 of
   Some at-u64 -> let at = u64-to-nat-exact at-u64 in
-    ScanStep (nat-to-int (at + 1)) (Some (drop-cr (part input 0 at))) None
-  None -> if terminal && bytes-len input > 0 then ScanStep (nat-to-int (bytes-len input)) (Some (drop-cr (part input 0 (bytes-len input)))) None
+    ScanStep (to-int (at + 1)) (Some (drop-cr (part input 0 at))) None
+  None -> if terminal && len input > 0 then ScanStep (to-int (len input)) (Some (drop-cr (part input 0 (len input)))) None
     else ScanStep 0 None None
 
 -- | Advance over complete Unicode whitespace, using machine lanes for consecutive ASCII whitespace.
 #[diverges]
 skip-space: Bytes -> Nat -> Nat
-skip-space input at = let next = u64-to-nat-exact (Scan/ascii-spaces input (nat-to-u64-clamped at) (wrapping-i64-to-u64 (bytes-len-i64 input))) in
-  if next < bytes-len input then
+skip-space input at = let next = u64-to-nat-exact (Scan/ascii-spaces input (nat-to-u64-clamped at) (wrapping-i64-to-u64 (len-i64 input))) in
+  if next < len input then
     let step = Utf8/utf8-decode-at input next in let width = Utf8/utf8-step-width step in
-    if unicode-is-space (Utf8/utf8-step-char step) && width > 0 && next + width <= bytes-len input then skip-space input (next + width) else next
+    if unicode-is-space (Utf8/utf8-step-char step) && width > 0 && next + width <= len input then skip-space input (next + width) else next
   else next
 
 -- | Find a word's Unicode whitespace boundary, preserving raw bytes rather than repairing malformed encodings.
 #[diverges]
 word-end: Bytes -> Nat -> Nat -> Bool -> ScanStep
-word-end input start at terminal = let next = u64-to-nat-exact (Scan/ascii-word input (nat-to-u64-clamped at) (wrapping-i64-to-u64 (bytes-len-i64 input))) in
-  if next < bytes-len input then
+word-end input start at terminal = let next = u64-to-nat-exact (Scan/ascii-word input (nat-to-u64-clamped at) (wrapping-i64-to-u64 (len-i64 input))) in
+  if next < len input then
     let step = Utf8/utf8-decode-at input next in let width = Utf8/utf8-step-width step in
-    if width > 0 && next + width <= bytes-len input then
+    if width > 0 && next + width <= len input then
       if unicode-is-space (Utf8/utf8-step-char step) && start <= next then
-        ScanStep (nat-to-int (next + width)) (Some (part input start (next - start))) None
+        ScanStep (to-int (next + width)) (Some (part input start (next - start))) None
       else word-end input start (next + width) terminal
-    else ScanStep (nat-to-int start) None (Some (ScanCustomError "invalid private word width"))
-  else if terminal && start < bytes-len input then
-    let count = bytes-len input - start in ScanStep (nat-to-int (bytes-len input)) (Some (part input start count)) None
-  else ScanStep (nat-to-int start) None None
+    else ScanStep (to-int start) None (Some (ScanCustomError "invalid private word width"))
+  else if terminal && start < len input then
+    let count = len input - start in ScanStep (to-int (len input)) (Some (part input start count)) None
+  else ScanStep (to-int start) None None
 
 -- | Split nonempty words on the Unicode White_Space property, retaining arbitrary non-whitespace bytes exactly.
 scan-words: Bytes -> Bool -> ScanStep

@@ -21,17 +21,19 @@
 --     `http-get-with`, `http-post`, `http-put`, `http-delete`, and `http-head`
 --     backed by the machine-checked `Net.Http.Client.Policy` module.
 
+import data/bytes as bytes
+import data/string as string
 import crypto/tls
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/bytes/build (bytes-concat)
 import data/bytes-builder
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, push-str, slice)
 import effect/clock (clock-monotonic-ns)
 import effect/net
 import effect/tls
@@ -333,16 +335,16 @@ http-options-with-timeouts tm opts =
 
 -- | Total clamping conversion `I64 -> Nat` (negative maps to 0).
 i64-to-nat-clamped: I64 -> Nat
-i64-to-nat-clamped x = if 0 <= x then nat-from-i64 x else 0
+i64-to-nat-clamped x = if 0 <= x then from-i64 x else 0
 
 -- | Total clamping conversion `Nat -> I64` (saturating at `I64::MAX`).
 nat-to-i64-clamped: Nat -> I64
 nat-to-i64-clamped n =
-  if n <= 9223372036854775807 then nat-to-i64 n else 9223372036854775807
+  if n <= 9223372036854775807 then to-i64 n else 9223372036854775807
 
 -- | Total clamping conversion `Nat -> U64` (saturating at `max-bound-u64`).
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None -> max-bound-u64
 
@@ -350,41 +352,41 @@ nat-to-u64-clamped n = case checked-nat-to-i64 n of
 u64-to-nat-opt: U64 -> Option Nat
 u64-to-nat-opt x =
   let s = wrapping-u64-to-i64 x in
-  if 0 <= s then Some (nat-from-i64 s) else None
+  if 0 <= s then Some (from-i64 s) else None
 
 -- | Safe `I64`-indexed byte load (returns 0 out of bounds).
 byte-u8-at: Bytes -> I64 -> U8
 byte-u8-at b i =
-  if 0 <= i && i < bytes-len-i64 b then bytes-get-u8-at b i else 0
+  if 0 <= i && i < len-i64 b then get-u8-at b i else 0
 
 -- | Safe `I64`-indexed byte range copy (`memmove`).
 copy-slice-i64: Bytes -> Bytes -> I64 -> I64 -> I64 -> Unit
 copy-slice-i64 dst src di si n =
   if 0 < n && 0 <= di && 0 <= si then
-    let ndi = nat-from-i64 di in
-    let nsi = nat-from-i64 si in
-    let nn = nat-from-i64 n in
-    if ndi + nn <= bytes-len dst && nsi + nn <= bytes-len src then
-      bytes-copy-range dst src ndi nsi nn
+    let ndi = from-i64 di in
+    let nsi = from-i64 si in
+    let nn = from-i64 n in
+    if ndi + nn <= bytes/len dst && nsi + nn <= bytes/len src then
+      copy-range dst src ndi nsi nn
     else ()
   else ()
 
 -- | Slice `[start, end)` of `b` into a fresh contiguous `Bytes` buffer via `memmove`.
 bytes-slice-i64: Bytes -> I64 -> I64 -> Bytes
 bytes-slice-i64 b start end =
-  let blen = bytes-len-i64 b in
+  let blen = len-i64 b in
   let s0 = if lt-i64 start 0 then 0 else if gt-i64 start blen then blen else start in
   let e0 = if lt-i64 end s0 then s0 else if gt-i64 end blen then blen else end in
   let n = wrapping-sub-i64 e0 s0 in
   if 0 < n then
-    let out = bytes-new (nat-from-i64 n) in
+    let out = new (from-i64 n) in
     let _ = copy-slice-i64 out b 0 s0 n in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Convert slice `[start, end)` of `b` into a `String` (UTF-8 validated).
 slice-to-string: Bytes -> I64 -> I64 -> Option String
-slice-to-string b start end = string-from-bytes (bytes-slice-i64 b start end)
+slice-to-string b start end = from-bytes (bytes-slice-i64 b start end)
 
 -- | Lowercase an ASCII byte (`'A'..'Z'` -> `'a'..'z'`).
 ascii-lower-u8: U8 -> U8
@@ -424,8 +426,8 @@ is-forbidden-ctl-u8 b =
 -- | ASCII case-folded equality on two `String`s without `unpack` allocation.
 name-eq: String -> String -> Bool
 name-eq a b =
-  let la = string-byte-length-i64 a in
-  let lb = string-byte-length-i64 b in
+  let la = byte-length-i64 a in
+  let lb = byte-length-i64 b in
   if ne-i64 la lb then False
   else name-eq-loop a b 0 la
 
@@ -433,14 +435,14 @@ name-eq a b =
 name-eq-loop: String -> String -> I64 -> I64 -> Bool
 name-eq-loop a b i len =
   if ge-i64 i len then True
-  else if eq-u8 (ascii-lower-u8 (string-get-u8-at a i)) (ascii-lower-u8 (string-get-u8-at b i)) then
+  else if eq-u8 (ascii-lower-u8 (string/get-u8-at a i)) (ascii-lower-u8 (string/get-u8-at b i)) then
     name-eq-loop a b (wrapping-add-i64 i 1) len
   else False
 
 -- | Case-insensitive equality between a `Bytes` slice `[start, end)` and an ASCII `String`.
 slice-eq-ci: Bytes -> I64 -> I64 -> String -> Bool
 slice-eq-ci b start end s =
-  let slen = string-byte-length-i64 s in
+  let slen = byte-length-i64 s in
   if ne-i64 (wrapping-sub-i64 end start) slen then False
   else slice-eq-ci-loop b start s 0 slen
 
@@ -448,7 +450,7 @@ slice-eq-ci b start end s =
 slice-eq-ci-loop: Bytes -> I64 -> String -> I64 -> I64 -> Bool
 slice-eq-ci-loop b start s i len =
   if ge-i64 i len then True
-  else if eq-u8 (ascii-lower-u8 (byte-u8-at b (wrapping-add-i64 start i))) (ascii-lower-u8 (string-get-u8-at s i)) then
+  else if eq-u8 (ascii-lower-u8 (byte-u8-at b (wrapping-add-i64 start i))) (ascii-lower-u8 (string/get-u8-at s i)) then
     slice-eq-ci-loop b start s (wrapping-add-i64 i 1) len
   else False
 
@@ -480,9 +482,9 @@ hex-nibble-u8 b =
 -- Used to simultaneously validate field values and locate `\r` / `\n` / CTLs in one pass.
 simd-scan-lt32-or-del: Bytes -> I64 -> I64 -> I64
 simd-scan-lt32-or-del b pos end =
-  let n = bytes-len b in
-  if 16 <= n && 0 <= pos && nat-from-i64 pos <= n - 16 && le-i64 (wrapping-add-i64 pos 16) end then
-    let v = bytes-load-u128-at b pos in
+  let n = bytes/len b in
+  if 16 <= n && 0 <= pos && from-i64 pos <= n - 16 && le-i64 (wrapping-add-i64 pos 16) end then
+    let v = load-u128-at b pos in
     let lt32 = simd-u8x16-cmplt v (simd-u8x16-splat 32) in
     let eq127 = simd-u8x16-cmpeq v (simd-u8x16-splat 127) in
     let m = bit-or-u32 (simd-u8x16-movemask lt32) (simd-u8x16-movemask eq127) in
@@ -579,16 +581,16 @@ parse-cl-loop b i end acc =
 -- | Normalize request-target path (empty or bare path gets leading `'/'`).
 target-of: String -> String
 target-of path =
-  let len = string-byte-length-i64 path in
+  let len = byte-length-i64 path in
   if le-i64 len 0 then "/"
-  else if eq-u8 (string-get-u8-at path 0) 47 then path
-  else string-concat "/" path
+  else if eq-u8 (string/get-u8-at path 0) 47 then path
+  else string/concat "/" path
 
 -- | Validate that every byte of `s` is an RFC 9110 `tchar`.
 validate-tchar-str: String -> I64 -> I64 -> Bool
 validate-tchar-str s i len =
   if ge-i64 i len then True
-  else if is-tchar-u8 (string-get-u8-at s i) then
+  else if is-tchar-u8 (string/get-u8-at s i) then
     validate-tchar-str s (wrapping-add-i64 i 1) len
   else False
 
@@ -596,7 +598,7 @@ validate-tchar-str s i len =
 validate-target-str: String -> I64 -> I64 -> Bool
 validate-target-str s i len =
   if ge-i64 i len then True
-  else if is-vchar-u8 (string-get-u8-at s i) then
+  else if is-vchar-u8 (string/get-u8-at s i) then
     validate-target-str s (wrapping-add-i64 i 1) len
   else False
 
@@ -604,7 +606,7 @@ validate-target-str s i len =
 validate-host-str: String -> I64 -> I64 -> Bool
 validate-host-str s i len =
   if ge-i64 i len then True
-  else if is-host-byte (string-get-u8-at s i) then
+  else if is-host-byte (string/get-u8-at s i) then
     validate-host-str s (wrapping-add-i64 i 1) len
   else False
 
@@ -613,7 +615,7 @@ validate-header-val-str: String -> I64 -> I64 -> Bool
 validate-header-val-str s i len =
   if ge-i64 i len then True
   else
-    let c = string-get-u8-at s i in
+    let c = string/get-u8-at s i in
     if is-forbidden-ctl-u8 c then False
     else validate-header-val-str s (wrapping-add-i64 i 1) len
 
@@ -623,8 +625,8 @@ validate-headers-list hs = case hs of
   Nil -> True
   Cons kv rest -> case kv of
     (k, v) ->
-      let klen = string-byte-length-i64 k in
-      let vlen = string-byte-length-i64 v in
+      let klen = byte-length-i64 k in
+      let vlen = byte-length-i64 v in
       if le-i64 klen 0 then False
       else if not (validate-tchar-str k 0 klen) then False
       else if not (validate-header-val-str v 0 vlen) then False
@@ -635,10 +637,10 @@ validate-headers-list hs = case hs of
 http-validate-request: HttpRequest -> Result HttpError Unit
 http-validate-request q = case q of
   MkHttpRequest method host _ path headers _ ->
-    let mlen = string-byte-length-i64 method in
-    let hlen = string-byte-length-i64 host in
+    let mlen = byte-length-i64 method in
+    let hlen = byte-length-i64 host in
     let req-target = target-of path in
-    let tlen = string-byte-length-i64 req-target in
+    let tlen = byte-length-i64 req-target in
     if le-i64 mlen 0 || gt-i64 mlen 32 || not (validate-tchar-str method 0 mlen) then
       Err HttpInvalidRequest
     else if le-i64 tlen 0 || gt-i64 tlen 65536 || not (validate-target-str req-target 0 tlen) then
@@ -658,26 +660,26 @@ http-validate-request q = case q of
 str-has-byte: String -> I64 -> I64 -> U8 -> Bool
 str-has-byte s i len needle =
   if ge-i64 i len then False
-  else if eq-u8 (string-get-u8-at s i) needle then True
+  else if eq-u8 (string/get-u8-at s i) needle then True
   else str-has-byte s (wrapping-add-i64 i 1) len needle
 
 -- | Format `Host` authority per RFC 9110 §7.2: include `:<port>` when non-default,
 -- and bracket raw IPv6 literals.
 format-host-authority: String -> Nat -> Nat -> String
 format-host-authority host port default-port =
-  let hlen = string-byte-length-i64 host in
-  let already-bracketed = gt-i64 hlen 0 && eq-u8 (string-get-u8-at host 0) 91 in
+  let hlen = byte-length-i64 host in
+  let already-bracketed = gt-i64 hlen 0 && eq-u8 (string/get-u8-at host 0) 91 in
   let has-colon = str-has-byte host 0 hlen 58 in
   let host-part = (
     if has-colon && not already-bracketed then
-      string-concat-all ["[", host, "]"]
+      concat-all ["[", host, "]"]
     else host) in
   if port == default-port || port == 0 then host-part
-  else string-concat-all [host-part, ":", nat-to-string port]
+  else concat-all [host-part, ":", nat-to-string port]
 
 -- | Append a UTF-8 `String` into a `BytesBuilder`.
 push-str: BytesBuilder %1 -> String -> BytesBuilder
-push-str bb s = bb-push-bytes bb (string-to-bytes s)
+push-str bb s = bb-push-bytes bb (to-bytes s)
 
 -- | Append one `"Name: value\r\n"` header line into a `BytesBuilder`.
 push-header-line: BytesBuilder %1 -> String -> String -> BytesBuilder
@@ -704,7 +706,7 @@ render-request-with-default-port q default-port = case q of
   MkHttpRequest method host port path headers body ->
     let body-len = case body of
           None -> 0
-          Some b -> bytes-len-i64 b in
+          Some b -> len-i64 b in
     let bb0 = bb-with-capacity (wrapping-add-i64 256 body-len) in
     let bb1 = push-str bb0 method in
     let bb2 = bb-push-u8 bb1 32 in
@@ -720,7 +722,7 @@ render-request-with-default-port q default-port = case q of
           None -> bb7
           Some b ->
             let bb7a = push-str bb7 "Content-Length: " in
-            let bb7b = bb-push-u64-dec bb7a (wrapping-i64-to-u64 (bytes-len-i64 b)) in
+            let bb7b = bb-push-u64-dec bb7a (wrapping-i64-to-u64 (len-i64 b)) in
             bb-push-u8 (bb-push-u8 bb7b 13) 10 in
     let bb9 = bb-push-u8 (bb-push-u8 bb8 13) 10 in
     let bb10 = case body of
@@ -1076,7 +1078,7 @@ data ReadBuf = {
 }
 -- | Construct an empty `ReadBuf`.
 read-buf-empty: ReadBuf
-read-buf-empty = ReadBuf (bytes-new 0) 0 0 0
+read-buf-empty = ReadBuf (new 0) 0 0 0
 
 -- | Advance `rb-pos` to `new-pos` (resetting cursors to 0 when fully drained).
 read-buf-advance: ReadBuf -> I64 -> ReadBuf
@@ -1090,12 +1092,12 @@ read-buf-advance rb new-pos =
 -- and compacting already-consumed prefix bytes when beneficial.
 read-buf-append: ReadBuf -> Bytes -> ReadBuf
 read-buf-append rb chunk =
-  let clen = bytes-len-i64 chunk in
-  let new-total = rb.rb-total-wire + bytes-len chunk in
+  let clen = len-i64 chunk in
+  let new-total = rb.rb-total-wire + bytes/len chunk in
   if le-i64 clen 0 then rb
   else
     let avail = wrapping-sub-i64 rb.rb-len rb.rb-pos in
-    let cap = bytes-len-i64 rb.rb-buf in
+    let cap = len-i64 rb.rb-buf in
     if eq-i64 avail 0 && eq-i64 cap 0 then
       -- Zero-copy fast path for the first chunk!
       ReadBuf chunk clen 0 new-total
@@ -1111,7 +1113,7 @@ read-buf-append rb chunk =
       let need = wrapping-add-i64 avail clen in
       let doubled = if lt-i64 cap 4096 then 4096 else wrapping-mul-i64 cap 2 in
       let new-cap = if lt-i64 doubled need then need else doubled in
-      let next = bytes-new (i64-to-nat-clamped new-cap) in
+      let next = new (i64-to-nat-clamped new-cap) in
       let _ = copy-slice-i64 next rb.rb-buf 0 rb.rb-pos avail in
       let _ = copy-slice-i64 next chunk avail 0 clen in
       ReadBuf next need 0 new-total
@@ -1134,7 +1136,7 @@ transport-close tr = case tr of
 #[diverges]
 tcp-write-all: Socket -> Bytes -> I64 -> [IO] Result HttpError Unit
 tcp-write-all s buf pos =
-  let total = bytes-len-i64 buf in
+  let total = len-i64 buf in
   if ge-i64 pos total then Ok ()
   else
     let chunk = if eq-i64 pos 0 then buf else bytes-slice-i64 buf pos total in
@@ -1223,7 +1225,7 @@ read-chunked-body tr rb st pieces decoded-len bound =
       case transport-read tr of
         Err (e, tr2) -> Err (e, tr2)
         Ok (chunk, tr2) ->
-          if bytes-len chunk == 0 then Err (HttpTruncatedBody, tr2)
+          if bytes/len chunk == 0 then Err (HttpTruncatedBody, tr2)
           else
             let rb2 = read-buf-append rb1 chunk in
             if rb2.rb-total-wire > bound then Err (HttpBodyTooLarge, tr2)
@@ -1254,7 +1256,7 @@ read-fixed-body tr rb rem pieces acc-len bound =
     case transport-read tr of
       Err (e, tr2) -> Err (e, tr2)
       Ok (chunk, tr2) ->
-        if bytes-len chunk == 0 then Err (HttpTruncatedBody, tr2)
+        if bytes/len chunk == 0 then Err (HttpTruncatedBody, tr2)
         else
           let rb2 = read-buf-append rb chunk in
           if rb2.rb-total-wire > bound then Err (HttpBodyTooLarge, tr2)
@@ -1274,13 +1276,13 @@ read-eof-body tr rb pieces bound =
   case transport-read tr of
     Err (e, tr2) -> Err (e, tr2)
     Ok (chunk, tr2) ->
-      if bytes-len chunk == 0 then
+      if bytes/len chunk == 0 then
         case pieces1 of
-          Nil -> Ok (bytes-new 0, tr2)
+          Nil -> Ok (new 0, tr2)
           Cons single Nil -> Ok (single, tr2)
           _ -> Ok (bytes-concat (reverse pieces1), tr2)
       else
-        let next-total = rb1.rb-total-wire + bytes-len chunk in
+        let next-total = rb1.rb-total-wire + bytes/len chunk in
         if next-total > bound then Err (HttpBodyTooLarge, tr2)
         else
           let rb2 = ReadBuf rb1.rb-buf rb1.rb-len rb1.rb-pos next-total in
@@ -1297,7 +1299,7 @@ read-response-framed tr rb bound is-head interim-count =
       case transport-read tr of
         Err (e, tr2) -> Err (e, tr2)
         Ok (chunk, tr2) ->
-          if bytes-len chunk == 0 then
+          if bytes/len chunk == 0 then
             if eq-i64 rb.rb-pos rb.rb-len then Err (HttpBadStatusLine, tr2)
             else Err (HttpBadHeaderLine, tr2)
           else
@@ -1313,13 +1315,13 @@ read-response-framed tr rb bound is-head interim-count =
           read-response-framed tr rb1 bound is-head (interim-count + 1)
       else case framing of
         FramedNone ->
-          Ok (MkHttpResponse status reason headers (bytes-new 0), tr)
+          Ok (MkHttpResponse status reason headers (new 0), tr)
         FramedByLength cl ->
           let head-wire = saturating-sub rb1.rb-total-wire (i64-to-nat-clamped (wrapping-sub-i64 rb1.rb-len rb1.rb-pos)) in
           if cl > bound || head-wire + cl > bound then
             Err (HttpBodyTooLarge, tr)
           else if cl == 0 then
-            Ok (MkHttpResponse status reason headers (bytes-new 0), tr)
+            Ok (MkHttpResponse status reason headers (new 0), tr)
           else case read-fixed-body tr rb1 cl Nil 0 bound of
             Err (e, tr2) -> Err (e, tr2)
             Ok (body, tr2) -> Ok (MkHttpResponse status reason headers body, tr2)
@@ -1421,13 +1423,13 @@ http-request-tls-max bound cfg q = case execute-tls-hop bound cfg q of
 
 -- | Request-target of a parsed `Text.Uri.Uri`: normalized path plus optional `?query`.
 get-target: Uri -> String
-get-target u = string-concat (target-of (uri-path u)) (query-part u)
+get-target u = string/concat (target-of (uri-path u)) (query-part u)
 
 -- | Format optional `?query` suffix of a `Text.Uri.Uri`.
 query-part: Uri -> String
 query-part u = case uri-query u of
   None -> ""
-  Some q -> string-concat "?" q
+  Some q -> string/concat "?" q
 
 -- | GET `url` over plaintext HTTP/1.1. Refuses `https://` with `HttpNoTls`
 -- and any other non-`http` scheme with `HttpUnsupportedScheme`.
@@ -1491,7 +1493,7 @@ method-str-to-code m =
 prepare-hop-tls: TlsConfig -> String -> List String -> Bool -> TlsConfig
 prepare-hop-tls cfg host default-alpn force-sni =
   let cfg1 = (
-    if force-sni || eq-i64 (string-byte-length-i64 (tls-config-server-name cfg)) 0 then
+    if force-sni || eq-i64 (byte-length-i64 (tls-config-server-name cfg)) 0 then
       tls-config-with-server-name host cfg
     else cfg) in
   case tls-config-alpn cfg1 of
@@ -1507,7 +1509,7 @@ maybe-decompress-response opts resp =
   if not opts.opt-auto-decompress then Ok resp
   else
     let raw-body = http-body resp in
-    let raw-len = bytes-len raw-body in
+    let raw-len = bytes/len raw-body in
     if raw-len == 0 then Ok resp
     else case http-header resp "content-encoding" of
       None -> Ok resp
@@ -1517,7 +1519,7 @@ maybe-decompress-response opts resp =
             Err _ -> Err HttpDecompressError
             Ok decoded ->
               let comp64 = wrapping-i64-to-u64 (nat-to-i64-clamped raw-len) in
-              let dec64 = wrapping-i64-to-u64 (nat-to-i64-clamped (bytes-len decoded)) in
+              let dec64 = wrapping-i64-to-u64 (nat-to-i64-clamped (bytes/len decoded)) in
               if client-check-decompress-bounds opts.opt-decompress comp64 dec64 then
                 Ok (MkHttpResponse (http-status resp) (http-reason resp) (http-headers resp) decoded)
               else Err HttpBodyTooLarge
@@ -1526,7 +1528,7 @@ maybe-decompress-response opts resp =
             Err _ -> Err HttpDecompressError
             Ok decoded ->
               let comp64 = wrapping-i64-to-u64 (nat-to-i64-clamped raw-len) in
-              let dec64 = wrapping-i64-to-u64 (nat-to-i64-clamped (bytes-len decoded)) in
+              let dec64 = wrapping-i64-to-u64 (nat-to-i64-clamped (bytes/len decoded)) in
               if client-check-decompress-bounds opts.opt-decompress comp64 dec64 then
                 Ok (MkHttpResponse (http-status resp) (http-reason resp) (http-headers resp) decoded)
               else Err HttpBodyTooLarge
@@ -1555,7 +1557,7 @@ filter-redirect-headers rpol same-origin strip-sens drop-body hs acc = case hs o
 split-target-path-query: String -> (String, String)
 split-target-path-query raw =
   let norm = target-of raw in
-  let len = string-byte-length-i64 norm in
+  let len = byte-length-i64 norm in
   let qpos = find-qmark norm 0 len in
   if lt-i64 qpos len then
     let p = slice-str-range norm 0 qpos in
@@ -1567,13 +1569,13 @@ split-target-path-query raw =
 find-qmark: String -> I64 -> I64 -> I64
 find-qmark s i len =
   if ge-i64 i len then len
-  else if eq-u8 (string-get-u8-at s i) 63 then i
+  else if eq-u8 (string/get-u8-at s i) 63 then i
   else find-qmark s (wrapping-add-i64 i 1) len
 
 -- | Slice byte range `[start, end)` from a `String`.
 slice-str-range: String -> I64 -> I64 -> String
 slice-str-range s start end =
-  let b = string-to-bytes s in
+  let b = to-bytes s in
   case slice-to-string b start end of
     Some out -> out
     None -> ""
@@ -1603,7 +1605,7 @@ send-hop-with-retry opts is-https force-sni req method-code total-deadline-ns at
   case outcome of
     HopOk resp ->
       let st-nat = http-status resp in
-      let st-u16 = if st-nat <= 65535 then wrapping-i64-to-u16 (nat-to-i64 st-nat) else 0 in
+      let st-u16 = if st-nat <= 65535 then wrapping-i64-to-u16 (to-i64 st-nat) else 0 in
       if client-should-retry opts.opt-retry method-code st-u16 True attempt then do
         now-ns <- clock-monotonic-ns
         let backoff-ns = (
@@ -1642,7 +1644,7 @@ send-policy-loop opts cur-url force-sni req hops-done total-deadline-ns =
       Err e -> Err e
       Ok resp ->
         let st-nat = http-status resp in
-        let st-u16 = if st-nat <= 65535 then wrapping-i64-to-u16 (nat-to-i64 st-nat) else 0 in
+        let st-u16 = if st-nat <= 65535 then wrapping-i64-to-u16 (to-i64 st-nat) else 0 in
         if not (client-is-redirect-status st-u16) || eq-u8 opts.opt-redirect.rp-mode redirect-mode-off then
           maybe-decompress-response opts resp
         else case http-header resp "location" of
@@ -1667,7 +1669,7 @@ send-policy-loop opts cur-url force-sni req hops-done total-deadline-ns =
                       (http-request-headers req) Nil) in
                   let next-body = (
                     if ro.ro-drop-body then None else http-request-body req) in
-                  let next-target = string-concat next-url.cu-path next-url.cu-query in
+                  let next-target = string/concat next-url.cu-path next-url.cu-query in
                   let next-port = u16-to-nat next-url.cu-port in
                   let next-req = MkHttpRequest next-method next-url.cu-host next-port next-target next-headers next-body in
                   let next-force-sni = force-sni || not ro.ro-same-origin in
@@ -1689,7 +1691,7 @@ http-send opts req =
       let port-nat = http-request-port req in
       let port-u16 = (
         if port-nat == 0 then (if is-https then (443: U16) else 80)
-        else if port-nat <= 65535 then wrapping-i64-to-u16 (nat-to-i64 port-nat)
+        else if port-nat <= 65535 then wrapping-i64-to-u16 (to-i64 port-nat)
         else 0) in
       case split-target-path-query (http-request-path req) of
         (path, query) -> do
@@ -1717,7 +1719,7 @@ http-send-url opts method url headers body =
       if is-https && (case opts.opt-tls of None -> True; Some _ -> False) then
         Err HttpNoTls
       else
-        let req-target = string-concat parsed.cu-path parsed.cu-query in
+        let req-target = string/concat parsed.cu-path parsed.cu-query in
         let req = MkHttpRequest method parsed.cu-host (u16-to-nat parsed.cu-port) req-target headers body in
         case http-validate-request req of
           Err e -> Err e

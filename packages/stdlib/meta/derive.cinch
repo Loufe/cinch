@@ -20,12 +20,14 @@
 -- (`local`, `package` or `world`); the caller passes one of those values
 -- and the rule plans the matching arm.
 
+import data/list as list
+import data/string as string
 import data/char
 import data/core
-import data/list
-import data/string
+import data/list hiding (Nil, Cons, List)
+import data/string hiding (is-empty, length, concat)
 import data/symbol
-import data/reflect
+import data/reflect hiding (List, name)
 import relation/eq ((==))
 import meta/compiler (Scope, Local, Package, World, diag)
 
@@ -45,7 +47,7 @@ data DerivedConstraint = {
   param: String,
   param_index: Nat,
   constraint: String,
-  subject: Option TypeExpr,
+  subject: Option Expr,
 }
 
 
@@ -85,7 +87,7 @@ meta has-instance scope sig ty = case scope of
 -- what it reduces to), in text order. It reads the converged
 -- `meta/ParamNeeds` lattice and `meta/ContextNeeds`, so the context is the
 -- least one every field's instance allows.
-meta derived-constraints: Symbol -> Symbol -> Query (List DerivedConstraint)
+meta derived-constraints: Symbol -> Symbol -> Query (list/List DerivedConstraint)
 meta derived-constraints sig ty = do
   needed <- sort-by (.param_index) (do
     t <- meta/types { symbol = ty }
@@ -95,42 +97,42 @@ meta derived-constraints sig ty = do
   whole <- sort-by (.constraint) (do
     n <- meta/ContextNeeds { signature = sig, type_name = ty }
     pure (subject-constraint sig n.subject))
-  pure (append-list needed whole)
+  pure (append needed whole)
 
-derived-constraint: Symbol -> List String -> Nat -> DerivedConstraint
+derived-constraint: Symbol -> list/List String -> Nat -> DerivedConstraint
 derived-constraint sig params index = DerivedConstraint {
   signature = sig,
   param = param-name params index,
   param_index = index,
-  constraint = string-concat (symbol-member (symbol-name sig)) (string-concat " " (param-name params index)),
+  constraint = string/concat (symbol-member (symbol-name sig)) (string/concat " " (param-name params index)),
   subject = None,
 }
 
-subject-constraint: Symbol -> TypeExpr -> DerivedConstraint
+subject-constraint: Symbol -> Expr -> DerivedConstraint
 subject-constraint sig subject = DerivedConstraint {
   signature = sig,
   param = "",
   param_index = 0,
-  constraint = string-concat-all [symbol-member (symbol-name sig), " (", unqualified-type-text subject, ")"],
+  constraint = concat-all [symbol-member (symbol-name sig), " (", unqualified-type-text subject, ")"],
   subject = Some subject,
 }
 
 -- The name of type parameter `index`, or `a<index>` past the end.
-param-name: List String -> Nat -> String
+param-name: list/List String -> Nat -> String
 param-name params index = case nth index params of
   Some name -> name
-  None -> string-concat "a" (string-from-nat index)
+  None -> string/concat "a" (from-nat index)
 
 -- The member name of a qualified symbol: `text/json/ToJson` is `ToJson`.
 symbol-member: String -> String
-symbol-member s = pack (after-slash (reverse (unpack s)) Nil)
+symbol-member s = pack (after-slash (reverse (unpack s)) list/Nil)
 
 -- The characters after the last `/`, read from the reversed text `cs`
 -- onto `out`, which puts them back in order.
-after-slash: List Char -> List Char -> List Char
+after-slash: list/List Char -> list/List Char -> list/List Char
 after-slash cs out = case cs of
-  Nil -> out
-  Cons c rest -> if c == '/' then out else after-slash rest (Cons c out)
+  list/Nil -> out
+  list/Cons c rest -> if c == '/' then out else after-slash rest (list/Cons c out)
 
 
 -- The name of the instance of `class` derived for the type named `ty`:
@@ -138,14 +140,14 @@ after-slash cs out = case cs of
 -- (`-` as `_d_`, `'` as `_p_`, `!` as `_b_`, `?` as `_q_`), any other
 -- one written `_`.
 derived-instance-name: String -> String -> Symbol
-derived-instance-name class ty = intern (string-concat-all [class, "_", pack (spelled (unpack ty))])
+derived-instance-name class ty = intern (concat-all [class, "_", pack (spelled (unpack ty))])
 
-spelled: List Char -> List Char
+spelled: list/List Char -> list/List Char
 spelled cs = case cs of
-  Nil -> Nil
-  Cons c rest -> append-list (spell c) (spelled rest)
+  list/Nil -> list/Nil
+  list/Cons c rest -> append (spell c) (spelled rest)
 
-spell: Char -> List Char
+spell: Char -> list/List Char
 spell c = case c of
   _ | c == '_' || is-ascii-alpha-numeric c -> [c]
   _ | c == '-' -> unpack "_d_"
@@ -156,18 +158,18 @@ spell c = case c of
 
 -- The text of a type with every name unqualified, as a source module
 -- writes it: `data/core.Option (Main.Tree a)` is `Option (Tree a)`.
-unqualified-type-text: TypeExpr -> String
-unqualified-type-text t = pack (reverse (unqualified (unpack (type-expr-text t)) Nil Nil))
+unqualified-type-text: Expr -> String
+unqualified-type-text t = pack (reverse (unqualified (unpack (text t)) list/Nil list/Nil))
 
 -- The characters of `cs` onto `out` (reversed) with each qualifier
 -- dropped: `word` holds the current name's characters, reversed, and a
 -- `.` ends a qualifier rather than a name.
-unqualified: List Char -> List Char -> List Char -> List Char
+unqualified: list/List Char -> list/List Char -> list/List Char -> list/List Char
 unqualified cs word out = case cs of
-  Nil -> append-list word out
-  Cons c rest | c == '.' -> unqualified rest Nil out
-  Cons c rest | ends-name c -> unqualified rest Nil (Cons c (append-list word out))
-  Cons c rest -> unqualified rest (Cons c word) out
+  list/Nil -> append word out
+  list/Cons c rest | c == '.' -> unqualified rest list/Nil out
+  list/Cons c rest | ends-name c -> unqualified rest list/Nil (list/Cons c (append word out))
+  list/Cons c rest -> unqualified rest (list/Cons c word) out
 
 ends-name: Char -> Bool
 ends-name c = c == ' ' || c == '(' || c == ')' || c == ',' || c == '[' || c == ']'
@@ -186,6 +188,6 @@ meta erased-fields ty = do
 -- `f`, reported on the type.
 erased-field-error: CompilerDeriveRequest -> MetaFields -> CompilerDiagnostic
 erased-field-error req f =
-  diag/error "E-DERIVE-ERASED-FIELD" req.span (string-concat-all [
+  diag/error "E-DERIVE-ERASED-FIELD" req.span (concat-all [
     "cannot derive for record `", symbol-member (symbol-name req.target), "` with erased field `", f.name, "`"])
     |> diag/for-symbol req.target

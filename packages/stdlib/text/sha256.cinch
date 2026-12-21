@@ -6,14 +6,15 @@
 -- Digest and checkpoint words use network order; byte counts wrap at 64 bits.
 -- Checkpoint input and returned buffers never alias the state.
 
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
-import data/bytes
-import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/bytes hiding (set, len)
+import data/machine hiding (BigEndian, LittleEndian)
+import data/nat hiding (add)
+import data/option hiding (from-list, from)
+import data/result hiding (from, map)
+import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
 import data/wide
 import prim/wide (cpu-has-sha2, cpu-has-shani, sha256-h-u128, sha256-h2-u128, sha256-su0-u128, sha256-su1-u128, sha256-rnds2-u128)
 import text/binary
@@ -56,11 +57,11 @@ data Sha256State
 
 -- | Initial SHA-256 state with the FIPS 180-4 chaining value and no pending bytes.
 sha256-state: Sha256State
-sha256-state = State256 False 0 (bytes-new 0) (sha256-initial-words False)
+sha256-state = State256 False 0 (new 0) (sha256-initial-words False)
 
 -- | Initial SHA-224 state with its distinct FIPS 180-4 chaining value and no pending bytes.
 sha224-state: Sha256State
-sha224-state = State256 True 0 (bytes-new 0) (sha256-initial-words True)
+sha224-state = State256 True 0 (new 0) (sha256-initial-words True)
 
 -- | Compute a fresh 32-byte network-order SHA-256 digest of a complete input.
 sha256-sum: Bytes -> Bytes
@@ -75,10 +76,10 @@ sha224-sum input = one-shot True input
 one-shot: Bool -> Bytes -> Bytes
 one-shot short input =
   let
-    n = bytes-len input
-    count = wrapping-i64-to-u64 (nat-to-i64 n)
+    n = bytes/len input
+    count = wrapping-i64-to-u64 (to-i64 n)
     words = blocks-from (sha256-initial-words short) input 0
-    tail = nat-rem n 64
+    tail = rem n 64
   in if tail <= n then
     let final = finish-interval count input (n - tail) tail words in render-words short final
   else render-words short words
@@ -88,13 +89,13 @@ one-shot short input =
 -- block each. A first argument of any other length is joined to the message.
 sha256-sum-after-block: Bytes -> Bytes -> Bytes
 sha256-sum-after-block block input =
-  if bytes-len block == 64 then
+  if bytes/len block == 64 then
     with (add = WrappingAddU64) in
     let
-      n = bytes-len input
-      count = wrapping-i64-to-u64 (nat-to-i64 n) + 64
+      n = bytes/len input
+      count = wrapping-i64-to-u64 (to-i64 n) + 64
       words = blocks-from (blocks-from (sha256-initial-words False) block 0) input 0
-      tail = nat-rem n 64
+      tail = rem n 64
     in if tail <= n then render-words False (finish-interval count input (n - tail) tail words)
     else render-words False words
   else one-shot False (join block input)
@@ -102,92 +103,92 @@ sha256-sum-after-block block input =
 -- | RFC 2104 for a key that fits one block and a message that fits one
 -- final block. Both hashes use the same two-block scratch buffer. Write the
 -- inner digest directly into the outer message before changing the pad.
-sha256-short-mac: (bytes-len key <= 64, bytes-len message <= 55) => (key: Bytes) -> (message: Bytes) -> Bytes
+sha256-short-mac: (bytes/len key <= 64, bytes/len message <= 55) => (key: Bytes) -> (message: Bytes) -> Bytes
 sha256-short-mac key message = do
   let
-    scratch = bytes-new 128
-    n = bytes-len message
+    scratch = new 128
+    n = bytes/len message
     initial = sha256-initial-words False
-  bytes-copy-range scratch key 0 0 (bytes-len key)
+  copy-range scratch key 0 0 (bytes/len key)
   xor-pad scratch 0x36363636363636363636363636363636
-  bytes-copy-range scratch message 64 0 n
-  bytes-set scratch (64 + n) 128
-  bytes-store-le64 scratch 120 (swap-bytes-u64 (wrapping-i64-to-u64 (nat-to-i64 (64 + n)) << 3))
+  copy-range scratch message 64 0 n
+  bytes/set scratch (64 + n) 128
+  store-le64 scratch 120 (swap-bytes-u64 (wrapping-i64-to-u64 (to-i64 (64 + n)) << 3))
   put-words scratch 64 (blocks-from initial scratch 0)
   -- 0x36 XOR 0x5c = 0x6a. The outer length is (64 + 32) * 8 bits.
   xor-pad scratch 0x6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a
-  bytes-store-u128 scratch 96 128
-  bytes-store-u128 scratch 112 0x00030000000000000000000000000000
+  store-u128 scratch 96 128
+  store-u128 scratch 112 0x00030000000000000000000000000000
   render-full (blocks-from initial scratch 0)
 
-xor-pad: (64 <= bytes-len block) => (block: Bytes) -> U128 -> Unit
+xor-pad: (64 <= bytes/len block) => (block: Bytes) -> U128 -> Unit
 xor-pad block mask = do
-  bytes-store-u128 block 0 (bytes-load-u128 block 0 ^ mask)
-  bytes-store-u128 block 16 (bytes-load-u128 block 16 ^ mask)
-  bytes-store-u128 block 32 (bytes-load-u128 block 32 ^ mask)
-  bytes-store-u128 block 48 (bytes-load-u128 block 48 ^ mask)
+  store-u128 block 0 (load-u128 block 0 ^ mask)
+  store-u128 block 16 (load-u128 block 16 ^ mask)
+  store-u128 block 32 (load-u128 block 32 ^ mask)
+  store-u128 block 48 (load-u128 block 48 ^ mask)
 
 -- | Consume a complete chunk without mutating any previous state or retaining the input buffer.
 -- Empty chunks preserve the supplied state. Counts use explicit unsigned 64-bit wrapping.
 sha256-state-update: Sha256State -> Bytes -> Sha256State
-sha256-state-update state input = if bytes-len input == 0 then state else case state of
+sha256-state-update state input = if bytes/len input == 0 then state else case state of
   State256 short count pending words -> update-fields short count pending words input
 
 -- | Transfer fields out of the outer state before processing potentially many compression blocks.
 update-fields: Bool -> U64 -> Bytes -> Sha256Words -> Bytes -> Sha256State
 update-fields short count pending words input = with (add = WrappingAddU64) in
   let
-    total = count + wrapping-i64-to-u64 (nat-to-i64 (bytes-len input))
-    have = bytes-len pending
+    total = count + wrapping-i64-to-u64 (to-i64 (bytes/len input))
+    have = bytes/len pending
   in if have < 64 then
     if have == 0 then process-from short total words input 0
     else
       let needed = 64 - have in
-      if bytes-len input < needed then State256 short total (join pending input) words
+      if bytes/len input < needed then State256 short total (join pending input) words
       else do
-        let block = bytes-new 64
-        bytes-copy-range block pending 0 0 have
-        bytes-copy-range block input have 0 needed
+        let block = new 64
+        copy-range block pending 0 0 have
+        copy-range block input have 0 needed
         process-from short total (blocks-from words block 0) input needed
   else State256 short count pending words
 
 -- | Process the complete suffix blocks and retain only a fresh final partial block.
 process-from: Bool -> U64 -> Sha256Words -> Bytes -> Nat -> Sha256State
 process-from short total words input start =
-  if start <= bytes-len input then
+  if start <= bytes/len input then
     let
-      remaining = bytes-len input - start
-      next = blocks-from words input (nat-to-i64 start)
-      tail = nat-rem remaining 64
-    in if tail <= bytes-len input then
-      let from = bytes-len input - tail in
+      remaining = bytes/len input - start
+      next = blocks-from words input (to-i64 start)
+      tail = rem remaining 64
+    in if tail <= bytes/len input then
+      let from = bytes/len input - tail in
       State256 short total (part input from tail) next
-    else State256 short total (bytes-new 0) next
-  else State256 short total (bytes-new 0) words
+    else State256 short total (new 0) next
+  else State256 short total (new 0) words
 
 -- | Copy an exact interval into fresh storage without retaining a mutable source alias.
 part: Bytes -> Nat -> Nat -> Bytes
 part input start count =
-  if start + count <= bytes-len input then do
-    let out = bytes-new count
-    bytes-copy-range out input 0 start count
+  if start + count <= bytes/len input then do
+    let out = new count
+    copy-range out input 0 start count
     out
-  else bytes-new 0
+  else new 0
 
 -- | Concatenate two intervals in fresh storage, preserving both inputs.
 join: Bytes -> Bytes -> Bytes
 join first last = do
   let
-    n1 = bytes-len-i64 first
-    n2 = bytes-len-i64 last
+    n1 = len-i64 first
+    n2 = len-i64 last
     total = case checked-add-i64 n1 n2 of
       Some t -> t
       None -> 9223372036854775807
-    out = if 0 <= total then bytes-new (nat-from-i64 total) else bytes-new 0
-    n = nat-from-i64 n1
-    m = nat-from-i64 n2
-  if n <= bytes-len out && n <= bytes-len first then bytes-copy-range out first 0 0 n else ()
-  if n + m <= bytes-len out && m <= bytes-len last then bytes-copy-range out last n 0 m else ()
+    out = if 0 <= total then new (from-i64 total) else new 0
+    n = from-i64 n1
+    m = from-i64 n2
+  if n <= bytes/len out && n <= bytes/len first then copy-range out first 0 0 n else ()
+  if n + m <= bytes/len out && m <= bytes/len last then copy-range out last n 0 m else ()
   out
 
 -- | Return the initial state for the same variant, preserving the supplied state.
@@ -213,13 +214,13 @@ padding-size pending = if pending < 56 then 64 else 128
 -- | Pad the retained partial block and append the wrapping network-order bit count.
 finish-words: U64 -> Bytes -> Sha256Words -> Sha256Words
 finish-words count pending words =
-  let n = bytes-len pending in
+  let n = bytes/len pending in
   if n < 64 then do
     let
       size = padding-size n
-      padding = bytes-new size
-    bytes-copy-range padding pending 0 0 n
-    bytes-set padding n 128
+      padding = new size
+    copy-range padding pending 0 0 n
+    bytes/set padding n 128
     ignore (binary-put-u64 BigEndian padding (size - 8) (count << 3))
     blocks-from words padding 0
   else words
@@ -228,12 +229,12 @@ finish-words count pending words =
 -- The interval contains fewer than 64 bytes; the appended bit count uses U64 wrapping.
 finish-interval: U64 -> Bytes -> Nat -> Nat -> Sha256Words -> Sha256Words
 finish-interval count input start n words =
-  if n < 64 && start + n <= bytes-len input then do
+  if n < 64 && start + n <= bytes/len input then do
     let
       size = padding-size n
-      padding = bytes-new size
-    bytes-copy-range padding input 0 start n
-    bytes-set padding n 128
+      padding = new size
+    copy-range padding input 0 start n
+    bytes/set padding n 128
     ignore (binary-put-u64 BigEndian padding (size - 8) (count << 3))
     blocks-from words padding 0
   else words
@@ -244,7 +245,7 @@ wire-pair pair = rotate-left (swap-bytes-u64 pair) 32
 
 -- | Store two network-order chaining words only within a checked complete destination interval.
 put-pair: Bytes -> Nat -> U64 -> Unit
-put-pair out pos pair = if pos + 8 <= bytes-len out then bytes-store-le64 out pos (wire-pair pair) else ()
+put-pair out pos pair = if pos + 8 <= bytes/len out then store-le64 out pos (wire-pair pair) else ()
 
 -- | Render all eight chaining words into an existing complete network-order interval.
 put-words: Bytes -> Nat -> Sha256Words -> Unit
@@ -262,13 +263,13 @@ sha256-state-sum state = case state of
     let
       final = finish-words count pending words
       size = digest-size short
-      out = bytes-new size
+      out = new size
     in case final of
       Sha256Words ab cd ef gh -> do
         put-pair out 0 ab
         put-pair out 8 cd
         put-pair out 16 ef
-        if size == 32 then put-pair out 24 gh else bytes-store-le32 out 24 (wrapping-u64-to-u32 (wire-pair gh))
+        if size == 32 then put-pair out 24 gh else store-le32 out 24 (wrapping-u64-to-u32 (wire-pair gh))
         out
 
 -- | Dispatch to a fixed-size renderer before allocating the result buffer.
@@ -279,22 +280,22 @@ render-words short words = if short then render-short words else render-full wor
 render-full: Sha256Words -> Bytes
 render-full words = case words of
   Sha256Words ab cd ef gh -> do
-    let out = bytes-new 32
-    bytes-store-le64 out 0 (wire-pair ab)
-    bytes-store-le64 out 8 (wire-pair cd)
-    bytes-store-le64 out 16 (wire-pair ef)
-    bytes-store-le64 out 24 (wire-pair gh)
+    let out = new 32
+    store-le64 out 0 (wire-pair ab)
+    store-le64 out 8 (wire-pair cd)
+    store-le64 out 16 (wire-pair ef)
+    store-le64 out 24 (wire-pair gh)
     out
 
 -- | Render the first seven finalized words with an exact four-byte final store.
 render-short: Sha256Words -> Bytes
 render-short words = case words of
   Sha256Words ab cd ef gh -> do
-    let out = bytes-new 28
-    bytes-store-le64 out 0 (wire-pair ab)
-    bytes-store-le64 out 8 (wire-pair cd)
-    bytes-store-le64 out 16 (wire-pair ef)
-    bytes-store-le32 out 24 (wrapping-u64-to-u32 (wire-pair gh))
+    let out = new 28
+    store-le64 out 0 (wire-pair ab)
+    store-le64 out 8 (wire-pair cd)
+    store-le64 out 16 (wire-pair ef)
+    store-le32 out 24 (wrapping-u64-to-u32 (wire-pair gh))
     out
 
 -- | Append the selected digest to a copied prefix, preserving the state and caller buffer.
@@ -306,13 +307,13 @@ sha256-state-append prefix state = join prefix (sha256-state-sum state)
 sha256-state-save: Sha256State -> Bytes
 sha256-state-save state = case state of
   State256 short count pending words -> do
-    let out = bytes-new 108
-    bytes-set out 0 115
-    bytes-set out 1 104
-    bytes-set out 2 97
-    bytes-set out 3 (if short then 2 else 3)
+    let out = new 108
+    bytes/set out 0 115
+    bytes/set out 1 104
+    bytes/set out 2 97
+    bytes/set out 3 (if short then 2 else 3)
     put-words out 4 words
-    if bytes-len pending < 64 then bytes-copy-range out pending 36 0 (bytes-len pending) else ()
+    if bytes/len pending < 64 then copy-range out pending 36 0 (bytes/len pending) else ()
     ignore (binary-put-u64 BigEndian out 100 count)
     out
 
@@ -331,11 +332,11 @@ data Sha256StateError
 sha256-state-error-message: Sha256StateError -> String
 sha256-state-error-message error = case error of
   InvalidSha256StateIdentifier -> "SHA-2 state identifier is invalid"
-  InvalidSha256StateSize expected actual -> string-concat "SHA-2 state requires " (string-concat (string-from-u64 expected) (string-concat " bytes; received " (string-from-u64 actual)))
+  InvalidSha256StateSize expected actual -> concat "SHA-2 state requires " (concat (from-u64 expected) (concat " bytes; received " (from-u64 actual)))
 
 -- | Read two network-order chaining words after checking their complete interval.
 read-pair: Bytes -> Nat -> U64
-read-pair input pos = if pos + 8 <= bytes-len input then wire-pair (bytes-load-le64 input pos) else 0
+read-pair input pos = if pos + 8 <= bytes/len input then wire-pair (load-le64 input pos) else 0
 
 -- | Restore every chaining/count bit, copying only the live partial block into private storage.
 -- The template selects the variant. Identifier checks precede exact-size checks;
@@ -343,9 +344,9 @@ read-pair input pos = if pos + 8 <= bytes-len input then wire-pair (bytes-load-l
 sha256-state-load: Sha256State -> Bytes -> Result Sha256StateError Sha256State
 sha256-state-load template input = case template of
   State256 short old-count old-pending old-words ->
-    let len = bytes-len-i64 input in
+    let len = len-i64 input in
     if 4 <= len then
-      if eq-u8 (bytes-get-u8-at input 0) 115 && eq-u8 (bytes-get-u8-at input 1) 104 && eq-u8 (bytes-get-u8-at input 2) 97 && eq-u8 (bytes-get-u8-at input 3) (if short then 2 else 3) then
+      if eq-u8 (get-u8-at input 0) 115 && eq-u8 (get-u8-at input 1) 104 && eq-u8 (get-u8-at input 2) 97 && eq-u8 (get-u8-at input 3) (if short then 2 else 3) then
         let actual = wrapping-i64-to-u64 len in
         if eq-i64 len 108 then case binary-read-u64 BigEndian input 100 of
           Err error -> Err (InvalidSha256StateSize 108 actual)
@@ -389,11 +390,11 @@ lane3 group = wrapping-u128-to-u32 (group >> 96)
 -- | Load sixteen input bytes as four network-order U32 lanes packed into one U128.
 load-group: Bytes -> I64 -> U128
 load-group input offset =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 0 <= offset && 16 <= n then
-    if nat-from-i64 offset <= nat-from-i64 n - 16 then
+    if from-i64 offset <= from-i64 n - 16 then
       let
-        raw = bytes-load-u128-at input offset
+        raw = load-u128-at input offset
         lo = wire-pair (wrapping-u128-to-u64 raw)
         hi = wire-pair (wrapping-u128-to-u64 (raw >> 64))
       in simd-u64x2-pack lo hi
@@ -419,7 +420,7 @@ sha256-t1: U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32
 sha256-t1 e f g h w k = with (add = WrappingAddU32) in
   let
     s1 = rotate-right e 6 ^ rotate-right e 11 ^ rotate-right e 25
-    ch = (e & f) ^ (bit-not e & g)
+    ch = (e & f) ^ (not e & g)
   in h + s1 + ch + k + w
 
 -- | Compute the majority and lower sigma contribution to one SHA-256 round.
@@ -524,11 +525,11 @@ blocks-from words input offset =
 -- | ARMv8 hardware SHA-256 (`sha256h`/`sha256h2`/`sha256su0`/`sha256su1`) entry.
 blocks-from-arm: Sha256Words -> Bytes -> I64 -> Sha256Words
 blocks-from-arm words input offset =
-  let nn = bytes-len input in
+  let nn = bytes/len input in
   if 64 <= nn then
     let
       lim16-n = nn - 16
-      lim16 = nat-to-i64 lim16-n
+      lim16 = to-i64 lim16-n
     in case words of
       Sha256Words ab cd ef gh ->
         sha256-arm-loop input lim16-n lim16 offset (simd-u64x2-pack ab cd) (simd-u64x2-pack ef gh)
@@ -536,7 +537,7 @@ blocks-from-arm words input offset =
 
 -- | Fully unrolled 64-round ARMv8 SHA-256 multi-block loop with hoisted I64 bounds and zero Nat boxing.
 #[diverges]
-sha256-arm-loop: (lim16-n + 16 <= bytes-len input) => (input: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> Sha256Words
+sha256-arm-loop: (lim16-n + 16 <= bytes/len input) => (input: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> Sha256Words
 sha256-arm-loop input lim16-n lim16 pos h0 h1 = with (add = WrappingAddI64) in
   let
     p1 = pos + 16
@@ -544,10 +545,10 @@ sha256-arm-loop input lim16-n lim16 pos h0 h1 = with (add = WrappingAddI64) in
     p3 = pos + 48
   in if 0 <= pos && pos <= lim16 && 0 <= p1 && p1 <= lim16 && 0 <= p2 && p2 <= lim16 && 0 <= p3 && p3 <= lim16 then
     let
-      w0 = bswap-u32x4 (bytes-load-u128-at input pos)
-      w1 = bswap-u32x4 (bytes-load-u128-at input p1)
-      w2 = bswap-u32x4 (bytes-load-u128-at input p2)
-      w3 = bswap-u32x4 (bytes-load-u128-at input p3)
+      w0 = bswap-u32x4 (load-u128-at input pos)
+      w1 = bswap-u32x4 (load-u128-at input p1)
+      w2 = bswap-u32x4 (load-u128-at input p2)
+      w3 = bswap-u32x4 (load-u128-at input p3)
       -- Rounds 0..3
       wk0 = simd-u32x4-add w0 (simd-u32x4-pack 0x428a2f98 0x71374491 0xb5c0fbcf 0xe9b5dba5)
       a1 = sha256-h-u128 h0 h1 wk0
@@ -636,11 +637,11 @@ sha256-arm-loop input lim16-n lim16 pos h0 h1 = with (add = WrappingAddI64) in
 -- | x86_64 SHA-NI rounds and message schedule.
 blocks-from-shani: Sha256Words -> Bytes -> I64 -> Sha256Words
 blocks-from-shani words input offset =
-  let nn = bytes-len input in
+  let nn = bytes/len input in
   if 64 <= nn then
     let
       lim16-n = nn - 16
-      lim16 = nat-to-i64 lim16-n
+      lim16 = to-i64 lim16-n
     in case words of
       Sha256Words ab cd ef gh ->
         let
@@ -651,7 +652,7 @@ blocks-from-shani words input offset =
 
 -- | Fully unrolled 64-round x86_64 SHA-NI multi-block loop (`s0 = [f,e,b,a]`, `s1 = [h,g,d,c]`).
 #[diverges]
-sha256-shani-loop: (lim16-n + 16 <= bytes-len input) => (input: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> Sha256Words
+sha256-shani-loop: (lim16-n + 16 <= bytes/len input) => (input: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> Sha256Words
 sha256-shani-loop input lim16-n lim16 pos h0 h1 = with (add = WrappingAddI64) in
   let
     p1 = pos + 16
@@ -659,10 +660,10 @@ sha256-shani-loop input lim16-n lim16 pos h0 h1 = with (add = WrappingAddI64) in
     p3 = pos + 48
   in if 0 <= pos && pos <= lim16 && 0 <= p1 && p1 <= lim16 && 0 <= p2 && p2 <= lim16 && 0 <= p3 && p3 <= lim16 then
     let
-      w0 = bswap-u32x4 (bytes-load-u128-at input pos)
-      w1 = bswap-u32x4 (bytes-load-u128-at input p1)
-      w2 = bswap-u32x4 (bytes-load-u128-at input p2)
-      w3 = bswap-u32x4 (bytes-load-u128-at input p3)
+      w0 = bswap-u32x4 (load-u128-at input pos)
+      w1 = bswap-u32x4 (load-u128-at input p1)
+      w2 = bswap-u32x4 (load-u128-at input p2)
+      w3 = bswap-u32x4 (load-u128-at input p3)
       -- Rounds 0..3
       wk0 = simd-u32x4-add w0 (simd-u32x4-pack 0x428a2f98 0x71374491 0xb5c0fbcf 0xe9b5dba5)
       t1 = sha256-rnds2-u128 h1 h0 wk0
@@ -752,7 +753,7 @@ sha256-shani-loop input lim16-n lim16 pos h0 h1 = with (add = WrappingAddI64) in
 blocks-from-portable: Sha256Words -> Bytes -> I64 -> Sha256Words
 blocks-from-portable words input offset = case words of
   Sha256Words ab cd ef gh ->
-    blocks-loop input offset (bytes-len-i64 input)
+    blocks-loop input offset (len-i64 input)
       (word-low ab) (word-high ab) (word-low cd) (word-high cd)
       (word-low ef) (word-high ef) (word-low gh) (word-high gh)
 

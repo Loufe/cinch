@@ -10,16 +10,16 @@ import cinch/interface (fnv-source-hash)
 import cinch/target (host-profile)
 import cinch/soa/index (nat-to-u64-clamped)
 import data/bool (not)
-import data/list (List, elem, indexed, list-length, map, nub, reverse)
+import data/list (List, elem, indexed, length-nat, map, nub, reverse)
 import data/nat (saturating-sub)
 import data/option (Option, None, Some)
 import data/path (path-dirname, path-from-string, path-join, path-to-string)
-import data/string (string-from-bytes, string-length, string-to-bytes)
+import data/string (from-bytes, length, to-bytes)
 import effect/env (env-lookup)
 import effect/fs (fs-metadata, fs-read, fs-rename, fs-write)
 import effect/process (command, process-run)
 import text/parse (Parsed)
-import text/scan (string-contains, string-ends-with, string-join, string-lines, string-split-on, string-starts-with, string-strip, string-take)
+import text/scan (string-contains, string-ends-with, join, string-lines, string-split-on, string-starts-with, string-strip, string-take)
 import text/show (nat-to-string)
 
 export run-cxx-build, library-entry-name, write-file-with-dirs, ensure-dir
@@ -29,13 +29,13 @@ foreign import ccall "cinch.runtime.fsMkdir" raw-mkdir: Bytes -> Bool -> I64
 ensure-dir: String -> Unit
 ensure-dir dir =
   if dir == "" || dir == "." then ()
-  else case raw-mkdir (string-to-bytes dir) True of _ -> ()
+  else case raw-mkdir (to-bytes dir) True of _ -> ()
 
 write-file-with-dirs: String -> String -> [IO] Result String Unit
 write-file-with-dirs file-path content =
   let dir = path-dirname (path-from-string file-path)
       _ = ensure-dir dir
-  in case fs-write (path-from-string file-path) (string-to-bytes content) of
+  in case fs-write (path-from-string file-path) (to-bytes content) of
     Err _ -> Err ("C++ bindings: cannot write `" <> file-path <> "`")
     Ok () -> Ok ()
 
@@ -67,7 +67,7 @@ strip-suffix: String -> String -> Option String
 strip-suffix suf s =
   if not (string-ends-with suf s) then None
   else
-    let keep = saturating-sub (string-length s) (string-length suf)
+    let keep = saturating-sub (length s) (length suf)
     in Some (string-take (nat-to-u64-clamped keep) s)
 
 load-impl-sources: String -> Bindings -> List String -> List (String, String) -> [IO] Result String (List (String, String))
@@ -87,7 +87,7 @@ load-impl-sources root bd srcs files = case srcs of
            let full = path-to-string (path-join (path-from-string root) (path-from-string rel))
            in case fs-read (path-from-string full) of
              Err _ -> Err ("C++ bindings: cannot read source `" <> rel <> "`")
-             Ok bs -> case string-from-bytes bs of
+             Ok bs -> case from-bytes bs of
                None -> Err ("C++ bindings: invalid UTF-8 in `" <> rel <> "`")
                Some txt -> load-impl-sources root bd rest (files <> [(rel, txt)])
 
@@ -182,7 +182,7 @@ compile-native-sources cxx defs incs out-dir idx srcs acc = case srcs of
     in case process-run (command (path-from-string cxx) args) "" of
       Ok (0, _) -> compile-native-sources cxx defs incs out-dir (idx + 1) rest (obj : acc)
       Ok (_, out) ->
-        let msg = case string-from-bytes out of Some s -> string-strip s; None -> ""
+        let msg = case from-bytes out of Some s -> string-strip s; None -> ""
         in Err ("C++ bindings: " <> cxx <> " failed compiling `" <> src <> "`" <> (if msg == "" then "" else ": " <> msg))
       Err _ -> Err ("C++ bindings: failed to run `" <> cxx <> "`")
 
@@ -196,14 +196,14 @@ compile-ir-to-object clang ir-path obj-path =
   case process-run (command (path-from-string clang) ["-O2", "-Wno-override-module", "-fPIC", "-fvisibility=hidden", "-c", ir-path, "-o", obj-path]) "" of
     Ok (0, _) -> Ok ()
     Ok (_, out) ->
-      let msg = case string-from-bytes out of Some s -> string-strip s; None -> ""
+      let msg = case from-bytes out of Some s -> string-strip s; None -> ""
       in Err ("C++ bindings: " <> clang <> " failed compiling IR `" <> ir-path <> "`" <> (if msg == "" then "" else ": " <> msg))
     Err _ -> Err ("C++ bindings: failed to run `" <> clang <> "`")
 
 write-version-script: String -> List String -> [IO] Result String String
 write-version-script out-dir symbols =
   let vs-path = path-to-string (path-join (path-from-string out-dir) (path-from-string "exports.map"))
-      globals = string-join "" (map (\s -> "    " <> s <> ";\n") symbols)
+      globals = join "" (map (\s -> "    " <> s <> ";\n") symbols)
       body = "{\n  global:\n" <> globals <> "  local:\n    *;\n};\n"
   in do
     r <- write-file-with-dirs vs-path body
@@ -247,7 +247,7 @@ link-shared-lib clang out-dir lib-name lib-path objects libs export-syms = do
               Ok () -> Ok ()
               Err _ -> Err ("C++ bindings: failed publishing `" <> lib-path <> "`")
           Ok (_, out) ->
-            let msg = case string-from-bytes out of Some s -> string-strip s; None -> ""
+            let msg = case from-bytes out of Some s -> string-strip s; None -> ""
             in Err ("C++ bindings: " <> clang <> " failed linking `" <> lib-path <> "`" <> (if msg == "" then "" else ": " <> msg))
           Err _ -> Err ("C++ bindings: failed to run `" <> clang <> "`")
 
@@ -281,7 +281,7 @@ write-build-manifest out-dir stem native-objs = do
               (JObj "shared" (JBool True)
                 (JObj "native_objects" (json-arr-of obj-entries) JObjEnd))
               JObjEnd
-  case string-from-bytes (ordered-json-bytes doc) of
+  case from-bytes (ordered-json-bytes doc) of
     None -> Err "C++ bindings: failed serializing manifest"
     Some txt -> write-file-with-dirs manifest-path txt
 
@@ -294,17 +294,17 @@ write-native-build-json out-dir spec-path bd cxx lib-path =
                   (JObj "cxx" (JStr cxx)
                     (JObj "library" (JStr lib-path)
                       (JObj "target" (JStr host-profile.triple) JObjEnd)))))
-  in case string-from-bytes (ordered-json-bytes doc) of
+  in case from-bytes (ordered-json-bytes doc) of
     None -> Err "C++ bindings: failed serializing native-build.json"
     Some txt -> write-file-with-dirs p txt
 
 write-generated-pkg-toml: String -> List String -> [IO] Result String Unit
 write-generated-pkg-toml out-dir libs =
   let p = path-to-string (path-join (path-from-string out-dir) (path-from-string "package.toml"))
-      libs-str = string-join ", " (map (\l -> "\"" <> l <> "\"") libs)
+      libs-str = join ", " (map (\l -> "\"" <> l <> "\"") libs)
       toml = "schema = 2\nname = \"cinch/generated-library\"\nversion = \"0.1.0\"\nmodules = []\n\n[link]\nlibs = [" <> libs-str <> "]\n"
   in case fs-read (path-from-string p) of
-    Ok bs -> case string-from-bytes bs of
+    Ok bs -> case from-bytes bs of
       Some existing ->
         if not (string-contains "name = \"cinch/generated-library\"" existing) then
           Err "C++ bindings: output directory contains an authored package manifest; choose a generated build directory"
@@ -328,13 +328,13 @@ join-all-native-sources root cpp-path extra =
 run-cxx-build: (String -> String -> String -> [IO] Int) -> List String -> [IO] Int
 run-cxx-build emit-ir args = case parse-build-args args of
   Err msg -> do
-    _ <- ioWrite (string-to-bytes (msg <> "\n"))
+    _ <- ioWrite (to-bytes (msg <> "\n"))
     2
   Ok (spec-path, out-dir, sdk-opt) -> do
     loaded <- load-bindings-file spec-path
     case loaded of
       Err msg -> do
-        _ <- ioWrite (string-to-bytes (msg <> "\n"))
+        _ <- ioWrite (to-bytes (msg <> "\n"))
         2
       Ok (root, bd) ->
         let no-exps = case (bd.b-exports, bd.b-export-classes) of ([], []) -> True; _ -> False
@@ -342,16 +342,16 @@ run-cxx-build emit-ir args = case parse-build-args args of
             has-godot = case bd.b-godot of Some _ -> True; None -> False
             has-sdk = case sdk-opt of Some _ -> True; None -> False
         in if no-exps then do
-             _ <- ioWrite (string-to-bytes "C++ bindings: cxx build needs exported functions or classes\n")
+             _ <- ioWrite (to-bytes "C++ bindings: cxx build needs exported functions or classes\n")
              2
            else if no-srcs then do
-             _ <- ioWrite (string-to-bytes "C++ bindings: cxx build needs sources containing the Cinch implementations\n")
+             _ <- ioWrite (to-bytes "C++ bindings: cxx build needs sources containing the Cinch implementations\n")
              2
            else if has-sdk && not has-godot then do
-             _ <- ioWrite (string-to-bytes "C++ bindings: --godot-cpp requires Godot output\n")
+             _ <- ioWrite (to-bytes "C++ bindings: --godot-cpp requires Godot output\n")
              2
            else if out-dir == root then do
-             _ <- ioWrite (string-to-bytes "C++ bindings: use a separate output directory, not the authored source directory\n")
+             _ <- ioWrite (to-bytes "C++ bindings: use a separate output directory, not the authored source directory\n")
              2
            else run-cxx-build-validated emit-ir spec-path root out-dir bd
 
@@ -360,7 +360,7 @@ run-cxx-build-validated emit-ir spec-path root out-dir bd = do
   files-r <- collect-library-files root bd
   case files-r of
     Err msg -> do
-      _ <- ioWrite (string-to-bytes (msg <> "\n"))
+      _ <- ioWrite (to-bytes (msg <> "\n"))
       2
     Ok files -> do
       let _ = ensure-dir out-dir
@@ -368,13 +368,13 @@ run-cxx-build-validated emit-ir spec-path root out-dir bd = do
       pkg-r <- write-generated-pkg-toml out-dir libs
       case pkg-r of
         Err msg -> do
-          _ <- ioWrite (string-to-bytes (msg <> "\n"))
+          _ <- ioWrite (to-bytes (msg <> "\n"))
           2
         Ok () -> do
           wr <- write-all-files out-dir files
           case wr of
             Err msg -> do
-              _ <- ioWrite (string-to-bytes (msg <> "\n"))
+              _ <- ioWrite (to-bytes (msg <> "\n"))
               2
             Ok () -> run-cxx-build-compile emit-ir spec-path root out-dir bd libs
 
@@ -393,7 +393,7 @@ run-cxx-build-compile emit-ir spec-path root out-dir bd libs = do
   comp-r <- compile-native-sources cxx [] [out-dir, root] out-dir 0 all-native []
   case comp-r of
     Err msg -> do
-      _ <- ioWrite (string-to-bytes (msg <> "\n"))
+      _ <- ioWrite (to-bytes (msg <> "\n"))
       2
     Ok native-objs -> do
       ir-rc <- emit-ir out-dir lib-source ir-path
@@ -402,31 +402,31 @@ run-cxx-build-compile emit-ir spec-path root out-dir bd libs = do
           obj-r <- compile-ir-to-object clang ir-path cinch-obj
           case obj-r of
             Err msg -> do
-              _ <- ioWrite (string-to-bytes (msg <> "\n"))
+              _ <- ioWrite (to-bytes (msg <> "\n"))
               2
             Ok () -> case generate-exports bd of
               Err msg -> do
-                _ <- ioWrite (string-to-bytes (msg <> "\n"))
+                _ <- ioWrite (to-bytes (msg <> "\n"))
                 2
               Ok eg -> do
                 link-r <- link-shared-lib clang out-dir lib-name lib-path (cinch-obj : native-objs) libs eg.eg-symbols
                 case link-r of
                   Err msg -> do
-                    _ <- ioWrite (string-to-bytes (msg <> "\n"))
+                    _ <- ioWrite (to-bytes (msg <> "\n"))
                     2
                   Ok () -> do
                     m-r <- write-build-manifest out-dir stem native-objs
                     case m-r of
                       Err msg -> do
-                        _ <- ioWrite (string-to-bytes (msg <> "\n"))
+                        _ <- ioWrite (to-bytes (msg <> "\n"))
                         2
                       Ok () -> do
                         n-r <- write-native-build-json out-dir spec-path bd cxx lib-path
                         case n-r of
                           Err msg -> do
-                            _ <- ioWrite (string-to-bytes (msg <> "\n"))
+                            _ <- ioWrite (to-bytes (msg <> "\n"))
                             2
                           Ok () -> 0
         _ -> do
-          _ <- ioWrite (string-to-bytes ("C++ bindings: failed compiling `" <> lib-source <> "`\n"))
+          _ <- ioWrite (to-bytes ("C++ bindings: failed compiling `" <> lib-source <> "`\n"))
           2

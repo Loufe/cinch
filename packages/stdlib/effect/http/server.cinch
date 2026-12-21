@@ -6,6 +6,7 @@
 -- directly with socket listeners. The cookie-aware client threads an immutable CookieJar across requests
 -- and redirect chains without ambient mutable state.
 
+import data/string as string
 import crypto/tls
 import data/bool
 import data/bytes
@@ -14,9 +15,9 @@ import data/cookie-jar
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import effect/clock
 import effect/http
 import effect/net
@@ -60,7 +61,7 @@ http-server-error-message: HttpServerError -> String
 http-server-error-message err = case err of
   ServerNetError ne -> render-net-error ne
   ServerProtoError pe -> http-proto-error-message pe
-  ServerMaxRequestsReached n -> string-concat "http server: reached max requests " (nat-to-string n)
+  ServerMaxRequestsReached n -> string/concat "http server: reached max requests " (nat-to-string n)
   ServerTlsError te -> tls-io-error-message te
 
 -- | Render a NetError diagnostic.
@@ -169,15 +170,15 @@ dispatch-mux mux req = case mux-handler mux req of
 -- | Copy [start, stop) from a Bytes buffer safely.
 slice-bytes: Bytes -> Nat -> Nat -> Bytes
 slice-bytes b start stop =
-  if start <= stop && stop <= bytes-len b then
-    let out = bytes-new (stop - start) in
-    let copied = bytes-copy-range out b 0 start (stop - start) in
+  if start <= stop && stop <= len b then
+    let out = new (stop - start) in
+    let copied = copy-range out b 0 start (stop - start) in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Convert UTF-8 bytes to text, defaulting to empty text.
 text-of: Bytes -> String
-text-of b = case string-from-bytes b of
+text-of b = case from-bytes b of
   Some s -> s
   None -> ""
 
@@ -213,7 +214,7 @@ http-serve-socket sock hdl = http-serve-socket-with http-server-config-default s
 
 -- | Serve HTTP/1.1 requests over an open TCP socket with an explicit server configuration.
 http-serve-socket-with: HttpServerConfig -> Socket -> HttpHandler -> [IO] Result HttpServerError Nat
-http-serve-socket-with cfg sock hdl = serve-socket-loop cfg sock hdl (bytes-new 0) 0
+http-serve-socket-with cfg sock hdl = serve-socket-loop cfg sock hdl (new 0) 0
 
 -- | Tail-recursive HTTP/1.1 connection loop reading incrementally into a pending byte buffer.
 #[diverges]
@@ -250,9 +251,9 @@ serve-socket-loop cfg sock hdl pending served =
 #[diverges]
 read-next-request: HttpServerConfig -> Socket -> Bytes -> [IO] Result HttpServerError (Option HttpWireRequest, Bytes)
 read-next-request cfg sock buf =
-  if bytes-len buf > 0 then
+  if len buf > 0 then
     case http-parse-request-limit (cfg-max-head cfg) (cfg-max-body cfg) buf of
-      Ok (req, used) -> Ok (Some req, slice-bytes buf used (bytes-len buf))
+      Ok (req, used) -> Ok (Some req, slice-bytes buf used (len buf))
       Err HttpProtoIncomplete -> pull-more-bytes cfg sock buf
       Err pe -> Err (ServerProtoError pe)
   else pull-more-bytes cfg sock buf
@@ -263,13 +264,13 @@ pull-more-bytes: HttpServerConfig -> Socket -> Bytes -> [IO] Result HttpServerEr
 pull-more-bytes cfg sock buf = case net-read sock 4096 of
   Err ne -> Err (ServerNetError ne)
   Ok chunk ->
-    if bytes-len chunk == 0 then
-      if bytes-len buf == 0 then Ok (None, bytes-new 0)
+    if len chunk == 0 then
+      if len buf == 0 then Ok (None, new 0)
       else Err (ServerProtoError HttpProtoIncomplete)
     else
       let combined = bytes-concat [buf, chunk] in
       let hard-cap = cfg-max-head cfg + cfg-max-body cfg + 65536 in
-      if cfg-max-head cfg > 0 && cfg-max-body cfg > 0 && bytes-len combined > hard-cap then
+      if cfg-max-head cfg > 0 && cfg-max-body cfg > 0 && len combined > hard-cap then
         Err (ServerProtoError (HttpProtoTooLarge hard-cap))
       else read-next-request cfg sock combined
 
@@ -277,7 +278,7 @@ pull-more-bytes cfg sock buf = case net-read sock 4096 of
 http-serve-socket-once: Socket -> HttpHandler -> [IO] Result HttpServerError HttpWireResponse
 http-serve-socket-once sock hdl =
   let cfg = http-server-config-with-keep-alive False (http-server-config-with-max-requests 1 http-server-config-default) in
-  case read-next-request cfg sock (bytes-new 0) of
+  case read-next-request cfg sock (new 0) of
     Err e -> do
       _ <- ignore (net-close sock)
       Err e
@@ -324,7 +325,7 @@ http-serve-bytes cfg input hdl = serve-bytes-loop cfg input hdl Nil 0
 serve-bytes-loop: HttpServerConfig -> Bytes -> HttpHandler -> List Bytes -> Nat -> [IO] Result HttpServerError (Bytes, Nat)
 serve-bytes-loop cfg buf hdl out-acc served =
   let max-req = cfg-max-requests cfg in
-  if bytes-len buf == 0 || (max-req > 0 && served >= max-req) then
+  if len buf == 0 || (max-req > 0 && served >= max-req) then
     Ok (bytes-concat (reverse out-acc), served)
   else case http-parse-request-limit (cfg-max-head cfg) (cfg-max-body cfg) buf of
     Err pe ->
@@ -339,7 +340,7 @@ serve-bytes-loop cfg buf hdl out-acc served =
             || (max-req > 0 && next-served >= max-req))
       let resp1 = finalize-response req resp0 closing
       let wire = http-render-response-for (req-method req) resp1
-      let rest = slice-bytes buf used (bytes-len buf)
+      let rest = slice-bytes buf used (len buf)
       if closing then Ok (bytes-concat (reverse (Cons wire out-acc)), next-served)
         else serve-bytes-loop cfg rest hdl (Cons wire out-acc) next-served
 
@@ -377,7 +378,7 @@ http-listen-and-serve host port hdl = http-listen-and-serve-with http-server-con
 
 -- | Clamp a `Nat` port to `U64` (saturating at `max-bound-u64`).
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None -> max-bound-u64
 
@@ -405,7 +406,7 @@ http-serve-tls tls-cfg sock hdl = http-serve-tls-with http-server-config-default
 http-serve-tls-with: HttpServerConfig -> TlsConfig -> Socket -> HttpHandler -> [IO] Result HttpServerError Nat
 http-serve-tls-with cfg tls-cfg sock hdl = case tls-server sock tls-cfg of
   Err te -> Err (ServerTlsError te)
-  Ok conn -> case serve-tls-loop cfg conn hdl (bytes-new 0) 0 of
+  Ok conn -> case serve-tls-loop cfg conn hdl (new 0) 0 of
     (res, conn-end) -> do
       _ <- ignore (tls-close conn-end)
       res
@@ -447,9 +448,9 @@ serve-tls-loop cfg conn hdl pending served =
 #[diverges]
 read-next-tls-request: forall r. HttpServerConfig -> TlsConn r -> Bytes -> [IO] (Result HttpServerError (Option HttpWireRequest, Bytes), TlsConn r)
 read-next-tls-request cfg conn buf =
-  if bytes-len buf > 0 then
+  if len buf > 0 then
     case http-parse-request-limit (cfg-max-head cfg) (cfg-max-body cfg) buf of
-      Ok (req, used) -> (Ok (Some req, slice-bytes buf used (bytes-len buf)), conn)
+      Ok (req, used) -> (Ok (Some req, slice-bytes buf used (len buf)), conn)
       Err HttpProtoIncomplete -> pull-more-tls-bytes cfg conn buf
       Err pe -> (Err (ServerProtoError pe), conn)
   else pull-more-tls-bytes cfg conn buf
@@ -460,13 +461,13 @@ pull-more-tls-bytes: forall r. HttpServerConfig -> TlsConn r -> Bytes -> [IO] (R
 pull-more-tls-bytes cfg conn buf = case tls-read conn 4096 of
   Err te -> (Err (ServerTlsError te), conn)
   Ok (chunk, conn2) ->
-    if bytes-len chunk == 0 then
-      if bytes-len buf == 0 then (Ok (None, bytes-new 0), conn2)
+    if len chunk == 0 then
+      if len buf == 0 then (Ok (None, new 0), conn2)
       else (Err (ServerProtoError HttpProtoIncomplete), conn2)
     else
       let combined = bytes-concat [buf, chunk] in
       let hard-cap = cfg-max-head cfg + cfg-max-body cfg + 65536 in
-      if cfg-max-head cfg > 0 && cfg-max-body cfg > 0 && bytes-len combined > hard-cap then
+      if cfg-max-head cfg > 0 && cfg-max-body cfg > 0 && len combined > hard-cap then
         (Err (ServerProtoError (HttpProtoTooLarge hard-cap)), conn2)
       else read-next-tls-request cfg conn2 combined
 
@@ -487,7 +488,7 @@ serve-tls-listener-loop cfg tls-cfg listener max-conns hdl conns total =
       Err _ -> do
         _ <- ignore (net-close sock)
         serve-tls-listener-loop cfg tls-cfg listener max-conns hdl (conns + 1) total
-      Ok conn -> case serve-tls-loop cfg conn hdl (bytes-new 0) 0 of
+      Ok conn -> case serve-tls-loop cfg conn hdl (new 0) 0 of
         (served-res, conn-end) -> do
           _ <- ignore (tls-close conn-end)
           let next-total = (case served-res of
@@ -527,8 +528,8 @@ data HttpClientError
 http-client-error-message: HttpClientError -> String
 http-client-error-message err = case err of
   ClientHttpError he -> render-http-error he
-  ClientTooManyRedirects n -> string-concat "http client: stopped after redirects limit " (nat-to-string n)
-  ClientBadRedirectLocation loc -> string-concat "http client: invalid redirect Location: " loc
+  ClientTooManyRedirects n -> string/concat "http client: stopped after redirects limit " (nat-to-string n)
+  ClientBadRedirectLocation loc -> string/concat "http client: invalid redirect Location: " loc
 
 -- | An immutable HTTP/HTTPS client carrying an optional CookieJar, redirect limit, response byte cap,
 -- optional deterministic Unix timestamp override for cookie expiry checks, and optional TLS 1.3 configuration.
@@ -573,7 +574,7 @@ http-client-jar client = case client of
 -- | Perform an HTTP/HTTPS GET request to a URL, applying cookies and following redirects.
 http-client-get: HttpClient -> String -> [IO] Result HttpClientError (HttpWireResponse, HttpClient)
 http-client-get client url-str =
-  http-client-do client (http-new-request method-get url-str (bytes-new 0))
+  http-client-do client (http-new-request method-get url-str (new 0))
 
 -- | Perform an HTTP/HTTPS POST request with a Content-Type and body bytes, applying cookies and following redirects.
 http-client-post: HttpClient -> String -> String -> Bytes -> [IO] Result HttpClientError (HttpWireResponse, HttpClient)
@@ -604,7 +605,7 @@ http-client-do-tls client req = http-client-do (ensure-client-tls client) req
 -- | Perform an HTTP or HTTPS GET request with cookies and redirect following.
 http-client-get-tls: HttpClient -> String -> [IO] Result HttpClientError (HttpWireResponse, HttpClient)
 http-client-get-tls client url-str =
-  http-client-do-tls client (http-new-request method-get url-str (bytes-new 0))
+  http-client-do-tls client (http-new-request method-get url-str (new 0))
 
 -- | Perform an HTTP or HTTPS POST request with Content-Type, body bytes, cookies, and redirect following.
 http-client-post-tls: HttpClient -> String -> String -> Bytes -> [IO] Result HttpClientError (HttpWireResponse, HttpClient)
@@ -621,46 +622,46 @@ request-full-url req =
     let h = req-host req in
     let p = if raw == "" then "/" else raw in
     if h == "" then raw
-    else string-concat-all ["http://", h, p]
+    else concat-all ["http://", h, p]
 
 -- | Check whether text begins with "http://" or "https://".
 has-scheme-prefix: String -> Bool
 has-scheme-prefix s =
-  let b = string-to-bytes s in
-  (bytes-len b >= 7 && bytes-content-eq (slice-bytes b 0 7) (string-to-bytes "http://"))
-  || (bytes-len b >= 8 && bytes-content-eq (slice-bytes b 0 8) (string-to-bytes "https://"))
+  let b = to-bytes s in
+  (len b >= 7 && content-eq (slice-bytes b 0 7) (to-bytes "http://"))
+  || (len b >= 8 && content-eq (slice-bytes b 0 8) (to-bytes "https://"))
 
 -- | Resolve the current timestamp in Unix seconds from either the pinned clock or Effect.Clock.
 client-now: HttpClient -> [IO] Int
 client-now client = case client of
   HttpClient _ _ _ (Some ts) _ -> ts
-  HttpClient _ _ _ None _ -> case checked-nat-from-i64 (wrapping-u64-to-i64 (div-u64 (clock-wall-ns) 1000000000)) of Some n -> nat-to-int n; None -> 0
+  HttpClient _ _ _ None _ -> case checked-from-i64 (wrapping-u64-to-i64 (div-u64 (clock-wall-ns) 1000000000)) of Some n -> to-int n; None -> 0
 
 -- | Format a list of cookies into a Cookie request header value.
 format-cookie-header: List Cookie -> String
-format-cookie-header cs = string-join (format-cookie-items cs Nil) "; "
+format-cookie-header cs = join (format-cookie-items cs Nil) "; "
 
 -- | Render each cookie as name=value (preserving quotes when set).
 format-cookie-items: List Cookie -> List String -> List String
 format-cookie-items cs acc = case cs of
   Nil -> reverse acc
   Cons c rest ->
-    let v = if cookie-quoted c then string-concat-all ["\"", cookie-value c, "\""] else cookie-value c in
-    let item = string-concat-all [cookie-name c, "=", v] in
+    let v = if cookie-quoted c then concat-all ["\"", cookie-value c, "\""] else cookie-value c in
+    let item = concat-all [cookie-name c, "=", v] in
     format-cookie-items rest (Cons item acc)
 
 -- | Parse a decimal port number from bytes, defaulting to `def` when empty.
 parse-port-or-default: Bytes -> Nat -> Option Nat
 parse-port-or-default b def =
-  if bytes-len b == 0 then Some def
+  if len b == 0 then Some def
   else parse-port-loop b 0 0
 
 -- | Accumulate decimal port digits.
 parse-port-loop: Bytes -> Nat -> Nat -> Option Nat
 parse-port-loop b i acc =
-  if i >= bytes-len b then Some acc
+  if i >= len b then Some acc
   else
-    let c = bytes-get b i in
+    let c = get b i in
     if c >= 48 && c <= 57 then parse-port-loop b (i + 1) (acc * 10 + (if 48 <= c then c - 48 else 0))
     else None
 
@@ -725,7 +726,7 @@ client-step client req cur-url hops =
                 let base-headers = filter-transport-headers (http-header-to-pairs (req-headers req)) Nil in
                 let send-headers = merge-cookie-pair base-headers jar-cookie-str in
                 let req-path-str = text-of (url-request-uri cur-url) in
-                let body-opt = if bytes-len (req-body req) == 0 then None else Some (req-body req) in
+                let body-opt = if len (req-body req) == 0 then None else Some (req-body req) in
                 let max-b = case client1 of HttpClient _ _ mb _ _ -> mb in
                 let eff-req = MkHttpRequest (req-method req) host-name port req-path-str send-headers body-opt in
                 case send-client-hop is-https tls-opt max-b eff-req of
@@ -779,7 +780,7 @@ merge-cookie-loop headers jar-val found acc = case headers of
   Cons pair rest -> case pair of
     (k, v) ->
       if k == "Cookie" then
-        let combined = if v == "" then jar-val else string-concat-all [v, "; ", jar-val] in
+        let combined = if v == "" then jar-val else concat-all [v, "; ", jar-val] in
         merge-cookie-loop rest jar-val True (Cons (k, combined) acc)
       else merge-cookie-loop rest jar-val found (Cons pair acc)
 
@@ -791,7 +792,7 @@ build-redirect-request prev-req code prev-url next-url =
   let drop-body = (code == status-see-other
     || ((code == status-moved-permanently || code == status-found) && m0 == method-post)) in
   let next-m = if drop-body then (if m0 == method-head then method-head else method-get) else m0 in
-  let next-body = if drop-body then (bytes-new 0: Bytes) else req-body prev-req in
+  let next-body = if drop-body then (new 0: Bytes) else req-body prev-req in
   let next-uri = case url-to-text next-url of Some s -> s; None -> text-of (url-request-uri next-url) in
   let same-origin = (text-of (url-scheme prev-url) == text-of (url-scheme next-url)
     && text-of (url-host prev-url) == text-of (url-host next-url)) in

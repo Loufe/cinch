@@ -5,15 +5,17 @@
 -- embedded carriage returns, line feeds, and NUL bytes to prevent framing corruption or log injection.
 -- Network transports operate explicitly under the Io r capability without ambient global writers.
 
+import data/bytes as bytes
+import data/string as string
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/json
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (Builder, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import effect/clock (clock-wall-ns)
 import effect/log (LogLevel, Debug, Info, Warn, Error, log-record)
 import effect/net (NetError, NetNotFound, NetPermissionDenied, NetInvalidArgument, NetIoError, NetTimedOut, NetCancelled, Socket, net-connect, net-write, net-close, net-udp-send, net-unix-connect, net-unix-dgram-send)
@@ -259,31 +261,31 @@ render-net-error ne = case ne of
 -- | Append one single byte to a text Builder.
 builder-add-byte: U8 -> Builder -> Builder
 builder-add-byte b acc =
-  let buf = bytes-new 1 in
-  let u = bytes-set-u8-at buf 0 b in
+  let buf = new 1 in
+  let u = set-u8-at buf 0 b in
   builder-add-bytes buf acc
 
 -- | Copy a checked byte range [start, end) into a fresh buffer.
 slice-bytes: Bytes -> I64 -> I64 -> Bytes
 slice-bytes buf start end =
   if 0 <= start && start <= end then
-    let ns = nat-from-i64 start in
-    let ne = nat-from-i64 end in
-    if ne <= bytes-len buf then
+    let ns = from-i64 start in
+    let ne = from-i64 end in
+    if ne <= bytes/len buf then
       let len = ne - ns in
-      let out = bytes-new len in
-      let u = if len <= bytes-len out && ns + len <= bytes-len buf then bytes-copy-range out buf 0 ns len else () in
+      let out = new len in
+      let u = if len <= bytes/len out && ns + len <= bytes/len buf then copy-range out buf 0 ns len else () in
       out
-    else bytes-new 0
-  else bytes-new 0
+    else new 0
+  else new 0
 
 -- | Compute the byte length after trimming trailing CR and LF bytes.
 trimmed-end: Bytes -> I64 -> I64
 trimmed-end buf n =
-  if 0 < n && n <= bytes-len-i64 buf then
+  if 0 < n && n <= len-i64 buf then
     let prev = wrapping-sub-i64 n 1 in
-    if 0 <= prev && prev < bytes-len-i64 buf then
-      let b = bytes-get-u8-at buf prev in
+    if 0 <= prev && prev < len-i64 buf then
+      let b = get-u8-at buf prev in
       if eq-u8 b 10 || eq-u8 b 13 then trimmed-end buf prev else n
     else n
   else n
@@ -292,15 +294,15 @@ trimmed-end buf n =
 #[diverges]
 sanitize-loop: Bytes -> I64 -> I64 -> I64 -> Builder -> Builder
 sanitize-loop buf start i stop acc =
-  if not (0 <= i && i < stop && i < bytes-len-i64 buf) then
+  if not (0 <= i && i < stop && i < len-i64 buf) then
     if 0 <= start && start < i then builder-add-bytes (slice-bytes buf start i) acc else acc
   else
-    let b = bytes-get-u8-at buf i in
+    let b = get-u8-at buf i in
     if eq-u8 b 13 then
       let flushed = if 0 <= start && start < i then builder-add-bytes (slice-bytes buf start i) acc else acc in
       let spaced = builder-add-byte 32 flushed in
       let i1 = wrapping-add-i64 i 1 in
-      let next-i = (if 0 <= i1 && i1 < stop && i1 < bytes-len-i64 buf && eq-u8 (bytes-get-u8-at buf i1) 10 then wrapping-add-i64 i 2 else i1) in
+      let next-i = (if 0 <= i1 && i1 < stop && i1 < len-i64 buf && eq-u8 (get-u8-at buf i1) 10 then wrapping-add-i64 i 2 else i1) in
       sanitize-loop buf next-i next-i stop spaced
     else if eq-u8 b 10 || eq-u8 b 0 then
       let flushed = if 0 <= start && start < i then builder-add-bytes (slice-bytes buf start i) acc else acc in
@@ -313,16 +315,16 @@ sanitize-loop buf start i stop acc =
 -- | Sanitize a syslog message by stripping trailing CR/LF and replacing embedded CR, LF, and NUL bytes with spaces.
 syslog-sanitize: String -> String
 syslog-sanitize msg =
-  let raw = string-to-bytes msg in
-  let stop = trimmed-end raw (bytes-len-i64 raw) in
+  let raw = to-bytes msg in
+  let stop = trimmed-end raw (len-i64 raw) in
   builder-run (sanitize-loop raw 0 0 stop builder-new)
 
 -- | Sanitize a single RFC 5424 header token by replacing control characters and spaces with hyphens.
 sanitize-token-loop: Bytes -> I64 -> I64 -> Builder -> Builder
 sanitize-token-loop buf i stop acc =
-  if not (0 <= i && i < stop && i < bytes-len-i64 buf) then acc
+  if not (0 <= i && i < stop && i < len-i64 buf) then acc
   else
-    let b = bytes-get-u8-at buf i in
+    let b = get-u8-at buf i in
     let out-b = if le-u8 b 32 || eq-u8 b 127 then (45: U8) else b in
     sanitize-token-loop buf (wrapping-add-i64 i 1) stop (builder-add-byte out-b acc)
 
@@ -331,29 +333,29 @@ nil-or-token: String -> String
 nil-or-token s =
   if s == "" then "-"
   else
-    let raw = string-to-bytes s in
-    let cleaned = builder-run (sanitize-token-loop raw 0 (bytes-len-i64 raw) builder-new) in
+    let raw = to-bytes s in
+    let cleaned = builder-run (sanitize-token-loop raw 0 (len-i64 raw) builder-new) in
     if cleaned == "" then "-" else cleaned
 
 -- | Format a non-negative integer zero-padded to two digits.
 pad2: U64 -> String
 pad2 n =
-  if lt-u64 n 10 then string-concat "0" (string-from-u64 n)
-  else string-from-u64 n
+  if lt-u64 n 10 then string/concat "0" (from-u64 n)
+  else from-u64 n
 
 -- | Format a non-negative integer space-padded to two characters for RFC 3164 day fields.
 space-pad2: U64 -> String
 space-pad2 n =
-  if lt-u64 n 10 then string-concat " " (string-from-u64 n)
-  else string-from-u64 n
+  if lt-u64 n 10 then string/concat " " (from-u64 n)
+  else from-u64 n
 
 -- | Format a non-negative year zero-padded to four digits.
 pad4: U64 -> String
 pad4 n =
-  if lt-u64 n 10 then string-concat "000" (string-from-u64 n)
-  else if lt-u64 n 100 then string-concat "00" (string-from-u64 n)
-  else if lt-u64 n 1000 then string-concat "0" (string-from-u64 n)
-  else string-from-u64 n
+  if lt-u64 n 10 then string/concat "000" (from-u64 n)
+  else if lt-u64 n 100 then string/concat "00" (from-u64 n)
+  else if lt-u64 n 1000 then string/concat "0" (from-u64 n)
+  else from-u64 n
 
 -- | Return the three-letter English month abbreviation required by RFC 3164 section 4.1.2.
 month-abbrev: U64 -> String
@@ -403,13 +405,13 @@ utc-parts-from-ns ns =
 syslog-timestamp-rfc3164: U64 -> String
 syslog-timestamp-rfc3164 ns = case utc-parts-from-ns ns of
   (year, month, day, hour, minute, second) ->
-    string-concat-all [month-abbrev month, " ", space-pad2 day, " ", pad2 hour, ":", pad2 minute, ":", pad2 second]
+    concat-all [month-abbrev month, " ", space-pad2 day, " ", pad2 hour, ":", pad2 minute, ":", pad2 second]
 
 -- | Format Unix epoch nanoseconds as an RFC 5424 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
 syslog-timestamp-rfc5424: U64 -> String
 syslog-timestamp-rfc5424 ns = case utc-parts-from-ns ns of
   (year, month, day, hour, minute, second) ->
-    string-concat-all [pad4 year, "-", pad2 month, "-", pad2 day, "T", pad2 hour, ":", pad2 minute, ":", pad2 second, "Z"]
+    concat-all [pad4 year, "-", pad2 month, "-", pad2 day, "T", pad2 hour, ":", pad2 minute, ":", pad2 second, "Z"]
 
 -- ---------------------------------------------------------------------
 -- Pure RFC 3164 and RFC 5424 message formatters.
@@ -419,19 +421,19 @@ syslog-timestamp-rfc5424 ns = case utc-parts-from-ns ns of
 -- omitting `[PID]` when pid is 0 and sanitizing embedded CR/LF bytes.
 syslog-format-rfc3164: SyslogFacility -> SyslogSeverity -> String -> String -> String -> U64 -> String -> String
 syslog-format-rfc3164 fac sev timestamp host tag pid msg =
-  let pri = string-from-u64 (syslog-priority fac sev) in
+  let pri = from-u64 (syslog-priority fac sev) in
   let clean-ts = syslog-sanitize timestamp in
   let clean-host = nil-or-token host in
   let clean-tag = nil-or-token tag in
   let clean-msg = syslog-sanitize msg in
-  let tag-part = if eq-u64 pid 0 then clean-tag else string-concat-all [clean-tag, "[", string-from-u64 pid, "]"] in
-  string-concat-all ["<", pri, ">", clean-ts, " ", clean-host, " ", tag-part, ": ", clean-msg]
+  let tag-part = if eq-u64 pid 0 then clean-tag else concat-all [clean-tag, "[", from-u64 pid, "]"] in
+  concat-all ["<", pri, ">", clean-ts, " ", clean-host, " ", tag-part, ": ", clean-msg]
 
 -- | Format a syslog line according to RFC 5424 (`<PRI>1 TIMESTAMP HOST APP PROCID MSGID - MSG`),
 -- substituting `-` for empty header tokens and sanitizing embedded CR/LF bytes.
 syslog-format-rfc5424: SyslogFacility -> SyslogSeverity -> String -> String -> String -> String -> String -> String -> String
 syslog-format-rfc5424 fac sev timestamp host app procid msgid msg =
-  let pri = string-from-u64 (syslog-priority fac sev) in
+  let pri = from-u64 (syslog-priority fac sev) in
   let ts = nil-or-token timestamp in
   let h = nil-or-token host in
   let a = nil-or-token app in
@@ -439,9 +441,9 @@ syslog-format-rfc5424 fac sev timestamp host app procid msgid msg =
   let m = nil-or-token msgid in
   let clean-msg = syslog-sanitize msg in
   if clean-msg == "" then
-    string-concat-all ["<", pri, ">1 ", ts, " ", h, " ", a, " ", p, " ", m, " -"]
+    concat-all ["<", pri, ">1 ", ts, " ", h, " ", a, " ", p, " ", m, " -"]
   else
-    string-concat-all ["<", pri, ">1 ", ts, " ", h, " ", a, " ", p, " ", m, " - ", clean-msg]
+    concat-all ["<", pri, ">1 ", ts, " ", h, " ", a, " ", p, " ", m, " - ", clean-msg]
 
 -- ---------------------------------------------------------------------
 -- Transports and SyslogWriter.
@@ -531,7 +533,7 @@ format-for-writer w sev now-ns msg = case w of
     SyslogRfc3164 ->
       syslog-format-rfc3164 fac sev (syslog-timestamp-rfc3164 now-ns) host tag pid msg
     SyslogRfc5424 ->
-      let proc-str = if eq-u64 pid 0 then "-" else string-from-u64 pid in
+      let proc-str = if eq-u64 pid 0 then "-" else from-u64 pid in
       syslog-format-rfc5424 fac sev (syslog-timestamp-rfc5424 now-ns) host tag proc-str msgid msg
 
 -- | Format and deliver a message at the given severity through a syslog writer.
@@ -542,14 +544,14 @@ syslog-write w sev msg = do
   case w of
     MkSyslogWriter _ _ _ _ _ _ tr -> case tr of
       TransportClosed -> Err SyslogClosed
-      TransportUdp host port -> (case net-udp-send host port (string-to-bytes line) of
+      TransportUdp host port -> (case net-udp-send host port (to-bytes line) of
         Err ne -> Err (SyslogNetError ne)
         Ok _ -> Ok ())
-      TransportUnixDgram sock-path -> (case net-unix-dgram-send sock-path (string-to-bytes line) of
+      TransportUnixDgram sock-path -> (case net-unix-dgram-send sock-path (to-bytes line) of
         Err ne -> Err (SyslogNetError ne)
         Ok _ -> Ok ())
       TransportTcp sock ->
-        let wire = string-to-bytes (string-concat line "\n") in
+        let wire = to-bytes (string/concat line "\n") in
         (case net-write sock wire of
           Err NetInvalidArgument -> Err SyslogClosed
           Err ne -> Err (SyslogNetError ne)

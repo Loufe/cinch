@@ -20,11 +20,11 @@ import data/bytes
 import data/bytes/word
 import data/list
 import data/machine
-import data/nat (checked-nat-from-i64, checked-nat-to-i64, nat-from-i64)
-import data/option
+import data/nat (checked-from-i64, checked-to-i64, from-i64)
+import data/option hiding (from-list, map)
 import data/ordering
-import data/result
-import data/string
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/regex
 
 export SuffixArray, SuffixArrayError, SuffixArrayInvalidHeader, SuffixArrayTruncated, SuffixArrayCorruptIndex
@@ -122,7 +122,7 @@ suffix-array-find-all-regex: SuffixArray -> Regex -> I64 -> List (U64, U64)
 suffix-array-find-all-regex idx re limit = case idx of
   MkSuffixArray buf _ ->
     if limit == 0 then Nil
-    else case string-from-bytes buf of
+    else case from-bytes buf of
       None -> Nil
       Some text ->
         let rem = (if limit < 0 then None else Some (wrapping-i64-to-u64 limit)) in
@@ -141,8 +141,8 @@ suffix-array-encode idx = case idx of
     let h = write-header out width n in
     let nn = u64-to-nat n in
     let san = u64-to-nat sa-len in
-    let d = (if 16 + nn <= bytes-len out && nn <= bytes-len buf then bytes-copy-range out buf 16 0 nn else ()) in
-    let s = (if 16 + nn + san <= bytes-len out && san <= bytes-len table then bytes-copy-range out table (16 + nn) 0 san else ()) in
+    let d = (if 16 + nn <= len out && nn <= len buf then copy-range out buf 16 0 nn else ()) in
+    let s = (if 16 + nn + san <= len out && san <= len table then copy-range out table (16 + nn) 0 san else ()) in
     out
 
 -- | Decode and validate a "CSA1" binary suffix array representation.
@@ -150,15 +150,15 @@ suffix-array-encode idx = case idx of
 -- duplicate offsets, and unsorted suffix tables.
 suffix-array-decode: Bytes -> Result SuffixArrayError SuffixArray
 suffix-array-decode encoded =
-  if bytes-len-i64 encoded < 16 then Err SuffixArrayTruncated
+  if len-i64 encoded < 16 then Err SuffixArrayTruncated
   else if not (valid-magic encoded) then Err SuffixArrayInvalidHeader
   else
     let enc-len = bytes-len-u64 encoded in
-    let version = bytes-get-u8-at encoded 4 in
-    let enc-width-u8 = bytes-get-u8-at encoded 5 in
+    let version = get-u8-at encoded 4 in
+    let enc-width-u8 = get-u8-at encoded 5 in
     let enc-width = u8-to-u64 enc-width-u8 in
-    let res-a = bytes-get-u8-at encoded 6 in
-    let res-b = bytes-get-u8-at encoded 7 in
+    let res-a = get-u8-at encoded 6 in
+    let res-b = get-u8-at encoded 7 in
     if ne-u8 version 1 || (ne-u8 enc-width-u8 4 && ne-u8 enc-width-u8 8) || ne-u8 res-a 0 || ne-u8 res-b 0 then Err SuffixArrayInvalidHeader
     else
       let n = bytes-read-le64 encoded 8 in
@@ -178,7 +178,7 @@ suffix-array-decode encoded =
                 else
                   let buf = alloc-bytes-u64 n in
                   let nn = u64-to-nat n in
-                  let copied = (if 16 + nn <= bytes-len encoded && nn <= bytes-len buf then bytes-copy-range buf encoded 0 16 nn else ()) in
+                  let copied = (if 16 + nn <= len encoded && nn <= len buf then copy-range buf encoded 0 16 nn else ()) in
                   case decode-table encoded (wrapping-add-u64 16 n) n enc-width of
                     Err err -> Err err
                     Ok table ->
@@ -187,20 +187,20 @@ suffix-array-decode encoded =
 
 -- | Length of a Bytes buffer as U64.
 bytes-len-u64: Bytes -> U64
-bytes-len-u64 b = wrapping-i64-to-u64 (bytes-len-i64 b)
+bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
 
 -- | Allocate Bytes from a U64 length, clamping values >= 2^63 to i64::MAX.
 alloc-bytes-u64: U64 -> Bytes
 alloc-bytes-u64 n = case checked-u64-to-i64 n of
-  Some ni -> if 0 <= ni then bytes-new (nat-from-i64 ni) else bytes-new 0
-  None -> bytes-new (nat-from-i64 9223372036854775807)
+  Some ni -> if 0 <= ni then new (from-i64 ni) else new 0
+  None -> new (from-i64 9223372036854775807)
 
 -- | Create an independent copy of a byte buffer.
 copy-bytes: Bytes -> Bytes
 copy-bytes src =
-  let n = bytes-len src in
-  let dst = bytes-new n in
-  let done = if n <= bytes-len dst && n <= bytes-len src then bytes-copy-range dst src 0 0 n else () in
+  let n = len src in
+  let dst = new n in
+  let done = if n <= len dst && n <= len src then copy-range dst src 0 0 n else () in
   dst
 
 -- | Return True when suffix offsets require 64-bit slots instead of 32-bit slots.
@@ -214,52 +214,52 @@ slot-width n = if le-u64 n 4294967295 then 4 else 8
 -- | Convert an unsigned 64-bit word whose top bit is clear into a Nat.
 u64-to-nat: U64 -> Nat
 u64-to-nat word = case checked-u64-to-i64 word of
-  Some wi -> (case checked-nat-from-i64 wi of Some v -> v; None -> 0)
+  Some wi -> (case checked-from-i64 wi of Some v -> v; None -> 0)
   None -> 0
 
 -- | Convert an unsigned 64-bit word into a Nat only when it fits in 63-bit signed range.
 u64-to-checked-nat: U64 -> Option Nat
 u64-to-checked-nat word = case checked-u64-to-i64 word of
-  Some wi -> checked-nat-from-i64 wi
+  Some wi -> checked-from-i64 wi
   None -> None
 
 -- | Convert a Nat within signed 64-bit range into a U64 word.
 nat-to-u64: Nat -> U64
-nat-to-u64 value = case checked-nat-to-i64 value of
+nat-to-u64 value = case checked-to-i64 value of
   Some vi -> wrapping-i64-to-u64 vi
   None -> 0
 
 -- | Read one packed offset or rank from a little-endian table buffer.
 slot-get: Bytes -> Bool -> U64 -> U64
 slot-get buf wide idx =
-  let n = bytes-len-i64 buf in
+  let n = len-i64 buf in
   if wide then
     case checked-mul-u64 8 idx of
       Some off -> (case checked-u64-to-i64 off of
-        Some oi -> if 0 <= oi && 8 <= n && nat-from-i64 oi <= nat-from-i64 n - 8 then bytes-read-le64 buf oi else 0
+        Some oi -> if 0 <= oi && 8 <= n && from-i64 oi <= from-i64 n - 8 then bytes-read-le64 buf oi else 0
         None -> 0)
       None -> 0
   else
     case checked-mul-u64 4 idx of
       Some off -> (case checked-u64-to-i64 off of
-        Some oi -> if 0 <= oi && 4 <= n && nat-from-i64 oi <= nat-from-i64 n - 4 then u32-to-u64 (bytes-read-le32 buf oi) else 0
+        Some oi -> if 0 <= oi && 4 <= n && from-i64 oi <= from-i64 n - 4 then u32-to-u64 (bytes-read-le32 buf oi) else 0
         None -> 0)
       None -> 0
 
 -- | Write one packed offset or rank into a little-endian table buffer.
 slot-set: Bytes -> Bool -> U64 -> U64 -> Unit
 slot-set buf wide idx val =
-  let n = bytes-len-i64 buf in
+  let n = len-i64 buf in
   if wide then
     case checked-mul-u64 8 idx of
       Some off -> (case checked-u64-to-i64 off of
-        Some oi -> if 0 <= oi && 8 <= n && nat-from-i64 oi <= nat-from-i64 n - 8 then bytes-write-le64 buf oi val else ()
+        Some oi -> if 0 <= oi && 8 <= n && from-i64 oi <= from-i64 n - 8 then bytes-write-le64 buf oi val else ()
         None -> ())
       None -> ()
   else
     case checked-mul-u64 4 idx of
       Some off -> (case checked-u64-to-i64 off of
-        Some oi -> if 0 <= oi && 4 <= n && nat-from-i64 oi <= nat-from-i64 n - 4 then bytes-write-le32 buf oi (wrapping-u64-to-u32 val) else ()
+        Some oi -> if 0 <= oi && 4 <= n && from-i64 oi <= from-i64 n - 4 then bytes-write-le32 buf oi (wrapping-u64-to-u32 val) else ()
         None -> ())
       None -> ()
 
@@ -267,13 +267,13 @@ slot-set buf wide idx val =
 #[diverges]
 zero-bytes: Bytes -> U64 -> U64 -> Unit
 zero-bytes buf i stop =
-  let n = bytes-len-i64 buf in
+  let n = len-i64 buf in
   let bl = wrapping-i64-to-u64 n in
   let lim = if lt-u64 stop bl then stop else bl in
   if le-u64 8 lim && le-u64 i (wrapping-sub-u64 lim 8) then
     case checked-u64-to-i64 i of
       Some ii ->
-        if 0 <= ii && 8 <= n && nat-from-i64 ii <= nat-from-i64 n - 8 then
+        if 0 <= ii && 8 <= n && from-i64 ii <= from-i64 n - 8 then
           let u = bytes-write-le64 buf ii 0 in
           zero-bytes buf (wrapping-add-u64 i 8) stop
         else ()
@@ -282,7 +282,7 @@ zero-bytes buf i stop =
     case checked-u64-to-i64 i of
       Some ii ->
         if 0 <= ii && ii < n then
-          let u = bytes-set-u8-at buf ii 0 in
+          let u = set-u8-at buf ii 0 in
           zero-bytes buf (wrapping-add-u64 i 1) stop
         else ()
       None -> ()
@@ -292,7 +292,7 @@ zero-bytes buf i stop =
 build-sa: Bytes -> Bytes
 build-sa buf =
   let n = bytes-len-u64 buf in
-  if eq-u64 n 0 then bytes-new 0
+  if eq-u64 n 0 then new 0
   else if eq-u64 n 1 then alloc-bytes-u64 (slot-width n)
   else if le-u64 n 1073741822 then build-sa-u32 buf n (wrapping-u64-to-u32 n)
   else build-sa-general buf n
@@ -311,7 +311,7 @@ build-sa-u32 buf n nu =
   let u3 = scatter-bytes-u32 buf cnt sa n in
   let first-off = read-u32-at sa 0 in
   let first-off-i = u32-to-i64 first-off in
-  let first-byte = (if 0 <= first-off-i && first-off-i < bytes-len-i64 buf then bytes-get-u8-at buf first-off-i else 0) in
+  let first-byte = (if 0 <= first-off-i && first-off-i < len-i64 buf then get-u8-at buf first-off-i else 0) in
   let u4 = write-u32-slot cls first-off 1 in
   let classes = assign-initial-classes-u32 buf sa cls 4 n4 first-byte 1 in
   if eq-u32 classes 1 then
@@ -325,8 +325,8 @@ fill-reverse-u32 sa byte-off rem =
   if gt-u32 rem 0 then
     case checked-u64-to-i64 byte-off of
       Some oi ->
-        let sl = bytes-len-i64 sa in
-        if 0 <= oi && 4 <= sl && nat-from-i64 oi <= nat-from-i64 sl - 4 then
+        let sl = len-i64 sa in
+        if 0 <= oi && 4 <= sl && from-i64 oi <= from-i64 sl - 4 then
           let val = wrapping-sub-u32 rem 1 in
           let u = bytes-write-le32 sa oi val in
           fill-reverse-u32 sa (wrapping-add-u64 byte-off 4) val
@@ -337,7 +337,7 @@ fill-reverse-u32 sa byte-off rem =
 -- | Read a single byte at a U64 offset, returning 0 if out of range.
 read-u8-at: Bytes -> U64 -> U8
 read-u8-at buf pos = case checked-u64-to-i64 pos of
-  Some pi -> if 0 <= pi && pi < bytes-len-i64 buf then bytes-get-u8-at buf pi else 0
+  Some pi -> if 0 <= pi && pi < len-i64 buf then get-u8-at buf pi else 0
   None -> 0
 
 -- | Read a 32-bit word at a byte offset, returning 0 if out of range.
@@ -345,8 +345,8 @@ read-u32-at: Bytes -> U64 -> U32
 read-u32-at buf byte-off =
   case checked-u64-to-i64 byte-off of
     Some oi ->
-      let bl = bytes-len-i64 buf in
-      if 0 <= oi && 4 <= bl && nat-from-i64 oi <= nat-from-i64 bl - 4 then bytes-read-le32 buf oi else 0
+      let bl = len-i64 buf in
+      if 0 <= oi && 4 <= bl && from-i64 oi <= from-i64 bl - 4 then bytes-read-le32 buf oi else 0
     None -> 0
 
 -- | Write a 32-bit word at a byte offset if in range.
@@ -354,8 +354,8 @@ write-u32-at: Bytes -> U64 -> U32 -> Unit
 write-u32-at buf byte-off val =
   case checked-u64-to-i64 byte-off of
     Some oi ->
-      let bl = bytes-len-i64 buf in
-      if 0 <= oi && 4 <= bl && nat-from-i64 oi <= nat-from-i64 bl - 4 then bytes-write-le32 buf oi val else ()
+      let bl = len-i64 buf in
+      if 0 <= oi && 4 <= bl && from-i64 oi <= from-i64 bl - 4 then bytes-write-le32 buf oi val else ()
     None -> ()
 
 -- | Read a 32-bit word at U32 slot index idx (byte offset 4 * idx).
@@ -376,12 +376,12 @@ count-bytes-u32 buf cnt i n =
   if lt-u64 i n then
     case checked-u64-to-i64 i of
       Some ii ->
-        if 0 <= ii && ii < bytes-len-i64 buf then
-          let off = wrapping-mul-u64 4 (u8-to-u64 (bytes-get-u8-at buf ii)) in
-          let cl = bytes-len-i64 cnt in
+        if 0 <= ii && ii < len-i64 buf then
+          let off = wrapping-mul-u64 4 (u8-to-u64 (get-u8-at buf ii)) in
+          let cl = len-i64 cnt in
           let u = (case checked-u64-to-i64 off of
             Some oi ->
-              if 0 <= oi && 4 <= cl && nat-from-i64 oi <= nat-from-i64 cl - 4 then
+              if 0 <= oi && 4 <= cl && from-i64 oi <= from-i64 cl - 4 then
                 bytes-write-le32 cnt oi (wrapping-add-u32 (bytes-read-le32 cnt oi) 1)
               else ()
             None -> ()) in
@@ -396,8 +396,8 @@ prefix-sums-u32 cnt acc byte-off stop-bytes =
   if le-u64 4 stop-bytes && le-u64 byte-off (wrapping-sub-u64 stop-bytes 4) then
     case checked-u64-to-i64 byte-off of
       Some oi ->
-        let cl = bytes-len-i64 cnt in
-        if 0 <= oi && 4 <= cl && nat-from-i64 oi <= nat-from-i64 cl - 4 then
+        let cl = len-i64 cnt in
+        if 0 <= oi && 4 <= cl && from-i64 oi <= from-i64 cl - 4 then
           let next = wrapping-add-u32 acc (bytes-read-le32 cnt oi) in
           let u = bytes-write-le32 cnt oi next in
           prefix-sums-u32 cnt next (wrapping-add-u64 byte-off 4) stop-bytes
@@ -412,12 +412,12 @@ scatter-bytes-u32 buf cnt sa rem =
     let i = wrapping-sub-u64 rem 1 in
     case checked-u64-to-i64 i of
       Some ii ->
-        if 0 <= ii && ii < bytes-len-i64 buf then
-          let coff = wrapping-mul-u64 4 (u8-to-u64 (bytes-get-u8-at buf ii)) in
-          let cl = bytes-len-i64 cnt in
+        if 0 <= ii && ii < len-i64 buf then
+          let coff = wrapping-mul-u64 4 (u8-to-u64 (get-u8-at buf ii)) in
+          let cl = len-i64 cnt in
           let pos = (case checked-u64-to-i64 coff of
             Some coi ->
-              if 0 <= coi && 4 <= cl && nat-from-i64 coi <= nat-from-i64 cl - 4 then
+              if 0 <= coi && 4 <= cl && from-i64 coi <= from-i64 cl - 4 then
                 let p = wrapping-sub-u32 (bytes-read-le32 cnt coi) 1 in
                 let u1 = bytes-write-le32 cnt coi p in
                 p
@@ -435,11 +435,11 @@ assign-initial-classes-u32 buf sa cls byte-off limit-bytes prev-byte cur-cls =
   if le-u64 4 limit-bytes && le-u64 byte-off (wrapping-sub-u64 limit-bytes 4) then
     case checked-u64-to-i64 byte-off of
       Some oi ->
-        let sl = bytes-len-i64 sa in
-        if 0 <= oi && 4 <= sl && nat-from-i64 oi <= nat-from-i64 sl - 4 then
+        let sl = len-i64 sa in
+        if 0 <= oi && 4 <= sl && from-i64 oi <= from-i64 sl - 4 then
           let off = bytes-read-le32 sa oi in
           let off-i = u32-to-i64 off in
-          let cur-byte = (if 0 <= off-i && off-i < bytes-len-i64 buf then bytes-get-u8-at buf off-i else 0) in
+          let cur-byte = (if 0 <= off-i && off-i < len-i64 buf then get-u8-at buf off-i else 0) in
           let next-cls = (if eq-u8 cur-byte prev-byte then cur-cls else wrapping-add-u32 cur-cls 1) in
           let u = write-u32-slot cls off next-cls in
           assign-initial-classes-u32 buf sa cls (wrapping-add-u64 byte-off 4) limit-bytes cur-byte next-cls
@@ -475,8 +475,8 @@ fill-tail-u32 tmp byte-off pos nu =
   if lt-u32 pos nu then
     case checked-u64-to-i64 byte-off of
       Some oi ->
-        let tl = bytes-len-i64 tmp in
-        if 0 <= oi && 4 <= tl && nat-from-i64 oi <= nat-from-i64 tl - 4 then
+        let tl = len-i64 tmp in
+        if 0 <= oi && 4 <= tl && from-i64 oi <= from-i64 tl - 4 then
           let u = bytes-write-le32 tmp oi pos in
           fill-tail-u32 tmp (wrapping-add-u64 byte-off 4) (wrapping-add-u32 pos 1) nu
         else ()
@@ -489,8 +489,8 @@ fill-shifted-u32 sa tmp k in-off out-off limit-bytes =
   if le-u64 4 limit-bytes && le-u64 in-off (wrapping-sub-u64 limit-bytes 4) then
     case checked-u64-to-i64 in-off of
       Some ii ->
-        let sl = bytes-len-i64 sa in
-        if 0 <= ii && 4 <= sl && nat-from-i64 ii <= nat-from-i64 sl - 4 then
+        let sl = len-i64 sa in
+        if 0 <= ii && 4 <= sl && from-i64 ii <= from-i64 sl - 4 then
           let s = bytes-read-le32 sa ii in
           if ge-u32 s k then
             let u = write-u32-at tmp out-off (wrapping-sub-u32 s k) in
@@ -506,15 +506,15 @@ count-classes-u32 tmp cls cnt byte-off limit-bytes =
   if le-u64 4 limit-bytes && le-u64 byte-off (wrapping-sub-u64 limit-bytes 4) then
     case checked-u64-to-i64 byte-off of
       Some oi ->
-        let tl = bytes-len-i64 tmp in
-        if 0 <= oi && 4 <= tl && nat-from-i64 oi <= nat-from-i64 tl - 4 then
+        let tl = len-i64 tmp in
+        if 0 <= oi && 4 <= tl && from-i64 oi <= from-i64 tl - 4 then
           let x = bytes-read-le32 tmp oi in
           let c = read-u32-slot cls x in
           let coff = wrapping-mul-u64 (u32-to-u64 c) 4 in
-          let cl = bytes-len-i64 cnt in
+          let cl = len-i64 cnt in
           let u = (case checked-u64-to-i64 coff of
             Some coi ->
-              if 0 <= coi && 4 <= cl && nat-from-i64 coi <= nat-from-i64 cl - 4 then
+              if 0 <= coi && 4 <= cl && from-i64 coi <= from-i64 cl - 4 then
                 bytes-write-le32 cnt coi (wrapping-add-u32 (bytes-read-le32 cnt coi) 1)
               else ()
             None -> ()) in
@@ -530,15 +530,15 @@ scatter-classes-u32 tmp cls cnt sa rem-bytes =
     let byte-off = wrapping-sub-u64 rem-bytes 4 in
     case checked-u64-to-i64 byte-off of
       Some oi ->
-        let tl = bytes-len-i64 tmp in
-        if 0 <= oi && 4 <= tl && nat-from-i64 oi <= nat-from-i64 tl - 4 then
+        let tl = len-i64 tmp in
+        if 0 <= oi && 4 <= tl && from-i64 oi <= from-i64 tl - 4 then
           let x = bytes-read-le32 tmp oi in
           let c = read-u32-slot cls x in
           let coff = wrapping-mul-u64 (u32-to-u64 c) 4 in
-          let cl = bytes-len-i64 cnt in
+          let cl = len-i64 cnt in
           let pos = (case checked-u64-to-i64 coff of
             Some coi ->
-              if 0 <= coi && 4 <= cl && nat-from-i64 coi <= nat-from-i64 cl - 4 then
+              if 0 <= coi && 4 <= cl && from-i64 coi <= from-i64 cl - 4 then
                 let p = wrapping-sub-u32 (bytes-read-le32 cnt coi) 1 in
                 let u1 = bytes-write-le32 cnt coi p in
                 p
@@ -563,8 +563,8 @@ assign-pair-classes-u32 sa cls dst k nu byte-off limit-bytes prev-p prev-q cur-c
   if le-u64 4 limit-bytes && le-u64 byte-off (wrapping-sub-u64 limit-bytes 4) then
     case checked-u64-to-i64 byte-off of
       Some oi ->
-        let sl = bytes-len-i64 sa in
-        if 0 <= oi && 4 <= sl && nat-from-i64 oi <= nat-from-i64 sl - 4 then
+        let sl = len-i64 sa in
+        if 0 <= oi && 4 <= sl && from-i64 oi <= from-i64 sl - 4 then
           let s = bytes-read-le32 sa oi in
           let p = read-u32-slot cls s in
           let q = second-class-u32 cls s k nu in
@@ -591,7 +591,7 @@ build-sa-general buf n =
   let u3 = scatter-bytes buf cnt sa wide n in
   let first-off = slot-get sa wide 0 in
   let first-byte = (case checked-u64-to-i64 first-off of
-    Some fi -> if 0 <= fi && fi < bytes-len-i64 buf then u8-to-u64 (bytes-get-u8-at buf fi) else 0
+    Some fi -> if 0 <= fi && fi < len-i64 buf then u8-to-u64 (get-u8-at buf fi) else 0
     None -> 0) in
   let u4 = slot-set cls wide first-off 1 in
   let classes = assign-initial-classes buf sa cls wide 1 n first-byte 1 in
@@ -603,8 +603,8 @@ count-bytes buf cnt wide i n =
   if lt-u64 i n then
     case checked-u64-to-i64 i of
       Some ii ->
-        if 0 <= ii && ii < bytes-len-i64 buf then
-          let b = u8-to-u64 (bytes-get-u8-at buf ii) in
+        if 0 <= ii && ii < len-i64 buf then
+          let b = u8-to-u64 (get-u8-at buf ii) in
           let u = slot-set cnt wide b (wrapping-add-u64 (slot-get cnt wide b) 1) in
           count-bytes buf cnt wide (wrapping-add-u64 i 1) n
         else ()
@@ -628,8 +628,8 @@ scatter-bytes buf cnt sa wide rem =
     let i = wrapping-sub-u64 rem 1 in
     case checked-u64-to-i64 i of
       Some ii ->
-        if 0 <= ii && ii < bytes-len-i64 buf then
-          let b = u8-to-u64 (bytes-get-u8-at buf ii) in
+        if 0 <= ii && ii < len-i64 buf then
+          let b = u8-to-u64 (get-u8-at buf ii) in
           let c = slot-get cnt wide b in
           let pos = (if ge-u64 c 1 then wrapping-sub-u64 c 1 else 0) in
           let u1 = slot-set cnt wide b pos in
@@ -645,7 +645,7 @@ assign-initial-classes buf sa cls wide j n prev-byte cur-cls =
   if lt-u64 j n then
     let off = slot-get sa wide j in
     let cur-byte = (case checked-u64-to-i64 off of
-      Some oi -> if 0 <= oi && oi < bytes-len-i64 buf then u8-to-u64 (bytes-get-u8-at buf oi) else 0
+      Some oi -> if 0 <= oi && oi < len-i64 buf then u8-to-u64 (get-u8-at buf oi) else 0
       None -> 0) in
     let next-cls = (if eq-u64 cur-byte prev-byte then cur-cls else wrapping-add-u64 cur-cls 1) in
     let u = slot-set cls wide off next-cls in
@@ -883,23 +883,23 @@ is-same-end prev-end pos = case prev-end of
 -- | Write the 16-byte "CSA1" header (magic, version 1, slot width, reserved zeroes, and length).
 write-header: Bytes -> U64 -> U64 -> Unit
 write-header out width n =
-  if bytes-len-i64 out < 16 then ()
+  if len-i64 out < 16 then ()
   else
-    let u0 = bytes-set-u8-at out 0 67 in
-    let u1 = bytes-set-u8-at out 1 83 in
-    let u2 = bytes-set-u8-at out 2 65 in
-    let u3 = bytes-set-u8-at out 3 49 in
-    let u4 = bytes-set-u8-at out 4 1 in
-    let u5 = (if eq-u64 width 4 then bytes-set-u8-at out 5 4 else bytes-set-u8-at out 5 8) in
-    let u6 = bytes-set-u8-at out 6 0 in
-    let u7 = bytes-set-u8-at out 7 0 in
+    let u0 = set-u8-at out 0 67 in
+    let u1 = set-u8-at out 1 83 in
+    let u2 = set-u8-at out 2 65 in
+    let u3 = set-u8-at out 3 49 in
+    let u4 = set-u8-at out 4 1 in
+    let u5 = (if eq-u64 width 4 then set-u8-at out 5 4 else set-u8-at out 5 8) in
+    let u6 = set-u8-at out 6 0 in
+    let u7 = set-u8-at out 7 0 in
     bytes-write-le64 out 8 n
 
 -- | Verify the 4-byte "CSA1" magic prefix of an encoded header.
 valid-magic: Bytes -> Bool
 valid-magic buf =
-  if bytes-len-i64 buf < 4 then False
-  else eq-u8 (bytes-get-u8-at buf 0) 67 && eq-u8 (bytes-get-u8-at buf 1) 83 && eq-u8 (bytes-get-u8-at buf 2) 65 && eq-u8 (bytes-get-u8-at buf 3) 49
+  if len-i64 buf < 4 then False
+  else eq-u8 (get-u8-at buf 0) 67 && eq-u8 (get-u8-at buf 1) 83 && eq-u8 (get-u8-at buf 2) 65 && eq-u8 (get-u8-at buf 3) 49
 
 -- | Extract the suffix offset table from an encoded buffer, converting 64-bit entries into
 -- canonical 32-bit internal slots when n fits in 32 bits.
@@ -911,7 +911,7 @@ decode-table encoded offset n enc-width =
     let table = alloc-bytes-u64 sa-len in
     let on = u64-to-nat offset in
     let sn = u64-to-nat sa-len in
-    let u = (if on + sn <= bytes-len encoded && sn <= bytes-len table then bytes-copy-range table encoded 0 on sn else ()) in
+    let u = (if on + sn <= len encoded && sn <= len table then copy-range table encoded 0 on sn else ()) in
     Ok table
   else
     let table = alloc-bytes-u64 (wrapping-mul-u64 n canon-width) in
@@ -924,8 +924,8 @@ narrow-table encoded offset table i n =
     let pos = wrapping-add-u64 offset (wrapping-mul-u64 8 i) in
     case checked-u64-to-i64 pos of
       Some pi ->
-        let el = bytes-len-i64 encoded in
-        if 0 <= pi && 8 <= el && nat-from-i64 pi <= nat-from-i64 el - 8 then
+        let el = len-i64 encoded in
+        if 0 <= pi && 8 <= el && from-i64 pi <= from-i64 el - 8 then
           let val = bytes-read-le64 encoded pi in
           if ge-u64 val n then Err SuffixArrayCorruptIndex
           else
@@ -965,12 +965,12 @@ check-suffix-order buf table rank n wide i =
   if lt-u64 (wrapping-add-u64 i 1) n then
     let p = slot-get table wide i in
     let q = slot-get table wide (wrapping-add-u64 i 1) in
-    let bl = bytes-len-i64 buf in
+    let bl = len-i64 buf in
     case (checked-u64-to-i64 p, checked-u64-to-i64 q) of
       (Some pi, Some qi) ->
         if 0 <= pi && pi < bl && 0 <= qi && qi < bl then
-          let bp = bytes-get-u8-at buf pi in
-          let bq = bytes-get-u8-at buf qi in
+          let bp = get-u8-at buf pi in
+          let bq = get-u8-at buf qi in
           if lt-u8 bp bq then check-suffix-order buf table rank n wide (wrapping-add-u64 i 1)
           else if gt-u8 bp bq then False
           else if eq-u64 (wrapping-add-u64 p 1) n then check-suffix-order buf table rank n wide (wrapping-add-u64 i 1)

@@ -7,14 +7,15 @@
 -- pending tails into private storage. Retaining a state branches the computation.
 -- Digest and checkpoint words use network order; byte counts wrap at 64 bits.
 
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
-import data/bytes
-import data/machine
+import data/bytes hiding (set, len)
+import data/machine hiding (BigEndian, LittleEndian)
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
 import data/wide
 import text/binary
 
@@ -47,50 +48,50 @@ initial-words = Words160 1732584193 4023233417 2562383102 271733878 3285377520
 
 -- | Initial state with no pending bytes.
 sha1-state: Sha1State
-sha1-state = State160 0 (bytes-new 0) initial-words
+sha1-state = State160 0 (new 0) initial-words
 
 -- | Compute a fresh 20-byte network-order digest of a complete input.
 sha1-sum: Bytes -> Bytes
 sha1-sum input =
   let
-    n = bytes-len input
-    count = wrapping-i64-to-u64 (nat-to-i64 n)
+    n = bytes/len input
+    count = wrapping-i64-to-u64 (to-i64 n)
     words = blocks-from initial-words input 0
-    tail = nat-rem n 64
+    tail = rem n 64
   in if tail <= n then render (finish-interval count input (n - tail) tail words) else render words
 
 -- | Consume a complete chunk without mutating any previous state or retaining the input buffer.
 -- Empty chunks preserve the supplied state. Counts use explicit unsigned 64-bit wrapping.
 sha1-state-update: Sha1State -> Bytes -> Sha1State
 sha1-state-update state input = with (add = WrappingAddU64) in
-  if bytes-len input == 0 then state else case state of
+  if bytes/len input == 0 then state else case state of
     State160 count pending words ->
       let
-        total = count + wrapping-i64-to-u64 (nat-to-i64 (bytes-len input))
-        have = bytes-len pending
+        total = count + wrapping-i64-to-u64 (to-i64 (bytes/len input))
+        have = bytes/len pending
       in if have < 64 then
         if have == 0 then process-from total words input 0
         else
           let needed = 64 - have in
-          if bytes-len input < needed then State160 total (join pending input) words
+          if bytes/len input < needed then State160 total (join pending input) words
           else do
-            let block = bytes-new 64
-            bytes-copy-range block pending 0 0 have
-            bytes-copy-range block input have 0 needed
+            let block = new 64
+            copy-range block pending 0 0 have
+            copy-range block input have 0 needed
             process-from total (blocks-from words block 0) input needed
       else state
 
 -- | Process every complete suffix block and retain only a fresh final partial block.
 process-from: U64 -> Sha1Words -> Bytes -> Nat -> Sha1State
 process-from total words input start =
-  if start <= bytes-len input then
+  if start <= bytes/len input then
     let
-      remaining = bytes-len input - start
-      next = blocks-from words input (nat-to-i64 start)
-      tail = nat-rem remaining 64
-    in if tail <= bytes-len input then State160 total (part input (bytes-len input - tail) tail) next
-    else State160 total (bytes-new 0) next
-  else State160 total (bytes-new 0) words
+      remaining = bytes/len input - start
+      next = blocks-from words input (to-i64 start)
+      tail = rem remaining 64
+    in if tail <= bytes/len input then State160 total (part input (bytes/len input - tail) tail) next
+    else State160 total (new 0) next
+  else State160 total (new 0) words
 
 -- | Reverse the bytes of a word so an explicit little-endian store writes network order.
 wire-word: U32 -> U32
@@ -99,26 +100,26 @@ wire-word word = swap-bytes-u32 word
 -- | Copy an exact interval into fresh storage without retaining a mutable source alias.
 part: Bytes -> Nat -> Nat -> Bytes
 part input start count =
-  if start + count <= bytes-len input then do
-    let out = bytes-new count
-    bytes-copy-range out input 0 start count
+  if start + count <= bytes/len input then do
+    let out = new count
+    copy-range out input 0 start count
     out
-  else bytes-new 0
+  else new 0
 
 -- | Concatenate two intervals in fresh storage, preserving both inputs.
 join: Bytes -> Bytes -> Bytes
 join first last = do
   let
-    n1 = bytes-len-i64 first
-    n2 = bytes-len-i64 last
+    n1 = len-i64 first
+    n2 = len-i64 last
     total = case checked-add-i64 n1 n2 of
       Some t -> t
       None -> 9223372036854775807
-    out = if 0 <= total then bytes-new (nat-from-i64 total) else bytes-new 0
-    n = nat-from-i64 n1
-    m = nat-from-i64 n2
-  if n <= bytes-len out && n <= bytes-len first then bytes-copy-range out first 0 0 n else ()
-  if n + m <= bytes-len out && m <= bytes-len last then bytes-copy-range out last n 0 m else ()
+    out = if 0 <= total then new (from-i64 total) else new 0
+    n = from-i64 n1
+    m = from-i64 n2
+  if n <= bytes/len out && n <= bytes/len first then copy-range out first 0 0 n else ()
+  if n + m <= bytes/len out && m <= bytes/len last then copy-range out last n 0 m else ()
   out
 
 -- | Return the initial state, preserving the supplied state.
@@ -140,19 +141,19 @@ padding-size pending = if pending < 56 then 64 else 128
 -- | Pad an exact interval of fewer than 64 bytes and append the wrapping network-order bit count.
 finish-interval: U64 -> Bytes -> Nat -> Nat -> Sha1Words -> Sha1Words
 finish-interval count input start n words =
-  if n < 64 && start + n <= bytes-len input then do
+  if n < 64 && start + n <= bytes/len input then do
     let
       size = padding-size n
-      padding = bytes-new size
-    bytes-copy-range padding input 0 start n
-    bytes-set padding n 128
+      padding = new size
+    copy-range padding input 0 start n
+    bytes/set padding n 128
     ignore (binary-put-u64 BigEndian padding (size - 8) (count << 3))
     blocks-from words padding 0
   else words
 
 -- | Store one network-order word only within a checked complete destination interval.
 put-word: Bytes -> Nat -> U32 -> Unit
-put-word out pos word = if pos + 4 <= bytes-len out then bytes-store-le32 out pos (wire-word word) else ()
+put-word out pos word = if pos + 4 <= bytes/len out then store-le32 out pos (wire-word word) else ()
 
 -- | Render all five words into an existing complete network-order interval.
 put-words: Bytes -> Nat -> Sha1Words -> Unit
@@ -167,14 +168,14 @@ put-words out pos words = case words of
 -- | Render finalized words as a fresh 20-byte digest.
 render: Sha1Words -> Bytes
 render words = do
-  let out = bytes-new 20
+  let out = new 20
   put-words out 0 words
   out
 
 -- | Return the network-order digest in fresh storage without changing the state.
 sha1-state-sum: Sha1State -> Bytes
 sha1-state-sum state = case state of
-  State160 count pending words -> render (finish-interval count pending 0 (bytes-len pending) words)
+  State160 count pending words -> render (finish-interval count pending 0 (bytes/len pending) words)
 
 -- | Append the digest to a copied prefix, preserving the state and caller buffer.
 sha1-state-append: Bytes -> Sha1State -> Bytes
@@ -185,13 +186,13 @@ sha1-state-append prefix state = join prefix (sha1-state-sum state)
 sha1-state-save: Sha1State -> Bytes
 sha1-state-save state = case state of
   State160 count pending words -> do
-    let out = bytes-new 96
-    bytes-set out 0 115
-    bytes-set out 1 104
-    bytes-set out 2 97
-    bytes-set out 3 1
+    let out = new 96
+    bytes/set out 0 115
+    bytes/set out 1 104
+    bytes/set out 2 97
+    bytes/set out 3 1
     put-words out 4 words
-    if bytes-len pending < 64 then bytes-copy-range out pending 24 0 (bytes-len pending) else ()
+    if bytes/len pending < 64 then copy-range out pending 24 0 (bytes/len pending) else ()
     ignore (binary-put-u64 BigEndian out 88 count)
     out
 
@@ -210,19 +211,19 @@ data Sha1StateError
 sha1-state-error-message: Sha1StateError -> String
 sha1-state-error-message error = case error of
   InvalidSha1StateIdentifier -> "SHA-1 state identifier is invalid"
-  InvalidSha1StateSize expected actual -> string-concat "SHA-1 state requires " (string-concat (string-from-u64 expected) (string-concat " bytes; received " (string-from-u64 actual)))
+  InvalidSha1StateSize expected actual -> concat "SHA-1 state requires " (concat (from-u64 expected) (concat " bytes; received " (from-u64 actual)))
 
 -- | Read one network-order chaining word after checking its complete interval.
 read-word: Bytes -> Nat -> U32
-read-word input pos = if pos + 4 <= bytes-len input then wire-word (bytes-load-le32 input pos) else 0
+read-word input pos = if pos + 4 <= bytes/len input then wire-word (load-le32 input pos) else 0
 
 -- | Restore every chaining and count bit, copying only the live partial block into private storage.
 -- Identifier checks precede exact-size checks; unused tail bytes are ignored and saved as zeros.
 sha1-state-load: Bytes -> Result Sha1StateError Sha1State
 sha1-state-load input =
-  let len = bytes-len-i64 input in
+  let len = len-i64 input in
   if 4 <= len then
-    if eq-u8 (bytes-get-u8-at input 0) 115 && eq-u8 (bytes-get-u8-at input 1) 104 && eq-u8 (bytes-get-u8-at input 2) 97 && eq-u8 (bytes-get-u8-at input 3) 1 then
+    if eq-u8 (get-u8-at input 0) 115 && eq-u8 (get-u8-at input 1) 104 && eq-u8 (get-u8-at input 2) 97 && eq-u8 (get-u8-at input 3) 1 then
       let actual = wrapping-i64-to-u64 len in
       if eq-i64 len 96 then case binary-read-u64 BigEndian input 88 of
         Err error -> Err (InvalidSha1StateSize 96 actual)
@@ -242,11 +243,11 @@ swap-u32-pair pair = rotate-left (swap-bytes-u64 pair) 32
 -- | Load sixteen input bytes as four network-order U32 lanes packed into one U128.
 load-group: Bytes -> I64 -> U128
 load-group input offset =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 0 <= offset && 16 <= n then
-    if nat-from-i64 offset <= nat-from-i64 n - 16 then
+    if from-i64 offset <= from-i64 n - 16 then
       let
-        raw = bytes-load-u128-at input offset
+        raw = load-u128-at input offset
         lo = swap-u32-pair (wrapping-u128-to-u64 raw)
         hi = swap-u32-pair (wrapping-u128-to-u64 (raw >> 64))
       in simd-u64x2-pack lo hi
@@ -287,7 +288,7 @@ sha1-step-a a f e w k = with (add = WrappingAddU32) in rotate-left a 5 + f + e +
 
 -- | SHA-1 rounds 0..19 choice function: (b and c) xor (not b and d).
 fn-choose: U32 -> U32 -> U32 -> U32
-fn-choose b c d = (b & c) ^ (bit-not b & d)
+fn-choose b c d = (b & c) ^ (not b & d)
 
 -- | SHA-1 rounds 20..39 and 60..79 parity function: b xor c xor d.
 fn-parity: U32 -> U32 -> U32 -> U32
@@ -301,7 +302,7 @@ fn-majority b c d = (b & c) | (b & d) | (c & d)
 blocks-from: Sha1Words -> Bytes -> I64 -> Sha1Words
 blocks-from words input offset = case words of
   Words160 h0 h1 h2 h3 h4 ->
-    blocks-loop input offset (bytes-len-i64 input) h0 h1 h2 h3 h4
+    blocks-loop input offset (len-i64 input) h0 h1 h2 h3 h4
 
 -- | Outer multi-block compression loop holding all five chaining words unboxed in registers.
 blocks-loop: Bytes -> I64 -> I64 -> U32 -> U32 -> U32 -> U32 -> U32 -> Sha1Words

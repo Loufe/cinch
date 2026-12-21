@@ -47,18 +47,19 @@
 -- `Geometry`; an enum its generated type. Every mapped type has a
 -- `SqlCodec Postgres` instance, so a generated descriptor can decode it.
 
+import data/reflect as reflect
 import algebra/semigroup ((<>))
 import category/applicative (pure, (<*>))
 import category/functor ((<$>))
 import data/array (array-from-list)
 import data/bool
-import data/char (is-ascii-digit, eq-char)
+import data/char (is-ascii-digit, eq)
 import data/int
 import data/list hiding (any)
-import data/option
-import data/reflect (ModulePath, TypeExpr, module-path-name)
+import data/option hiding (map, to-list)
+import data/reflect (ModulePath, Expr, name)
 import data/sql/dialect (EnumType, Expr, NotNull, Null, Nullity)
-import data/string
+import data/string hiding (is-empty, length, from-i64, concat)
 import function/combinators (fst, snd)
 import effect/sql/backend (BinaryFormat, SqlCodec, codec-decode, codec-encode, codec-type-ident, codec-wire-format)
 import meta/compiler (decl, diag, kebab-case, pascal-case)
@@ -205,9 +206,9 @@ filter-out drop-it xs = snd (partition drop-it xs)
 
 -- | The Cinch type of the PostgreSQL type `name` in `schema`, looked up
 -- among `types`, the snapshot's types; `None` when it has none.
-meta pg-host-type: List PgTypeFact -> String -> String -> Option TypeExpr
+meta pg-host-type: List PgTypeFact -> String -> String -> Option reflect/Expr
 meta pg-host-type types schema name =
-  if string-has-prefix "_" name then
+  if has-prefix "_" name then
     case pg-host-type types schema (pack (drop 1 (unpack name))) of
       Some t -> Some (quote-type { PgArray $(t) })
       None -> None
@@ -220,7 +221,7 @@ meta pg-host-type types schema name =
 named: String -> String -> PgTypeFact -> Bool
 named schema name t = t.schema_name == schema && t.type_name == name
 
-meta builtin-host-type: String -> Option TypeExpr
+meta builtin-host-type: String -> Option reflect/Expr
 meta builtin-host-type name = case name of
   "bool" -> Some (quote-type { Bool })
   "int2" -> Some (quote-type { I16 })
@@ -251,7 +252,7 @@ meta builtin-host-type name = case name of
   _ -> None
 
 -- | A user or extension type: an enum is the type generated for it.
-meta user-host-type: PgTypeFact -> Option TypeExpr
+meta user-host-type: PgTypeFact -> Option reflect/Expr
 meta user-host-type t = case (t.type_kind, t.extension_name, t.type_name) of
   ("e", _, _) -> Some (quote-type { $(enum-type-symbol t) })
   (_, "vector", "vector") -> Some (quote-type { Vector })
@@ -261,7 +262,7 @@ meta user-host-type t = case (t.type_kind, t.extension_name, t.type_name) of
 -- | The generated enum type, named in the module that declared the
 -- snapshot.
 enum-type-symbol: PgTypeFact -> Symbol
-enum-type-symbol t = intern (module-path-name t.snapshot_module <> "/" <> type-name t.schema_name t.type_name)
+enum-type-symbol t = intern (reflect/name t.snapshot_module <> "/" <> type-name t.schema_name t.type_name)
 
 
 -- =========================================================================
@@ -327,14 +328,14 @@ meta from-label-alt: Symbol -> String -> ExprAst
 meta from-label-alt c label = quote-value { case () of $(quoteString label) -> Some $(sym-to-name c) }
 
 -- | One field of a row record.
-meta row-field: Symbol -> TypeExpr -> TypeExpr -> TypeExpr -> TypeDeclAst
+meta row-field: Symbol -> reflect/Expr -> reflect/Expr -> reflect/Expr -> TypeDeclAst
 meta row-field name nullity policy host = quote-type
   data Row ctx = { $(name): Col ctx (ColSpec $(nullity) $(policy) $(host)) }
 
-meta nullity-type: PgColumnFact -> TypeExpr
+meta nullity-type: PgColumnFact -> reflect/Expr
 meta nullity-type c = if c.is_nullable then quote-type { Null } else quote-type { NotNull }
 
-meta write-policy-type: PgColumnFact -> TypeExpr
+meta write-policy-type: PgColumnFact -> reflect/Expr
 meta write-policy-type c =
   if c.is_generated then quote-type { GeneratedNeverWrite }
   else if c.has_default then quote-type { DefaultWrite }
@@ -395,7 +396,7 @@ meta unmapped-column types cols = find (unmapped types) cols
 meta unmapped: List PgTypeFact -> PgColumnFact -> Bool
 meta unmapped types c = is-none (pg-host-type types c.udt_schema c.udt_name)
 
-meta column-host-type: List PgTypeFact -> PgColumnFact -> TypeExpr
+meta column-host-type: List PgTypeFact -> PgColumnFact -> reflect/Expr
 meta column-host-type types c = case pg-host-type types c.udt_schema c.udt_name of
   Some t -> t
   None -> quote-type { Unit }

@@ -8,13 +8,14 @@
 -- three independent keys (a 24-byte key). Every returned buffer is fresh;
 -- inputs are never retained or mutated.
 
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
-import data/bytes
+import data/bytes hiding (set)
 import data/machine
-import data/nat
+import data/nat hiding (sub, add)
 import data/result
-import data/string
+import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import text/show (nat-to-string)
 
 export DesCipher, des-cipher, triple-des-cipher, des-block-size
@@ -34,9 +35,9 @@ data DesError
 -- | Render an error.
 des-error-message: DesError -> String
 des-error-message error = case error of
-  DesInvalidKeySize n -> string-concat "des: invalid key size " (nat-to-string n)
-  DesInvalidInputSize n -> string-concat "des: input is not a whole number of blocks: " (nat-to-string n)
-  DesInvalidIvSize n -> string-concat "des: invalid IV size " (nat-to-string n)
+  DesInvalidKeySize n -> concat "des: invalid key size " (nat-to-string n)
+  DesInvalidInputSize n -> concat "des: input is not a whole number of blocks: " (nat-to-string n)
+  DesInvalidIvSize n -> concat "des: invalid IV size " (nat-to-string n)
 
 -- | Sixteen 48-bit DES round subkeys packed in the low 48 bits of each U64.
 data DesSchedule
@@ -56,13 +57,13 @@ des-block-size = 8
 
 -- | Key DES with an 8-byte key (parity bits are ignored).
 des-cipher: Bytes -> Result DesError DesCipher
-des-cipher key = if bytes-len key == 8 then Ok (SingleDes (schedule key 0)) else Err (DesInvalidKeySize (bytes-len key))
+des-cipher key = if len key == 8 then Ok (SingleDes (schedule key 0)) else Err (DesInvalidKeySize (len key))
 
 -- | Key Triple DES with a 24-byte key: three DES keys in order.
 triple-des-cipher: Bytes -> Result DesError DesCipher
 triple-des-cipher key =
-  if bytes-len key == 24 then Ok (TripleDes (schedule key 0) (schedule key 8) (schedule key 16))
-  else Err (DesInvalidKeySize (bytes-len key))
+  if len key == 24 then Ok (TripleDes (schedule key 0) (schedule key 8) (schedule key 16))
+  else Err (DesInvalidKeySize (len key))
 
 -- | Rotate a 28-bit key half left by n bits.
 rot28: U64 -> U32 -> U64
@@ -78,7 +79,7 @@ subkey-at c d shift = pc2-permute ((rot28 c shift << (28: U32)) | rot28 d shift)
 schedule: Bytes -> Nat -> DesSchedule
 schedule key at =
   let
-    word = if at + 8 <= bytes-len key then swap-bytes-u64 (bytes-load-le64 key at) else 0
+    word = if at + 8 <= len key then swap-bytes-u64 (load-le64 key at) else 0
     cd = pc1-permute word
     c = cd >> (28: U32)
     d = cd & 268435455
@@ -91,11 +92,11 @@ schedule key at =
 
 -- | Write a word when it fits.
 store: Bytes -> Nat -> U64 -> Unit
-store out at w = if at + 8 <= bytes-len out then bytes-store-le64 out at w else ()
+store out at w = if at + 8 <= len out then store-le64 out at w else ()
 
 -- | Read a word, zero when it does not fit.
 load: Bytes -> Nat -> U64
-load b at = if at + 8 <= bytes-len b then bytes-load-le64 b at else 0
+load b at = if at + 8 <= len b then load-le64 b at else 0
 
 -- | Apply the DES initial permutation via five delta-swap butterfly steps, returning (L0, R0).
 ip-permute: U32 -> U32 -> (U32, U32)
@@ -209,41 +210,41 @@ backward c block = case c of
 
 -- | Encrypt exactly one 8-byte block.
 des-encrypt-block: DesCipher -> Bytes -> Result DesError Bytes
-des-encrypt-block c input = if bytes-len input == 8 then Ok (word-bytes (forward c (load input 0))) else Err (DesInvalidInputSize (bytes-len input))
+des-encrypt-block c input = if len input == 8 then Ok (word-bytes (forward c (load input 0))) else Err (DesInvalidInputSize (len input))
 
 -- | Decrypt exactly one 8-byte block.
 des-decrypt-block: DesCipher -> Bytes -> Result DesError Bytes
-des-decrypt-block c input = if bytes-len input == 8 then Ok (word-bytes (backward c (load input 0))) else Err (DesInvalidInputSize (bytes-len input))
+des-decrypt-block c input = if len input == 8 then Ok (word-bytes (backward c (load input 0))) else Err (DesInvalidInputSize (len input))
 
 -- | A word as 8 fresh bytes.
 word-bytes: U64 -> Bytes
 word-bytes w = do
-  let out = bytes-new 8
+  let out = new 8
   store out 0 w
   out
 
 -- | Encrypt each block independently.
 des-encrypt-ecb: DesCipher -> Bytes -> Result DesError Bytes
 des-encrypt-ecb c input = whole input (do
-  let out = bytes-new (bytes-len input)
+  let out = new (len input)
   ecb c True input out 0
   out)
 
 -- | Decrypt each block independently.
 des-decrypt-ecb: DesCipher -> Bytes -> Result DesError Bytes
 des-decrypt-ecb c input = whole input (do
-  let out = bytes-new (bytes-len input)
+  let out = new (len input)
   ecb c False input out 0
   out)
 
 -- | The result when the input is a whole number of blocks.
 whole: Bytes -> Bytes -> Result DesError Bytes
-whole input out = if nat-rem (bytes-len input) 8 == 0 then Ok out else Err (DesInvalidInputSize (bytes-len input))
+whole input out = if rem (len input) 8 == 0 then Ok out else Err (DesInvalidInputSize (len input))
 
 -- | Transform blocks independently from an offset.
 ecb: DesCipher -> Bool -> Bytes -> Bytes -> Nat -> Unit
 ecb c enc input out at =
-  if at + 8 > bytes-len input then ()
+  if at + 8 > len input then ()
   else do
     let w = load input at
     store out at (if enc then forward c w else backward c w)
@@ -252,16 +253,16 @@ ecb c enc input out at =
 -- | CBC encryption: each plaintext block is XORed with the previous ciphertext block (the IV first).
 des-cbc-encrypt: DesCipher -> Bytes -> Bytes -> Result DesError Bytes
 des-cbc-encrypt c iv input =
-  if bytes-len iv /= 8 then Err (DesInvalidIvSize (bytes-len iv))
+  if len iv /= 8 then Err (DesInvalidIvSize (len iv))
   else whole input (do
-    let out = bytes-new (bytes-len input)
+    let out = new (len input)
     cbc-enc c input out 0 (load iv 0)
     out)
 
 -- | CBC encryption from an offset with the chaining word.
 cbc-enc: DesCipher -> Bytes -> Bytes -> Nat -> U64 -> Unit
 cbc-enc c input out at chain =
-  if at + 8 > bytes-len input then ()
+  if at + 8 > len input then ()
   else do
     let e = forward c (load input at ^ chain)
     store out at e
@@ -270,16 +271,16 @@ cbc-enc c input out at chain =
 -- | CBC decryption.
 des-cbc-decrypt: DesCipher -> Bytes -> Bytes -> Result DesError Bytes
 des-cbc-decrypt c iv input =
-  if bytes-len iv /= 8 then Err (DesInvalidIvSize (bytes-len iv))
+  if len iv /= 8 then Err (DesInvalidIvSize (len iv))
   else whole input (do
-    let out = bytes-new (bytes-len input)
+    let out = new (len input)
     cbc-dec c input out 0 (load iv 0)
     out)
 
 -- | CBC decryption from an offset with the chaining word.
 cbc-dec: DesCipher -> Bytes -> Bytes -> Nat -> U64 -> Unit
 cbc-dec c input out at chain =
-  if at + 8 > bytes-len input then ()
+  if at + 8 > len input then ()
   else do
     let w = load input at
     store out at (backward c w ^ chain)
@@ -289,9 +290,9 @@ cbc-dec c input out at chain =
 -- big-endian 64-bit integer. Encryption and decryption are the same operation.
 des-ctr-xor: DesCipher -> Bytes -> Bytes -> Result DesError Bytes
 des-ctr-xor c iv input =
-  if bytes-len iv /= 8 then Err (DesInvalidIvSize (bytes-len iv))
+  if len iv /= 8 then Err (DesInvalidIvSize (len iv))
   else do
-    let out = bytes-new (bytes-len input)
+    let out = new (len input)
     ctr c input out 0 (swap-bytes-u64 (load iv 0))
     Ok out
 
@@ -299,13 +300,13 @@ des-ctr-xor c iv input =
 ctr: DesCipher -> Bytes -> Bytes -> Nat -> U64 -> Unit
 ctr c input out at counter =
   with (add = WrappingAddU64) in
-  if at >= bytes-len input then ()
+  if at >= len input then ()
   else
     let
       pad = forward c (swap-bytes-u64 counter)
       next = counter + 1
     in
-    if at + 8 <= bytes-len input then do
+    if at + 8 <= len input then do
       store out at (load input at ^ pad)
       ctr c input out (at + 8) next
     else tail-xor input out at (word-bytes pad) 0
@@ -313,10 +314,10 @@ ctr c input out at counter =
 -- | XOR the final partial block with the leading pad bytes.
 tail-xor: Bytes -> Bytes -> Nat -> Bytes -> Nat -> Unit
 tail-xor input out at pad i =
-  if at + i >= bytes-len input || i >= bytes-len pad || at + i >= bytes-len out then ()
+  if at + i >= len input || i >= len pad || at + i >= len out then ()
   else do
-    let v = u8-to-nat (bytes-get-u8 input (at + i) ^ bytes-get-u8 pad i)
-    if v < 256 then bytes-set out (at + i) v
+    let v = u8-to-nat (get-u8 input (at + i) ^ get-u8 pad i)
+    if v < 256 then bytes/set out (at + i) v
       else ()
     tail-xor input out at pad (i + 1)
 

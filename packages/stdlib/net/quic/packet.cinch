@@ -21,7 +21,7 @@ import data/bool
 import data/bytes
 import data/core
 import data/machine
-import data/nat
+import data/nat hiding (rem)
 import data/result
 import data/wide
 import engine/types
@@ -482,8 +482,8 @@ quic-crypto-key-aead k =
 copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma src i dst n =
   if i >= n then ()
-  else if i < bytes-len src then do
-    raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i)
+  else if i < len src then do
+    raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 src i)
     copy-bytes-to-dma src (i + 1) dst n
   else ()
 
@@ -494,7 +494,7 @@ quic-crypto-key-new suite key iv hp-key = do
   if not (tls-aead-key-is-valid aead) then quic-crypto-key-empty ()
     else
       let expected-hp-len = if eq-u8 aead.aead-suite tls-suite-code-aes128-gcm then (16: Nat) else 32 in
-      if bytes-len hp-key /= expected-hp-len then do
+      if len hp-key /= expected-hp-len then do
         tls-aead-key-destroy aead
         quic-crypto-key-empty ()
       else do
@@ -987,11 +987,11 @@ quic-packet-unprotect-in-place key pkt-addr pkt-len short-dcid-len largest-pn =
 --   nonce = 0x461599d35d632bf2239825bb
 quic-retry-key-v1-new: [IO, MVar] TlsAeadKey
 quic-retry-key-v1-new =
-  let key = bytes-from-u8s [
+  let key = from-u8s [
     0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a,
     0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e
   ] in
-  let nonce = bytes-from-u8s [
+  let nonce = from-u8s [
     0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2,
     0x23, 0x98, 0x25, 0xbb
   ] in
@@ -1002,11 +1002,11 @@ quic-retry-key-v1-new =
 --   nonce = 0xd86969bc2d7c6d9990efb04a
 quic-retry-key-v2-new: [IO, MVar] TlsAeadKey
 quic-retry-key-v2-new =
-  let key = bytes-from-u8s [
+  let key = from-u8s [
     0x8f, 0xb4, 0xb0, 0x1b, 0x56, 0xac, 0x48, 0xe2,
     0x60, 0xfb, 0xcb, 0xce, 0xad, 0x7c, 0xcc, 0x92
   ] in
-  let nonce = bytes-from-u8s [
+  let nonce = from-u8s [
     0xd8, 0x69, 0x69, 0xbc, 0x2d, 0x7c, 0x6d, 0x99,
     0x90, 0xef, 0xb0, 0x4a
   ] in
@@ -1050,8 +1050,8 @@ quic-retry-tag-verify-raw retry-key odcid retry-addr retry-len scratch-addr =
 copy-dma-to-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 copy-dma-to-bytes src dst i n =
   if i >= n then ()
-  else if i < bytes-len dst then do
-    bytes-set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i)))
+  else if i < len dst then do
+    set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (to-i64 i)))
     copy-dma-to-bytes src dst (i + 1) n
   else ()
 
@@ -1059,16 +1059,16 @@ copy-dma-to-bytes src dst i n =
 -- `retry-without-tag :: Bytes` for `ver` (`v1` or `v2`) and `odcid`.
 quic-retry-compute-tag: QuicVersion -> ConnId -> Bytes -> [IO, MVar] Bytes
 quic-retry-compute-tag ver odcid retry-without-tag =
-  let n = bytes-len retry-without-tag in
-  if n > 4000 then bytes-new 0
+  let n = len retry-without-tag in
+  if n > 4000 then new 0
   else do
     rkey <- if quic-version-is-v2 ver then quic-retry-key-v2-new else quic-retry-key-v1-new
-    if not (tls-aead-key-is-valid rkey) then bytes-new 0
+    if not (tls-aead-key-is-valid rkey) then new 0
       else do
         slab-u64 <- engine-dma-alloc 8192 4096
         if eq-u64 slab-u64 0 then do
             tls-aead-key-destroy rkey
-            bytes-new 0
+            new 0
           else do
             let
               slab = wrapping-u64-to-i64 slab-u64
@@ -1076,18 +1076,18 @@ quic-retry-compute-tag ver odcid retry-without-tag =
               scratch-addr = wrapping-add-i64 slab 4096
               tag-addr = wrapping-add-i64 slab 3840
             copy-bytes-to-dma retry-without-tag 0 pkt-addr n
-            ok <- quic-retry-tag-compute-raw rkey odcid pkt-addr (wrapping-i64-to-u32 (nat-to-i64 n)) scratch-addr tag-addr
-            let out = bytes-new 16
+            ok <- quic-retry-tag-compute-raw rkey odcid pkt-addr (wrapping-i64-to-u32 (to-i64 n)) scratch-addr tag-addr
+            let out = new 16
             if ok then copy-dma-to-bytes tag-addr out 0 16 else ()
             engine-dma-free slab-u64 8192
             tls-aead-key-destroy rkey
-            if ok then out else bytes-new 0
+            if ok then out else new 0
 
 -- | Convenience helper: verify a full Retry packet `retry-pkt :: Bytes`
 -- (including trailing 16-byte Retry Integrity Tag).
 quic-retry-verify-packet: QuicVersion -> ConnId -> Bytes -> [IO, MVar] Bool
 quic-retry-verify-packet ver odcid retry-pkt =
-  let n = bytes-len retry-pkt in
+  let n = len retry-pkt in
   if n < 16 || n > 4000 then False
   else do
     rkey <- if quic-version-is-v2 ver then quic-retry-key-v2-new else quic-retry-key-v1-new
@@ -1103,7 +1103,7 @@ quic-retry-verify-packet ver odcid retry-pkt =
               pkt-addr = slab
               scratch-addr = wrapping-add-i64 slab 4096
             copy-bytes-to-dma retry-pkt 0 pkt-addr n
-            ok <- quic-retry-tag-verify-raw rkey odcid pkt-addr (wrapping-i64-to-u32 (nat-to-i64 n)) scratch-addr
+            ok <- quic-retry-tag-verify-raw rkey odcid pkt-addr (wrapping-i64-to-u32 (to-i64 n)) scratch-addr
             engine-dma-free slab-u64 8192
             tls-aead-key-destroy rkey
             ok

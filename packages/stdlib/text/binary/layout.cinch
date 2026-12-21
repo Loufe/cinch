@@ -5,18 +5,20 @@
 -- caller-buffer output only after a complete private encoding succeeds.
 -- Decoding returns fresh byte fields and a consumed count, leaving trailing input.
 
+import data/string as string
+import data/bytes as bytes
 import text/binary as Wire
 import data/bool
-import data/bytes
+import data/bytes hiding (get)
 import data/bytes/word
 import data/char
 import data/complex as Complex
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide (wrapping-u128-to-u64, wrapping-u128-to-u32, wrapping-shr-u128, bit-and-u128, bit-or-u128, simd-u32x4-pack, simd-u32x4-splat, simd-u32x4-shl, simd-u32x4-shr, simd-u64x2-pack)
 
 export BinaryOrder, BinaryLittleEndian, BinaryBigEndian, BinaryNativeEndian, binary-order-name
@@ -82,12 +84,12 @@ data BinaryLayoutError
 -- | Render complete required/available counts, invalid offsets or variable-integer progress.
 binary-layout-error-message: BinaryLayoutError -> String
 binary-layout-error-message error = case error of
-  BinaryShortInput required available -> string-concat "binary input requires " (string-concat (nat-to-string required) (string-concat " bytes; available " (nat-to-string available)))
-  BinaryShortDestination required available -> string-concat "binary output requires " (string-concat (nat-to-string required) (string-concat " bytes; available " (nat-to-string available)))
-  BinaryInvalidOffset offset length -> string-concat "binary offset " (string-concat (nat-to-string offset) (string-concat " exceeds buffer length " (nat-to-string length)))
-  BinaryLengthMismatch expected actual -> string-concat "binary value requires " (string-concat (nat-to-string expected) (string-concat " elements; received " (nat-to-string actual)))
-  BinaryIncompleteVarint count -> string-concat "incomplete binary varint after " (string-concat (nat-to-string count) " bytes")
-  BinaryVarintOverflow count -> string-concat "binary varint overflow after " (string-concat (nat-to-string count) " bytes")
+  BinaryShortInput required available -> string/concat "binary input requires " (string/concat (nat-to-string required) (string/concat " bytes; available " (nat-to-string available)))
+  BinaryShortDestination required available -> string/concat "binary output requires " (string/concat (nat-to-string required) (string/concat " bytes; available " (nat-to-string available)))
+  BinaryInvalidOffset offset length -> string/concat "binary offset " (string/concat (nat-to-string offset) (string/concat " exceeds buffer length " (nat-to-string length)))
+  BinaryLengthMismatch expected actual -> string/concat "binary value requires " (string/concat (nat-to-string expected) (string/concat " elements; received " (nat-to-string actual)))
+  BinaryIncompleteVarint count -> string/concat "incomplete binary varint after " (string/concat (nat-to-string count) " bytes")
+  BinaryVarintOverflow count -> string/concat "binary varint overflow after " (string/concat (nat-to-string count) " bytes")
 
 -- | Private lane extraction metadata for concrete arithmetic fields and bulk array kernels.
 data BinaryAtom a
@@ -108,32 +110,32 @@ binary-size layout = case layout of Layout size validate atom put get -> size
 -- | Validate a complete readable interval before allocating or decoding a result.
 check-input: Bytes -> Nat -> Nat -> Result BinaryLayoutError Unit
 check-input input start n =
-  if start <= bytes-len input then
-    let available = bytes-len input - start in
+  if start <= len input then
+    let available = len input - start in
     if n <= available then Ok () else Err (BinaryShortInput n available)
-  else Err (BinaryInvalidOffset start (bytes-len input))
+  else Err (BinaryInvalidOffset start (len input))
 
 -- | Validate an entire writable interval before any caller-buffer mutation.
 check-output: Bytes -> Nat -> Nat -> Result BinaryLayoutError Unit
 check-output output start n =
-  if start <= bytes-len output then
-    let available = bytes-len output - start in
+  if start <= len output then
+    let available = len output - start in
     if n <= available then Ok () else Err (BinaryShortDestination n available)
-  else Err (BinaryInvalidOffset start (bytes-len output))
+  else Err (BinaryInvalidOffset start (len output))
 
 -- | Snapshot one checked interval into independent byte storage.
 copy-field: Bytes -> Nat -> Nat -> Bytes
-copy-field input start n = if start + n <= bytes-len input then
-  let out = bytes-new n in let copied = bytes-copy-range out input 0 start n in out
-  else bytes-new 0
+copy-field input start n = if start + n <= len input then
+  let out = new n in let copied = copy-range out input 0 start n in out
+  else new 0
 
 -- | Join complete byte intervals without retaining caller aliases.
 join-fields: Bytes -> Bytes -> Bytes
 join-fields prefix field =
-  let n = bytes-len prefix in let out = bytes-new (n + bytes-len field) in
-  if n <= bytes-len out then
-    let first = bytes-copy-range out prefix 0 0 n in
-    let last = bytes-copy-range out field n 0 (bytes-len field) in out
+  let n = len prefix in let out = new (n + len field) in
+  if n <= len out then
+    let first = copy-range out prefix 0 0 n in
+    let last = copy-range out field n 0 (len field) in out
   else out
 
 -- | Encode a validated value into one fresh complete buffer, returning no partial bytes on error.
@@ -142,7 +144,7 @@ binary-encode layout order value = case layout of
   Layout size validate atom put get -> case validate value of
     Err error -> Err error
     Ok unit ->
-      let out = bytes-new size in case put order out 0 value of
+      let out = new size in case put order out 0 value of
         Err error -> Err error
         Ok unit -> Ok out
 
@@ -154,9 +156,9 @@ binary-encode-into layout order destination start value =
     Err error -> Err error
     Ok unit -> case binary-encode layout order value of
       Err error -> Err error
-      Ok encoded -> if start + bytes-len encoded <= bytes-len destination then
-        let copied = bytes-copy-range destination encoded start 0 (bytes-len encoded) in Ok (bytes-len encoded)
-        else Err (BinaryShortDestination (bytes-len encoded) (saturating-sub (bytes-len destination) start))
+      Ok encoded -> if start + len encoded <= len destination then
+        let copied = copy-range destination encoded start 0 (len encoded) in Ok (len encoded)
+        else Err (BinaryShortDestination (len encoded) (saturating-sub (len destination) start))
 
 -- | Decode one complete value and return its consumed byte count; trailing bytes remain available.
 binary-decode: forall a. BinaryLayout a -> BinaryOrder -> Bytes -> Result BinaryLayoutError (a, Nat)
@@ -182,10 +184,10 @@ accept-value: forall a. a -> Result BinaryLayoutError Unit
 accept-value value = Ok ()
 
 -- | Load exactly two little-endian bytes from a caller-proved interval.
-read-le16: (start + 2 <= bytes-len input) => (input: Bytes) -> (start: Nat) -> U16
+read-le16: (start + 2 <= len input) => (input: Bytes) -> (start: Nat) -> U16
 read-le16 input start =
-  let lo = u8-to-u16 (bytes-get-u8 input start) in
-  let hi = u8-to-u16 (bytes-get-u8 input (start + 1)) in
+  let lo = u8-to-u16 (get-u8 input start) in
+  let hi = u8-to-u16 (get-u8 input (start + 1)) in
   bit-or-u16 lo (wrapping-shl-u16 hi 8)
 
 -- | Reverse one complete unsigned sixteen-bit field.
@@ -215,26 +217,26 @@ ordered64 order value = if little-order order then value else swap64 value
 -- | Read one exact arithmetic field; all private widths are one, two, four or eight bytes.
 read-atom: BinaryOrder -> Nat -> Bytes -> Nat -> Result BinaryLayoutError U64
 read-atom order width input start =
-  if width == 1 && start < bytes-len input then Ok (u8-to-u64 (bytes-get-u8 input start))
-  else if width == 2 && start + 2 <= bytes-len input then
+  if width == 1 && start < len input then Ok (u8-to-u64 (get-u8 input start))
+  else if width == 2 && start + 2 <= len input then
     Ok (u16-to-u64 (ordered16 order (read-le16 input start)))
-  else if width == 4 && start + 4 <= bytes-len input then Ok (u32-to-u64 (ordered32 order (bytes-load-le32 input start)))
-  else if width == 8 && start + 8 <= bytes-len input then Ok (ordered64 order (bytes-load-le64 input start))
-  else if start > bytes-len input then Err (BinaryInvalidOffset start (bytes-len input))
-  else Err (BinaryShortInput width (bytes-len input - start))
+  else if width == 4 && start + 4 <= len input then Ok (u32-to-u64 (ordered32 order (load-le32 input start)))
+  else if width == 8 && start + 8 <= len input then Ok (ordered64 order (load-le64 input start))
+  else if start > len input then Err (BinaryInvalidOffset start (len input))
+  else Err (BinaryShortInput width (len input - start))
 
 -- | Write a complete arithmetic field after its exact width check, with checked stores only.
 write-atom: BinaryOrder -> Nat -> Bytes -> Nat -> U64 -> Result BinaryLayoutError Unit
 write-atom order width output start value =
-  if width == 1 && start < bytes-len output then Ok (bytes-set-u8 output start (wrapping-u64-to-u8 value))
-  else if width == 2 && start + 2 <= bytes-len output then
+  if width == 1 && start < len output then Ok (set-u8 output start (wrapping-u64-to-u8 value))
+  else if width == 2 && start + 2 <= len output then
     let word = u16-to-u64 (ordered16 order (wrapping-u64-to-u16 value)) in
-    let first = bytes-set-u8 output start (wrapping-u64-to-u8 word) in
-    Ok (bytes-set-u8 output (start + 1) (wrapping-u64-to-u8 (wrapping-shr-u64 word 8)))
-  else if width == 4 && start + 4 <= bytes-len output then Ok (bytes-store-le32 output start (ordered32 order (wrapping-u64-to-u32 value)))
-  else if width == 8 && start + 8 <= bytes-len output then Ok (bytes-store-le64 output start (ordered64 order value))
-  else if start > bytes-len output then Err (BinaryInvalidOffset start (bytes-len output))
-  else Err (BinaryShortDestination width (bytes-len output - start))
+    let first = set-u8 output start (wrapping-u64-to-u8 word) in
+    Ok (set-u8 output (start + 1) (wrapping-u64-to-u8 (wrapping-shr-u64 word 8)))
+  else if width == 4 && start + 4 <= len output then Ok (store-le32 output start (ordered32 order (wrapping-u64-to-u32 value)))
+  else if width == 8 && start + 8 <= len output then Ok (store-le64 output start (ordered64 order value))
+  else if start > len output then Err (BinaryInvalidOffset start (len output))
+  else Err (BinaryShortDestination width (len output - start))
 
 -- | Construct a concrete arithmetic layout from exact machine-bit conversions.
 scalar-layout: forall a. Nat -> (a -> U64) -> (U64 -> a) -> BinaryLayout a
@@ -311,11 +313,11 @@ binary-unit = Layout 0 accept-value GeneralAtom
 -- | Clear a private padding interval with checked complete words and an exact byte fringe.
 clear-padding: Bytes -> Nat -> Nat -> Unit
 clear-padding output start remaining =
-  if remaining >= 8 && start + 8 <= bytes-len output then
-    let written = bytes-write-le64 output (nat-to-i64 start) 0 in
+  if remaining >= 8 && start + 8 <= len output then
+    let written = bytes-write-le64 output (to-i64 start) 0 in
     let next = start + 8 in let left = remaining - 8 in clear-padding output next left
-  else if remaining > 0 && start < bytes-len output then
-    let written = bytes-set output start 0 in
+  else if remaining > 0 && start < len output then
+    let written = set output start 0 in
     let next = start + 1 in let left = remaining - 1 in clear-padding output next left
   else ()
 
@@ -327,15 +329,15 @@ binary-padding n = Layout n accept-value GeneralAtom
 
 -- | Require an exact byte-field length before any output allocation or mutation.
 validate-bytes: Nat -> Bytes -> Result BinaryLayoutError Unit
-validate-bytes expected value = if bytes-len value == expected then Ok () else Err (BinaryLengthMismatch expected (bytes-len value))
+validate-bytes expected value = if len value == expected then Ok () else Err (BinaryLengthMismatch expected (len value))
 
 -- | Encode an already checked byte field using the bulk copy primitive.
 put-bytes: Nat -> BinaryOrder -> Bytes -> Nat -> Bytes -> Result BinaryLayoutError Unit
 put-bytes n order output start value = case validate-bytes n value of
   Err error -> Err error
-  Ok unit -> if start + n <= bytes-len output && n <= bytes-len value then Ok (bytes-copy-range output value start 0 n)
-    else if start > bytes-len output then Err (BinaryInvalidOffset start (bytes-len output))
-    else Err (BinaryShortDestination n (bytes-len output - start))
+  Ok unit -> if start + n <= len output && n <= len value then Ok (copy-range output value start 0 n)
+    else if start > len output then Err (BinaryInvalidOffset start (len output))
+    else Err (BinaryShortDestination n (len output - start))
 
 -- | An exact-size byte field. Decoded values and encoded output never retain a mutable input alias.
 binary-bytes: Nat -> BinaryLayout Bytes
@@ -475,17 +477,17 @@ swap-flag order = if little-order order then 0 else 1
 put-four-atoms: forall a. Nat -> (a -> U64) -> BinaryOrder -> Bytes -> Nat -> a -> a -> a -> a -> Result BinaryLayoutError Nat
 put-four-atoms width pack order output start a b c d =
   let av = pack a in let bv = pack b in let cv = pack c in let dv = pack d in
-  if width == 1 && start + 4 <= bytes-len output then
-    let stored = bytes-store-le32 output start (pack-four8 av bv cv dv) in Ok 4
-  else if width == 2 && start + 8 <= bytes-len output then
+  if width == 1 && start + 4 <= len output then
+    let stored = store-le32 output start (pack-four8 av bv cv dv) in Ok 4
+  else if width == 2 && start + 8 <= len output then
     let packed = pack-four16 av bv cv dv in let flag = swap-flag order in
     let word = ordered-four16 packed flag in
-    let stored = bytes-store-le64 output start word in Ok 8
-  else if width == 4 && start + 16 <= bytes-len output then
+    let stored = store-le64 output start word in Ok 8
+  else if width == 4 && start + 16 <= len output then
     let packed = pack-four32 av bv cv dv in let flag = swap-flag order in
     let word = ordered-four32 packed flag in
-    let stored = bytes-store-u128 output start word in Ok 16
-  else Err (BinaryShortDestination (width * 4) (saturating-sub (bytes-len output) start))
+    let stored = store-u128 output start word in Ok 16
+  else Err (BinaryShortDestination (width * 4) (saturating-sub (len output) start))
 
 -- | Write homogeneous machine fields in blocks, carrying no wide value through recursive boundaries.
 put-atom-elements: forall a. Nat -> (a -> U64) -> BinaryOrder -> Bytes -> Nat -> List a -> Result BinaryLayoutError Unit
@@ -494,12 +496,12 @@ put-atom-elements width pack order output start values = case values of
   Cons first rest ->
     if width == 8 then case rest of
       Nil -> write-atom order width output start (pack first)
-      Cons second following -> if start + 16 <= bytes-len output then
+      Cons second following -> if start + 16 <= len output then
         let a = pack first in let b = pack second in
-        let written = bytes-store-le64 output start (ordered64 order a) in
-        let middle = start + 8 in let last = bytes-store-le64 output middle (ordered64 order b) in
+        let written = store-le64 output start (ordered64 order a) in
+        let middle = start + 8 in let last = store-le64 output middle (ordered64 order b) in
         let next = start + 16 in put-atom-elements width pack order output next following
-        else Err (BinaryShortDestination 16 (saturating-sub (bytes-len output) start))
+        else Err (BinaryShortDestination 16 (saturating-sub (len output) start))
     else case rest of
       Cons second (Cons third (Cons fourth following)) -> case put-four-atoms width pack order output start first second third fourth of
         Err error -> Err error
@@ -512,36 +514,36 @@ put-atom-elements width pack order output start values = case values of
 get-atom-elements: forall a. Nat -> Nat -> (U64 -> a) -> BinaryOrder -> Bytes -> Nat -> List a -> Result BinaryLayoutError (List a)
 get-atom-elements remaining width unpack order input start reversed =
   if remaining == 0 then Ok (reverse reversed)
-  else if width == 8 && remaining >= 2 && start + 16 <= bytes-len input then
-    let first-word = bytes-load-le64 input start in let first-bits = ordered64 order first-word in let first = unpack first-bits in
-    let middle = start + 8 in let second-word = bytes-load-le64 input middle in
+  else if width == 8 && remaining >= 2 && start + 16 <= len input then
+    let first-word = load-le64 input start in let first-bits = ordered64 order first-word in let first = unpack first-bits in
+    let middle = start + 8 in let second-word = load-le64 input middle in
     let second-bits = ordered64 order second-word in let second = unpack second-bits in
     let a = Cons first reversed in let values = Cons second a in
     let left = remaining - 2 in let next = start + 16 in get-atom-elements left width unpack order input next values
-  else if width == 4 && remaining >= 4 && start + 16 <= bytes-len input then
-    let packed = bytes-load-u128 input start in let flag = swap-flag order in
+  else if width == 4 && remaining >= 4 && start + 16 <= len input then
+    let packed = load-u128 input start in let flag = swap-flag order in
     let word = ordered-four32 packed flag in
     let first = unpack (wide-lane32 word 0) in let second = unpack (wide-lane32 word 32) in
     let third = unpack (wide-lane32 word 64) in let fourth = unpack (wide-lane32 word 96) in
     let a = Cons first reversed in let b = Cons second a in let c = Cons third b in let values = Cons fourth c in
     let left = remaining - 4 in let next = start + 16 in get-atom-elements left width unpack order input next values
   else if width == 2 && remaining >= 4 then
-    if start + 8 <= bytes-len input then
-      let packed = bytes-load-le64 input start in let flag = swap-flag order in
+    if start + 8 <= len input then
+      let packed = load-le64 input start in let flag = swap-flag order in
       let word = ordered-four16 packed flag in
       let first = unpack (bit-and-u64 word 65535) in let second = unpack (bit-and-u64 (wrapping-shr-u64 word 16) 65535) in
       let third = unpack (bit-and-u64 (wrapping-shr-u64 word 32) 65535) in let fourth = unpack (wrapping-shr-u64 word 48) in
       let a = Cons first reversed in let b = Cons second a in let c = Cons third b in let values = Cons fourth c in
       let left = remaining - 4 in let next = start + 8 in get-atom-elements left width unpack order input next values
-    else Err (BinaryShortInput 8 (saturating-sub (bytes-len input) start))
+    else Err (BinaryShortInput 8 (saturating-sub (len input) start))
   else if width == 1 && remaining >= 4 then
-    if start + 4 <= bytes-len input then
-      let packed = bytes-load-le32 input start in let word = u32-to-u64 packed in
+    if start + 4 <= len input then
+      let packed = load-le32 input start in let word = u32-to-u64 packed in
       let first = unpack (bit-and-u64 word 255) in let second = unpack (bit-and-u64 (wrapping-shr-u64 word 8) 255) in
       let third = unpack (bit-and-u64 (wrapping-shr-u64 word 16) 255) in let fourth = unpack (wrapping-shr-u64 word 24) in
       let a = Cons first reversed in let b = Cons second a in let c = Cons third b in let values = Cons fourth c in
       let left = remaining - 4 in let next = start + 4 in get-atom-elements left width unpack order input next values
-    else Err (BinaryShortInput 4 (saturating-sub (bytes-len input) start))
+    else Err (BinaryShortInput 4 (saturating-sub (len input) start))
   else if remaining >= 1 then let result = read-atom order width input start in
     case result of
       Err error -> Err error
@@ -609,9 +611,9 @@ binary-put-u64 order output start value = write-atom order 8 output start value
 -- | Append an always-valid arithmetic field to a copied prefix in one exact allocation.
 append-atom: BinaryOrder -> Bytes -> Nat -> U64 -> Bytes
 append-atom order prefix width value =
-  let start = bytes-len prefix in let out = bytes-new (start + width) in
-  if start <= bytes-len out then
-    let copied = bytes-copy-range out prefix 0 0 start in
+  let start = len prefix in let out = new (start + width) in
+  if start <= len out then
+    let copied = copy-range out prefix 0 0 start in
     let written = write-atom order width out start value in out
   else out
 
@@ -650,10 +652,10 @@ binary-encode-varint value = Wire/binary-varint value
 -- | Copy a complete variable-length field only after validating its entire destination.
 put-varint-field: Bytes -> Nat -> Bytes -> Result BinaryLayoutError Nat
 put-varint-field destination start encoded =
-  if start + bytes-len encoded <= bytes-len destination then
-    let copied = bytes-copy-range destination encoded start 0 (bytes-len encoded) in Ok (bytes-len encoded)
-  else if start > bytes-len destination then Err (BinaryInvalidOffset start (bytes-len destination))
-  else Err (BinaryShortDestination (bytes-len encoded) (bytes-len destination - start))
+  if start + len encoded <= len destination then
+    let copied = copy-range destination encoded start 0 (len encoded) in Ok (len encoded)
+  else if start > len destination then Err (BinaryInvalidOffset start (len destination))
+  else Err (BinaryShortDestination (len encoded) (len destination - start))
 
 -- | Write a complete unsigned varint at an offset; short destinations remain unchanged.
 binary-put-uvarint: Bytes -> Nat -> U64 -> Result BinaryLayoutError Nat
@@ -676,16 +678,16 @@ binary-append-varint prefix value = join-fields prefix (binary-encode-varint val
 varint-prefix: Bytes -> Nat -> Nat -> U32 -> U64 -> Result BinaryLayoutError (U64, Nat)
 varint-prefix input start used shift acc =
   if used == 10 then
-    if start < bytes-len input then Err (BinaryVarintOverflow 11) else Err (BinaryIncompleteVarint 10)
-  else if start < bytes-len input then
-    let byte = bytes-get input start in
+    if start < len input then Err (BinaryVarintOverflow 11) else Err (BinaryIncompleteVarint 10)
+  else if start < len input then
+    let byte = bytes/get input start in
     if byte < 128 then
       if used == 9 && byte > 1 then Err (BinaryVarintOverflow 10)
       else
-        let lane = wrapping-i64-to-u64 (nat-to-i64 byte) in
+        let lane = wrapping-i64-to-u64 (to-i64 byte) in
         let result = bit-or-u64 acc (wrapping-shl-u64 lane shift) in Ok (result, used + 1)
     else
-      let lane = wrapping-i64-to-u64 (nat-to-i64 (nat-rem byte 128)) in
+      let lane = wrapping-i64-to-u64 (to-i64 (rem byte 128)) in
       let result = bit-or-u64 acc (wrapping-shl-u64 lane shift) in
       let following = start + 1 in let count = used + 1 in let next-shift = wrapping-add-u32 shift 7 in
       varint-prefix input following count next-shift result
@@ -695,9 +697,9 @@ varint-prefix input start used shift acc =
 -- Complete first-eight-byte quanta reuse the existing SWAR payload compactor.
 binary-decode-uvarint: Bytes -> Nat -> Result BinaryLayoutError (U64, Nat)
 binary-decode-uvarint input start =
-  if start > bytes-len input then Err (BinaryInvalidOffset start (bytes-len input))
-  else if start + 8 <= bytes-len input then
-    let word = bytes-read-le64 input (nat-to-i64 start) in let ends = bit-and-u64 (bit-not-u64 word) 0x8080808080808080 in
+  if start > len input then Err (BinaryInvalidOffset start (len input))
+  else if start + 8 <= len input then
+    let word = bytes-read-le64 input (to-i64 start) in let ends = bit-and-u64 (bit-not-u64 word) 0x8080808080808080 in
     if not (eq-u64 ends 0) then case Wire/binary-read-uvarint input start of
       Ok result -> Ok result
       Err error -> varint-prefix input start 0 0 0

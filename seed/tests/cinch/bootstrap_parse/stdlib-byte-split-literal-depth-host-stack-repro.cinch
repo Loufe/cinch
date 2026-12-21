@@ -6,10 +6,10 @@ import data/bool
 import data/list
 import data/machine
 import data/nat
-import data/option
+import data/option hiding (from-list, map)
 import data/producer
-import data/result
-import data/string
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/hex
 import effect/process
 
@@ -79,7 +79,7 @@ split-case input delimiter start end limit-code after lines expected count = cas
         let mode = (if after then SplitAfter else SplitBefore) in
         let factory = (if lines then byte-view-lines-factory view else byte-view-split-factory mode limit view (bytes-view separator)) in
         let initial = ((14695981039346656037, 0): (U64, Nat)) in
-        let whole = eq-u64 start 0 && eq-u64 end (wrapping-i64-to-u64 (bytes-len-i64 raw)) in
+        let whole = eq-u64 start 0 && eq-u64 end (wrapping-i64-to-u64 (len-i64 raw)) in
         let producer = (if eq-u64 limit-code 0 then
           if lines then (if whole then bytes-lines raw else byte-view-lines view)
           else if after then (if whole then bytes-split-after-seq raw separator else byte-view-split-after-seq view (bytes-view separator))
@@ -100,7 +100,7 @@ split-case input delimiter start end limit-code after lines expected count = cas
 
 -- | Compare one retained alias with an independently supplied literal byte buffer.
 part-is: ByteView -> List U8 -> Bool
-part-is view values = let expected = bytes-from-u8s values in byte-view-equal view (bytes-view expected)
+part-is view values = let expected = from-u8s values in byte-view-equal view (bytes-view expected)
 
 -- | Check a stateful next result without retaining a mutable backing accessor.
 next-is: ByteSplitCursor -> List U8 -> Bool
@@ -112,7 +112,7 @@ next-empty cursor = case byte-split-next cursor of None -> True; Some view -> Fa
 
 -- | Check shared cursor progress, independent factory traversals, early close and persistent replay.
 lifecycle-case: Unit -> Bool
-lifecycle-case unit = let raw = bytes-from-u8s [97,44,98,44,99] in let sep = bytes-from-u8s [44] in
+lifecycle-case unit = let raw = from-u8s [97,44,98,44,99] in let sep = from-u8s [44] in
   let factory = bytes-split-factory SplitBefore None raw sep in
   let first = byte-split-cursor factory in let second = byte-split-cursor factory in let copied = first in
   let a = next-is first [97] in let b = next-is second [97] in let c = next-is copied [98] in
@@ -121,27 +121,27 @@ lifecycle-case unit = let raw = bytes-from-u8s [97,44,98,44,99] in let sep = byt
   let f = next-empty first in let g = next-empty first in let h = next-empty second in
   let producer = byte-split-producer factory in let initial = ((14695981039346656037, 0): (U64, Nat)) in
   let full = prod-fold initial hash-part producer in let repeated = prod-fold initial hash-part producer in
-  let early = prod-fold initial hash-part (prod-take 1 producer) in
+  let early = prod-fold initial hash-part (prod 1 producer) in
   a && b && c && d && e && f && g && h
     && (case full of (hash, count) -> result-is hash count repeated && count == 3)
     && (case early of (hash, count) -> count == 1)
 
 -- | Observe current raw separator bytes and mutations of already yielded input aliases.
 mutation-case: Unit -> Bool
-mutation-case unit = let raw = bytes-from-u8s [97,44,98,59,99,44,100] in let sep = bytes-from-u8s [44] in
+mutation-case unit = let raw = from-u8s [97,44,98,59,99,44,100] in let sep = from-u8s [44] in
   let factory = bytes-split-factory SplitBefore None raw sep in let cursor = byte-split-cursor factory in
   case byte-split-next cursor of
     None -> False
     Some held -> let before = part-is held [97] in
-      let change-sep = if 0 < bytes-len sep then bytes-set sep 0 59 else () in
+      let change-sep = if 0 < len sep then set sep 0 59 else () in
       let change-held = byte-view-set held 0 122 in let second = next-is cursor [98] in
-      let restore = if 0 < bytes-len sep then bytes-set sep 0 44 else () in
+      let restore = if 0 < len sep then set sep 0 44 else () in
       let third = next-is cursor [99] in let fourth = next-is cursor [100] in
       before && change-held && part-is held [122] && second && third && fourth && next-empty cursor && next-empty cursor
 
 -- | Raw delimiters may alias the input; a stable compiled delimiter instead owns its original bytes.
 aliased-separator-case: Unit -> Bool
-aliased-separator-case unit = let raw = bytes-from-u8s [97,124,98,124,99] in
+aliased-separator-case unit = let raw = from-u8s [97,124,98,124,99] in
   case bytes-view-range raw 1 2 of
     Err error -> False
     Ok separator -> let input = bytes-view raw in
@@ -158,25 +158,25 @@ aliased-separator-case unit = let raw = bytes-from-u8s [97,124,98,124,99] in
 
 -- | Empty delimiters decode each current remaining span, including mutations into malformed byte sequences.
 empty-mutation-case: Unit -> Bool
-empty-mutation-case unit = let raw = bytes-from-u8s [97,240,159,153,130,98] in
-  let cursor = byte-split-cursor (bytes-split-factory SplitBefore None raw (bytes-new 0)) in
+empty-mutation-case unit = let raw = from-u8s [97,240,159,153,130,98] in
+  let cursor = byte-split-cursor (bytes-split-factory SplitBefore None raw (new 0)) in
   let first = next-is cursor [97] in
-  let changed = if 1 < bytes-len raw then bytes-set raw 1 255 else () in
+  let changed = if 1 < len raw then set raw 1 255 else () in
   let a = next-is cursor [255] in let b = next-is cursor [159] in let c = next-is cursor [153] in
   let d = next-is cursor [130] in let e = next-is cursor [98] in
   first && a && b && c && d && e && next-empty cursor && next-empty cursor
 
 -- | Line cursors preserve carriage returns and observe future line-boundary mutations between pulls.
 lines-mutation-case: Unit -> Bool
-lines-mutation-case unit = let raw = bytes-from-u8s [97,10,98,13,10,99,10] in
+lines-mutation-case unit = let raw = from-u8s [97,10,98,13,10,99,10] in
   let cursor = byte-split-cursor (byte-view-lines-factory (bytes-view raw)) in
   let a = next-is cursor [97,10] in
-  let changed = if 4 < bytes-len raw then bytes-set raw 4 120 else () in
+  let changed = if 4 < len raw then set raw 4 120 else () in
   let b = next-is cursor [98,13,120,99,10] in a && b && next-empty cursor && next-empty cursor
 
 -- | Return a temporary-owner cursor without keeping a separate input or separator handle alive.
 temporary-cursor: Unit -> ByteSplitCursor
-temporary-cursor unit = let raw = bytes-from-u8s [97,44,98,44] in let sep = bytes-from-u8s [44] in
+temporary-cursor unit = let raw = from-u8s [97,44,98,44] in let sep = from-u8s [44] in
   byte-split-cursor (bytes-split-factory SplitAfter None raw sep)
 
 -- | A cursor and its held output aliases keep temporary owners alive until their last use.
@@ -189,8 +189,8 @@ temporary-owner-case unit = let cursor = temporary-cursor () in case byte-split-
 
 -- | Fill a deterministic deep-fragment input with checked stores in tail position.
 fill-deep: Bytes -> Nat -> Unit
-fill-deep raw at = if at + 1 < bytes-len raw then
-  let a = bytes-set raw at 97 in let b = bytes-set raw (at + 1) 44 in
+fill-deep raw at = if at + 1 < len raw then
+  let a = set raw at 97 in let b = set raw (at + 1) 44 in
   let following = at + 2 in fill-deep raw following
   else ()
 
@@ -208,12 +208,12 @@ measure-list values previous = case values of
 
 -- | Assert deep materialization and producer traversal under the fixed compiled-program stack limit.
 deep-case: Nat -> Bool
-deep-case count = let size = count * 2 in let raw = bytes-new size in let initialized = fill-deep raw 0 in
-  let separator = bytes-from-u8s [44] in let values = bytes-split raw separator in
+deep-case count = let size = count * 2 in let raw = new size in let initialized = fill-deep raw 0 in
+  let separator = from-u8s [44] in let values = bytes-split raw separator in
   let listed = measure-list values (0, 0) in
   let produced = prod-fold (0, 0) measure-part (bytes-split-after-seq raw separator) in
-  let count-u = wrapping-i64-to-u64 (nat-to-i64 count) in
-  let size-u = wrapping-i64-to-u64 (nat-to-i64 size) in
+  let count-u = wrapping-i64-to-u64 (to-i64 count) in
+  let size-u = wrapping-i64-to-u64 (to-i64 size) in
   (case listed of (found, total) -> found == count + 1 && eq-u64 total count-u)
     && (case produced of (found, total) -> found == count + 1 && eq-u64 total size-u)
 

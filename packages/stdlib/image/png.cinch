@@ -10,6 +10,8 @@
 -- writes a non-interlaced image, choosing each row's filter by the smallest sum
 -- of absolute signed residuals.
 
+import data/string as string
+import data/bool as bool
 import image/raster
 import data/bytes
 import data/bytes/build
@@ -17,8 +19,8 @@ import data/bytes/word
 import data/list
 import data/machine
 import data/nat
-import data/result
-import data/string
+import data/result hiding (map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 import data/wide (simd-u8x16-add, wrapping-shl-u128, wrapping-shr-u128, wrapping-u128-to-u64, u64-to-u128)
 import text/checksum
 import text/flate
@@ -51,8 +53,8 @@ data PngError
 png-error-message: PngError -> String
 png-error-message error = case error of
   PngBadSignature -> "png: not a PNG file"
-  PngBadChunk at -> string-concat "png: malformed chunk at offset " (nat-to-string at)
-  PngBadCrc at -> string-concat "png: chunk checksum mismatch at offset " (nat-to-string at)
+  PngBadChunk at -> string/concat "png: malformed chunk at offset " (nat-to-string at)
+  PngBadCrc at -> string/concat "png: chunk checksum mismatch at offset " (nat-to-string at)
   PngBadHeader -> "png: invalid image header"
   PngMissingData -> "png: missing image data or palette"
   PngBadData -> "png: invalid image data"
@@ -154,7 +156,7 @@ data Scan
 
 -- | A byte or zero past the end.
 at: Bytes -> Nat -> Nat
-at input i = if i < bytes-len input then bytes-get input i else 0
+at input i = if i < len input then get input i else 0
 
 -- | Saturating subtraction.
 minus: Nat -> Nat -> Nat
@@ -167,9 +169,9 @@ be32 input i = ((at input i * 256 + at input (i + 1)) * 256 + at input (i + 2)) 
 -- | Copy an interval.
 slice: Bytes -> Nat -> Nat -> Bytes
 slice input start stop =
-  if start <= stop && stop <= bytes-len input then
-    let out = bytes-new (stop - start) in let copied = bytes-copy-range out input 0 start (stop - start) in out
-  else bytes-new 0
+  if start <= stop && stop <= len input then
+    let out = new (stop - start) in let copied = copy-range out input 0 start (stop - start) in out
+  else new 0
 
 -- | Whether four bytes at an offset spell a chunk type.
 is-type: Bytes -> Nat -> List Nat -> Bool
@@ -186,8 +188,8 @@ png-decode input = case png-decode-with-meta input of
 -- | Decode a complete PNG file together with its `gAMA`, `pHYs`, and `tEXt` ancillary metadata.
 png-decode-with-meta: Bytes -> Result PngError (Raster, PngMeta)
 png-decode-with-meta input =
-  if not (is-type input 0 [137, 80, 78, 71, 13, 10, 26, 10]) then Err PngBadSignature
-  else case scan-chunks input 8 (Scan None (bytes-new 0) (bytes-new 0) Nil None None Nil) of
+  if bool/not (is-type input 0 [137, 80, 78, 71, 13, 10, 26, 10]) then Err PngBadSignature
+  else case scan-chunks input 8 (Scan None (new 0) (new 0) Nil None None Nil) of
     Err error -> Err error
     Ok found -> case found of
       Scan header palette trns idat gamma phys texts -> case header of
@@ -202,7 +204,7 @@ png-decode-with-meta input =
 -- image data. Transparency is taken into account when a tRNS chunk precedes the first IDAT.
 png-config: Bytes -> Result PngError (Nat, Nat, PixelFormat)
 png-config input =
-  if not (is-type input 0 [137, 80, 78, 71, 13, 10, 26, 10]) then Err PngBadSignature
+  if bool/not (is-type input 0 [137, 80, 78, 71, 13, 10, 26, 10]) then Err PngBadSignature
   else if input-length-ok input && is-type input 12 [73, 72, 68, 82] then
     (case parse-ihdr (slice input 16 29) of
       Some h -> (case h of Ihdr w ht depth ctype interlace -> Ok (w, ht, format-of ctype depth (has-key input 33 ctype)))
@@ -211,13 +213,13 @@ png-config input =
 
 -- | Whether the file holds at least the signature and a complete IHDR chunk.
 input-length-ok: Bytes -> Bool
-input-length-ok input = bytes-len input >= 33 && be32 input 8 == 13
+input-length-ok input = len input >= 33 && be32 input 8 == 13
 
 -- | Whether a tRNS chunk appears before the first IDAT, for gray and RGB images.
 #[diverges]
 has-key: Bytes -> Nat -> Nat -> Bool
 has-key input i ctype =
-  if not (ctype == 0 || ctype == 2) || i + 8 > bytes-len input then False
+  if bool/not (ctype == 0 || ctype == 2) || i + 8 > len input then False
   else if is-type input (i + 4) [116, 82, 78, 83] then True
   else if is-type input (i + 4) [73, 68, 65, 84] || is-type input (i + 4) [73, 69, 78, 68] then False
   else has-key input (i + 12 + be32 input i) ctype
@@ -225,7 +227,7 @@ has-key input i ctype =
 -- | Find the first NUL byte in a buffer.
 find-nul: Bytes -> Nat -> Option Nat
 find-nul b i =
-  if i >= bytes-len b then None
+  if i >= len b then None
   else if at b i == 0 then Some i
   else find-nul b (i + 1)
 
@@ -235,7 +237,7 @@ parse-text-chunk body = case find-nul body 0 of
   None -> None
   Some sep ->
     if sep == 0 then None
-    else case (string-from-bytes (slice body 0 sep), string-from-bytes (slice body (sep + 1) (bytes-len body))) of
+    else case (from-bytes (slice body 0 sep), from-bytes (slice body (sep + 1) (len body))) of
       (Some k, Some v) -> Some (k, v)
       other -> None
 
@@ -243,12 +245,12 @@ parse-text-chunk body = case find-nul body 0 of
 #[diverges]
 scan-chunks: Bytes -> Nat -> Scan -> Result PngError Scan
 scan-chunks input i scan =
-  if i + 12 > bytes-len input then Err (PngBadChunk i)
+  if i + 12 > len input then Err (PngBadChunk i)
   else
     let length = be32 input i in
     let end = i + 12 + length in
-    if end > bytes-len input then Err (PngBadChunk i)
-    else if not (eq-u32 (crc32-sum (slice input (i + 4) (i + 8 + length))) (word32 (be32 input (i + 8 + length)))) then Err (PngBadCrc i)
+    if end > len input then Err (PngBadChunk i)
+    else if bool/not (eq-u32 (crc32-sum (slice input (i + 4) (i + 8 + length))) (word32 (be32 input (i + 8 + length)))) then Err (PngBadCrc i)
     else
       let body = slice input (i + 8) (i + 8 + length) in
       case scan of
@@ -267,13 +269,13 @@ scan-chunks input i scan =
 
 -- | A natural number below 2^32 as a word.
 word32: Nat -> U32
-word32 n = if n < 4294967296 then wrapping-i64-to-u32 (nat-to-i64 n) else 0
+word32 n = if n < 4294967296 then wrapping-i64-to-u32 (to-i64 n) else 0
 
 -- | Validate IHDR: positive dimensions, an allowed depth for the color type, and standard methods.
 parse-ihdr: Bytes -> Option Ihdr
 parse-ihdr body =
   let w = be32 body 0 in let h = be32 body 4 in let depth = at body 8 in let ctype = at body 9 in
-  if bytes-len body == 13 && w > 0 && h > 0 && allowed-depth ctype depth && at body 10 == 0 && at body 11 == 0 && at body 12 <= 1 then Some (Ihdr w h depth ctype (at body 12)) else None
+  if len body == 13 && w > 0 && h > 0 && allowed-depth ctype depth && at body 10 == 0 && at body 11 == 0 && at body 12 <= 1 then Some (Ihdr w h depth ctype (at body 12)) else None
 
 -- | The bit depths each color type permits.
 allowed-depth: Nat -> Nat -> Bool
@@ -300,11 +302,11 @@ format-of ctype depth keyed =
 decode-image: Ihdr -> Bytes -> Bytes -> Bytes -> Result PngError Raster
 decode-image ihdr palette trns compressed = case ihdr of
   Ihdr width height depth ctype interlace ->
-    if ctype == 3 && bytes-len palette == 0 then Err PngMissingData
+    if ctype == 3 && len palette == 0 then Err PngMissingData
     else case inflate compressed of
       Err error -> Err PngBadData
       Ok raw ->
-        let keyed = bytes-len trns > 0 && (ctype == 0 || ctype == 2) in
+        let keyed = len trns > 0 && (ctype == 0 || ctype == 2) in
         let format = format-of ctype depth keyed in
         let out = raster-new format width height in
         let ok = if interlace == 1 then passes ihdr trns raw out 0 0 else image-pass ihdr trns raw out 0 width height 0 0 1 1 in
@@ -319,10 +321,10 @@ with-palette r palette = case raster (raster-format r) (raster-width r) (raster-
 -- | Palette RGB triples with alphas from tRNS (opaque by default), as RGBA quadruples.
 rgba-palette: Bytes -> Bytes -> Nat -> Bytes
 rgba-palette palette trns ctype =
-  if not (ctype == 3) then bytes-new 0
+  if bool/not (ctype == 3) then new 0
   else
-    let count = nat-div (bytes-len palette) 3 in
-    let out = bytes-new (count * 4) in
+    let count = div (len palette) 3 in
+    let out = new (count * 4) in
     let filled = fill-palette out palette trns 0 count in out
 
 -- | Copy each entry with its alpha.
@@ -332,12 +334,12 @@ fill-palette out palette trns i count =
   else
     let w0 = set-byte out (4 * i) (at palette (3 * i)) in let w1 = set-byte out (4 * i + 1) (at palette (3 * i + 1)) in
     let w2 = set-byte out (4 * i + 2) (at palette (3 * i + 2)) in
-    let w3 = set-byte out (4 * i + 3) (if i < bytes-len trns then at trns i else 255) in
+    let w3 = set-byte out (4 * i + 3) (if i < len trns then at trns i else 255) in
     fill-palette out palette trns (i + 1) count
 
 -- | Store a byte value when the position exists.
 set-byte: Bytes -> Nat -> Nat -> Unit
-set-byte out i v = if i < bytes-len out && v < 256 then bytes-set out i v else ()
+set-byte out i v = if i < len out && v < 256 then set out i v else ()
 
 -- | Decode the seven Adam7 passes in order; offset tracks the position in the inflated data.
 passes: Ihdr -> Bytes -> Bytes -> Raster -> Nat -> Nat -> Bool
@@ -345,8 +347,8 @@ passes ihdr trns raw out pass offset =
   if pass >= 7 then True
   else case ihdr of
     Ihdr width height depth ctype interlace ->
-      let pw = nat-div (minus (width + spacing-x pass) (adam7-x0 pass + 1)) (adam7-dx pass) in
-      let ph = nat-div (minus (height + spacing-y pass) (adam7-y0 pass + 1)) (adam7-dy pass) in
+      let pw = div (minus (width + spacing-x pass) (adam7-x0 pass + 1)) (adam7-dx pass) in
+      let ph = div (minus (height + spacing-y pass) (adam7-y0 pass + 1)) (adam7-dy pass) in
       if pw == 0 || ph == 0 then passes ihdr trns raw out (pass + 1) offset
       else image-pass ihdr trns raw out offset pw ph (adam7-x0 pass) (adam7-y0 pass) (spacing-x pass) (spacing-y pass)
         && passes ihdr trns raw out (pass + 1) (offset + ph * (1 + row-bytes pw depth ctype))
@@ -377,11 +379,11 @@ adam7-dy pass = if pass <= 2 then 8 else if pass <= 4 then 4 else 2
 
 -- | Bytes in one filtered row (without its filter byte).
 row-bytes: Nat -> Nat -> Nat -> Nat
-row-bytes width depth ctype = nat-div (width * channels ctype * depth + 7) 8
+row-bytes width depth ctype = div (width * channels ctype * depth + 7) 8
 
 -- | Bytes between corresponding samples of adjacent pixels for filtering (at least one).
 filter-distance: Nat -> Nat -> Nat
-filter-distance depth ctype = let bits = channels ctype * depth in if bits < 8 then 1 else nat-div bits 8
+filter-distance depth ctype = let bits = channels ctype * depth in if bits < 8 then 1 else div bits 8
 
 -- | Unfilter one image or pass of pw by ph pixels starting at offset, then place its pixels at
 -- (x0 + px dx, y0 + py dy). Returns False when the data is short or a filter type is unknown.
@@ -389,7 +391,7 @@ image-pass: Ihdr -> Bytes -> Bytes -> Raster -> Nat -> Nat -> Nat -> Nat -> Nat 
 image-pass ihdr trns raw out offset pw ph x0 y0 dx dy = case ihdr of
   Ihdr width height depth ctype interlace ->
     let rb = row-bytes pw depth ctype in
-    if offset + ph * (rb + 1) > bytes-len raw then False
+    if offset + ph * (rb + 1) > len raw then False
     else unfilter-rows raw offset rb (filter-distance depth ctype) 0 ph && place-rows ihdr trns raw out offset rb pw 0 ph x0 y0 dx dy
 
 -- | Reverse each row's filter in place.
@@ -416,14 +418,14 @@ unfilter raw row rb bpp kind has-prior prior =
 
 -- | Store a reconstructed byte modulo 256.
 put: Bytes -> Nat -> Nat -> Unit
-put raw i v = let b = nat-rem v 256 in if i < bytes-len raw && b < 256 then bytes-set raw i b else ()
+put raw i v = let b = rem v 256 in if i < len raw && b < 256 then set raw i b else ()
 
 -- | Sub: sixteen bytes per SIMD step for the common pixel sizes, then bytewise.
 sub-row: Bytes -> Nat -> Nat -> Nat -> Nat -> U64 -> Unit
 sub-row raw row rb bpp i prev =
-  if i + 16 <= rb && row + i + 16 <= bytes-len raw && (bpp == 1 || bpp == 2 || bpp == 3 || bpp == 4 || bpp == 6 || bpp == 8) then
-    let out = sub-word16 bpp (bytes-load-u128 raw (row + i)) prev in
-    let stored = bytes-store-u128 raw (row + i) out in
+  if i + 16 <= rb && row + i + 16 <= len raw && (bpp == 1 || bpp == 2 || bpp == 3 || bpp == 4 || bpp == 6 || bpp == 8) then
+    let out = sub-word16 bpp (load-u128 raw (row + i)) prev in
+    let stored = store-u128 raw (row + i) out in
     sub-row raw row rb bpp (i + 16) (wrapping-u128-to-u64 (wrapping-shr-u128 out 64))
   else sub-bytes raw row rb bpp i
 
@@ -442,11 +444,11 @@ sub-bytes raw row rb bpp i =
 -- | Up: add the prior row sixteen bytes at a time in SIMD lanes, then bytewise.
 up-row: Bytes -> Nat -> Nat -> Nat -> Nat -> Unit
 up-row raw row prior rb i =
-  if i + 16 <= rb && row + i + 16 <= bytes-len raw && prior + i + 16 <= bytes-len raw then
-    let w = bytes-store-u128 raw (row + i) (simd-u8x16-add (bytes-load-u128 raw (row + i)) (bytes-load-u128 raw (prior + i))) in
+  if i + 16 <= rb && row + i + 16 <= len raw && prior + i + 16 <= len raw then
+    let w = store-u128 raw (row + i) (simd-u8x16-add (load-u128 raw (row + i)) (load-u128 raw (prior + i))) in
     up-row raw row prior rb (i + 16)
-  else if i < rb && row + i < bytes-len raw && prior + i < bytes-len raw then
-    let w = bytes-set-u8 raw (row + i) (wrapping-add-u8 (bytes-get-u8 raw (row + i)) (bytes-get-u8 raw (prior + i))) in
+  else if i < rb && row + i < len raw && prior + i < len raw then
+    let w = set-u8 raw (row + i) (wrapping-add-u8 (get-u8 raw (row + i)) (get-u8 raw (prior + i))) in
     up-row raw row prior rb (i + 1)
   else ()
 
@@ -457,7 +459,7 @@ average-row raw row prior rb bpp has-prior i =
   else
     let left = if i >= bpp then at raw (minus (row + i) bpp) else 0 in
     let up = if has-prior then at raw (prior + i) else 0 in
-    let w = put raw (row + i) (at raw (row + i) + nat-div (left + up) 2) in
+    let w = put raw (row + i) (at raw (row + i) + div (left + up) 2) in
     average-row raw row prior rb bpp has-prior (i + 1)
 
 -- | Paeth: add the neighbor (left, above or upper-left) nearest to left + above - upper-left.
@@ -494,15 +496,15 @@ place-rows ihdr trns raw out offset rb pw py ph x0 y0 dx dy =
 place-row: Ihdr -> Bytes -> Bytes -> Raster -> Nat -> Nat -> Nat -> Nat -> Nat -> Unit
 place-row ihdr trns raw out row pw y x0 dx = case ihdr of
   Ihdr width height depth ctype interlace ->
-    let keyed = bytes-len trns > 0 && (ctype == 0 || ctype == 2) in
+    let keyed = len trns > 0 && (ctype == 0 || ctype == 2) in
     let stride = raster-stride out in
-    if depth >= 8 && not keyed && dx == 1 && x0 == 0 then copy-row raw (raster-pixels out) row (y * stride) (row-bytes pw depth ctype)
+    if depth >= 8 && bool/not keyed && dx == 1 && x0 == 0 then copy-row raw (raster-pixels out) row (y * stride) (row-bytes pw depth ctype)
     else place-pixels ihdr trns raw out row pw y x0 dx 0
 
 -- | Copy a reconstructed row whose samples already have the raster's layout.
 copy-row: Bytes -> Bytes -> Nat -> Nat -> Nat -> Unit
 copy-row raw pixels row dest size =
-  if row + size <= bytes-len raw && dest + size <= bytes-len pixels then bytes-copy-range pixels raw dest row size else ()
+  if row + size <= len raw && dest + size <= len pixels then copy-range pixels raw dest row size else ()
 
 -- | Expand pixels one at a time.
 place-pixels: Ihdr -> Bytes -> Bytes -> Raster -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Unit
@@ -523,15 +525,15 @@ sample raw row index depth =
   else if depth == 8 then at raw (row + index)
   else
     let bit = index * depth in
-    let byte = at raw (row + nat-div bit 8) in
-    let sh = pow2 (minus 8 (nat-rem bit 8 + depth)) in
+    let byte = at raw (row + div bit 8) in
+    let sh = pow2 (minus 8 (rem bit 8 + depth)) in
     let md = pow2 depth in
-    nat-rem (nat-div byte sh) md
+    rem (div byte sh) md
 
 -- | Write one output sample at eight or sixteen bits.
 emit: Bytes -> Nat -> Nat -> Bool -> Unit
 emit out at16 value sixteen =
-  if sixteen then let hi = set-byte out at16 (nat-div value 256) in set-byte out (at16 + 1) (nat-rem value 256)
+  if sixteen then let hi = set-byte out at16 (div value 256) in set-byte out (at16 + 1) (rem value 256)
   else set-byte out at16 value
 
 -- | Expand one pixel into the raster at byte offset o.
@@ -549,7 +551,7 @@ place-gray raw pixels trns row px o depth =
   let sixteen = depth == 16 in
   let scaled = v * gray-scale depth in
   let g = emit pixels o scaled sixteen in
-  if bytes-len trns >= 2 then emit pixels (o + (if sixteen then (2: Nat) else 1)) (alpha (v == key trns 0) sixteen) sixteen else ()
+  if len trns >= 2 then emit pixels (o + (if sixteen then (2: Nat) else 1)) (alpha (v == key trns 0) sixteen) sixteen else ()
 
 -- | The factor 255 / (2^depth - 1) that widens a sub-byte gray sample to eight bits (1 at eight or more bits).
 gray-scale: Nat -> Nat
@@ -566,7 +568,7 @@ place-color raw pixels trns row px o depth ctype =
   let sixteen = depth == 16 in
   let step = if sixteen then (2: Nat) else 1 in
   let copied = copy-samples raw row px n depth pixels o step 0 in
-  if ctype == 2 && bytes-len trns >= 6 then emit pixels (o + 3 * step) (alpha (keyed-rgb raw row px depth trns) sixteen) sixteen else ()
+  if ctype == 2 && len trns >= 6 then emit pixels (o + 3 * step) (alpha (keyed-rgb raw row px depth trns) sixteen) sixteen else ()
 
 -- | Whether an RGB pixel equals the transparency key.
 keyed-rgb: Bytes -> Nat -> Nat -> Nat -> Bytes -> Bool
@@ -600,14 +602,14 @@ encode-text-chunks: List (String, String) -> List Bytes
 encode-text-chunks pairs = case pairs of
   Nil -> Nil
   Cons p rest -> case p of
-    (k, v) -> Cons (chunk [116, 69, 88, 116] (bytes-concat [string-to-bytes k, bytes-from-u8s [0], string-to-bytes v])) (encode-text-chunks rest)
+    (k, v) -> Cons (chunk [116, 69, 88, 116] (bytes-concat [to-bytes k, from-u8s [0], to-bytes v])) (encode-text-chunks rest)
 
 -- | Encode ancillary `gAMA`, `pHYs`, and `tEXt` chunks from `PngMeta`.
 meta-chunks-of: PngMeta -> Bytes
 meta-chunks-of opts-meta = case opts-meta of
   PngMeta gamma phys texts ->
-    let g-chunk = case gamma of Some g -> chunk [103, 65, 77, 65] (be32-bytes g); None -> bytes-new 0 in
-    let p-chunk = case phys of Some (PngPhys px py u) -> chunk [112, 72, 89, 115] (bytes-concat [be32-bytes px, be32-bytes py, bytes-from-u8s [byte u]]); None -> bytes-new 0 in
+    let g-chunk = case gamma of Some g -> chunk [103, 65, 77, 65] (be32-bytes g); None -> new 0 in
+    let p-chunk = case phys of Some (PngPhys px py u) -> chunk [112, 72, 89, 115] (bytes-concat [be32-bytes px, be32-bytes py, from-u8s [byte u]]); None -> new 0 in
     let t-chunks = bytes-concat (encode-text-chunks texts) in
     bytes-concat [g-chunk, p-chunk, t-chunks]
 
@@ -618,12 +620,12 @@ png-encode-with-options opts r = case opts of
     let format = raster-format r in
     let ctype = color-type format in
     let depth = if is-sixteen format then (16: Nat) else 8 in
-    let header = bytes-concat [be32-bytes (raster-width r), be32-bytes (raster-height r), bytes-from-u8s [byte depth, byte ctype, 0, 0, 0]] in
-    let palette-chunks = if ctype == 3 then palette-chunks-of (raster-palette r) else bytes-new 0 in
+    let header = bytes-concat [be32-bytes (raster-width r), be32-bytes (raster-height r), from-u8s [byte depth, byte ctype, 0, 0, 0]] in
+    let palette-chunks = if ctype == 3 then palette-chunks-of (raster-palette r) else new 0 in
     let meta-chunks = meta-chunks-of opts-meta in
     let filtered = filter-image r (pixel-bytes format) in
     let compressed = (case level of PngDefaultCompression -> deflate filtered; other -> deflate-level (flate-of-png-compression level) filtered) in
-    bytes-concat [bytes-from-u8s [137, 80, 78, 71, 13, 10, 26, 10], chunk [73, 72, 68, 82] header, meta-chunks, palette-chunks, chunk [73, 68, 65, 84] compressed, chunk [73, 69, 78, 68] (bytes-new 0)]
+    bytes-concat [from-u8s [137, 80, 78, 71, 13, 10, 26, 10], chunk [73, 72, 68, 82] header, meta-chunks, palette-chunks, chunk [73, 68, 65, 84] compressed, chunk [73, 69, 78, 68] (new 0)]
 
 -- | PNG color type for a raster format.
 color-type: PixelFormat -> Nat
@@ -649,25 +651,25 @@ is-sixteen format = case format of
 
 -- | Four big-endian bytes.
 be32-bytes: Nat -> Bytes
-be32-bytes n = bytes-from-u8s [byte (nat-div n 16777216), byte (nat-div n 65536), byte (nat-div n 256), byte n]
+be32-bytes n = from-u8s [byte (div n 16777216), byte (div n 65536), byte (div n 256), byte n]
 
 -- | The low byte of a number.
 byte: Nat -> U8
-byte n = wrapping-i64-to-u8 (nat-to-i64 (nat-rem n 256))
+byte n = wrapping-i64-to-u8 (to-i64 (rem n 256))
 
 -- | A chunk with its length and CRC.
 chunk: List Nat -> Bytes -> Bytes
 chunk letters body =
-  let kind = bytes-from-u8s (map byte letters) in
-  bytes-concat [be32-bytes (bytes-len body), kind, body, be32-bytes (u32-to-nat (crc32-sum (bytes-concat [kind, body])))]
+  let kind = from-u8s (map byte letters) in
+  bytes-concat [be32-bytes (len body), kind, body, be32-bytes (u32-to-nat (crc32-sum (bytes-concat [kind, body])))]
 
 -- | PLTE from RGBA quadruples, plus tRNS up to the last translucent entry when any entry is translucent.
 palette-chunks-of: Bytes -> Bytes
 palette-chunks-of palette =
-  let count = nat-div (bytes-len palette) 4 in
-  let rgb = bytes-from-u8s (palette-rgb palette 0 count) in
+  let count = div (len palette) 4 in
+  let rgb = from-u8s (palette-rgb palette 0 count) in
   let last = last-translucent palette count 0 0 in
-  let trns = if last > 0 then chunk [116, 82, 78, 83] (bytes-from-u8s (palette-alpha palette 0 last)) else bytes-new 0 in
+  let trns = if last > 0 then chunk [116, 82, 78, 83] (from-u8s (palette-alpha palette 0 last)) else new 0 in
   bytes-concat [chunk [80, 76, 84, 69] rgb, trns]
 
 -- | RGB bytes of the first count entries.
@@ -708,12 +710,12 @@ smaller a b = if score b 1 0 < score a 1 0 then b else a
 
 -- | Sum of residuals read as signed bytes.
 score: Bytes -> Nat -> Nat -> Nat
-score row i acc = if i < bytes-len row then (let v = at row i in score row (i + 1) (acc + (if v >= 128 then minus 256 v else v))) else acc
+score row i acc = if i < len row then (let v = at row i in score row (i + 1) (acc + (if v >= 128 then minus 256 v else v))) else acc
 
 -- | One row filtered with a given type, preceded by its filter byte.
 encode-row: Bytes -> Nat -> Option Nat -> Nat -> Nat -> Nat -> Bytes
 encode-row pixels row prior rb bpp kind =
-  let out = bytes-new (rb + 1) in
+  let out = new (rb + 1) in
   let mark = set-byte out 0 kind in
   let filled = residuals pixels row prior rb bpp kind out 0 in out
 
@@ -726,8 +728,8 @@ residuals pixels row prior rb bpp kind out i =
     let a = if i >= bpp then at pixels (minus (row + i) bpp) else 0 in
     let b = case prior of Some p -> at pixels (p + i); None -> 0 in
     let c = case prior of Some p -> (if i >= bpp then at pixels (minus (p + i) bpp) else 0); None -> 0 in
-    let guess = if kind == 1 then a else if kind == 2 then b else if kind == 3 then nat-div (a + b) 2 else if kind == 4 then predictor a b c else 0 in
-    let w = set-byte out (i + 1) (nat-rem (minus (x + 256) guess) 256) in
+    let guess = if kind == 1 then a else if kind == 2 then b else if kind == 3 then div (a + b) 2 else if kind == 4 then predictor a b c else 0 in
+    let w = set-byte out (i + 1) (rem (minus (x + 256) guess) 256) in
     residuals pixels row prior rb bpp kind out (i + 1)
 -- | Reconstruct sixteen Sub-filtered bytes with 1-byte pixels, given the previous eight reconstructed bytes.
 sub1: U128 -> U64 -> U128

@@ -1,17 +1,18 @@
 -- | Kafka TCP wire framing: 4-byte big-endian length prefix + RequestHeader /
 -- ResponseHeader encoding and incremental stream frame assembly.
 
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (get-u8, len)
 import data/bytes/build
 import data/bytes-builder
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import kafka/protocol/primitives
 import kafka/protocol/wire
 import kafka/protocol/message
@@ -25,12 +26,12 @@ export FrameBuffer, frame-buffer-empty, frame-buffer-push, frame-buffer-next
 -- | Prefix a payload with its 4-byte big-endian byte length.
 encode-frame: Bytes -> Bytes
 encode-frame payload =
-  let n = wrapping-i64-to-i32 (bytes-len-i64 payload) in
+  let n = wrapping-i64-to-i32 (len-i64 payload) in
   run-wire-put (\bb -> put-raw-bytes (put-i32-be bb n) payload)
 
 -- | Read the 4-byte big-endian frame length prefix from the start of a buffer.
 decode-frame-length: Bytes -> Result WireError I32
-decode-frame-length buf = case get-i32-be buf 0 (bytes-len-i64 buf) of
+decode-frame-length buf = case get-i32-be buf 0 (len-i64 buf) of
   Err e -> Err e
   Ok (len, _) -> Ok len
 
@@ -59,7 +60,7 @@ to-nullable-kstr opt = case opt of
 -- `(correlation-id, body-bytes)` for the given ResponseHeader version (0 or 1).
 decode-response-frame: I16 -> Bytes -> Result WireError (I32, Bytes)
 decode-response-frame hdr-ver payload =
-  let end = bytes-len-i64 payload in
+  let end = len-i64 payload in
   case RespHdr/get-response-header hdr-ver payload 0 end of
     Err e -> Err e
     Ok (hdr, body-start) ->
@@ -72,7 +73,7 @@ decode-response-frame hdr-ver payload =
 -- into `(RequestHeader, body-bytes)` using the specified header version.
 decode-request-frame: I16 -> Bytes -> Result WireError (ReqHdr/RequestHeader, Bytes)
 decode-request-frame hdr-ver payload =
-  let end = bytes-len-i64 payload in
+  let end = len-i64 payload in
   case ReqHdr/get-request-header hdr-ver payload 0 end of
     Err e -> Err e
     Ok (hdr, body-start) ->
@@ -89,13 +90,13 @@ data FrameBuffer
   | MkFrameBuffer: Bytes -> FrameBuffer
 
 frame-buffer-empty: FrameBuffer
-frame-buffer-empty = MkFrameBuffer (bytes-new 0)
+frame-buffer-empty = MkFrameBuffer (new 0)
 
 frame-buffer-push: FrameBuffer -> Bytes -> FrameBuffer
 frame-buffer-push fb chunk = case fb of
   MkFrameBuffer buf ->
-    if bytes-len chunk == 0 then fb
-    else if bytes-len buf == 0 then MkFrameBuffer chunk
+    if bytes/len chunk == 0 then fb
+    else if bytes/len buf == 0 then MkFrameBuffer chunk
     else MkFrameBuffer (bytes-concat [buf, chunk])
 
 -- | Extract the next complete length-prefixed frame if available.
@@ -104,7 +105,7 @@ frame-buffer-push fb chunk = case fb of
 frame-buffer-next: FrameBuffer -> Result WireError (Option Bytes, FrameBuffer)
 frame-buffer-next fb = case fb of
   MkFrameBuffer buf ->
-    let n = bytes-len-i64 buf in
+    let n = len-i64 buf in
     if lt-i64 n 4 then Ok (None, fb)
     else
       case get-i32-be buf 0 n of

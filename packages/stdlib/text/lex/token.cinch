@@ -6,15 +6,16 @@
 -- toolkit (`Text.Lex` scans, `Text.Lex.Layout` inserts the virtual
 -- braces) read this vocabulary, so a new token kind is one edit.
 
+import data/string as string
 import data/bytes
 import data/char
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 
-export Span (..), span-start, span-end, span-line, span-col
+export Span (..), span-start, span-end, line, span-col
 export Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TWord, TPunct, TAttr, TInnerAttr
 export TColon, TQualSlash, TProjDot, TOpticDot, TLArrowOpt, TPrimFrag, TTickName, TTickType, TEOF
 export LToken, mk-ltoken, lt-span, lt-virtual, lt-token
@@ -29,7 +30,7 @@ export eq-token, token-kind-name, token-spelling, render-token
 
 -- | Clamp a `Nat` to `U64` (saturating at `max-bound-u64`).
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None -> max-bound-u64
 
@@ -50,8 +51,8 @@ span-end: Span -> U64
 span-end s = case s of
   Span a b l c -> b
 
-span-line: Span -> U64
-span-line s = case s of
+line: Span -> U64
+line s = case s of
   Span a b l c -> l
 
 span-col: Span -> U64
@@ -136,10 +137,10 @@ lt-token t = case t of
 -- Byte equality of two buffers from byte offset `i` on.
 bytes-eq: Bytes -> Bytes -> I64 -> Bool
 bytes-eq x y i =
-  let lx = bytes-len-i64 x in
-  let ly = bytes-len-i64 y in
+  let lx = len-i64 x in
+  let ly = len-i64 y in
   if eq-i64 lx ly && 0 <= i && i < lx && i < ly then
-    if eq-u8 (bytes-get-u8-at x i) (bytes-get-u8-at y i) then bytes-eq x y (wrapping-add-i64 i 1)
+    if eq-u8 (get-u8-at x i) (get-u8-at y i) then bytes-eq x y (wrapping-add-i64 i 1)
     else False
   else eq-i64 lx ly && ge-i64 i lx
 
@@ -148,37 +149,37 @@ bytes-eq x y i =
 eq-token: Token -> Token -> Bool
 eq-token a b = case a of
   TVar x -> case b of
-    TVar y -> string-compare x y == 0
+    TVar y -> string/compare x y == 0
     _ -> False
   TCon x -> case b of
-    TCon y -> string-compare x y == 0
+    TCon y -> string/compare x y == 0
     _ -> False
   TOp x -> case b of
-    TOp y -> string-compare x y == 0
+    TOp y -> string/compare x y == 0
     _ -> False
   TInt x -> case b of
-    TInt y -> string-compare x y == 0
+    TInt y -> string/compare x y == 0
     _ -> False
   TFloat x -> case b of
-    TFloat y -> string-compare x y == 0
+    TFloat y -> string/compare x y == 0
     _ -> False
   TStr x -> case b of
-    TStr y -> eq-i64 (bytes-len-i64 x) (bytes-len-i64 y) && bytes-eq x y 0
+    TStr y -> eq-i64 (len-i64 x) (len-i64 y) && bytes-eq x y 0
     _ -> False
   TChar x -> case b of
     TChar y -> eq-u32 x y
     _ -> False
   TWord x -> case b of
-    TWord y -> string-compare x y == 0
+    TWord y -> string/compare x y == 0
     _ -> False
   TPunct x -> case b of
-    TPunct y -> string-compare x y == 0
+    TPunct y -> string/compare x y == 0
     _ -> False
   TAttr x -> case b of
-    TAttr y -> string-compare x y == 0
+    TAttr y -> string/compare x y == 0
     _ -> False
   TInnerAttr x -> case b of
-    TInnerAttr y -> string-compare x y == 0
+    TInnerAttr y -> string/compare x y == 0
     _ -> False
   TColon -> case b of
     TColon -> True
@@ -196,13 +197,13 @@ eq-token a b = case a of
     TLArrowOpt -> True
     _ -> False
   TPrimFrag x -> case b of
-    TPrimFrag y -> string-compare x y == 0
+    TPrimFrag y -> string/compare x y == 0
     _ -> False
   TTickName x -> case b of
-    TTickName y -> string-compare x y == 0
+    TTickName y -> string/compare x y == 0
     _ -> False
   TTickType x -> case b of
-    TTickType y -> string-compare x y == 0
+    TTickType y -> string/compare x y == 0
     _ -> False
   TEOF -> case b of
     TEOF -> True
@@ -238,8 +239,8 @@ token-spelling t = case t of
   TOp s -> s
   TInt s -> s
   TFloat s -> s
-  TStr b -> case string-from-bytes b of Some s -> s; None -> empty-string
-  TChar n -> string-from-u64 (u32-to-u64 n)
+  TStr b -> case from-bytes b of Some s -> s; None -> empty
+  TChar n -> from-u64 (u32-to-u64 n)
   TWord s -> s
   TPunct s -> s
   TAttr s -> s
@@ -252,7 +253,7 @@ token-spelling t = case t of
   TPrimFrag s -> s
   TTickName s -> s
   TTickType s -> s
-  TEOF -> empty-string
+  TEOF -> empty
 
 -- The canonical rendering the drift tests compare against the
 -- compiler's lexer: `kind:spelling@line:col`, with `!v` marking a
@@ -264,27 +265,27 @@ token-spelling t = case t of
 render-token: LToken -> String
 render-token t = case t of
   LTok s v k ->
-    let base = string-concat (token-kind-name k)
-          (string-concat (":")
-            (string-concat (render-spelling k)
-              (string-concat ("@")
-                (string-concat (string-from-u64 (span-line s))
-                  (string-concat (":") (string-from-u64 (span-col s))))))) in
-    if v then string-concat base ("!v") else base
+    let base = string/concat (token-kind-name k)
+          (string/concat (":")
+            (string/concat (render-spelling k)
+              (string/concat ("@")
+                (string/concat (from-u64 (line s))
+                  (string/concat (":") (from-u64 (span-col s))))))) in
+    if v then string/concat base ("!v") else base
 
 render-spelling: Token -> String
 render-spelling k = case k of
-  TChar n -> case u32-to-char n of
-    None -> empty-string
-    Some c -> render-escaped (string-to-bytes (char-string c)) 0
-  _ -> render-escaped (string-to-bytes (token-spelling k)) 0
+  TChar n -> case from-u32 n of
+    None -> empty
+    Some c -> render-escaped (to-bytes (char-string c)) 0
+  _ -> render-escaped (to-bytes (token-spelling k)) 0
 
 -- One piece per character: the two-character escape, or the character's own
 -- text. The pieces accumulate reversed and flatten once, so a long literal
 -- is linear: a right-nested `string-concat` would be quadratic in the
 -- literal's length.
 render-escaped: Bytes -> U64 -> String
-render-escaped b i = string-concat-all (reverse (render-pieces b i Nil))
+render-escaped b i = concat-all (reverse (render-pieces b i Nil))
 
 #[diverges]
 render-pieces: Bytes -> U64 -> List String -> List String
@@ -292,13 +293,13 @@ render-pieces b i acc =
   case checked-u64-to-i64 i of
     None -> acc
     Some si ->
-      if si < 0 || eq-i64 si (bytes-len-i64 b) then acc
-      else case utf8-at b (nat-from-i64 si) of
+      if si < 0 || eq-i64 si (len-i64 b) then acc
+      else case utf8-at b (from-i64 si) of
         None -> acc
         Some p -> case p of
           (c, w) ->
-            let piece = if eq-char c '\n' then "\\n"
-                  else if eq-char c '\\' then "\\\\"
+            let piece = if eq c '\n' then "\\n"
+                  else if eq c '\\' then "\\\\"
                   else char-string c in
             render-pieces b (wrapping-add-u64 i (nat-to-u64-clamped w)) (Cons piece acc)
 
@@ -355,9 +356,9 @@ lex-error-message k = case k of
   MalformedNumber -> "malformed number literal"
   UnexpectedChar -> "unexpected character"
   MalformedTick -> "malformed tick literal"
-  LayoutTooShallow col -> string-concat
+  LayoutTooShallow col -> string/concat
     ("layout block must indent farther than its enclosing block at column ")
-    (string-from-u64 col)
+    (from-u64 col)
   MismatchedDelimiter -> "mismatched closing delimiter"
   UnclosedDelimiter -> "unclosed delimiter"
   InWithoutLet -> "`in` has no matching implicit `let` block"

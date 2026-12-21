@@ -23,15 +23,16 @@
 --     helpers so every byte offset, flag, and instruction is verified live on
 --     non-Linux hosts and assembled cleanly for Linux `x86_64` and `aarch64`.
 
+import prim/sys/io/linux as linux
 import data/bool
 import data/core
 import data/machine
 import data/option
-import data/result
+import data/result hiding (from, map)
 import engine/mem/dma-pool
 import engine/types
 import prim/atomic
-import prim/sys/io/linux
+import prim/sys/io/linux hiding (is-err)
 
 -- Reactor handle & lifecycle
 export LinuxReactor (..), linux-reactor-new, linux-reactor-destroy
@@ -193,7 +194,7 @@ linux-errno-to-io-error: I64 -> IoError
 linux-errno-to-io-error rc =
   if ge-i64 rc 0 then IoOk
   else
-    let e = io-errno rc in
+    let e = errno rc in
     if eq-i64 e eagain then IoAgain
     else if eq-i64 e errno-ebadf then IoBadFd
     else if eq-i64 e errno-enomem then IoNoMem
@@ -400,11 +401,11 @@ linux-read-cmsg-udp-gro cmsg-addr cmsg-len =
 -- | Populate a 56-byte Linux 64-bit `struct msghdr` at `msghdr-addr` (zero alloc).
 #[inline(always)]
 linux-write-msghdr: I64 -> U64 -> U32 -> U64 -> U64 -> U64 -> U64 -> I32 -> [MVar] Unit
-linux-write-msghdr msghdr-addr name-ptr name-len iov-ptr iov-len ctrl-ptr ctrl-len msg-flags = do
+linux-write-msghdr msghdr-addr name-ptr name-len iov-ptr len ctrl-ptr ctrl-len msg-flags = do
   _ <- raw-store-u64 msghdr-addr name-ptr
   _ <- raw-store-u64 (wrapping-add-i64 msghdr-addr 8) (u32-to-u64 name-len)
   _ <- raw-store-u64 (wrapping-add-i64 msghdr-addr 16) iov-ptr
-  _ <- raw-store-u64 (wrapping-add-i64 msghdr-addr 24) iov-len
+  _ <- raw-store-u64 (wrapping-add-i64 msghdr-addr 24) len
   _ <- raw-store-u64 (wrapping-add-i64 msghdr-addr 32) ctrl-ptr
   _ <- raw-store-u64 (wrapping-add-i64 msghdr-addr 40) ctrl-len
   raw-store-u64 (wrapping-add-i64 msghdr-addr 48) (u32-to-u64 (wrapping-i32-to-u32 msg-flags))
@@ -464,8 +465,8 @@ linux-reactor-from-raw-rings fd sq-ptr sq-h-off sq-t-off sq-cnt sq-arr-off sqes 
   let cq-m = wrapping-sub-u32 cq-cnt 1
   _ <- raw-store-u32 (wrapping-add-i64 st-ptr st-off-pending) 0
   _ <- raw-store-u32 (wrapping-add-i64 st-ptr st-off-single-mmap) 1
-  _ <- atomic-store-relaxed-i64 (wrapping-add-i64 st-ptr st-off-sq-tail-pub) 0
-  _ <- atomic-store-relaxed-i64 (wrapping-add-i64 st-ptr st-off-cq-head-pub) 0
+  _ <- store-relaxed-i64 (wrapping-add-i64 st-ptr st-off-sq-tail-pub) 0
+  _ <- store-relaxed-i64 (wrapping-add-i64 st-ptr st-off-cq-head-pub) 0
   _ <- raw-store-u32 (wrapping-add-i64 st-ptr st-off-destroyed) 0
   _ <- init-sq-array (wrapping-add-i64 sq-ptr (u32-to-i64 sq-arr-off)) sq-cnt 0
   LinuxReactor fd sq-ptr sq-h-off sq-t-off sq-m sq-cnt sq-arr-off sqes cq-ptr cq-h-off cq-t-off cq-m cq-cnt cqes-o 0 0 0 st-ptr
@@ -476,20 +477,20 @@ try-io-uring-setup entries params-addr = do
   _ <- zero-u64-words params-addr 15
   let preferred = wrapping-i64-to-u32 (bit-or-i64 (bit-or-i64 ioring-setup-single-issuer ioring-setup-defer-taskrun) ioring-setup-coop-taskrun)
   _ <- raw-store-u32 (wrapping-add-i64 params-addr 8) preferred
-  fd0 <- sys-io-uring-setup (u32-to-i64 entries) params-addr
-  case not (io-is-err fd0) || ne-i64 (io-errno fd0) errno-einval of
+  fd0 <- io-uring-setup (u32-to-i64 entries) params-addr
+  case not (linux/is-err fd0) || ne-i64 (errno fd0) errno-einval of
     True -> fd0
     False -> do
       -- Fallback 1: `IORING_SETUP_COOP_TASKRUN` only (Linux 5.19+)
       _ <- zero-u64-words params-addr 15
       _ <- raw-store-u32 (wrapping-add-i64 params-addr 8) (wrapping-i64-to-u32 ioring-setup-coop-taskrun)
-      fd1 <- sys-io-uring-setup (u32-to-i64 entries) params-addr
-      case not (io-is-err fd1) || ne-i64 (io-errno fd1) errno-einval of
+      fd1 <- io-uring-setup (u32-to-i64 entries) params-addr
+      case not (linux/is-err fd1) || ne-i64 (errno fd1) errno-einval of
         True -> fd1
         False -> do
           -- Fallback 2: baseline flags = 0 (Linux 5.1+)
           _ <- zero-u64-words params-addr 15
-          sys-io-uring-setup (u32-to-i64 entries) params-addr
+          io-uring-setup (u32-to-i64 entries) params-addr
 
 -- | Create a new Linux `io_uring` reactor with `entries` SQ slots (power of
 -- two, e.g. 256..4096). Uses `IORING_SETUP_SINGLE_ISSUER |
@@ -508,7 +509,7 @@ linux-reactor-new entries =
           let state-ptr = wrapping-u64-to-i64 state-u64
           let params-addr = wrapping-add-i64 state-ptr st-off-scratch
           fd-rc <- try-io-uring-setup entries params-addr
-          case io-is-err fd-rc of
+          case linux/is-err fd-rc of
             True -> do
               _ <- engine-dma-free state-u64 state-slab-bytes
               Err (linux-errno-to-io-error fd-rc)
@@ -540,34 +541,34 @@ linux-reactor-new entries =
               let sqes-sz = wrapping-mul-u64 (u32-to-u64 sq-entries) 64
               let prot = bit-or-i64 prot-read prot-write
               let mflags = bit-or-i64 map-shared map-populate
-              sq-ptr <- sys-mmap 0 (wrapping-u64-to-i64 sq-ring-sz) prot mflags fd-rc ioring-off-sq-ring
-              case io-is-err sq-ptr of
+              sq-ptr <- mmap 0 (wrapping-u64-to-i64 sq-ring-sz) prot mflags fd-rc ioring-off-sq-ring
+              case linux/is-err sq-ptr of
                 True -> do
-                  _ <- sys-close fd-rc
+                  _ <- close fd-rc
                   _ <- engine-dma-free state-u64 state-slab-bytes
                   Err (linux-errno-to-io-error sq-ptr)
                 False -> do
-                  cq-ptr <- if single-mmap then sq-ptr else sys-mmap 0 (wrapping-u64-to-i64 cq-ring-sz) prot mflags fd-rc ioring-off-cq-ring
-                  case io-is-err cq-ptr of
+                  cq-ptr <- if single-mmap then sq-ptr else mmap 0 (wrapping-u64-to-i64 cq-ring-sz) prot mflags fd-rc ioring-off-cq-ring
+                  case linux/is-err cq-ptr of
                     True -> do
-                      _ <- sys-munmap sq-ptr (wrapping-u64-to-i64 sq-ring-sz)
-                      _ <- sys-close fd-rc
+                      _ <- munmap sq-ptr (wrapping-u64-to-i64 sq-ring-sz)
+                      _ <- close fd-rc
                       _ <- engine-dma-free state-u64 state-slab-bytes
                       Err (linux-errno-to-io-error cq-ptr)
                     False -> do
-                      sqes-ptr <- sys-mmap 0 (wrapping-u64-to-i64 sqes-sz) prot mflags fd-rc ioring-off-sqes
-                      case io-is-err sqes-ptr of
+                      sqes-ptr <- mmap 0 (wrapping-u64-to-i64 sqes-sz) prot mflags fd-rc ioring-off-sqes
+                      case linux/is-err sqes-ptr of
                         True -> do
-                          _ <- if single-mmap then 0 else sys-munmap cq-ptr (wrapping-u64-to-i64 cq-ring-sz)
-                          _ <- sys-munmap sq-ptr (wrapping-u64-to-i64 sq-ring-sz)
-                          _ <- sys-close fd-rc
+                          _ <- if single-mmap then 0 else munmap cq-ptr (wrapping-u64-to-i64 cq-ring-sz)
+                          _ <- munmap sq-ptr (wrapping-u64-to-i64 sq-ring-sz)
+                          _ <- close fd-rc
                           _ <- engine-dma-free state-u64 state-slab-bytes
                           Err (linux-errno-to-io-error sqes-ptr)
                         False -> do
                           _ <- raw-store-u32 (wrapping-add-i64 state-ptr st-off-pending) 0
                           _ <- raw-store-u32 (wrapping-add-i64 state-ptr st-off-single-mmap) (if single-mmap then 1 else 0)
-                          _ <- atomic-store-relaxed-i64 (wrapping-add-i64 state-ptr st-off-sq-tail-pub) 0
-                          _ <- atomic-store-relaxed-i64 (wrapping-add-i64 state-ptr st-off-cq-head-pub) 0
+                          _ <- store-relaxed-i64 (wrapping-add-i64 state-ptr st-off-sq-tail-pub) 0
+                          _ <- store-relaxed-i64 (wrapping-add-i64 state-ptr st-off-cq-head-pub) 0
                           _ <- raw-store-u32 (wrapping-add-i64 state-ptr st-off-destroyed) 0
                           _ <- init-sq-array (wrapping-add-i64 sq-ptr (u32-to-i64 sq-arr-off)) sq-entries 0
                           Ok (LinuxReactor ring-fd sq-ptr sq-head-off sq-tail-off sq-mask sq-entries sq-arr-off sqes-ptr cq-ptr cq-head-off cq-tail-off cq-mask cq-entries cqes-off sq-ring-sz cq-ring-sz sqes-sz state-ptr)
@@ -584,10 +585,10 @@ linux-reactor-destroy rx =
         False -> do
           single-mmap <- ne-u32 (raw-load-u32 (wrapping-add-i64 rx.state-ptr st-off-single-mmap)) 0
           _ <- raw-store-u32 (wrapping-add-i64 rx.state-ptr st-off-destroyed) 1
-          _ <- if ne-i64 rx.sqes-ptr 0 && gt-u64 rx.sqes-size 0 then sys-munmap rx.sqes-ptr (wrapping-u64-to-i64 rx.sqes-size) else 0
-          _ <- if not single-mmap && ne-i64 rx.cq-ring-ptr 0 && gt-u64 rx.cq-ring-size 0 then sys-munmap rx.cq-ring-ptr (wrapping-u64-to-i64 rx.cq-ring-size) else 0
-          _ <- if ne-i64 rx.sq-ring-ptr 0 && gt-u64 rx.sq-ring-size 0 then sys-munmap rx.sq-ring-ptr (wrapping-u64-to-i64 rx.sq-ring-size) else 0
-          _ <- if ge-i32 rx.ring-fd 0 then sys-close (i32-to-i64 rx.ring-fd) else 0
+          _ <- if ne-i64 rx.sqes-ptr 0 && gt-u64 rx.sqes-size 0 then munmap rx.sqes-ptr (wrapping-u64-to-i64 rx.sqes-size) else 0
+          _ <- if not single-mmap && ne-i64 rx.cq-ring-ptr 0 && gt-u64 rx.cq-ring-size 0 then munmap rx.cq-ring-ptr (wrapping-u64-to-i64 rx.cq-ring-size) else 0
+          _ <- if ne-i64 rx.sq-ring-ptr 0 && gt-u64 rx.sq-ring-size 0 then munmap rx.sq-ring-ptr (wrapping-u64-to-i64 rx.sq-ring-size) else 0
+          _ <- if ge-i32 rx.ring-fd 0 then close (i32-to-i64 rx.ring-fd) else 0
           _ <- engine-dma-free (wrapping-i64-to-u64 rx.state-ptr) state-slab-bytes
           ()
 
@@ -602,7 +603,7 @@ linux-reactor-register-files rx fds-ptr nr-fds =
   case lt-i32 rx.ring-fd 0 || eq-i64 fds-ptr 0 || eq-u32 nr-fds 0 of
     True -> IoOther
     False -> do
-      rc <- sys-io-uring-register (i32-to-i64 rx.ring-fd) ioring-register-files fds-ptr (u32-to-i64 nr-fds)
+      rc <- io-uring-register (i32-to-i64 rx.ring-fd) ioring-register-files fds-ptr (u32-to-i64 nr-fds)
       linux-errno-to-io-error rc
 
 -- | Hand buffer `bid` (`[buf-addr, buf-addr + buf-len)`) back to the provided
@@ -625,11 +626,11 @@ linux-pbuf-ring-recycle ring-addr ring-entries buf-addr buf-len bid = do
   raw-store-u64 entry buf-addr
   raw-store-u32 (wrapping-add-i64 entry 8) buf-len
   if eq-u32 idx 0 then do
-      atomic-fence-release
+      fence-release
       raw-store-u32 tail-addr (bit-or-u32 (u16-to-u32 bid) next)
     else do
       raw-store-u32 (wrapping-add-i64 entry 12) (u16-to-u32 bid)
-      atomic-fence-release
+      fence-release
       raw-store-u32 tail-addr (bit-or-u32 (bit-and-u32 w0 65535) next)
 
 -- | Allocate a page-aligned `io_uring_buf_ring` of `ring-entries` 16-byte
@@ -653,7 +654,7 @@ linux-reactor-register-pbuf-ring rx pool bgid ring-entries =
         filled <- dma-pool-fill-pbuf-ring pool ring-addr ring-entries
         -- Publish `io_uring_buf_ring.tail` (U16 at offset +14) with release barrier.
         -- Entry 0's +12 holds `bid = 0` (U16) and +14 holds `tail` (U16).
-        _ <- atomic-fence-release
+        _ <- fence-release
         let tail-u32 = wrapping-shl-u32 (bit-and-u32 filled 65535) 16
         _ <- raw-store-u32 (wrapping-add-i64 ring-addr 12) tail-u32
         -- Populate 40-byte `struct io_uring_buf_reg` in reactor scratch area:
@@ -665,8 +666,8 @@ linux-reactor-register-pbuf-ring rx pool bgid ring-entries =
         _ <- raw-store-u64 (wrapping-add-i64 reg-addr 16) 0
         _ <- raw-store-u64 (wrapping-add-i64 reg-addr 24) 0
         _ <- raw-store-u64 (wrapping-add-i64 reg-addr 32) 0
-        rc <- sys-io-uring-register (i32-to-i64 rx.ring-fd) ioring-register-pbuf-ring reg-addr 1
-        case io-is-err rc of
+        rc <- io-uring-register (i32-to-i64 rx.ring-fd) ioring-register-pbuf-ring reg-addr 1
+        case linux/is-err rc of
           True -> do
             _ <- engine-dma-free ring-u64 ring-bytes
             Err (linux-errno-to-io-error rc)
@@ -686,7 +687,7 @@ linux-reactor-unregister-pbuf-ring rx ring-addr bgid ring-entries =
       _ <- raw-store-u64 (wrapping-add-i64 reg-addr 16) 0
       _ <- raw-store-u64 (wrapping-add-i64 reg-addr 24) 0
       _ <- raw-store-u64 (wrapping-add-i64 reg-addr 32) 0
-      rc <- sys-io-uring-register (i32-to-i64 rx.ring-fd) ioring-unregister-pbuf-ring reg-addr 1
+      rc <- io-uring-register (i32-to-i64 rx.ring-fd) ioring-unregister-pbuf-ring reg-addr 1
       let ring-bytes0 = wrapping-shl-u64 (u32-to-u64 ring-entries) 4
       let ring-bytes = if lt-u64 ring-bytes0 4096 then 4096 else ring-bytes0
       _ <- if ne-i64 ring-addr 0 then engine-dma-free (wrapping-i64-to-u64 ring-addr) ring-bytes else IoOk
@@ -723,7 +724,7 @@ sq-enqueue rx opcode flags ioprio fd off addr len op-flags user-data buf-idx per
       let head-addr = wrapping-add-i64 rx.sq-ring-ptr (u32-to-i64 rx.sq-head-off)
       let tail-addr = wrapping-add-i64 rx.sq-ring-ptr (u32-to-i64 rx.sq-tail-off)
       head <- raw-load-u32 head-addr
-      _ <- atomic-fence-acquire
+      _ <- fence-acquire
       tail <- raw-load-u32 tail-addr
       let inflight = wrapping-sub-u32 tail head
       case ge-u32 inflight rx.sq-entries of
@@ -737,9 +738,9 @@ sq-enqueue rx opcode flags ioprio fd off addr len op-flags user-data buf-idx per
           let next-tail = wrapping-add-u32 tail 1
           -- Release fence before writing the 32-bit kernel SQ tail, plus release-store
           -- of the 64-bit aligned shadow tail in the reactor state slab.
-          _ <- atomic-fence-release
+          _ <- fence-release
           _ <- raw-store-u32 tail-addr next-tail
-          _ <- atomic-store-release-i64 (wrapping-add-i64 rx.state-ptr st-off-sq-tail-pub) (u32-to-i64 next-tail)
+          _ <- store-release-i64 (wrapping-add-i64 rx.state-ptr st-off-sq-tail-pub) (u32-to-i64 next-tail)
           let pend-addr = wrapping-add-i64 rx.state-ptr st-off-pending
           cur-pend <- raw-load-u32 pend-addr
           _ <- raw-store-u32 pend-addr (wrapping-add-u32 cur-pend 1)
@@ -888,15 +889,15 @@ linux-reactor-reap-cqes rx out-cqes-addr max-cqes =
       let tail-addr = wrapping-add-i64 rx.cq-ring-ptr (u32-to-i64 rx.cq-tail-off)
       head <- raw-load-u32 head-addr
       tail <- raw-load-u32 tail-addr
-      _ <- atomic-fence-acquire
+      _ <- fence-acquire
       reaped <- reap-cqe-loop rx head tail out-cqes-addr max-cqes 0
       case eq-u32 reaped 0 of
         True -> 0
         False -> do
           let next-head = wrapping-add-u32 head reaped
-          _ <- atomic-fence-release
+          _ <- fence-release
           _ <- raw-store-u32 head-addr next-head
-          _ <- atomic-store-release-i64 (wrapping-add-i64 rx.state-ptr st-off-cq-head-pub) (u32-to-i64 next-head)
+          _ <- store-release-i64 (wrapping-add-i64 rx.state-ptr st-off-cq-head-pub) (u32-to-i64 next-head)
           reaped
 
 -- | Batched reactor tick: submits all pending SQEs and waits for at least
@@ -914,9 +915,9 @@ linux-reactor-tick rx min-complete out-cqes-addr max-cqes =
       enter-rc <- case need-enter of
         True ->
           let flags = if gt-u32 min-complete 0 then ioring-enter-getevents else 0 in
-          sys-io-uring-enter (i32-to-i64 rx.ring-fd) (u32-to-i64 pending) (u32-to-i64 min-complete) flags 0 0
+          io-uring-enter (i32-to-i64 rx.ring-fd) (u32-to-i64 pending) (u32-to-i64 min-complete) flags 0 0
         False -> 0
-      case io-is-err enter-rc && not (io-is-interrupted enter-rc) of
+      case linux/is-err enter-rc && not (is-interrupted enter-rc) of
         True -> wrapping-i64-to-i32 enter-rc
         False -> do
           _ <- if ge-i64 enter-rc 0 then raw-store-u32 pend-addr 0 else ()
@@ -939,20 +940,20 @@ linux-tcp-listen-reuseport port backlog = do
       let sa-addr = wrapping-add-i64 scratch 16
       _ <- raw-store-u32 one-addr 1
       _ <- linux-write-sockaddr-in-any sa-addr port
-      let stype = bit-or-i64 (bit-or-i64 sock-stream sock-nonblock) sock-cloexec
-      fd <- sys-socket af-inet stype 0
-      res <- case io-is-err fd of
+      let stype = bit-or-i64 (bit-or-i64 stream nonblock) cloexec
+      fd <- socket af-inet stype 0
+      res <- case linux/is-err fd of
         True -> Err (linux-errno-to-io-error fd)
         False -> do
-          r1 <- sys-setsockopt fd sol-socket so-reuseaddr one-addr 4
-          r2 <- sys-setsockopt fd sol-socket so-reuseport one-addr 4
-          r3 <- sys-setsockopt fd ipproto-tcp tcp-nodelay one-addr 4
-          r4 <- sys-bind fd sa-addr 16
-          r5 <- if io-is-err r4 then r4 else sys-listen fd (i32-to-i64 backlog)
-          case io-is-err r1 || io-is-err r2 || io-is-err r3 || io-is-err r4 || io-is-err r5 of
+          r1 <- setsockopt fd sol-socket so-reuseaddr one-addr 4
+          r2 <- setsockopt fd sol-socket so-reuseport one-addr 4
+          r3 <- setsockopt fd ipproto-tcp tcp-nodelay one-addr 4
+          r4 <- bind fd sa-addr 16
+          r5 <- if linux/is-err r4 then r4 else listen fd (i32-to-i64 backlog)
+          case linux/is-err r1 || linux/is-err r2 || linux/is-err r3 || linux/is-err r4 || linux/is-err r5 of
             True -> do
-              let err-rc = if io-is-err r4 then r4 else if io-is-err r5 then r5 else if io-is-err r2 then r2 else if io-is-err r1 then r1 else r3
-              _ <- sys-close fd
+              let err-rc = if linux/is-err r4 then r4 else if linux/is-err r5 then r5 else if linux/is-err r2 then r2 else if linux/is-err r1 then r1 else r3
+              _ <- close fd
               Err (linux-errno-to-io-error err-rc)
             False -> Ok (fd-of (wrapping-i64-to-i32 fd))
       _ <- engine-dma-free scratch-u64 4096
@@ -971,20 +972,20 @@ linux-udp-bind-reuseport-gro port = do
       let sa-addr = wrapping-add-i64 scratch 16
       _ <- raw-store-u32 one-addr 1
       _ <- linux-write-sockaddr-in-any sa-addr port
-      let stype = bit-or-i64 (bit-or-i64 sock-dgram sock-nonblock) sock-cloexec
-      fd <- sys-socket af-inet stype 0
-      res <- case io-is-err fd of
+      let stype = bit-or-i64 (bit-or-i64 dgram nonblock) cloexec
+      fd <- socket af-inet stype 0
+      res <- case linux/is-err fd of
         True -> Err (linux-errno-to-io-error fd)
         False -> do
-          r1 <- sys-setsockopt fd sol-socket so-reuseaddr one-addr 4
-          r2 <- sys-setsockopt fd sol-socket so-reuseport one-addr 4
+          r1 <- setsockopt fd sol-socket so-reuseaddr one-addr 4
+          r2 <- setsockopt fd sol-socket so-reuseport one-addr 4
           -- Best-effort `UDP_GRO` enablement (requires Linux 5.0+); bind is mandatory.
-          _ <- sys-setsockopt fd sol-udp udp-gro one-addr 4
-          r3 <- sys-bind fd sa-addr 16
-          case io-is-err r1 || io-is-err r2 || io-is-err r3 of
+          _ <- setsockopt fd sol-udp udp-gro one-addr 4
+          r3 <- bind fd sa-addr 16
+          case linux/is-err r1 || linux/is-err r2 || linux/is-err r3 of
             True -> do
-              let err-rc = if io-is-err r3 then r3 else if io-is-err r2 then r2 else r1
-              _ <- sys-close fd
+              let err-rc = if linux/is-err r3 then r3 else if linux/is-err r2 then r2 else r1
+              _ <- close fd
               Err (linux-errno-to-io-error err-rc)
             False -> Ok (fd-of (wrapping-i64-to-i32 fd))
       _ <- engine-dma-free scratch-u64 4096
@@ -1040,7 +1041,7 @@ linux-attach-quic-cid-ebpf sock-fd num-cores =
           -- 16-byte Linux `struct sock_fprog { u16 len; u8 pad[6]; struct sock_filter *filter; }`
           _ <- raw-store-u64 scratch (u32-to-u64 insns)
           _ <- raw-store-u64 (wrapping-add-i64 scratch 8) (wrapping-i64-to-u64 prog-addr)
-          rc <- sys-setsockopt (i32-to-i64 sock-fd.fd-raw) sol-socket so-attach-reuseport-cbpf scratch 16
+          rc <- setsockopt (i32-to-i64 sock-fd.fd-raw) sol-socket so-attach-reuseport-cbpf scratch 16
           _ <- engine-dma-free scratch-u64 4096
           linux-errno-to-io-error rc
 
@@ -1057,6 +1058,6 @@ linux-attach-reuseport-ebpf-fd sock-fd bpf-prog-fd =
         False -> do
           let scratch = wrapping-u64-to-i64 scratch-u64
           _ <- raw-store-u32 scratch (wrapping-i32-to-u32 bpf-prog-fd.fd-raw)
-          rc <- sys-setsockopt (i32-to-i64 sock-fd.fd-raw) sol-socket so-attach-reuseport-ebpf scratch 4
+          rc <- setsockopt (i32-to-i64 sock-fd.fd-raw) sol-socket so-attach-reuseport-ebpf scratch 4
           _ <- engine-dma-free scratch-u64 4096
           linux-errno-to-io-error rc

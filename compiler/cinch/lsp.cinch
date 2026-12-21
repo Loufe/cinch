@@ -16,9 +16,13 @@
 --   - textDocument/completion
 --   - textDocument/semanticTokens/full
 
+import data/list as list
+import data/char as char
+import data/bytes as bytes
+import data/string as string
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import algebra/semigroup
-import cinch/ast (Program, Module, Decl, TypeExpr, TypeParam, module-decls, module-name-index, decls-of, type-args-of, type-bounds-of,
+import cinch/ast (Program, Module, Decl, Expr, TypeParam, module-decls, module-name-index, decls-of, type-args-of, type-bounds-of,
                   DSig, DFun, DData, DRecord, DCodata, DEffect, DClass, DInstance, DForeign, DPrim, DOpaque, DRefine, DProp, DTypeFamily, DDataFamily, DDataInstance, DProof, DSpec, DCorec, DMachine, DContract, DMethod, DLaw,
                   TName, TIndex, TNegate, TIndexLambda, TProj, TInfix, TRefined, TApp, TFun, TFunEff, TUsageArrow, TRow, TTuple, TList, TStrLit, TSigma, TExists, TForall, TQuantifier, TQuantifiersEnd, TNoKind, TUsing, TUnmodeled)
 import cinch/contracts (interface-headers, interface-fixity-headers)
@@ -50,21 +54,21 @@ import cinch/type/syntax (Quant)
 import cinch/type/pretty (display-type-text)
 import cinch/type (Scheme, Requirement, scheme-params, scheme-requirements, scheme-body)
 import data/bool
-import data/bytes (bytes-compare, bytes-copy-range, bytes-get, bytes-len, bytes-new)
-import data/char (char-code, char-from-code, is-ascii-alpha, is-ascii-digit)
+import data/bytes (compare, copy-range, get, len, new)
+import data/char (code, from-code, is-ascii-alpha, is-ascii-digit)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-delete)
 import data/list (foldl, map, reverse, sort-by, any, filter, lookup, nth)
 import data/machine (eq-u64)
-import data/nat (nat-from-int, nat-to-int, saturating-sub)
+import data/nat (from-int, to-int, saturating-sub)
 import data/option (Option, Some, None)
 import data/ordering (Ordering, LT, EQ, GT)
 import data/path (path-dirname, path-from-string, path-join, path-to-string)
 import data/result (Result, Ok, Err)
-import data/string (empty-string, pack, string-char-at, string-compare, string-concat, string-concat-all, string-from-bytes, string-from-u64, string-join, string-length, string-slice, string-to-bytes, unpack)
+import data/string (empty, pack, char-at, compare, concat, concat-all, from-bytes, from-u64, join, length, slice, to-bytes, unpack)
 import effect/fs (fs-read)
 import effect/process (command, process-run)
 import prim/machine (lt-i64)
-import text/lex (Span, span-start, span-end, span-line, span-col, LToken, lt-span, lt-token, lt-virtual,
+import text/lex (Span, span-start, span-end, line, span-col, LToken, lt-span, lt-token, lt-virtual,
                  Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TWord, TPunct, TAttr, TInnerAttr, TColon, TQualSlash, TProjDot, TOpticDot, TLArrowOpt, TPrimFrag, TTickName, TTickType, TEOF,
                  Lexed, LexedTokens, LexedFail, lex-source)
 import text/parse (ParseOutcome, Parsed, Failed, ParseErrorBundle, ParseError, EFail, EUnexpected, bundle-errors, error-span, error-messages, render-item)
@@ -115,19 +119,19 @@ data SemTok = {
 data LspState = {
   lsp-root-uri: String,
   lsp-root-path: String,
-  lsp-interfaces: List LoadedInterface,
+  lsp-interfaces: list/List LoadedInterface,
   lsp-explicit-ifaces: Bool,
-  lsp-docs: List (String, String),
-  lsp-diags: List LspDiag,
-  lsp-goals: List LocatedGoal,
-  lsp-defs: List SymDef,
+  lsp-docs: list/List (String, String),
+  lsp-diags: list/List LspDiag,
+  lsp-goals: list/List LocatedGoal,
+  lsp-defs: list/List SymDef,
   lsp-schemes: HashMap String String,
   lsp-fingerprints: HashMap String (String, String),
-  lsp-machines: List McMachineReport,
+  lsp-machines: list/List McMachineReport,
   lsp-shutdown: Bool,
 
 }
-empty-lsp-state: List LoadedInterface -> Bool -> LspState
+empty-lsp-state: list/List LoadedInterface -> Bool -> LspState
 empty-lsp-state ifaces explicit =
   LspState "" "" ifaces explicit [] [] [] [] hash-map-empty hash-map-empty [] False
 
@@ -145,7 +149,7 @@ json-str key doc = case json-get key doc of
 
 json-nat: String -> Json -> Option Nat
 json-nat key doc = case json-get key doc of
-  Some (JNum n) -> if 0 <= n then Some (nat-from-int n) else None
+  Some (JNum n) -> if 0 <= n then Some (from-int n) else None
   other -> None
 
 json-last-change-text: Json -> Option String
@@ -175,19 +179,19 @@ error-response id-opt code msg =
 
 hex-digit-val: Char -> Option Nat
 hex-digit-val c =
-  let code = char-code c in
+  let code = char/code c in
   if code >= 48 && code <= 57 then Some (code - 48)
   else if code >= 65 && code <= 70 then Some (code - 55)
   else if code >= 97 && code <= 102 then Some (code - 87)
   else None
 
-percent-decode-chars: List Char -> List Char -> List Char
+percent-decode-chars: list/List Char -> list/List Char -> list/List Char
 percent-decode-chars cs acc = case cs of
   [] -> reverse acc
-  c : h1 : h2 : rest | char-code c == 37 ->
+  c : h1 : h2 : rest | char/code c == 37 ->
     case (hex-digit-val h1, hex-digit-val h2) of
       (Some v1, Some v2) ->
-        case char-from-code (v1 * 16 + v2) of
+        case from-code (v1 * 16 + v2) of
           Some decoded -> percent-decode-chars rest (decoded : acc)
           None -> percent-decode-chars rest (h2 : h1 : c : acc)
       other -> percent-decode-chars (h1 : h2 : rest) (c : acc)
@@ -196,11 +200,11 @@ percent-decode-chars cs acc = case cs of
 strip-query-frag: String -> String
 strip-query-frag s = strip-qf-chars (unpack s) []
 
-strip-qf-chars: List Char -> List Char -> String
+strip-qf-chars: list/List Char -> list/List Char -> String
 strip-qf-chars cs acc = case cs of
   [] -> pack (reverse acc)
   c : rest ->
-    let code = char-code c in
+    let code = char/code c in
     if code == 63 || code == 35 then pack (reverse acc)
     else strip-qf-chars rest (c : acc)
 
@@ -218,27 +222,27 @@ trim-leading-slash s =
 #[diverges]
 trim-trailing-slash: String -> String
 trim-trailing-slash s =
-  if string-ends-with "/" s && string-length s > 0 then
-    trim-trailing-slash (string-take (nat-to-u64-clamped (saturating-sub (string-length s) 1)) s)
+  if string-ends-with "/" s && length s > 0 then
+    trim-trailing-slash (string-take (nat-to-u64-clamped (saturating-sub (length s) 1)) s)
   else s
 
 last-path-segment: String -> String
 last-path-segment path = last-seg-chars (unpack path) []
 
-last-seg-chars: List Char -> List Char -> String
+last-seg-chars: list/List Char -> list/List Char -> String
 last-seg-chars cs cur = case cs of
   [] -> pack (reverse cur)
   c : rest ->
-    if char-code c == 47 then last-seg-chars rest []
+    if char/code c == 47 then last-seg-chars rest []
     else last-seg-chars rest (c : cur)
 
 key-of-uri: LspState -> String -> String
 key-of-uri st uri =
   let path = uri-to-path uri
       root = trim-trailing-slash (st.lsp-root-path)
-  in if string-length root > 0 && string-starts-with root path then
-    let rest = string-drop (nat-to-u64-clamped (string-length root)) path in
-    if string-length rest == 0 then last-path-segment path
+  in if length root > 0 && string-starts-with root path then
+    let rest = string-drop (nat-to-u64-clamped (length root)) path in
+    if length rest == 0 then last-path-segment path
     else if string-starts-with "/" rest then trim-leading-slash rest
     else last-path-segment path
   else last-path-segment path
@@ -246,8 +250,8 @@ key-of-uri st uri =
 uri-of-key: LspState -> String -> String
 uri-of-key st key =
   let root = trim-trailing-slash (st.lsp-root-uri) in
-  if string-length root == 0 then string-concat "file:///" (trim-leading-slash key)
-  else string-concat-all [root, "/", trim-leading-slash key]
+  if length root == 0 then concat "file:///" (trim-leading-slash key)
+  else concat-all [root, "/", trim-leading-slash key]
 
 -- ----------------------------------------------------------- stdio framing
 
@@ -256,32 +260,32 @@ read-header-line: Bytes -> Bytes -> List String -> [IO] Option String
 read-header-line nl cr acc = case ioRead 1 of
   None -> case acc of
     [] -> None
-    _ : _ -> Some (string-concat-all (reverse acc))
+    _ : _ -> Some (concat-all (reverse acc))
   Some chunk ->
-    if bytes-compare chunk nl == 0 then Some (string-concat-all (reverse acc))
-    else if bytes-compare chunk cr == 0 then read-header-line nl cr acc
-    else case string-from-bytes chunk of
+    if compare chunk nl == 0 then Some (concat-all (reverse acc))
+    else if compare chunk cr == 0 then read-header-line nl cr acc
+    else case from-bytes chunk of
       Some piece -> read-header-line nl cr (piece : acc)
       None -> read-header-line nl cr acc
 
-concat-byte-chunks: List Bytes -> Bytes
+concat-byte-chunks: list/List Bytes -> Bytes
 concat-byte-chunks chunks =
   let total = sum-chunk-lens chunks 0
-      buf = bytes-new total
+      buf = new total
   in copy-chunks-into chunks 0 buf
 
-sum-chunk-lens: List Bytes -> Nat -> Nat
+sum-chunk-lens: list/List Bytes -> Nat -> Nat
 sum-chunk-lens chunks acc = case chunks of
   [] -> acc
-  c : rest -> sum-chunk-lens rest (acc + bytes-len c)
+  c : rest -> sum-chunk-lens rest (acc + bytes/len c)
 
-copy-chunks-into: List Bytes -> Nat -> Bytes -> Bytes
+copy-chunks-into: list/List Bytes -> Nat -> Bytes -> Bytes
 copy-chunks-into chunks offset buf = case chunks of
   [] -> buf
   c : rest ->
-    let n = bytes-len c in
-    if offset + n <= bytes-len buf && n <= bytes-len c then
-      let _ = bytes-copy-range buf c offset 0 n in
+    let n = bytes/len c in
+    if offset + n <= bytes/len buf && n <= bytes/len c then
+      let _ = copy-range buf c offset 0 n in
       copy-chunks-into rest (offset + n) buf
     else buf
 
@@ -292,7 +296,7 @@ read-exact-bytes remaining acc =
   else case ioRead remaining of
     None -> None
     Some chunk ->
-      let got = bytes-len chunk in
+      let got = bytes/len chunk in
       if got == 0 then None
       else if got >= remaining then Some (concat-byte-chunks (reverse (chunk : acc)))
       else read-exact-bytes (saturating-sub remaining got) (chunk : acc)
@@ -302,7 +306,7 @@ read-headers: Bytes -> Bytes -> Option Nat -> [IO] Option (Option Nat)
 read-headers nl cr len-opt = case read-header-line nl cr [] of
   None -> None
   Some line ->
-    if string-length line == 0 then Some len-opt
+    if length line == 0 then Some len-opt
     else
       let lower = string-downcase-ascii line in
       if string-starts-with "content-length:" lower then
@@ -319,7 +323,7 @@ read-lsp-frame nl cr = case read-headers nl cr None of
 write-lsp-frame: Json -> [IO] Unit
 write-lsp-frame payload =
   let body = canonical-bytes payload
-      header = string-to-bytes (string-concat-all ["Content-Length: ", nat-to-string (bytes-len body), "\r\n\r\n"])
+      header = to-bytes (concat-all ["Content-Length: ", nat-to-string (bytes/len body), "\r\n\r\n"])
       frame = concat-byte-chunks [header, body]
   in case ioWrite frame of _ -> ()
 
@@ -332,14 +336,14 @@ write-lsp-frames frames = case frames of
 
 -- ------------------------------------------------------ document store ops
 
-upsert-doc: String -> String -> List (String, String) -> List (String, String)
+upsert-doc: String -> String -> list/List (String, String) -> list/List (String, String)
 upsert-doc key text docs = case docs of
   [] -> [(key, text)]
   (k, v) : rest ->
     if k == key then (key, text) : rest
     else (k, v) : upsert-doc key text rest
 
-remove-doc: String -> List (String, String) -> List (String, String)
+remove-doc: String -> list/List (String, String) -> list/List (String, String)
 remove-doc key docs = case docs of
   [] -> []
   (k, v) : rest ->
@@ -348,31 +352,31 @@ remove-doc key docs = case docs of
 
 compare-str: String -> String -> Ordering
 compare-str a b =
-  let c = string-compare a b in
+  let c = string/compare a b in
   if lt-i64 c 0 then LT
   else if lt-i64 0 c then GT
   else EQ
 
-sort-docs: List (String, String) -> List (String, String)
+sort-docs: list/List (String, String) -> list/List (String, String)
 sort-docs docs = sort-by (\(a, _) (b, _) -> compare-str a b) docs
 
 -- -------------------------------------------------- bundling & coordinates
 
 count-newlines-bytes: Bytes -> Nat -> Nat -> Nat
 count-newlines-bytes bs idx acc =
-  if idx >= bytes-len bs then acc
+  if idx >= bytes/len bs then acc
   else
-    let next-acc = if bytes-get bs idx == 10 then acc + 1 else acc in
+    let next-acc = if get bs idx == 10 then acc + 1 else acc in
     count-newlines-bytes bs (idx + 1) next-acc
 
-build-bundle-loop: List (String, String) -> Nat -> Nat -> List String -> List FileBand -> (String, List FileBand)
+build-bundle-loop: list/List (String, String) -> Nat -> Nat -> list/List String -> list/List FileBand -> (String, list/List FileBand)
 build-bundle-loop docs cur-line cur-byte pieces bands = case docs of
-  [] -> (string-concat-all (reverse pieces), reverse bands)
+  [] -> (concat-all (reverse pieces), reverse bands)
   (file, text) : rest ->
-    let header = string-concat-all ["-- source: ", file, "\n"]
-        header-len = bytes-len (string-to-bytes header)
-        text-bytes = string-to-bytes text
-        text-len = bytes-len text-bytes
+    let header = concat-all ["-- source: ", file, "\n"]
+        header-len = bytes/len (to-bytes header)
+        text-bytes = to-bytes text
+        text-len = bytes/len text-bytes
         nl-count = count-newlines-bytes text-bytes 0 0
         line-count = nl-count + 1
         band = FileBand file (cur-line + 1) line-count (cur-byte + header-len) (cur-byte + header-len + text-len) text
@@ -381,17 +385,17 @@ build-bundle-loop docs cur-line cur-byte pieces bands = case docs of
         next-byte = cur-byte + header-len + text-len + 2
     in build-bundle-loop rest next-line next-byte (sep : text : header : pieces) (band : bands)
 
-build-bundle: List (String, String) -> (String, List FileBand)
+build-bundle: list/List (String, String) -> (String, list/List FileBand)
 build-bundle docs = build-bundle-loop (sort-docs docs) 1 0 [] []
 
-find-band-for-line: Nat -> List FileBand -> Option FileBand
+find-band-for-line: Nat -> list/List FileBand -> Option FileBand
 find-band-for-line line bands = case bands of
   [] -> None
   b : rest ->
     if line >= b.band-start-line && line < b.band-start-line + b.band-line-count then Some b
     else find-band-for-line line rest
 
-find-band-for-byte: Nat -> List FileBand -> Option FileBand
+find-band-for-byte: Nat -> list/List FileBand -> Option FileBand
 find-band-for-byte off bands = case bands of
   [] -> None
   b : rest ->
@@ -401,9 +405,9 @@ find-band-for-byte off bands = case bands of
 #[diverges]
 byte-offset-to-line-col: Bytes -> Nat -> Nat -> Nat -> Nat -> (Nat, Nat)
 byte-offset-to-line-col bs limit idx line col =
-  if idx >= limit || idx >= bytes-len bs then (line, col)
+  if idx >= limit || idx >= bytes/len bs then (line, col)
   else
-    let b = bytes-get bs idx in
+    let b = get bs idx in
     if b == 10 then byte-offset-to-line-col bs limit (idx + 1) (line + 1) 1
     else
       -- Advance UTF-8 lead bytes only for character column count.
@@ -411,9 +415,9 @@ byte-offset-to-line-col bs limit idx line col =
           next-col = if is-cont then col else col + 1
       in byte-offset-to-line-col bs limit (idx + 1) line next-col
 
-unband-span-start: Span -> List FileBand -> Option (String, Nat, Nat)
+unband-span-start: Span -> list/List FileBand -> Option (String, Nat, Nat)
 unband-span-start sp bands =
-  let raw-line = u64-to-nat-clamped (span-line sp)
+  let raw-line = u64-to-nat-clamped (line sp)
       raw-col = u64-to-nat-clamped (span-col sp)
       start-off = u64-to-nat-clamped (span-start sp)
   in case find-band-for-line raw-line bands of
@@ -421,13 +425,13 @@ unband-span-start sp bands =
     None -> case find-band-for-byte start-off bands of
       Some b ->
         let rel = saturating-sub start-off (b.band-byte-start) in
-        let (l, c) = byte-offset-to-line-col (string-to-bytes (b.band-text)) rel 0 1 1 in
+        let (l, c) = byte-offset-to-line-col (to-bytes (b.band-text)) rel 0 1 1 in
         Some (b.band-file, l, c)
       None -> None
 
-unband-span-range: Span -> List FileBand -> Option (FileBand, Nat, Nat, Nat, Nat)
+unband-span-range: Span -> list/List FileBand -> Option (FileBand, Nat, Nat, Nat, Nat)
 unband-span-range sp bands =
-  let raw-line = u64-to-nat-clamped (span-line sp)
+  let raw-line = u64-to-nat-clamped (line sp)
       col0 = u64-to-nat-clamped (span-col sp)
       raw-col = if col0 == 0 then 1 else col0
       start-off = u64-to-nat-clamped (span-start sp)
@@ -438,12 +442,12 @@ unband-span-range sp bands =
           sc = raw-col
       in if end-off > start-off && end-off >= b.band-byte-start && end-off <= b.band-byte-end then
         let rel-end = saturating-sub end-off (b.band-byte-start) in
-        let (el, ec) = byte-offset-to-line-col (string-to-bytes (b.band-text)) rel-end 0 1 1 in
+        let (el, ec) = byte-offset-to-line-col (to-bytes (b.band-text)) rel-end 0 1 1 in
         Some (b, sl, sc, el, if el == sl && ec <= sc then sc + 1 else ec)
       else Some (b, sl, sc, sl, sc + 1)
     None -> case find-band-for-byte start-off bands of
       Some b ->
-        let bs = string-to-bytes (b.band-text) in
+        let bs = to-bytes (b.band-text) in
         let rel-start = saturating-sub start-off (b.band-byte-start) in
         let rel-end = saturating-sub end-off (b.band-byte-start) in
         let (sl, sc) = byte-offset-to-line-col bs rel-start 0 1 1 in
@@ -453,7 +457,7 @@ unband-span-range sp bands =
 
 -- ---------------------------------------- tactic & proof span expansion
 
-non-virtual-tokens: List LToken -> List LToken
+non-virtual-tokens: list/List LToken -> list/List LToken
 non-virtual-tokens toks = case toks of
   [] -> []
   t : rest ->
@@ -464,25 +468,25 @@ non-virtual-tokens toks = case toks of
 
 token-char-len: Token -> Nat
 token-char-len tok = case tok of
-  TVar s -> string-length s
-  TCon s -> string-length s
-  TOp s -> string-length s
-  TInt s -> string-length s
-  TFloat s -> string-length s
-  TStr b -> case string-from-bytes b of Some s -> string-length s + 2; None -> 2
+  TVar s -> length s
+  TCon s -> length s
+  TOp s -> length s
+  TInt s -> length s
+  TFloat s -> length s
+  TStr b -> case from-bytes b of Some s -> length s + 2; None -> 2
   TChar _ -> 3
-  TWord s -> string-length s
-  TPunct s -> string-length s
-  TAttr s -> string-length s + 3
-  TInnerAttr s -> string-length s + 4
+  TWord s -> length s
+  TPunct s -> length s
+  TAttr s -> length s + 3
+  TInnerAttr s -> length s + 4
   TColon -> 1
   TQualSlash -> 1
   TProjDot -> 1
   TOpticDot -> 2
   TLArrowOpt -> 3
-  TPrimFrag s -> string-length s
-  TTickName s -> string-length s + 1
-  TTickType s -> string-length s + 2
+  TPrimFrag s -> length s
+  TTickName s -> length s + 1
+  TTickType s -> length s + 2
   TEOF -> 0
 
 tok-end-pos: Bytes -> LToken -> (Nat, Nat)
@@ -490,9 +494,9 @@ tok-end-pos bs tok =
   let sp = lt-span tok
       start-off = u64-to-nat-clamped (span-start sp)
       end-off = u64-to-nat-clamped (span-end sp)
-  in if end-off > start-off && end-off <= bytes-len bs then
+  in if end-off > start-off && end-off <= bytes/len bs then
     byte-offset-to-line-col bs end-off 0 1 1
-  else (u64-to-nat-clamped (span-line sp), u64-to-nat-clamped (span-col sp) + token-char-len (lt-token tok))
+  else (u64-to-nat-clamped (line sp), u64-to-nat-clamped (span-col sp) + token-char-len (lt-token tok))
 
 is-tok-var: String -> LToken -> Bool
 is-tok-var wanted t = case lt-token t of TVar s -> s == wanted; other -> False
@@ -520,7 +524,7 @@ is-tactic-arg-start t = case lt-token t of
   TPunct "{" -> True
   other -> False
 
-skip-balanced-delim: String -> String -> Nat -> List LToken -> LToken -> (LToken, List LToken)
+skip-balanced-delim: String -> String -> Nat -> list/List LToken -> LToken -> (LToken, list/List LToken)
 skip-balanced-delim open close depth toks last-tok = case toks of
   [] -> (last-tok, [])
   t : rest ->
@@ -531,11 +535,11 @@ skip-balanced-delim open close depth toks last-tok = case toks of
     else skip-balanced-delim open close depth rest t
 
 #[diverges]
-scan-tactic-step-end: List LToken -> LToken -> (LToken, List LToken)
+scan-tactic-step-end: list/List LToken -> LToken -> (LToken, list/List LToken)
 scan-tactic-step-end toks last-tok = case toks of
   [] -> (last-tok, [])
   t : rest ->
-    if not (eq-u64 (span-line (lt-span t)) (span-line (lt-span last-tok))) then (last-tok, toks)
+    if not (eq-u64 (line (lt-span t)) (line (lt-span last-tok))) then (last-tok, toks)
     else if is-tok-punct "(" t then
       let (end-t, after) = skip-balanced-delim "(" ")" 1 rest t in
       scan-tactic-step-end after end-t
@@ -554,7 +558,7 @@ scan-tactic-step-end toks last-tok = case toks of
     else (last-tok, toks)
 
 #[diverges]
-scan-by-alt-chain: List LToken -> LToken -> LToken
+scan-by-alt-chain: list/List LToken -> LToken -> LToken
 scan-by-alt-chain toks last-tok = case toks of
   [] -> last-tok
   t : rest ->
@@ -563,9 +567,9 @@ scan-by-alt-chain toks last-tok = case toks of
       op : more | is-tok-op "<|>" op -> scan-by-alt-chain more step-end
       other -> step-end
 
-scan-by-from: LToken -> List LToken -> Bytes -> (Nat, Nat, Nat, Nat)
+scan-by-from: LToken -> list/List LToken -> Bytes -> (Nat, Nat, Nat, Nat)
 scan-by-from by-tok after-by bs =
-  let sl = u64-to-nat-clamped (span-line (lt-span by-tok))
+  let sl = u64-to-nat-clamped (line (lt-span by-tok))
       sc = u64-to-nat-clamped (span-col (lt-span by-tok))
   in case after-by of
     brace : rest | is-tok-punct "{" brace ->
@@ -577,12 +581,12 @@ scan-by-from by-tok after-by bs =
       let (el, ec) = tok-end-pos bs end-tok in
       (sl, sc, el, ec)
 
-find-token-at-pos: List LToken -> List LToken -> Nat -> Nat -> Option (List LToken, LToken, List LToken)
+find-token-at-pos: list/List LToken -> list/List LToken -> Nat -> Nat -> Option (list/List LToken, LToken, list/List LToken)
 find-token-at-pos prev toks line col = case toks of
   [] -> None
   t : rest ->
     let sp = lt-span t in
-    if u64-to-nat-clamped (span-line sp) == line && u64-to-nat-clamped (span-col sp) == col then Some (prev, t, rest)
+    if u64-to-nat-clamped (line sp) == line && u64-to-nat-clamped (span-col sp) == col then Some (prev, t, rest)
     else find-token-at-pos (t : prev) rest line col
 
 expand-goal-range: GoalSiteKind -> String -> Nat -> Nat -> Nat -> Nat -> (Nat, Nat, Nat, Nat)
@@ -590,7 +594,7 @@ expand-goal-range site-kind text sl sc el ec = case site-kind of
   SiteProofHole -> (sl, sc, sl, sc + 1)
   SiteValueHole -> (sl, sc, sl, sc + 1)
   other ->
-    let bs = string-to-bytes text in
+    let bs = to-bytes text in
     case lex-source bs of
       LexedFail _ _ -> (sl, sc, el, ec)
       LexedTokens raw ->
@@ -616,22 +620,22 @@ expand-goal-range site-kind text sl sc el ec = case site-kind of
                   else (sl, sc, te, tc)
 
 -- Unband stale evidence line:col messages into workspace file coordinates.
-format-local-pos: Span -> List FileBand -> String
+format-local-pos: Span -> list/List FileBand -> String
 format-local-pos sp bands = case unband-span-start sp bands of
-  Some (_, l, c) -> string-concat-all [nat-to-string l, ":", nat-to-string c]
-  None -> string-concat-all [string-from-u64 (span-line sp), ":", string-from-u64 (span-col sp)]
+  Some (_, l, c) -> concat-all [nat-to-string l, ":", nat-to-string c]
+  None -> concat-all [from-u64 (line sp), ":", from-u64 (span-col sp)]
 
-unband-hyp: List FileBand -> GoalHypothesis -> GoalHypothesis
+unband-hyp: list/List FileBand -> GoalHypothesis -> GoalHypothesis
 unband-hyp bands h = case h.hyp-status of
   HypActive -> h
   HypInvalidated detail orig-opt write-opt ->
     let fresh-detail = case (orig-opt, write-opt) of
           (Some o, Some w) ->
-            string-concat-all ["stale evidence: evidence derived at ", format-local-pos o bands, " is invalidated by the write at ", format-local-pos w bands]
+            concat-all ["stale evidence: evidence derived at ", format-local-pos o bands, " is invalidated by the write at ", format-local-pos w bands]
           other -> detail in
     GoalHypothesis (h.hyp-name) (h.hyp-prop) (h.hyp-kind) (HypInvalidated fresh-detail orig-opt write-opt)
 
-unband-goal: List FileBand -> ProofGoalSnapshot -> Option LocatedGoal
+unband-goal: list/List FileBand -> ProofGoalSnapshot -> Option LocatedGoal
 unband-goal bands snap = case unband-span-range (snap.goal-span) bands of
   None -> None
   Some (b, sl, sc, el, ec) ->
@@ -643,7 +647,7 @@ unband-goal bands snap = case unband-span-range (snap.goal-span) bands of
           (snap.goal-tactic) (snap.goal-steps) (snap.goal-status) in
     Some (LocatedGoal (b.band-file) sl2 sc2 el2 ec2 fixed-snap)
 
-unband-goals: List FileBand -> List ProofGoalSnapshot -> List LocatedGoal
+unband-goals: list/List FileBand -> list/List ProofGoalSnapshot -> list/List LocatedGoal
 unband-goals bands snaps = case snaps of
   [] -> []
   s : rest -> case unband-goal bands s of
@@ -663,67 +667,67 @@ compare-located-goal a b = case compare-str (a.loc-file) (b.loc-file) of
 -- -------------------------------------------------------- AST indexing
 
 #[diverges]
-render-type-expr: TypeExpr -> String
+render-type-expr: Expr -> String
 render-type-expr ty = case ty of
   TName _ n -> n
   TIndex _ n -> n
   TNegate _ x -> "-" <> render-type-expr x
-  TIndexLambda _ v b -> string-concat-all ["\\", v, " -> ", render-type-expr b]
-  TProj _ b f -> string-concat-all [render-type-expr b, ".", f]
-  TInfix _ op a b -> string-concat-all [render-type-expr a, " ", op, " ", render-type-expr b]
-  TRefined _ p c -> string-concat-all ["refine ", render-type-expr c, " with ", render-type-expr p]
+  TIndexLambda _ v b -> concat-all ["\\", v, " -> ", render-type-expr b]
+  TProj _ b f -> concat-all [render-type-expr b, ".", f]
+  TInfix _ op a b -> concat-all [render-type-expr a, " ", op, " ", render-type-expr b]
+  TRefined _ p c -> concat-all ["refine ", render-type-expr c, " with ", render-type-expr p]
   TApp _ h args ->
     let xs = map render-type-expr (type-args-of args) in
     case xs of
       [] -> render-type-expr h
-      _ -> string-concat-all [render-type-expr h, " ", string-join xs " "]
-  TFun _ a b -> string-concat-all [render-type-expr a, " -> ", render-type-expr b]
-  TFunEff _ a row b -> string-concat-all [render-type-expr a, " ->", render-type-expr row, " ", render-type-expr b]
-  TUsageArrow _ u arr -> string-concat-all [u, " ", render-type-expr arr]
+      _ -> concat-all [render-type-expr h, " ", join xs " "]
+  TFun _ a b -> concat-all [render-type-expr a, " -> ", render-type-expr b]
+  TFunEff _ a row b -> concat-all [render-type-expr a, " ->", render-type-expr row, " ", render-type-expr b]
+  TUsageArrow _ u arr -> concat-all [u, " ", render-type-expr arr]
   TRow _ labels tail ->
     let ls = map render-type-expr (type-args-of labels) in
     let all = ls <> tail in
-    string-concat-all ["{", string-join all ", ", "}"]
-  TTuple _ xs -> string-concat-all ["(", string-join (map render-type-expr (type-args-of xs)) ", ", ")"]
-  TList _ xs -> string-concat-all ["[", string-join (map render-type-expr (type-args-of xs)) ", ", "]"]
-  TStrLit _ s -> string-concat-all ["\"", s, "\""]
-  TSigma _ v d b -> string-concat-all ["Sigma (", v, ": ", render-type-expr d, "). ", render-type-expr b]
-  TExists _ v d b -> string-concat-all ["exists (", v, ": ", render-type-expr d, "). ", render-type-expr b]
-  TForall _ vs b -> string-concat-all ["forall ", render-quant-spine vs, ". ", render-type-expr b]
-  TUsing _ bs b -> string-concat-all ["using (", render-bound-pairs (type-bounds-of bs), ") => ", render-type-expr b]
+    concat-all ["{", join all ", ", "}"]
+  TTuple _ xs -> concat-all ["(", join (map render-type-expr (type-args-of xs)) ", ", ")"]
+  TList _ xs -> concat-all ["[", join (map render-type-expr (type-args-of xs)) ", ", "]"]
+  TStrLit _ s -> concat-all ["\"", s, "\""]
+  TSigma _ v d b -> concat-all ["Sigma (", v, ": ", render-type-expr d, "). ", render-type-expr b]
+  TExists _ v d b -> concat-all ["exists (", v, ": ", render-type-expr d, "). ", render-type-expr b]
+  TForall _ vs b -> concat-all ["forall ", render-quant-spine vs, ". ", render-type-expr b]
+  TUsing _ bs b -> concat-all ["using (", render-bound-pairs (type-bounds-of bs), ") => ", render-type-expr b]
   TUnmodeled _ t -> t
   other -> "_"
 
-render-quant-spine: TypeExpr -> String
+render-quant-spine: Expr -> String
 render-quant-spine q = case q of
   TQuantifier _ name _ (TNoKind _) (TQuantifiersEnd _) -> name
-  TQuantifier _ name _ (TNoKind _) rest -> string-concat-all [name, " ", render-quant-spine rest]
-  TQuantifier _ name _ k (TQuantifiersEnd _) -> string-concat-all ["(", name, ": ", render-type-expr k, ")"]
-  TQuantifier _ name _ k rest -> string-concat-all ["(", name, ": ", render-type-expr k, ") ", render-quant-spine rest]
+  TQuantifier _ name _ (TNoKind _) rest -> concat-all [name, " ", render-quant-spine rest]
+  TQuantifier _ name _ k (TQuantifiersEnd _) -> concat-all ["(", name, ": ", render-type-expr k, ")"]
+  TQuantifier _ name _ k rest -> concat-all ["(", name, ": ", render-type-expr k, ") ", render-quant-spine rest]
   other -> ""
 
-render-bound-pairs: List (String, TypeExpr) -> String
+render-bound-pairs: list/List (String, Expr) -> String
 render-bound-pairs bs = case bs of
   [] -> ""
-  [(n, t)] -> string-concat-all [n, ": ", render-type-expr t]
-  (n, t) : rest -> string-concat-all [n, ": ", render-type-expr t, ", ", render-bound-pairs rest]
+  [(n, t)] -> concat-all [n, ": ", render-type-expr t]
+  (n, t) : rest -> concat-all [n, ": ", render-type-expr t, ", ", render-bound-pairs rest]
 
-render-scheme-text: List (String, List String) -> Scheme -> String
+render-scheme-text: list/List (String, list/List String) -> Scheme -> String
 render-scheme-text slots sc =
   let params = scheme-params sc in
   let reqs = scheme-requirements sc in
   let body = case slots of [] -> display-type-text (scheme-body sc); _ -> named-type slots (scheme-body sc) in
   let pfx = case params of
         [] -> ""
-        ps -> string-concat-all ["forall ", string-join (map (\q -> q.name) ps) " ", ". "] in
+        ps -> concat-all ["forall ", join (map (\q -> q.name) ps) " ", ". "] in
   let rfx = case reqs of
         [] -> ""
-        rs -> string-concat-all ["using (", string-join (map (\r -> let req = (r: Requirement) in string-concat-all [req.name, ": ", display-type-text (req.ty)]) rs) ", ", ") => "] in
-  string-concat-all [pfx, rfx, body]
+        rs -> concat-all ["using (", join (map (\r -> let req = (r: Requirement) in concat-all [req.name, ": ", display-type-text (req.ty)]) rs) ", ", ") => "] in
+  concat-all [pfx, rfx, body]
 
 -- LSP CompletionItemKind: Function=3, Method=2, Constructor=4, Field=5, Class=7, TypeParameter=25
 #[diverges]
-index-decl-defs: String -> List FileBand -> Decl -> List SymDef -> List SymDef
+index-decl-defs: String -> list/List FileBand -> Decl -> list/List SymDef -> list/List SymDef
 index-decl-defs mod-name bands d acc = case d of
   DSig sp name ty -> push-def sp mod-name name 3 "function" (render-type-expr ty) bands acc
   DFun sp name _ -> push-def sp mod-name name 3 "function" "" bands acc
@@ -759,47 +763,47 @@ index-decl-defs mod-name bands d acc = case d of
   DSpec _ inner -> index-decl-defs mod-name bands inner acc
   DCorec _ inner -> index-decl-defs mod-name bands inner acc
   DMachine sp name _ -> push-def sp mod-name name 7 "class" "machine" bands acc
-  DContract sp kind name subject _ -> push-def sp mod-name name 3 "function" (string-concat-all [kind, " contract for ", subject]) bands acc
+  DContract sp kind name subject _ -> push-def sp mod-name name 3 "function" (concat-all [kind, " contract for ", subject]) bands acc
   other -> acc
 
-push-def: Span -> String -> String -> Nat -> String -> String -> List FileBand -> List SymDef -> List SymDef
+push-def: Span -> String -> String -> Nat -> String -> String -> list/List FileBand -> list/List SymDef -> list/List SymDef
 push-def sp mod-name name kind tok-kind sig bands acc = case unband-span-start sp bands of
   Some (file, line, col) -> if generated-name name then acc else (SymDef file mod-name name kind tok-kind line col sig) : acc
   None -> acc
 
-index-ctors: Span -> String -> List (String, TypeExpr) -> List FileBand -> List SymDef -> List SymDef
+index-ctors: Span -> String -> list/List (String, Expr) -> list/List FileBand -> list/List SymDef -> list/List SymDef
 index-ctors sp mod-name ctors bands acc = case ctors of
   [] -> acc
   (cname, cty) : rest -> index-ctors sp mod-name rest bands (push-def sp mod-name cname 4 "enumMember" (render-type-expr cty) bands acc)
 
-index-fields: Span -> String -> List (String, TypeExpr) -> List FileBand -> List SymDef -> List SymDef
+index-fields: Span -> String -> list/List (String, Expr) -> list/List FileBand -> list/List SymDef -> list/List SymDef
 index-fields sp mod-name fields bands acc = case fields of
   [] -> acc
   (fname, fty) : rest -> index-fields sp mod-name rest bands (push-def sp mod-name fname 5 "property" (render-type-expr fty) bands acc)
 
-index-ops: Span -> String -> List (String, TypeExpr) -> List FileBand -> List SymDef -> List SymDef
+index-ops: Span -> String -> list/List (String, Expr) -> list/List FileBand -> list/List SymDef -> list/List SymDef
 index-ops sp mod-name ops bands acc = case ops of
   [] -> acc
   (oname, oty) : rest -> index-ops sp mod-name rest bands (push-def sp mod-name oname 3 "function" (render-type-expr oty) bands acc)
 
-index-decls-defs: String -> List FileBand -> List Decl -> List SymDef -> List SymDef
+index-decls-defs: String -> list/List FileBand -> list/List Decl -> list/List SymDef -> list/List SymDef
 index-decls-defs mod-name bands ds acc = case ds of
   [] -> acc
   d : rest -> index-decls-defs mod-name bands rest (index-decl-defs mod-name bands d acc)
 
-index-program-defs: List Module -> List FileBand -> List SymDef -> List SymDef
+index-program-defs: list/List Module -> list/List FileBand -> list/List SymDef -> list/List SymDef
 index-program-defs mods bands acc = case mods of
   [] -> reverse acc
   m : rest -> index-program-defs rest bands (index-decls-defs (m.name) bands (module-decls m) acc)
 
 -- Index checked schemes by both qualified and bare names for fast hover/completion.
-index-checked-schemes: List (String, List String) -> List CheckedBinding -> HashMap String String -> HashMap String String
+index-checked-schemes: list/List (String, list/List String) -> list/List CheckedBinding -> HashMap String String -> HashMap String String
 index-checked-schemes slots bs acc = case bs of
   [] -> acc
   b : rest ->
     let name = checked-name b
         role = checked-role b
-    in if string-length name == 0 || role == "body-context" || role == "builtin-syntax" || role == "proof" then
+    in if length name == 0 || role == "body-context" || role == "builtin-syntax" || role == "proof" then
       index-checked-schemes slots rest acc
     else
       let txt = render-scheme-text slots (checked-scheme b)
@@ -808,12 +812,12 @@ index-checked-schemes slots bs acc = case bs of
           a2 = hash-map-insert bare txt a1
       in index-checked-schemes slots rest a2
 
-index-interface-schemes: List LoadedInterface -> HashMap String String -> HashMap String String
+index-interface-schemes: list/List LoadedInterface -> HashMap String String -> HashMap String String
 index-interface-schemes ifaces acc = case ifaces of
   [] -> acc
   iface : rest -> index-interface-schemes rest (index-imported-values (iface.values) acc)
 
-index-imported-values: List ImportedValue -> HashMap String String -> HashMap String String
+index-imported-values: list/List ImportedValue -> HashMap String String -> HashMap String String
 index-imported-values vals acc = case vals of
   [] -> acc
   v : rest ->
@@ -823,9 +827,9 @@ index-imported-values vals acc = case vals of
 
 -- -------------------------------------------------------- workspace check
 
-diag-from-compiler: List FileBand -> Diagnostic -> LspDiag
+diag-from-compiler: list/List FileBand -> Diagnostic -> LspDiag
 diag-from-compiler bands d = case unband-span-start (d.span) bands of
-  Some (file, line, col) -> LspDiag file line col line (col + 1) 1 (string-concat-all [d.message, " (in ", file, ")"])
+  Some (file, line, col) -> LspDiag file line col line (col + 1) 1 (concat-all [d.message, " (in ", file, ")"])
   None ->
     let fallback = case bands of b : _ -> b.band-file; [] -> "" in
     LspDiag fallback 1 1 1 2 1 (d.message)
@@ -834,28 +838,28 @@ parse-error-text: ParseError -> String
 parse-error-text e = case e of
   EFail _ msg -> msg
   EUnexpected _ found expected -> case found of
-    Some item -> string-concat "unexpected " (render-item item)
+    Some item -> concat "unexpected " (render-item item)
     None -> "parse error"
 
-diags-from-parse-errors: List FileBand -> List ParseError -> List LspDiag
+diags-from-parse-errors: list/List FileBand -> list/List ParseError -> list/List LspDiag
 diags-from-parse-errors bands errs = case errs of
   [] -> []
   e : rest ->
     let sp = error-span e in
     let msg = parse-error-text e in
     let diag = case unband-span-start sp bands of
-          Some (file, line, col) -> LspDiag file line col line (col + 1) 1 (string-concat-all [msg, " (in ", file, ")"])
+          Some (file, line, col) -> LspDiag file line col line (col + 1) 1 (concat-all [msg, " (in ", file, ")"])
           None ->
             let fallback = case bands of b : _ -> b.band-file; [] -> "" in
             LspDiag fallback 1 1 1 2 1 msg in
     diag : diags-from-parse-errors bands rest
 
-has-error-in-goal: LocatedGoal -> List LspDiag -> Bool
+has-error-in-goal: LocatedGoal -> list/List LspDiag -> Bool
 has-error-in-goal g ds = any is-error-in-goal ds
   where
     is-error-in-goal d = (d: LspDiag).diag-file == g.loc-file && d.diag-severity == 1 && pos-in-goal (d.diag-line) (d.diag-col) g
 
-todo-warnings-from-goals: List LocatedGoal -> List LspDiag -> List LspDiag
+todo-warnings-from-goals: list/List LocatedGoal -> list/List LspDiag -> list/List LspDiag
 todo-warnings-from-goals gs errs = case gs of
   [] -> []
   g : rest ->
@@ -865,9 +869,9 @@ todo-warnings-from-goals gs errs = case gs of
         if has-error-in-goal g errs then todo-warnings-from-goals rest errs
         else
           let suffix = case reason-opt of
-                Some r -> string-concat-all [" (", r, ")"]
+                Some r -> concat-all [" (", r, ")"]
                 None -> "" in
-          let msg = string-concat-all ["unfinished proof (`by todo`): `", snap.goal-prop, "`", suffix, " is assumed, not proved (in ", g.loc-file, ")"] in
+          let msg = concat-all ["unfinished proof (`by todo`): `", snap.goal-prop, "`", suffix, " is assumed, not proved (in ", g.loc-file, ")"] in
           let diag = LspDiag (g.loc-file) (g.loc-start-line) (g.loc-start-col) (g.loc-end-line) (g.loc-end-col) 2 msg in
           diag : todo-warnings-from-goals rest errs
       other -> todo-warnings-from-goals rest errs
@@ -879,19 +883,19 @@ site-key file line col = file <> ":" <> nat-to-string line <> ":" <> nat-to-stri
 
 data SurfaceIndex = {
   signatures: HashMap String (String, String),
-  aliases: List SymDef,
+  aliases: list/List SymDef,
 }
 
 add-source-item: String -> SurfaceIndex -> Surface -> SurfaceIndex
 add-source-item file acc item =
-  let line = u64-to-nat-clamped (span-line item.site)
+  let line = u64-to-nat-clamped (line item.site)
       col = u64-to-nat-clamped (span-col item.site)
       key = site-key file line col
   in if item.kind == "value" then
     SurfaceIndex { ..acc, signatures = hash-map-insert key (item.name, item.spelling) acc.signatures }
   else SurfaceIndex { ..acc, aliases = SymDef file "" item.name 25 "type" line col item.spelling : acc.aliases }
 
-source-defs: List (String, String) -> List SymDef -> List SymDef
+source-defs: list/List (String, String) -> list/List SymDef -> list/List SymDef
 source-defs docs defs =
   let index = foldl add-doc (SurfaceIndex hash-map-empty []) docs
       decorate = \d -> case hash-map-lookup (site-key d.def-file d.def-line d.def-col) index.signatures of
@@ -902,12 +906,12 @@ source-defs docs defs =
     add-doc acc pair = case pair of
       (file, source) -> foldl (add-source-item file) acc (surface-items source)
 
-prefer-written: List SymDef -> HashMap String String -> HashMap String String
+prefer-written: list/List SymDef -> HashMap String String -> HashMap String String
 prefer-written defs checked = foldl (\acc d ->
   if d.def-sig == "" || (d.def-kind /= 3 && d.def-module /= "") then acc
   else hash-map-insert d.def-name d.def-sig acc) checked defs
 
-filter-local-type-diags: List Diagnostic -> List Diagnostic
+filter-local-type-diags: list/List Diagnostic -> list/List Diagnostic
 filter-local-type-diags ds = case ds of
   [] -> []
   d : rest ->
@@ -924,7 +928,7 @@ reanalyze st =
     [] -> LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) [] [] [] [] base-schemes (st.lsp-fingerprints) [] (st.lsp-shutdown)
     _ : _ ->
       let (bundle-text, bands) = build-bundle docs in
-      let bundle-bytes = string-to-bytes bundle-text
+      let bundle-bytes = to-bytes bundle-text
           fix-headers = module-name-index (interface-fixity-headers ifaces)
       in case parse-program-with-index "<workspace>" bundle-bytes fix-headers of
         Failed bundle ->
@@ -974,17 +978,17 @@ goal-span-score g =
       dc = if dl == 0 then saturating-sub (g.loc-end-col) (g.loc-start-col) else g.loc-end-col
   in dl * 100000 + dc
 
-goals-for-file: String -> List LocatedGoal -> List LocatedGoal
+goals-for-file: String -> list/List LocatedGoal -> list/List LocatedGoal
 goals-for-file file gs = filter is-in-file gs
   where
     is-in-file g = (g: LocatedGoal).loc-file == file
 
-goals-at-pos: String -> Nat -> Nat -> List LocatedGoal -> List LocatedGoal
+goals-at-pos: String -> Nat -> Nat -> list/List LocatedGoal -> list/List LocatedGoal
 goals-at-pos file line col gs =
   let matching = filter-goals-at file line col gs in
   sort-by (\a b -> compare-nat (goal-span-score a) (goal-span-score b)) matching
 
-filter-goals-at: String -> Nat -> Nat -> List LocatedGoal -> List LocatedGoal
+filter-goals-at: String -> Nat -> Nat -> list/List LocatedGoal -> list/List LocatedGoal
 filter-goals-at file line col gs = filter matches-pos gs
   where
     matches-pos g = (g: LocatedGoal).loc-file == file && pos-in-goal line col g
@@ -993,13 +997,13 @@ filter-goals-at file line col gs = filter matches-pos gs
 
 is-ident-char: Char -> Bool
 is-ident-char c =
-  let code = char-code c in
+  let code = char/code c in
   is-ascii-alpha c || is-ascii-digit c || code == 95 || code == 39 || code == 45
 
 is-qual-ident-char: Char -> Bool
-is-qual-ident-char c = is-ident-char c || char-code c == 46
+is-qual-ident-char c = is-ident-char c || char/code c == 46
 
-nth-line: Nat -> List String -> Option String
+nth-line: Nat -> list/List String -> Option String
 nth-line idx lines = nth idx lines
 
 -- Extract identifier under 1-based (line, col).
@@ -1009,10 +1013,10 @@ ident-at-pos text line col =
   case nth-line (saturating-sub line 1) lines of
     None -> None
     Some line-str ->
-      let len = string-length line-str
+      let len = length line-str
           c0 = saturating-sub col 1
       in if c0 >= len then None
-      else case string-char-at line-str c0 of
+      else case char-at line-str c0 of
         None -> None
         Some ch ->
           if not (is-ident-char ch) then None
@@ -1025,7 +1029,7 @@ ident-at-pos text line col =
 scan-ident-left: String -> Nat -> Nat
 scan-ident-left s idx =
   if idx == 0 then 0
-  else case string-char-at s (saturating-sub idx 1) of
+  else case char-at s (saturating-sub idx 1) of
     Some ch | is-qual-ident-char ch -> scan-ident-left s (saturating-sub idx 1)
     other -> idx
 
@@ -1033,7 +1037,7 @@ scan-ident-left s idx =
 scan-ident-right: String -> Nat -> Nat -> Nat
 scan-ident-right s idx len =
   if idx >= len then len
-  else case string-char-at s idx of
+  else case char-at s idx of
     Some ch | is-ident-char ch -> scan-ident-right s (idx + 1) len
     other -> idx
 
@@ -1044,7 +1048,7 @@ prefix-before-pos text line col =
     None -> ""
     Some line-str ->
       let end = saturating-sub col 1
-          clamped = if end > string-length line-str then string-length line-str else end
+          clamped = if end > length line-str then length line-str else end
           start = scan-prefix-left line-str clamped
       in if clamped > start then string-take (nat-to-u64-clamped (saturating-sub clamped start)) (string-drop (nat-to-u64-clamped start) line-str) else ""
 
@@ -1052,32 +1056,32 @@ prefix-before-pos text line col =
 scan-prefix-left: String -> Nat -> Nat
 scan-prefix-left s idx =
   if idx == 0 then 0
-  else case string-char-at s (saturating-sub idx 1) of
+  else case char-at s (saturating-sub idx 1) of
     Some ch | is-qual-ident-char ch -> scan-prefix-left s (saturating-sub idx 1)
     other -> idx
 
 bare-ident: String -> String
 bare-ident name = bare-ident-chars (unpack name) []
 
-bare-ident-chars: List Char -> List Char -> String
+bare-ident-chars: list/List Char -> list/List Char -> String
 bare-ident-chars cs cur = case cs of
   [] -> pack (reverse cur)
   c : rest ->
-    if char-code c == 46 then bare-ident-chars rest []
+    if char/code c == 46 then bare-ident-chars rest []
     else bare-ident-chars rest (c : cur)
 
-find-def-by-name: String -> String -> List SymDef -> Option SymDef
+find-def-by-name: String -> String -> list/List SymDef -> Option SymDef
 find-def-by-name preferred-file name defs =
   let bare = bare-ident name in
-  case find-def-matching (\d -> d.def-file == preferred-file && (d.def-name == name || d.def-name == bare) && string-length (d.def-sig) > 0) defs of
+  case find-def-matching (\d -> d.def-file == preferred-file && (d.def-name == name || d.def-name == bare) && length (d.def-sig) > 0) defs of
     Some d -> Some d
-    None -> case find-def-matching (\d -> (d.def-name == name || d.def-name == bare) && string-length (d.def-sig) > 0) defs of
+    None -> case find-def-matching (\d -> (d.def-name == name || d.def-name == bare) && length (d.def-sig) > 0) defs of
       Some d -> Some d
       None -> case find-def-matching (\d -> d.def-file == preferred-file && (d.def-name == name || d.def-name == bare)) defs of
         Some d -> Some d
         None -> find-def-matching (\d -> d.def-name == name || d.def-name == bare) defs
 
-find-def-matching: (SymDef -> Bool) -> List SymDef -> Option SymDef
+find-def-matching: (SymDef -> Bool) -> list/List SymDef -> Option SymDef
 find-def-matching pred defs = case defs of
   [] -> None
   d : rest -> if pred d then Some d else find-def-matching pred rest
@@ -1121,7 +1125,7 @@ hover-at st file line col =
                   let shown = if string-starts-with "data " sch || string-starts-with "type " sch ||
                                       string-starts-with "shape " sch || string-starts-with "effects " sch
                                   then sch else bare <> ": " <> sch
-                      md = string-concat-all ["```cinch\n", shown, "\n```"] in
+                      md = concat-all ["```cinch\n", shown, "\n```"] in
                   JObj "contents"
                     (JObj "kind" (JStr "markdown")
                       (JObj "value" (JStr md) JObjEnd))
@@ -1144,38 +1148,38 @@ data CompItem = {
   comp-detail: String,
 
 }
-collect-def-completions: String -> List SymDef -> HashMap String String -> HashMap String Nat -> List CompItem -> (HashMap String Nat, List CompItem)
+collect-def-completions: String -> list/List SymDef -> HashMap String String -> HashMap String Nat -> list/List CompItem -> (HashMap String Nat, list/List CompItem)
 collect-def-completions prefix defs schemes seen acc = case defs of
   [] -> (seen, acc)
   d : rest ->
     let lbl = d.def-name in
-    if not (generated-name lbl) && (string-length prefix == 0 || string-starts-with prefix lbl) && (case hash-map-lookup lbl seen of None -> True; Some _ -> False) then
+    if not (generated-name lbl) && (length prefix == 0 || string-starts-with prefix lbl) && (case hash-map-lookup lbl seen of None -> True; Some _ -> False) then
       let detail = case hash-map-lookup lbl schemes of
             Some s -> s
             None -> d.def-sig in
       collect-def-completions prefix rest schemes (hash-map-insert lbl 1 seen) ((CompItem lbl (d.def-kind) detail) : acc)
     else collect-def-completions prefix rest schemes seen acc
 
-collect-iface-completions: String -> List LoadedInterface -> HashMap String Nat -> List CompItem -> List CompItem
+collect-iface-completions: String -> list/List LoadedInterface -> HashMap String Nat -> list/List CompItem -> list/List CompItem
 collect-iface-completions prefix ifaces seen acc = case ifaces of
   [] -> acc
   iface : rest ->
     let (seen1, acc1) = collect-ival-completions prefix (iface.values) seen acc in
     collect-iface-completions prefix rest seen1 acc1
 
-collect-ival-completions: String -> List ImportedValue -> HashMap String Nat -> List CompItem -> (HashMap String Nat, List CompItem)
+collect-ival-completions: String -> list/List ImportedValue -> HashMap String Nat -> list/List CompItem -> (HashMap String Nat, list/List CompItem)
 collect-ival-completions prefix vals seen acc = case vals of
   [] -> (seen, acc)
   v : rest ->
     let lbl = v.name in
-    if not (generated-name lbl) && (string-length prefix == 0 || string-starts-with prefix lbl) && (case hash-map-lookup lbl seen of None -> True; Some _ -> False) then
+    if not (generated-name lbl) && (length prefix == 0 || string-starts-with prefix lbl) && (case hash-map-lookup lbl seen of None -> True; Some _ -> False) then
       collect-ival-completions prefix rest (hash-map-insert lbl 1 seen) ((CompItem lbl 3 (v.scheme)) : acc)
     else collect-ival-completions prefix rest seen acc
 
 comp-item-json: CompItem -> Json
 comp-item-json item =
   JObj "label" (JStr (item.comp-label))
-    (JObj "kind" (JNum (nat-to-int (item.comp-kind)))
+    (JObj "kind" (JNum (to-int (item.comp-kind)))
       (JObj "detail" (JStr (item.comp-detail)) JObjEnd))
 
 completions-at: LspState -> String -> Nat -> Nat -> Json
@@ -1195,7 +1199,7 @@ completions-at st file line col =
 -- Legend indices:
 -- 0 keyword, 1 variable, 2 function, 3 type, 4 class, 5 enumMember,
 -- 6 method, 7 property, 8 namespace, 9 number, 10 string, 11 operator, 12 comment
-def-token-index: String -> List SymDef -> Nat
+def-token-index: String -> list/List SymDef -> Nat
 def-token-index name defs = case find-def-matching (\d -> d.def-name == name) defs of
   None -> 1
   Some d ->
@@ -1209,7 +1213,7 @@ def-token-index name defs = case find-def-matching (\d -> d.def-name == name) de
 
 -- These two words are also legal identifiers. Only the declaration
 -- introducer takes the keyword colour.
-alias-intro: String -> List LToken -> Bool
+alias-intro: String -> list/List LToken -> Bool
 alias-intro word rest =
   if word /= "shape" && word /= "effects" then False
   else case rest of
@@ -1218,50 +1222,50 @@ alias-intro word rest =
       _ -> False
     _ -> False
 
-classify-sem-tokens: List LToken -> List SymDef -> List SemTok -> List SemTok
+classify-sem-tokens: list/List LToken -> list/List SymDef -> list/List SemTok -> list/List SemTok
 classify-sem-tokens toks defs acc = case toks of
   [] -> reverse acc
   t : rest ->
     if lt-virtual t then classify-sem-tokens rest defs acc
     else
       let sp = lt-span t
-          l = u64-to-nat-clamped (span-line sp)
+          l = u64-to-nat-clamped (line sp)
           c = u64-to-nat-clamped (span-col sp)
       in case lt-token t of
-        TWord w -> classify-sem-tokens rest defs ((SemTok l c (string-length w) 0) : acc)
+        TWord w -> classify-sem-tokens rest defs ((SemTok l c (length w) 0) : acc)
         TVar v ->
           let idx = if v == "by" || alias-intro v rest then 0 else def-token-index v defs in
-          classify-sem-tokens rest defs ((SemTok l c (string-length v) idx) : acc)
+          classify-sem-tokens rest defs ((SemTok l c (length v) idx) : acc)
         TCon cn ->
           let idx = case find-def-matching (\d -> d.def-name == cn) defs of
                 Some d | d.def-kind-token == "enumMember" -> 5
                 Some d | d.def-kind-token == "class" -> 4
                 other -> 3 in
-          classify-sem-tokens rest defs ((SemTok l c (string-length cn) idx) : acc)
-        TOp op -> classify-sem-tokens rest defs ((SemTok l c (string-length op) 11) : acc)
-        TInt s -> classify-sem-tokens rest defs ((SemTok l c (string-length s) 9) : acc)
-        TFloat s -> classify-sem-tokens rest defs ((SemTok l c (string-length s) 9) : acc)
+          classify-sem-tokens rest defs ((SemTok l c (length cn) idx) : acc)
+        TOp op -> classify-sem-tokens rest defs ((SemTok l c (length op) 11) : acc)
+        TInt s -> classify-sem-tokens rest defs ((SemTok l c (length s) 9) : acc)
+        TFloat s -> classify-sem-tokens rest defs ((SemTok l c (length s) 9) : acc)
         TStr b ->
-          let len = case string-from-bytes b of Some s -> string-length s + 2; None -> 2 in
+          let len = case from-bytes b of Some s -> length s + 2; None -> 2 in
           classify-sem-tokens rest defs ((SemTok l c len 10) : acc)
         TChar _ -> classify-sem-tokens rest defs ((SemTok l c 3 10) : acc)
         other -> classify-sem-tokens rest defs acc
 
 -- Scan `-- ...` line comments and `{- ... -}` block comments for semantic token highlighting.
-scan-line-comments: List String -> Nat -> List SemTok -> List SemTok
+scan-line-comments: list/List String -> Nat -> list/List SemTok -> list/List SemTok
 scan-line-comments lines line-no acc = scan-comments-state lines line-no False acc
 
-scan-comments-state: List String -> Nat -> Bool -> List SemTok -> List SemTok
+scan-comments-state: list/List String -> Nat -> Bool -> list/List SemTok -> list/List SemTok
 scan-comments-state lines line-no in-block acc = case lines of
   [] -> reverse acc
   line : rest ->
     if in-block then
-      let len = string-length line
+      let len = length line
           next = if len > 0 then (SemTok line-no 1 len 12) : acc else acc
           still = not (string-contains "-}" line)
       in scan-comments-state rest (line-no + 1) still next
     else if string-contains "{-" line then
-      let len = string-length line
+      let len = length line
           col = case find-block-comment (unpack line) 1 of Some c -> c; None -> 1
           tok-len = saturating-sub (len + 1) col
           next = if tok-len > 0 then (SemTok line-no col tok-len 12) : acc else acc
@@ -1270,26 +1274,26 @@ scan-comments-state lines line-no in-block acc = case lines of
     else
       let next = case find-dash-comment (unpack line) 1 False of
             Some col ->
-              let len = saturating-sub (string-length line + 1) col in
+              let len = saturating-sub (length line + 1) col in
               if len > 0 then (SemTok line-no col len 12) : acc else acc
             None -> acc in
       scan-comments-state rest (line-no + 1) False next
 
-find-block-comment: List Char -> Nat -> Option Nat
+find-block-comment: list/List Char -> Nat -> Option Nat
 find-block-comment cs col = case cs of
   [] -> None
   c : rest ->
-    if char-code c == 123 then
+    if char/code c == 123 then
       case rest of
-        c2 : _ | char-code c2 == 45 -> Some col
+        c2 : _ | char/code c2 == 45 -> Some col
         _ -> find-block-comment rest (col + 1)
     else find-block-comment rest (col + 1)
 
-find-dash-comment: List Char -> Nat -> Bool -> Option Nat
+find-dash-comment: list/List Char -> Nat -> Bool -> Option Nat
 find-dash-comment cs col in-str = case cs of
   [] -> None
   c : rest ->
-    let code = char-code c in
+    let code = char/code c in
     if in-str then
       if code == 92 then (case rest of _ : more -> find-dash-comment more (col + 2) True; [] -> None)
       else if code == 34 then find-dash-comment rest (col + 1) False
@@ -1297,7 +1301,7 @@ find-dash-comment cs col in-str = case cs of
     else if code == 34 then find-dash-comment rest (col + 1) True
     else if code == 45 then
       case rest of
-        c2 : _ | char-code c2 == 45 -> Some col
+        c2 : _ | char/code c2 == 45 -> Some col
         other -> find-dash-comment rest (col + 1) False
     else find-dash-comment rest (col + 1) False
 
@@ -1306,7 +1310,7 @@ compare-sem-tok a b = case compare-nat (a.tok-line) (b.tok-line) of
   EQ -> compare-nat (a.tok-col) (b.tok-col)
   other -> other
 
-encode-sem-tokens: List SemTok -> Nat -> Nat -> List Json -> List Json
+encode-sem-tokens: list/List SemTok -> Nat -> Nat -> list/List Json -> list/List Json
 encode-sem-tokens toks prev-line prev-col acc = case toks of
   [] -> reverse acc
   t : rest ->
@@ -1314,14 +1318,14 @@ encode-sem-tokens toks prev-line prev-col acc = case toks of
         c0 = saturating-sub (t.tok-col) 1
         dl = saturating-sub l0 prev-line
         ds = if dl == 0 then saturating-sub c0 prev-col else c0
-        next = (JNum 0) : (JNum (nat-to-int (t.tok-kind))) : (JNum (nat-to-int (t.tok-len))) : (JNum (nat-to-int ds)) : (JNum (nat-to-int dl)) : acc
+        next = (JNum 0) : (JNum (to-int (t.tok-kind))) : (JNum (to-int (t.tok-len))) : (JNum (to-int ds)) : (JNum (to-int dl)) : acc
     in encode-sem-tokens rest l0 c0 next
 
 semantic-tokens-for: LspState -> String -> Json
 semantic-tokens-for st file = case lookup file (st.lsp-docs) of
   None -> JObj "data" JArrEnd JObjEnd
   Some text ->
-    let lex-toks = case lex-source (string-to-bytes text) of
+    let lex-toks = case lex-source (to-bytes text) of
           LexedTokens raw -> classify-sem-tokens raw (st.lsp-defs) []
           LexedFail _ _ -> [] in
     let comments = scan-line-comments (string-lines text) 1 []
@@ -1334,11 +1338,11 @@ semantic-tokens-for st file = case lookup file (st.lsp-docs) of
 diag-json: LspDiag -> Json
 diag-json d =
   JObj "range" (range-json (d.diag-line) (d.diag-col) (d.diag-end-line) (d.diag-end-col))
-    (JObj "severity" (JNum (nat-to-int (d.diag-severity)))
+    (JObj "severity" (JNum (to-int (d.diag-severity)))
       (JObj "message" (JStr (d.diag-message))
         (JObj "source" (JStr "cinch") JObjEnd)))
 
-diagnostics-note: String -> List LspDiag -> Json
+diagnostics-note: String -> list/List LspDiag -> Json
 diagnostics-note uri ds =
   JObj "jsonrpc" (JStr "2.0")
     (JObj "method" (JStr "textDocument/publishDiagnostics")
@@ -1347,12 +1351,12 @@ diagnostics-note uri ds =
           (JObj "diagnostics" (json-arr-of (map diag-json ds)) JObjEnd))
         JObjEnd))
 
-diags-for-file: String -> List LspDiag -> List LspDiag
+diags-for-file: String -> list/List LspDiag -> list/List LspDiag
 diags-for-file file ds = case ds of
   [] -> []
   d : rest -> if d.diag-file == file then d : diags-for-file file rest else diags-for-file file rest
 
-publish-all-notes: LspState -> List Json
+publish-all-notes: LspState -> list/List Json
 publish-all-notes st = publish-docs-notes st (sort-docs (st.lsp-docs))
 
 publish-single-note: LspState -> String -> String -> Json
@@ -1375,7 +1379,7 @@ publish-single-note st file text =
                (JObj "diagnostics" (json-arr-of (base <> extra)) JObjEnd))
              JObjEnd))
 
-publish-docs-notes: LspState -> List (String, String) -> List Json
+publish-docs-notes: LspState -> list/List (String, String) -> list/List Json
 publish-docs-notes st docs = case docs of
   [] -> []
   (file, text) : rest -> publish-single-note st file text : publish-docs-notes st rest
@@ -1452,7 +1456,7 @@ try-load-first-interfaces candidates = case candidates of
     Err _ -> try-load-first-interfaces rest
 
 #[diverges]
-lsp-ancestor-bases: String -> Nat -> List String -> List String
+lsp-ancestor-bases: String -> Nat -> list/List String -> list/List String
 lsp-ancestor-bases dir depth acc =
   if depth == 0 then reverse acc
   else
@@ -1469,7 +1473,7 @@ lsp-ancestor-bases dir depth acc =
 lsp-exe-bases: [IO] List String
 lsp-exe-bases =
   case process-run (command (path-from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
-    Ok (0, bs) -> case string-from-bytes bs of
+    Ok (0, bs) -> case from-bytes bs of
       Some raw ->
         let exe = string-strip raw in
         if exe == "" then [] else lsp-ancestor-bases (path-dirname (path-from-string exe)) 8 []
@@ -1479,16 +1483,16 @@ lsp-exe-bases =
 -- Desugaring can give two different written signatures the same checked
 -- tree, for example after renaming a shape. Keep hover and definition
 -- locations current even when the semantic hashes are unchanged.
-same-surface: List Surface -> List Surface -> Bool
+same-surface: list/List Surface -> list/List Surface -> Bool
 same-surface before after = case (before, after) of
   ([], []) -> True
   (a : xs, b : ys) -> a.name == b.name && a.spelling == b.spelling &&
-    eq-u64 (span-line a.site) (span-line b.site) && eq-u64 (span-col a.site) (span-col b.site) &&
+    eq-u64 (line a.site) (line b.site) && eq-u64 (span-col a.site) (span-col b.site) &&
     same-surface xs ys
   _ -> False
 
 lsp-semantic-fingerprint: String -> String -> Option (String, String)
-lsp-semantic-fingerprint key text = case parse-program key (string-to-bytes text) of
+lsp-semantic-fingerprint key text = case parse-program key (to-bytes text) of
   Parsed prog [] -> case prog.modules of
     m : [] ->
       let proj = project-module m in
@@ -1515,9 +1519,9 @@ handle-message st body = case parse-json "<lsp>" body of
                   else do
                     exe-cands <- lsp-exe-bases
                     let candidates =
-                          (if string-length root-path > 0 then
-                            [ string-concat (trim-trailing-slash root-path) "/build/bootstrap/stage3/base.cpk"
-                            , string-concat (trim-trailing-slash root-path) "/base.cpk"
+                          (if length root-path > 0 then
+                            [ concat (trim-trailing-slash root-path) "/build/bootstrap/stage3/base.cpk"
+                            , concat (trim-trailing-slash root-path) "/base.cpk"
                             ]
                           else [])
                           <> exe-cands
@@ -1682,7 +1686,7 @@ handle-message st body = case parse-json "<lsp>" body of
         None -> (st, [], False)
     else
       case id-opt of
-        Some _ -> (st, [error-response id-opt (-32601) (string-concat "method not found: " method)], False)
+        Some _ -> (st, [error-response id-opt (-32601) (concat "method not found: " method)], False)
         None -> (st, [], False)
 
 -- ------------------------------------------------------------- main loop
@@ -1698,7 +1702,7 @@ lsp-loop nl cr st = case read-lsp-frame nl cr of
         write-lsp-frames replies
         if done then 0 else lsp-loop nl cr next
 
-parse-lsp-interfaces-arg: Option String -> List String -> Option String
+parse-lsp-interfaces-arg: Option String -> list/List String -> Option String
 parse-lsp-interfaces-arg current words = case words of
   [] -> current
   "--interfaces" : path : rest -> parse-lsp-interfaces-arg (Some path) rest
@@ -1715,7 +1719,7 @@ run-lsp manifest-opt extra-args = do
   case loaded-pair of
     (ifaces, explicit) -> do
       let st = empty-lsp-state ifaces explicit
-      lsp-loop (string-to-bytes "\n") (string-to-bytes "\r") st
+      lsp-loop (to-bytes "\n") (to-bytes "\r") st
 
 data ProofStateArgs = {
   ps-file: Option String,
@@ -1724,7 +1728,7 @@ data ProofStateArgs = {
   ps-ifaces: Option String,
 
 }
-parse-ps-args: List String -> ProofStateArgs -> ProofStateArgs
+parse-ps-args: list/List String -> ProofStateArgs -> ProofStateArgs
 parse-ps-args ws acc = case ws of
   [] -> acc
   "--json" : rest -> parse-ps-args rest (ProofStateArgs (acc.ps-file) (acc.ps-line) True (acc.ps-ifaces))
@@ -1734,7 +1738,7 @@ parse-ps-args ws acc = case ws of
     if string-starts-with "--" w then parse-ps-args rest acc
     else parse-ps-args rest (ProofStateArgs (Some w) (acc.ps-line) (acc.ps-json) (acc.ps-ifaces))
 
-filter-goals-line: Option Nat -> List LocatedGoal -> List LocatedGoal
+filter-goals-line: Option Nat -> list/List LocatedGoal -> list/List LocatedGoal
 filter-goals-line line-opt gs = case line-opt of
   None -> gs
   Some ln -> case gs of
@@ -1743,31 +1747,31 @@ filter-goals-line line-opt gs = case line-opt of
       let more = filter-goals-line line-opt rest in
       if g.loc-start-line <= ln && ln <= g.loc-end-line then g : more else more
 
-render-goals-text: List LocatedGoal -> String
+render-goals-text: list/List LocatedGoal -> String
 render-goals-text gs = case gs of
   [] -> "No proof goals found.\n"
   g : rest ->
-    let header = string-concat-all
+    let header = concat-all
           [ g.loc-file, ":", nat-to-string (g.loc-start-line), ":", nat-to-string (g.loc-start-col), "\n"
           , format-goal-markdown (g.loc-snapshot), "\n" ] in
     case rest of
       [] -> header
-      _ : _ -> string-concat-all [header, "---\n", render-goals-text rest]
+      _ : _ -> concat-all [header, "---\n", render-goals-text rest]
 
 run-proof-state-cli: Option String -> List String -> [IO] Int
 run-proof-state-cli manifest-opt extra-args =
   let parsed = parse-ps-args extra-args (ProofStateArgs None None False manifest-opt) in
   case parsed.ps-file of
     None -> do
-      _ <- ioWrite (string-to-bytes "usage: cinch proof-state <file.cinch> [--line N] [--json] [--interfaces MANIFEST]\n")
+      _ <- ioWrite (to-bytes "usage: cinch proof-state <file.cinch> [--line N] [--json] [--interfaces MANIFEST]\n")
       1
     Some file-path -> case fs-read (path-from-string file-path) of
       Err _ -> do
-        _ <- ioWrite (string-to-bytes (string-concat-all ["proof-state: cannot read ", file-path, "\n"]))
+        _ <- ioWrite (to-bytes (concat-all ["proof-state: cannot read ", file-path, "\n"]))
         1
-      Ok bs -> case string-from-bytes bs of
+      Ok bs -> case from-bytes bs of
         None -> do
-          _ <- ioWrite (string-to-bytes (string-concat-all ["proof-state: invalid utf-8 in ", file-path, "\n"]))
+          _ <- ioWrite (to-bytes (concat-all ["proof-state: invalid utf-8 in ", file-path, "\n"]))
           1
         Some src -> do
           loaded-pair <- case parsed.ps-ifaces of
@@ -1783,8 +1787,8 @@ run-proof-state-cli manifest-opt extra-args =
               case parsed.ps-json of
                 True -> do
                   _ <- ioWrite (canonical-bytes (located-goals-json matched))
-                  _ <- ioWrite (string-to-bytes "\n")
+                  _ <- ioWrite (to-bytes "\n")
                   0
                 False -> do
-                  _ <- ioWrite (string-to-bytes (render-goals-text matched))
+                  _ <- ioWrite (to-bytes (render-goals-text matched))
                   0

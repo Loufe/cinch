@@ -1,4 +1,8 @@
 -- | Configurable CSV boundary, persistence, failure and ownership checks.
+import data/list as list
+import data/bytes as bytes
+import data/nat as nat
+import data/string as string
 import text/csv/record
 import effect/csv
 import effect/stream
@@ -6,14 +10,14 @@ import data/char
 import data/machine
 
 -- | Compare immutable field lists without assuming a list equality instance.
-same: List String -> List String -> Bool
+same: list/List String -> list/List String -> Bool
 same left right = case left of
-  Nil -> case right of Nil -> True; Cons first rest -> False
-  Cons first rest -> case right of Nil -> False; Cons actual more -> first == actual && same rest more
+  list/Nil -> case right of list/Nil -> True; list/Cons first rest -> False
+  list/Cons first rest -> case right of list/Nil -> False; list/Cons actual more -> first == actual && same rest more
 
 -- | Compare complete byte intervals independently of CSV text conversion.
 same-bytes: Bytes -> Bytes -> Bool
-same-bytes left right = eq-i64 (bytes-compare left right) 0
+same-bytes left right = eq-i64 (bytes/compare left right) 0
 
 -- | Select a valid arbitrary-field-count dialect for isolated syntax and stream checks.
 options: Char -> Option Char -> Bool -> Bool -> CsvOptions
@@ -32,7 +36,7 @@ configurations =
     && (case csv-options ',' (Some '\n') CsvAnyFields False False of Err CsvInvalidComment -> True; other -> False)
     && (case csv-options ',' (Some ',') CsvAnyFields False False of Err CsvDelimiterCommentCollision -> True; other -> False)
     && (case csv-options 'λ' (Some '※') (CsvExactFields 3) True True of
-      Ok selected -> char-code (csv-options-delimiter selected) == 955 && csv-options-lazy-quotes selected && csv-options-trim-leading-space selected
+      Ok selected -> code (csv-options-delimiter selected) == 955 && csv-options-lazy-quotes selected && csv-options-trim-leading-space selected
       other -> False)
 
 -- | An open prefix must not finalize a physical tail or a quoted continuation before genuine EOF.
@@ -63,21 +67,21 @@ persistence =
 -- | A reused mutable one-byte source buffer stresses retained-fragment snapshots at every read.
 reused-source: forall r. (io: Io r) => Bytes -> Nat -> Bytes -> ByteReader
 reused-source input at scratch = stream-reader (\requested ->
-  if at < bytes-len input && bytes-len scratch == 1 then
-    let written = bytes-set scratch 0 (bytes-get input at) in
+  if at < bytes/len input && bytes/len scratch == 1 then
+    let written = bytes/set scratch 0 (get input at) in
     (Ok scratch, reused-source input (at + 1) scratch)
-  else (Ok (bytes-new 0), reader-from-string ""))
+  else (Ok (bytes/new 0), reader-from-string ""))
 
 -- | Stream framing survives UTF-8 splits, escaped quotes, CRLF and multiline content.
 split-input: forall r. (io: Io r) => [IO] Bool
 split-input unit =
-  let raw = string-to-bytes "\"😀😀😀\r\n😀😀\",x\r\na,b\n" in
-  let source = reused-source raw 0 (bytes-new 1) in
+  let raw = to-bytes "\"😀😀😀\r\n😀😀\",x\r\na,b\n" in
+  let source = reused-source raw 0 (bytes/new 1) in
   case csv-stream-read (csv-stream-reader (options ',' None False False) source) of
     (Ok (CsvReadRecord first None), next) -> same (csv-record-fields first) ["😀😀😀\n😀😀", "x"]
       && (case csv-stream-read next of
         (Ok (CsvReadRecord last None), end) -> same (csv-record-fields last) ["a", "b"]
-          && (case csv-stream-read end of (Ok CsvEnd, final) -> csv-stream-input-offset final == bytes-len raw; other -> False)
+          && (case csv-stream-read end of (Ok CsvEnd, final) -> csv-stream-input-offset final == bytes/len raw; other -> False)
         other -> False)
     other -> False
 
@@ -99,15 +103,15 @@ source-failure unit = case csv-stream-read (csv-stream-reader csv-default-option
     (Err (StreamShortWrite required received), failed) -> required == 7 && received == 3
       && (case csv-stream-reader-error failed of Some (StreamShortWrite a b) -> a == 7 && b == 3; other -> False)
       && (case csv-stream-read failed of (Err (StreamShortWrite a b), repeated) -> a == 7 && b == 3; other -> False)
-      && (case stream-read (csv-stream-reader-source failed) 1 of (Ok bytes, advanced) -> same-bytes bytes (string-to-bytes "z"); other -> False)
+      && (case stream-read (csv-stream-reader-source failed) 1 of (Ok bytes, advanced) -> same-bytes bytes (to-bytes "z"); other -> False)
     other -> False
   other -> False
 
 -- | A callback reporting more than requested must fail before any CSV state is produced.
 oversized-source: forall r. (io: Io r) => ByteReader
 oversized-source = stream-reader (\requested -> case checked-u64-to-i64 requested of
-  Some r -> if 0 <= r then (Ok (bytes-new (nat-from-i64 r + 1)), reader-from-string "z") else (Ok (bytes-new 1), reader-from-string "z")
-  None -> (Ok (bytes-new 1), reader-from-string "z"))
+  Some r -> if 0 <= r then (Ok (bytes/new (nat/from-i64 r + 1)), reader-from-string "z") else (Ok (bytes/new 1), reader-from-string "z")
+  None -> (Ok (bytes/new 1), reader-from-string "z"))
 
 -- | Invalid source counts and malformed UTF-8 become sticky named source failures.
 invalid-sources: forall r. (io: Io r) => [IO] Bool
@@ -115,7 +119,7 @@ invalid-sources unit =
   (case csv-stream-read (csv-stream-reader csv-default-options oversized-source) of
     (Err (StreamInvalidCount requested actual), next) -> requested == 4096 && actual == 4097
     other -> False)
-    && (case csv-stream-read (csv-stream-reader csv-default-options (reader-from-bytes (bytes-from-list [97,44,255,10]))) of
+    && (case csv-stream-read (csv-stream-reader csv-default-options (reader-from-bytes (bytes/from-list [97,44,255,10]))) of
       (Err (StreamEncodingError format offset message), next) -> format == "csv" && offset == 2
         && (case csv-stream-read next of (Err (StreamEncodingError format again message), repeated) -> again == 2; other -> False)
       other -> False)
@@ -123,14 +127,14 @@ invalid-sources unit =
 -- | A one-byte accepting sink retries output while retaining its copied prefix in caller-owned storage.
 short-sink: forall r. (io: Io r) => Bytes -> Nat -> ByteWriter
 short-sink out at = stream-writer (\input ->
-  if bytes-len input > 0 && at < bytes-len out then
-    let written = bytes-set out at (bytes-get input 0) in (Ok 1, short-sink out (at + 1))
+  if bytes/len input > 0 && at < bytes/len out then
+    let written = bytes/set out at (get input 0) in (Ok 1, short-sink out (at + 1))
   else (Ok 0, short-sink out at))
 
 -- | Synchronous writing retries short accepts, retains immutable input and exposes completion.
 short-writes: forall r. (io: Io r) => [IO] Bool
 short-writes unit =
-  let expected = string-to-bytes "\"a,b\",\" x\"\r\n" in let out = bytes-new (bytes-len expected) in
+  let expected = to-bytes "\"a,b\",\" x\"\r\n" in let out = bytes/new (bytes/len expected) in
   case csv-stream-write (csv-stream-writer csv-default-options True (short-sink out 0)) ["a,b", " x"] of
     (Ok unit, next) -> same-bytes out expected
       && (case csv-stream-flush next of
@@ -148,8 +152,8 @@ writer-failure unit = case csv-stream-write (csv-stream-writer csv-default-optio
   (Err (StreamShortWrite required received), failed) -> required == 2 && received == 0
     && (case csv-stream-writer-error failed of Some (StreamShortWrite a b) -> a == 2 && b == 0; other -> False)
     && (case csv-stream-write failed ["later"] of (Err (StreamShortWrite a b), next) -> a == 2 && b == 0; other -> False)
-    && (case csv-stream-write-all failed Nil of (Err (StreamShortWrite a b), next) -> a == 2 && b == 0; other -> False)
-    && (case writer-bytes (csv-stream-writer-sink failed) of Some bytes -> bytes-len bytes == 0; None -> False)
+    && (case csv-stream-write-all failed list/Nil of (Err (StreamShortWrite a b), next) -> a == 2 && b == 0; other -> False)
+    && (case writer-bytes (csv-stream-writer-sink failed) of Some bytes -> bytes/len bytes == 0; None -> False)
   other -> False
 
 -- | Atomic read-all distinguishes parse failures while preserving the reader for a later record.
@@ -160,10 +164,10 @@ all-failures unit = case csv-stream-read-all (csv-stream-reader csv-default-opti
   other -> False
 
 -- | Compare raw field snapshots without interpreting invalid UTF-8.
-same-raw: List Bytes -> List Bytes -> Bool
+same-raw: list/List Bytes -> list/List Bytes -> Bool
 same-raw left right = case left of
-  Nil -> case right of Nil -> True; Cons first rest -> False
-  Cons first rest -> case right of Nil -> False; Cons actual more -> same-bytes first actual && same-raw rest more
+  list/Nil -> case right of list/Nil -> True; list/Cons first rest -> False
+  list/Cons first rest -> case right of list/Nil -> False; list/Cons actual more -> same-bytes first actual && same-raw rest more
 
 -- | Keep threshold-boundary input sizes in the executable rather than constant evaluation.
 prim runtime-length: U32 -> U32
@@ -174,20 +178,20 @@ prim runtime-length: U32 -> U32
 
 -- | Fill independent hostile byte data without using the CSV writer to generate expectations.
 fill-invalid: Bytes -> Nat -> Unit
-fill-invalid out at = if at < bytes-len out then let written = bytes-set out at 255 in fill-invalid out (at + 1) else ()
+fill-invalid out at = if at < bytes/len out then let written = bytes/set out at 255 in fill-invalid out (at + 1) else ()
 
 -- | Exercise scalar tails, sixteen-byte boundaries and both sides of the short-buffer dispatcher.
-boundary-cases: List Nat -> Bool
+boundary-cases: list/List Nat -> Bool
 boundary-cases sizes = case sizes of
-  Nil -> True
-  Cons n rest -> if n <= 1024 then
-    let count = u32-to-nat (runtime-length (wrapping-i64-to-u32 (nat-to-i64 n))) in
-    let field = string-repeat count "x" in let selected = options ',' None False False in
+  list/Nil -> True
+  list/Cons n rest -> if n <= 1024 then
+    let count = u32-to-nat (runtime-length (wrapping-i64-to-u32 (nat/to-i64 n))) in
+    let field = repeat count "x" in let selected = options ',' None False False in
     let plain = csv-render-record selected False [field, "tail"] in
-    let quoted-field = string-concat " " field in
+    let quoted-field = string/concat " " field in
     let quoted = csv-render-record selected False [quoted-field, "tail"] in
-    let raw = bytes-new count in let filled = fill-invalid raw 0 in
-    let tail = string-to-bytes "tail" in let encoded = csv-render-byte-record selected False [raw, tail] in
+    let raw = bytes/new count in let filled = fill-invalid raw 0 in
+    let tail = to-bytes "tail" in let encoded = csv-render-byte-record selected False [raw, tail] in
     (case csv-reader-read (csv-record-reader selected plain) of (CsvReadRecord row None, next) -> same (csv-record-fields row) [field, "tail"]; other -> False)
       && (case csv-reader-read (csv-record-reader selected quoted) of (CsvReadRecord row None, next) -> same (csv-record-fields row) [quoted-field, "tail"]; other -> False)
       && (case csv-byte-reader-read (csv-byte-reader selected encoded) of (CsvReadByteRecord row None, next) -> same-raw (csv-byte-record-fields row) [raw, tail]; other -> False)
@@ -197,14 +201,14 @@ boundary-cases sizes = case sizes of
 -- | Byte readers snapshot source and returned fields while text conversion reports its valid prefix.
 byte-persistence: Bool
 byte-persistence =
-  let input = bytes-from-list [97,44,255,44,98,10] in
+  let input = bytes/from-list [97,44,255,44,98,10] in
   let initial = csv-byte-reader-at csv-default-options input 100 20 True in
-  let changed = if 2 < bytes-len input then bytes-set input 2 113 else () in
+  let changed = if 2 < bytes/len input then bytes/set input 2 113 else () in
   case csv-byte-reader-read initial of
     (CsvReadByteRecord row None, next) ->
       let observed = csv-byte-record-fields row in
-      let altered = case observed of Nil -> (); Cons first rest -> if bytes-len first > 0 then bytes-set first 0 120 else () in
-      same-raw (csv-byte-record-fields row) [bytes-from-list [97], bytes-from-list [255], bytes-from-list [98]]
+      let altered = case observed of list/Nil -> (); list/Cons first rest -> if bytes/len first > 0 then bytes/set first 0 120 else () in
+      same-raw (csv-byte-record-fields row) [bytes/from-list [97], bytes/from-list [255], bytes/from-list [98]]
         && csv-byte-record-start-line row == 20 && csv-byte-reader-input-offset next == 106 && csv-byte-reader-next-line next == 21
         && (case csv-byte-record-field-position row 2 of None -> False; Some pair -> case pair of (line, column) -> line == 20 && column == 5)
         && (case csv-byte-record-text row of
@@ -217,12 +221,12 @@ byte-persistence =
 -- | Lossless one-byte streams preserve malformed UTF-8 and share exact raw whole-document rendering.
 byte-streams: forall r. (io: Io r) => [IO] Bool
 byte-streams unit =
-  let input = bytes-from-list [97,44,255,44,98,10] in
-  case csv-byte-stream-read (csv-byte-stream-reader csv-default-options (reused-source input 0 (bytes-new 1))) of
-    (Ok (CsvReadByteRecord row None), next) -> same-raw (csv-byte-record-fields row) [bytes-from-list [97], bytes-from-list [255], bytes-from-list [98]]
+  let input = bytes/from-list [97,44,255,44,98,10] in
+  case csv-byte-stream-read (csv-byte-stream-reader csv-default-options (reused-source input 0 (bytes/new 1))) of
+    (Ok (CsvReadByteRecord row None), next) -> same-raw (csv-byte-record-fields row) [bytes/from-list [97], bytes/from-list [255], bytes/from-list [98]]
       && csv-byte-stream-input-offset next == 6
       && (case csv-byte-stream-read next of (Ok CsvByteEnd, final) -> True; other -> False)
-      && same-bytes (csv-render-byte-records csv-default-options False [[bytes-from-list [97], bytes-from-list [98]], [bytes-from-list [255]]]) (bytes-from-list [97,44,98,10,255,10])
+      && same-bytes (csv-render-byte-records csv-default-options False [[bytes/from-list [97], bytes/from-list [98]], [bytes/from-list [255]]]) (bytes/from-list [97,44,98,10,255,10])
     other -> False
 
 -- | Reader and writer policies can change between records without discarding lookahead or prior values.
@@ -239,23 +243,23 @@ reconfiguration unit =
         (Ok (CsvReadRecord row None), final) -> same (csv-record-fields row) ["x", "y"] && csv-stream-input-offset final == 8
         other -> False
       other -> False)
-    && (case csv-byte-stream-read (csv-byte-stream-reader csv-default-options (reader-from-bytes (bytes-from-list [97,44,98,10,120,59,255,10]))) of
+    && (case csv-byte-stream-read (csv-byte-stream-reader csv-default-options (reader-from-bytes (bytes/from-list [97,44,98,10,120,59,255,10]))) of
       (Ok (CsvReadByteRecord first None), next) -> case csv-byte-stream-read (csv-byte-stream-reader-configure next selected) of
-        (Ok (CsvReadByteRecord row None), final) -> same-raw (csv-byte-record-fields row) [bytes-from-list [120], bytes-from-list [255]] && csv-byte-stream-input-offset final == 8
+        (Ok (CsvReadByteRecord row None), final) -> same-raw (csv-byte-record-fields row) [bytes/from-list [120], bytes/from-list [255]] && csv-byte-stream-input-offset final == 8
         other -> False
       other -> False)
     && (case csv-stream-write (csv-stream-writer csv-default-options False writer-buffer) ["a", "b"] of
       (Ok unit, next) -> case csv-stream-write (csv-stream-writer-configure next selected True) ["x", "y"] of
-        (Ok unit, final) -> case writer-bytes (csv-stream-writer-sink final) of None -> False; Some bytes -> same-bytes bytes (string-to-bytes "a,b\nx;y\r\n")
+        (Ok unit, final) -> case writer-bytes (csv-stream-writer-sink final) of None -> False; Some bytes -> same-bytes bytes (to-bytes "a,b\nx;y\r\n")
         other -> False
       other -> False)
 
 -- | Identify a failed independent control without erasing the preceding observations.
-first-failure: List Bool -> Nat -> Nat
-first-failure checks index = case checks of Nil -> 0; Cons first rest -> if first then first-failure rest (index + 1) else index
+first-failure: list/List Bool -> Nat -> Nat
+first-failure checks index = case checks of list/Nil -> 0; list/Cons first rest -> if first then first-failure rest (index + 1) else index
 
 -- | Observe every control under one explicit runtime capability and print a precise failing index.
 main: [IO] Int
 main unit = with (io = newIO ()) in
   let failed = first-failure [configurations, prefixes, persistence, split-input (), parse-progress (), source-failure (), invalid-sources (), short-writes (), writer-failure (), all-failures (), byte-persistence, byte-streams (), boundary-cases [0,1,7,8,15,16,17,31,32,33,63,64,65,119,120,121,127,128,129,255,256,257], reconfiguration ()] 1 in
-  let printed = ioWrite (string-to-bytes (string-concat (nat-to-string failed) "\n")) in if failed == 0 then 0 else 1
+  let printed = ioWrite (to-bytes (string/concat (nat-to-string failed) "\n")) in if failed == 0 then 0 else 1

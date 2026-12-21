@@ -28,10 +28,10 @@ import data/bytes
 import data/list
 import data/machine
 import data/nat (saturating-sub)
-import data/option hiding (or-else)
+import data/option hiding (or-else, from-list, map)
 import data/result (Result, Ok, Err)
 import data/sql/dialect (Nullity, NotNull, Null)
-import data/string
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
 import effect/io
 import effect/sql/backend (BackendError, RowDecoder)
 import effect/stm
@@ -144,16 +144,16 @@ data SqlAnalysis = {
 
 ascii-lower-loop: Bytes -> Nat -> List U8 -> List U8
 ascii-lower-loop bs idx rev-acc =
-  if idx >= bytes-len bs then rev-acc
+  if idx >= len bs then rev-acc
   else
     let
-      b = bytes-get-u8 bs idx
+      b = get-u8 bs idx
       lo = if b >= 65 && b <= 90 then wrapping-add-u8 b 32 else b
     in ascii-lower-loop bs (idx + 1) (lo : rev-acc)
 
 ascii-lower: String -> String
 ascii-lower s =
-  case string-from-bytes (bytes-from-u8s (reverse (ascii-lower-loop (string-to-bytes s) 0 Nil))) of
+  case from-bytes (from-u8s (reverse (ascii-lower-loop (to-bytes s) 0 Nil))) of
     Some out -> out
     None -> s
 
@@ -587,7 +587,7 @@ analyze-select-columns cat sel =
       let
         scope = collect-from-list-scope cat sel.ctes sel.from-items
         refs = case sel.where-clause of { None -> Nil; Some w -> extract-where-nonnull-refs w }
-        has-gb = list-length sel.group-by > 0
+        has-gb = length-nat sel.group-by > 0
       in analyze-targets-loop cat scope refs has-gb 0 sel.targets
 
 #[diverges]
@@ -646,7 +646,7 @@ matches-any-unique-key tbl eq-cols ukeys = case ukeys of
     let
       uk-low = ascii-lower <$> uk
       all-not-null = all-cols-not-null tbl uk-low
-    in (list-length uk-low > 0 && all-not-null && all-in-list uk-low eq-cols)
+    in (length-nat uk-low > 0 && all-not-null && all-in-list uk-low eq-cols)
       || matches-any-unique-key tbl eq-cols rest
 
 all-cols-not-null: CatalogTable -> List String -> Bool
@@ -666,7 +666,7 @@ is-unique-point-lookup cat sel =
           let
             eq-cols = extract-where-eq-cols wh
             pk-low = ascii-lower <$> tbl.primary-key
-            pk-hit = list-length pk-low > 0 && all-in-list pk-low eq-cols
+            pk-hit = length-nat pk-low > 0 && all-in-list pk-low eq-cols
           in pk-hit || matches-any-unique-key tbl eq-cols tbl.unique-keys
     _ -> False
 
@@ -677,13 +677,13 @@ infer-select-cardinality cat sel =
     Some (ExprInt 1 _) -> AtMostOne
     _ ->
       if is-none sel.set-op
-        && list-length sel.group-by == 0
+        && length-nat sel.group-by == 0
         && is-none sel.having-clause
         && targets-have-ungrouped-agg sel.targets then
         ExactlyOne
       else if is-unique-point-lookup cat sel then
         AtMostOne
-      else if list-length sel.from-items == 0 && list-length sel.values-rows == 0 && is-none sel.set-op then
+      else if length-nat sel.from-items == 0 && length-nat sel.values-rows == 0 && is-none sel.set-op then
         ExactlyOne
       else ManyRows
 
@@ -1117,13 +1117,13 @@ analyze-sql-stmt cat param-sql stmt =
       StmtSelect sel -> (analyze-select-columns cat sel, infer-select-cardinality cat sel)
       StmtInsert ins ->
         let rcols = analyze-dml-returning cat ins.table ins.returning in
-        (rcols, if list-length rcols == 0 then ZeroRows else if list-length ins.values-rows == 1 then AtMostOne else ManyRows)
+        (rcols, if length-nat rcols == 0 then ZeroRows else if length-nat ins.values-rows == 1 then AtMostOne else ManyRows)
       StmtUpdate upd ->
         let rcols = analyze-dml-returning cat upd.table upd.returning in
-        (rcols, if list-length rcols == 0 then ZeroRows else ManyRows)
+        (rcols, if length-nat rcols == 0 then ZeroRows else ManyRows)
       StmtDelete del ->
         let rcols = analyze-dml-returning cat del.table del.returning in
-        (rcols, if list-length rcols == 0 then ZeroRows else ManyRows)
+        (rcols, if length-nat rcols == 0 then ZeroRows else ManyRows)
       _ -> (Nil, ZeroRows)
   in SqlAnalysis {
     parameterized-sql = param-sql,

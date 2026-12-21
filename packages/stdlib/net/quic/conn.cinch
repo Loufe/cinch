@@ -23,14 +23,15 @@
 --       - Per-path 3x anti-amplification enforcement prior to path validation
 --       - Active peer path switch strictly upon matching `PATH_RESPONSE`
 
+import data/bytes as bytes
 import crypto/tls
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
 import data/machine
-import data/nat
-import data/option
-import data/result
+import data/nat hiding (rem)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
 import engine/types
 import net/tls/fast
 import net/tls/quic-bridge
@@ -588,30 +589,30 @@ meta-entry-off idx = wrapping-add-u64 c-off-meta-ring (wrapping-shl-u64 (bit-and
 copy-bytes-to-slab: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-slab src i dst n =
   if i >= n then ()
-  else if i < bytes-len src then do
-    raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i)
+  else if i < bytes/len src then do
+    raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 src i)
     copy-bytes-to-slab src (i + 1) dst n
   else ()
 
 copy-slab-to-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 copy-slab-to-bytes src dst i n =
   if i >= n then ()
-  else if i < bytes-len dst then do
-    bytes-set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i)))
+  else if i < bytes/len dst then do
+    set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (to-i64 i)))
     copy-slab-to-bytes src dst (i + 1) n
   else ()
 
 read-slab-bytes: U64 -> U64 -> Nat -> [MVar] Bytes
 read-slab-bytes base off n = do
-  let out = bytes-new n
+  let out = new n
   copy-slab-to-bytes (addr-at base off) out 0 n
   out
 
 write-slab-bytes: U64 -> U64 -> Bytes -> [MVar] U32
 write-slab-bytes base off src = do
-  let n = bytes-len src
+  let n = bytes/len src
   copy-bytes-to-slab src 0 (addr-at base off) n
-  wrapping-i64-to-u32 (nat-to-i64 n)
+  wrapping-i64-to-u32 (to-i64 n)
 
 destroy-qkey-slot: U64 -> U32 -> [IO, MVar] Unit
 destroy-qkey-slot base kslot =
@@ -650,13 +651,13 @@ build-client-hello-crypto base = do
   let
     tp = quic-transport-params-default
     tp-bytes = quic-transport-params-encode tp
-    tp-len = wrapping-i64-to-u32 (nat-to-i64 (bytes-len tp-bytes))
+    tp-len = wrapping-i64-to-u32 (to-i64 (bytes/len tp-bytes))
     buf = c-off-cinit-tx-buf
   raw-store-u32 (addr-at base buf) 0x43484c4f
   copy-raw (addr-at base (wrapping-add-u64 buf 4)) (addr-at base c-off-cli-nonce) 32
   raw-store-u64 (addr-at base (wrapping-add-u64 buf 36)) (raw-load-u64 (addr-at base c-off-zrtt-nonce))
   raw-store-u32 (addr-at base (wrapping-add-u64 buf 44)) tp-len
-  copy-bytes-to-slab tp-bytes 0 (addr-at base (wrapping-add-u64 buf 48)) (bytes-len tp-bytes)
+  copy-bytes-to-slab tp-bytes 0 (addr-at base (wrapping-add-u64 buf 48)) (bytes/len tp-bytes)
   let total = wrapping-add-u32 48 tp-len
   raw-store-u32 (addr-at base c-off-cinit-tx-len) total
   raw-store-u32 (addr-at base c-off-cinit-tx-sent) 0
@@ -812,11 +813,11 @@ derive-hs-and-app-keys base = do
   s-nonce <- read-slab-bytes base c-off-srv-nonce 32
   let
     hs-master = tls-hkdf-extract TlsAes128GcmSha256 c-nonce s-nonce
-    empty = bytes-new 0
-    c-hs-sec = (case tls-hkdf-expand-label TlsAes128GcmSha256 hs-master "c hs traffic" empty 32 of Ok b -> b; Err _ -> bytes-new 32)
-    s-hs-sec = (case tls-hkdf-expand-label TlsAes128GcmSha256 hs-master "s hs traffic" empty 32 of Ok b -> b; Err _ -> bytes-new 32)
-    c-ap-sec = (case tls-hkdf-expand-label TlsAes128GcmSha256 hs-master "c ap traffic" empty 32 of Ok b -> b; Err _ -> bytes-new 32)
-    s-ap-sec = (case tls-hkdf-expand-label TlsAes128GcmSha256 hs-master "s ap traffic" empty 32 of Ok b -> b; Err _ -> bytes-new 32)
+    empty = new 0
+    c-hs-sec = (case tls-hkdf-expand-label TlsAes128GcmSha256 hs-master "c hs traffic" empty 32 of Ok b -> b; Err _ -> new 32)
+    s-hs-sec = (case tls-hkdf-expand-label TlsAes128GcmSha256 hs-master "s hs traffic" empty 32 of Ok b -> b; Err _ -> new 32)
+    c-ap-sec = (case tls-hkdf-expand-label TlsAes128GcmSha256 hs-master "c ap traffic" empty 32 of Ok b -> b; Err _ -> new 32)
+    s-ap-sec = (case tls-hkdf-expand-label TlsAes128GcmSha256 hs-master "s ap traffic" empty 32 of Ok b -> b; Err _ -> new 32)
     c-ap-next = (case quic-update-secret TlsAes128GcmSha256 c-ap-sec of Ok b -> b; Err _ -> c-ap-sec)
     s-ap-next = (case quic-update-secret TlsAes128GcmSha256 s-ap-sec of Ok b -> b; Err _ -> s-ap-sec)
     tx-hs-s = if ne-u8 is-srv 0 then s-hs-sec else c-hs-sec
@@ -897,12 +898,12 @@ step-crypto-srv-build-flight base = do
   raw-store-u32 (addr-at base c-off-cinit-tx-len) 40
   let
     tp-b = quic-transport-params-encode quic-transport-params-default
-    s-tp-len = wrapping-i64-to-u32 (nat-to-i64 (bytes-len tp-b))
+    s-tp-len = wrapping-i64-to-u32 (to-i64 (bytes/len tp-b))
     hbuf = c-off-chs-tx-buf
   raw-store-u32 (addr-at base hbuf) 0x5346494e
   copy-raw (addr-at base (wrapping-add-u64 hbuf 4)) (addr-at base c-off-srv-nonce) 32
   raw-store-u32 (addr-at base (wrapping-add-u64 hbuf 36)) s-tp-len
-  copy-bytes-to-slab tp-b 0 (addr-at base (wrapping-add-u64 hbuf 40)) (bytes-len tp-b)
+  copy-bytes-to-slab tp-b 0 (addr-at base (wrapping-add-u64 hbuf 40)) (bytes/len tp-b)
   raw-store-u32 (addr-at base c-off-chs-tx-len) (wrapping-add-u32 40 s-tp-len)
   (if eq-u8 (raw-load-u8 (addr-at base c-off-state)) conn-state-initial then
       raw-store-u8 (addr-at base c-off-state) conn-state-handshake

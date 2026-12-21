@@ -1,15 +1,17 @@
 
+import data/bytes as bytes
+import data/string as string
 import crypto/tls
 import crypto/x509
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/list
 import data/machine
 import data/mutable/var
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import engine/reactor/darwin
 import engine/types
 import net/http/client
@@ -30,46 +32,46 @@ data TlsH2SrvConn
 
 make-entropy: U8 -> Bytes
 make-entropy seed =
-  let b = bytes-new 64 in
+  let b = new 64 in
   let _ = fill-ent b 0 64 seed in
   b
 
 fill-ent: Bytes -> Nat -> Nat -> U8 -> Unit
 fill-ent b i n seed =
   if i >= n then ()
-  else if i < bytes-len b then
-    let _ = bytes-set-u8 b i (wrapping-add-u8 (wrapping-i64-to-u8 (nat-to-i64 i)) seed) in
+  else if i < bytes/len b then
+    let _ = set-u8 b i (wrapping-add-u8 (wrapping-i64-to-u8 (to-i64 i)) seed) in
     fill-ent b (i + 1) n seed
   else ()
 
 copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma src i dst n =
   if i >= n then ()
-  else if i < bytes-len src then do
-    _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i)
+  else if i < bytes/len src then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 src i)
     copy-bytes-to-dma src (i + 1) dst n
   else ()
 
 copy-str-to-dma: String -> I64 -> [MVar] U32
 copy-str-to-dma s dst = do
-  let b = string-to-bytes s
-  let n = bytes-len b
+  let b = to-bytes s
+  let n = bytes/len b
   _ <- copy-bytes-to-dma b 0 dst n
-  wrapping-i64-to-u32 (bytes-len-i64 b)
+  wrapping-i64-to-u32 (len-i64 b)
 
 dma-to-bytes: I64 -> U32 -> [MVar] Bytes
 dma-to-bytes src len = do
   let n = u32-to-nat len
-  let b = bytes-new n
+  let b = new n
   _ <- copy-dma-loop src b 0 n
   b
 
 copy-dma-loop: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 copy-dma-loop src dst i n =
   if i >= n then ()
-  else if i < bytes-len dst then do
-    v <- raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i))
-    let _ = bytes-set-u8 dst i v
+  else if i < bytes/len dst then do
+    v <- raw-load-u8 (wrapping-add-i64 src (to-i64 i))
+    let _ = set-u8 dst i v
     copy-dma-loop src dst (i + 1) n
   else ()
 
@@ -220,9 +222,9 @@ h2-srv-tick lfd srv-cfg buf v-conn v-acc = do
               _ <- darwin-close-fd cfd
               var-write v-conn H2SrvIdle
             Ok (hs2, wire-out, app-out, _) -> do
-              let wlen = wrapping-i64-to-u32 (bytes-len-i64 wire-out)
+              let wlen = wrapping-i64-to-u32 (len-i64 wire-out)
               _ <- if gt-u32 wlen 0 then send-all-nb cfd (bytes-data wire-out) 0 wlen else ()
-              let _kw = bytes-len wire-out
+              let _kw = bytes/len wire-out
               case tls-fast-server-handshake-complete hs2 of
                 True -> do
                   fast <- tls-fast-server-handoff hs2
@@ -231,7 +233,7 @@ h2-srv-tick lfd srv-cfg buf v-conn v-acc = do
                     True -> do
                       wr0 <- h2-conn-write-initial-settings h2 h2-tx 0 20480
                       _ <- seal-and-send-h2 cfd fast tx-wire h2-tx wr0
-                      let alen = wrapping-i64-to-u32 (bytes-len-i64 app-out)
+                      let alen = wrapping-i64-to-u32 (len-i64 app-out)
                       _ <- if gt-u32 alen 0 then copy-bytes-to-dma app-out 0 rx-plain (u32-to-nat alen) else ()
                       var-write v-conn (H2SrvEst cfd fast h2 0 alen)
                     False -> do
@@ -297,10 +299,10 @@ cleanup-h2-srv v = do
       var-write v H2SrvIdle
 
 bytes-to-str: Bytes -> String
-bytes-to-str b = case string-from-bytes b of Some s -> s; None -> ""
+bytes-to-str b = case from-bytes b of Some s -> s; None -> ""
 
 str-eq: String -> String -> Bool
-str-eq a b = eq-i64 (string-compare a b) 0
+str-eq a b = eq-i64 (string/compare a b) 0
 
 dma-eq-str: I64 -> U32 -> String -> [MVar] Bool
 dma-eq-str addr len s = do
@@ -336,9 +338,9 @@ pump-mux-four hc h2c ctls tick tries = do
 
 run-test: forall r. [IO r, IO, Mut r, MVar] Int
 run-test = do
-  let root-pem = string-to-bytes __ED_ROOT__
-  let chain-pem = string-to-bytes __ED_CHAIN__
-  let key-pem = string-to-bytes __ED_KEY__
+  let root-pem = to-bytes __ED_ROOT__
+  let chain-pem = to-bytes __ED_CHAIN__
+  let key-pem = to-bytes __ED_KEY__
   case cert-pool-append-pem cert-pool-new root-pem of
     (roots, _) -> case tls-load-x509-key-pair chain-pem key-pem of
       Err _ -> 10
@@ -375,7 +377,7 @@ run-test = do
                     let tick2 = (\_ -> h2-srv-tick lfd2 srv-cfg (wrapping-u64-to-i64 sbuf2) v-c2 v-a2)
 
                     -- Part A: Automatic ALPN `h2` upgrade + pooled reuse via `http-client-fetch-url-coop`
-                    let url1 = string-concat "https://127.0.0.1:" (string-concat (string-from-u64 (u16-to-u64 port1)) "/h2-auto")
+                    let url1 = string/concat "https://127.0.0.1:" (string/concat (from-u64 (u16-to-u64 port1)) "/h2-auto")
                     ok-auto <- run-auto-h2-loop hc cli-tls url1 tick1 0 4
                     tst1 <- http-client-tls-stats hc
                     cst1 <- http-client-stats hc

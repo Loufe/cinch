@@ -7,15 +7,16 @@
 -- produced by low-order peer keys, is rejected. Private keys should come from
 -- a cryptographic random source such as Effect.Random.
 
+import data/bytes as bytes
 import algebra/bits
 import crypto/ed25519 (Curve25519Base, curve25519-base-montgomery)
 import crypto/field25519
-import data/bytes
+import data/bytes hiding (set)
 import data/bytes/word
 import data/machine
 import data/nat
 import data/result
-import data/string
+import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, clone)
 import data/wide
 
 export X25519Error, InvalidX25519KeySize, InvalidX25519PeerSize, LowOrderPeer, x25519-error-message
@@ -37,8 +38,8 @@ data X25519Error
 -- | Render an X25519 error.
 x25519-error-message: X25519Error -> String
 x25519-error-message error = case error of
-  InvalidX25519KeySize n -> string-concat "X25519 private key must be 32 bytes; received " (nat-to-string n)
-  InvalidX25519PeerSize n -> string-concat "X25519 public key must be 32 bytes; received " (nat-to-string n)
+  InvalidX25519KeySize n -> concat "X25519 private key must be 32 bytes; received " (nat-to-string n)
+  InvalidX25519PeerSize n -> concat "X25519 public key must be 32 bytes; received " (nat-to-string n)
   LowOrderPeer -> "X25519 peer public key has low order"
 
 -- | A private key: its 32 secret bytes (copied) and the derived public key.
@@ -49,18 +50,18 @@ data X25519PrivateKey
 -- | Accept 32 secret bytes as a private key and derive its public key.
 x25519-private-key: Bytes -> Result X25519Error X25519PrivateKey
 x25519-private-key secret =
-  if bytes-len secret == 32 then
+  if len secret == 32 then
     Ok (PrivateKey (clone secret) (ladder secret (base-point ())))
-  else Err (InvalidX25519KeySize (bytes-len secret))
+  else Err (InvalidX25519KeySize (len secret))
 
 -- | The same, deriving the public key through a table of multiples of the base
 -- point, which is several times cheaper. For a caller that makes many keys,
 -- such as a server answering one key exchange per connection.
 x25519-private-key-with: Curve25519Base -> Bytes -> Result X25519Error X25519PrivateKey
 x25519-private-key-with base secret =
-  if bytes-len secret == 32 then
+  if len secret == 32 then
     let copy = clone secret in Ok (PrivateKey copy (curve25519-base-montgomery base (clamp copy)))
-  else Err (InvalidX25519KeySize (bytes-len secret))
+  else Err (InvalidX25519KeySize (len secret))
 
 -- | The private key's secret bytes, in fresh storage.
 x25519-private-bytes: X25519PrivateKey -> Bytes
@@ -77,15 +78,15 @@ x25519-shared key peer = case key of PrivateKey secret public -> x25519 secret p
 -- | The raw function X25519(scalar, u) with clamping, rejecting an all-zero result.
 x25519: Bytes -> Bytes -> Result X25519Error Bytes
 x25519 scalar point =
-  if bytes-len scalar /= 32 then Err (InvalidX25519KeySize (bytes-len scalar))
-  else if bytes-len point /= 32 then Err (InvalidX25519PeerSize (bytes-len point))
+  if len scalar /= 32 then Err (InvalidX25519KeySize (len scalar))
+  else if len point /= 32 then Err (InvalidX25519PeerSize (len point))
   else
     let out = ladder scalar (fe-from-bytes point 0) in
     if all-zero out then Err LowOrderPeer else Ok out
 
 -- | X25519(scalar, 9): the public key for a private scalar.
 x25519-base: Bytes -> Result X25519Error Bytes
-x25519-base scalar = if bytes-len scalar == 32 then Ok (ladder scalar (base-point ())) else Err (InvalidX25519KeySize (bytes-len scalar))
+x25519-base scalar = if len scalar == 32 then Ok (ladder scalar (base-point ())) else Err (InvalidX25519KeySize (len scalar))
 
 -- | The base point's u-coordinate, 9.
 base-point: Unit -> Fe
@@ -94,23 +95,23 @@ base-point _ = fe-from-u64 9
 -- | Copy bytes into fresh storage.
 clone: Bytes -> Bytes
 clone input = do
-  let out = bytes-new (bytes-len input)
-  bytes-copy-range out input 0 0 (bytes-len input)
+  let out = new (len input)
+  copy-range out input 0 0 (len input)
   out
 
 -- | Clear the three low bits and the top bit and set bit 254 of a copy of the scalar.
 clamp: Bytes -> Bytes
 clamp scalar = do
   let out = clone scalar
-  if 0 < bytes-len out then bytes-set out 0 (u8-to-nat (byte-at out 0 & 248))
+  if 0 < len out then bytes/set out 0 (u8-to-nat (byte-at out 0 & 248))
     else ()
-  if 31 < bytes-len out then bytes-set out 31 (u8-to-nat ((byte-at out 31 & 127) | 64))
+  if 31 < len out then bytes/set out 31 (u8-to-nat ((byte-at out 31 & 127) | 64))
     else ()
   out
 
 -- | A byte as a machine value, or zero past the end.
 byte-at: Bytes -> Nat -> U8
-byte-at input i = if i < bytes-len input then wrapping-i64-to-u8 (nat-to-i64 (bytes-get input i)) else 0
+byte-at input i = if i < len input then wrapping-i64-to-u8 (to-i64 (get input i)) else 0
 
 -- | Whether every byte is zero, examined in full without early exit.
 all-zero: Bytes -> Bool
@@ -118,7 +119,7 @@ all-zero input = or-words input 0 0 == (0: U64)
 
 -- | Bitwise OR of every eight-byte word of a 32-byte buffer.
 or-words: Bytes -> Nat -> U64 -> U64
-or-words input i acc = if i + 8 <= bytes-len input then or-words input (i + 8) (acc | bytes-read-le64 input (nat-to-i64 i)) else acc
+or-words input i acc = if i + 8 <= len input then or-words input (i + 8) (acc | bytes-read-le64 input (to-i64 i)) else acc
 
 -- | The ladder state: x2, z2, x3, z3 and the pending swap bit.
 -- A value record, like the field elements in it: a ladder step allocates nothing.
@@ -134,11 +135,11 @@ data Ladder = {
 
 -- | Clamp while loading: clear bits 0..2, set bit 254 and skip bit 255.
 -- Multiply the point with u-coordinate u and encode the affine result.
-ladder: (32 <= bytes-len scalar) => (scalar: Bytes) -> Fe -> Bytes
+ladder: (32 <= len scalar) => (scalar: Bytes) -> Fe -> Bytes
 ladder scalar u =
   let
-    lo = bytes-load-u128 scalar 0 & (max-bound-u128 ^ 7)
-    hi = bytes-load-u128 scalar 16 | ((1: U128) << 126)
+    lo = load-u128 scalar 0 & (max-bound-u128 ^ 7)
+    hi = load-u128 scalar 16 | ((1: U128) << 126)
     initial = Ladder (fe-one ()) (fe-zero ()) u (fe-one ()) 0
   in case steps lo hi u 255 initial of
     -- The final bit of a clamped scalar is zero, so no swap remains.

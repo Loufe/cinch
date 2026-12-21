@@ -1,8 +1,10 @@
 
+import data/string as string
+import cinch/ast as ast
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
-import cinch/ast
+import cinch/ast hiding (Expr)
 import cinch/report
-import text/lex (span-start, span-end, span-line, Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TTickName, TTickType, TWord, TPunct, TQualSlash, TAttr, TEOF, LToken, mk-ltoken, lt-virtual, lt-token)
+import text/lex (span-start, span-end, line, Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TTickName, TTickType, TWord, TPunct, TQualSlash, TAttr, TEOF, LToken, mk-ltoken, lt-virtual, lt-token)
 import text/lex/token (Span)
 import text/scan (string-index-of, string-take, string-drop, string-strip, string-starts-with, string-ends-with)
 import data/array
@@ -13,7 +15,7 @@ import data/list
 import data/machine (eq-u64, gt-u64)
 import data/nat
 import data/option (Option, None, Some)
-import data/string
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/show (nat-to-string, char-string)
 import algebra/semigroup
 import cinch/parse/type (token-budget, PBad, POk, Ps, bytes-to-string, is-colon-t, is-punct-t, is-qual-slash-t, join-dots, op-name-of)
@@ -35,7 +37,7 @@ export starts-layout-tactic-tok, strict-locals, tactic-groups-to-str
 
 inline-attribute: String -> Option (String, Result String String)
 inline-attribute text =
-  let end = string-length text in
+  let end = string/length text in
   let open = (case string-index-of "(" text of Some pos -> u64-to-nat-clamped pos; None -> end) in
   let family = string-take (nat-to-u64-clamped open) text
       arg = if open + 2 <= end then string-strip (string-take (nat-to-u64-clamped (end - open - 2)) (string-drop (nat-to-u64-clamped (open + 1)) text)) else ""
@@ -89,19 +91,19 @@ inline-attribute text =
     Some (family, if open == end then Ok "diverges" else Err "`#[diverges]` takes no arguments")
   else if family == "decreases" then
     Some (family,
-      if open < end && string-ends-with ")" (string-strip text) && string-length arg > 0 then Ok ("decreases:" <> arg)
+      if open < end && string-ends-with ")" (string-strip text) && string/length arg > 0 then Ok ("decreases:" <> arg)
       else Err "`#[decreases(...)]` takes a non-empty termination measure")
   else if family == "allow" then
     Some (family,
-      if open < end && string-ends-with ")" (string-strip text) && string-length arg > 0 then Ok ("allow:" <> arg)
+      if open < end && string-ends-with ")" (string-strip text) && string/length arg > 0 then Ok ("allow:" <> arg)
       else Err "`#[allow(...)]` takes one or more lint codes")
   else if family == "deny" then
     Some (family,
-      if open < end && string-ends-with ")" (string-strip text) && string-length arg > 0 then Ok ("deny:" <> arg)
+      if open < end && string-ends-with ")" (string-strip text) && string/length arg > 0 then Ok ("deny:" <> arg)
       else Err "`#[deny(...)]` takes one or more lint codes")
   else if family == "recurrence" then
     Some (family,
-      if open < end && string-ends-with ")" (string-strip text) && string-length arg > 0 then
+      if open < end && string-ends-with ")" (string-strip text) && string/length arg > 0 then
         let (head, clauses) = case string-index-of "," arg of
               Some comma -> (string-strip (string-take comma arg), "\n" <> arg)
               None -> (arg, "") in
@@ -114,13 +116,13 @@ inline-attribute text =
 
 is-temporal-target-char: Char -> Bool
 is-temporal-target-char ch =
-  let c = char-code ch in
+  let c = code ch in
   (48 <= c && c <= 57) || (65 <= c && c <= 90) || (97 <= c && c <= 122)
     || c == 95 || c == 45 || c == 39 || c == 46 || c == 47
 
 is-valid-temporal-target: String -> Bool
 is-valid-temporal-target s =
-  string-length s > 0
+  string/length s > 0
     && not (string-starts-with "-" s)
     && not (string-ends-with "-" s)
     && all is-temporal-target-char (unpack s)
@@ -128,20 +130,20 @@ is-valid-temporal-target s =
 unroll-count: List Char -> Nat -> Result String String
 unroll-count digits n = case digits of
   [] -> Ok (nat-to-string n)
-  ch : rest -> let code = char-code ch in
+  ch : rest -> let code = code ch in
     if code < 48 || code > 57 then Err "expected a natural number of iterations or `disable` (`#[unroll(4)]`)"
     else let next = n * 10 + (code - 48) in
       if next > 2147483647 then Err "`#[unroll]` takes a count of at most 2147483647"
       else unroll-count rest next
 parsed-unroll: String -> Result String String
 parsed-unroll arg = if arg == "disable" then Ok "0" else
-  case (if string-length arg == 0 then Err "" else unroll-count (unpack arg) 0) of
+  case (if string/length arg == 0 then Err "" else unroll-count (unpack arg) 0) of
     Ok count -> Ok count
     Err reason -> Err ("`" <> arg <> "` is not an unroll hint: expected a natural number of iterations or `disable` (`#[unroll(4)]`). " <> reason)
 specialize-digits: List Char -> Nat -> Result String Nat
 specialize-digits digits n = case digits of
   [] -> Ok n
-  ch : rest -> let code = char-code ch in
+  ch : rest -> let code = code ch in
     if code < 48 || code > 57 then Err "`#[specialize]` takes an integer depth in `1..=4`"
     else let next = n * 10 + (code - 48) in
       if next > 4 then Err "expected an integer depth in `1..=4`"
@@ -149,7 +151,7 @@ specialize-digits digits n = case digits of
 parsed-specialize: String -> Result String String
 parsed-specialize arg =
   let s = string-strip arg in
-  if string-length s == 0 then
+  if string/length s == 0 then
     Err "`#[specialize]` depth cannot be empty: expected an integer in `1..=4`"
   else case specialize-digits (unpack s) 0 of
     Err reason -> Err reason
@@ -159,7 +161,7 @@ parsed-specialize arg =
 alloc-bound-digits: List Char -> Nat -> Result String String
 alloc-bound-digits digits n = case digits of
   [] -> Ok (nat-to-string n)
-  ch : rest -> let code = char-code ch in
+  ch : rest -> let code = code ch in
     if code < 48 || code > 57 then Err "expected a non-negative integer literal `n` in `bounded(n)`"
     else alloc-bound-digits rest (n * 10 + (code - 48))
 
@@ -170,9 +172,9 @@ parsed-alloc-attr raw = case strip-attr-quotes raw of
     if inner == "once" then Ok "alloc=once"
     else if inner == "in-place" then Ok "alloc=in-place"
     else if string-starts-with "bounded(" inner && string-ends-with ")" inner then
-      let nlen = string-length inner
+      let nlen = string/length inner
           body = if nlen >= 9 then string-strip (string-take (nat-to-u64-clamped (nlen - 9)) (string-drop 8 inner)) else ""
-      in if string-length body == 0 then
+      in if string/length body == 0 then
         Err ("`" <> inner <> "` is not an allocation bound: `#[alloc \"bounded(n)\"]` takes a non-negative integer literal `n`")
       else case alloc-bound-digits (unpack body) 0 of
         Ok digits -> Ok ("alloc=bounded(" <> digits <> ")")
@@ -191,10 +193,10 @@ parsed-global-alloc-hook-attr raw = case strip-attr-quotes raw of
 parsed-trust-contract-attr: String -> Result String String
 parsed-trust-contract-attr raw =
   let s = string-strip raw
-      n = string-length s
+      n = string/length s
   in if 2 <= n && string-starts-with "\"" s && string-ends-with "\"" s then
     let inner = string-take (nat-to-u64-clamped (n - 2)) (string-drop 1 s) in
-    if string-length (string-strip inner) > 0 then Ok ("trust-contract:" <> inner)
+    if string/length (string-strip inner) > 0 then Ok ("trust-contract:" <> inner)
     else Err "`#[trust-contract]` takes no arguments or one non-empty quoted audit reason (e.g. `#[trust-contract(\"POSIX read returns -1..=count\")]`)"
   else Err "`#[trust-contract]` takes no arguments or one non-empty quoted audit reason (e.g. `#[trust-contract(\"POSIX read returns -1..=count\")]`)"
 
@@ -511,9 +513,9 @@ parse-tick-symbol-tail start-sp acc toks =
 parse-tick-symbol-loop: Span -> Span -> String -> List LToken -> (String, Span, List LToken)
 parse-tick-symbol-loop start-sp prev-sp acc toks = case toks of
   sl : seg : rest | tok-slash-or-qual prev-sp sl seg -> case lt-token seg of
-    TCon s -> parse-tick-symbol-loop start-sp (sp-of seg) (string-concat-all [acc, "/", s]) rest
-    TVar s -> parse-tick-symbol-loop start-sp (sp-of seg) (string-concat-all [acc, "/", s]) rest
-    TWord s -> parse-tick-symbol-loop start-sp (sp-of seg) (string-concat-all [acc, "/", s]) rest
+    TCon s -> parse-tick-symbol-loop start-sp (sp-of seg) (concat-all [acc, "/", s]) rest
+    TVar s -> parse-tick-symbol-loop start-sp (sp-of seg) (concat-all [acc, "/", s]) rest
+    TWord s -> parse-tick-symbol-loop start-sp (sp-of seg) (concat-all [acc, "/", s]) rest
     _ -> (acc, span-join start-sp prev-sp, toks)
   _ -> (acc, span-join start-sp prev-sp, toks)
 
@@ -557,9 +559,9 @@ parse-pat-atomic-f fuel toks src =
         let (full, sym-sp, tail) = parse-tick-symbol-tail (sp-of t) name rest in
         POk (PLitSym sym-sp full) tail
       TStr b -> POk (PLitStr (sp-of t) (bytes-to-string b)) rest
-      TChar n -> case u32-to-char n of
+      TChar n -> case from-u32 n of
         Some c -> POk (PLitChar (sp-of t) (char-string c)) rest
-        None -> POk (PLitChar (sp-of t) empty-string) rest
+        None -> POk (PLitChar (sp-of t) empty) rest
       TPunct p ->
         if p == "(" then parse-paren-pat-f (fuel - 1) (sp-of t) rest src
         else if p == "[" then parse-list-pat-f (fuel - 1) (sp-of t) rest src
@@ -593,12 +595,12 @@ parse-named-pat-f fuel sp name toks src applied =
     t : rest -> if is-qual-slash-t (lt-token t) then
       (case rest of
         segment : more -> case lt-token segment of
-          TCon part -> parse-named-pat-f (fuel - 1) sp (string-concat-all [name, "/", part]) more src applied
+          TCon part -> parse-named-pat-f (fuel - 1) sp (concat-all [name, "/", part]) more src applied
           TVar part -> case more of
-            sl : _ | is-qual-slash-t (lt-token sl) -> parse-named-pat-f (fuel - 1) sp (string-concat-all [name, "/", part]) more src applied
+            sl : _ | is-qual-slash-t (lt-token sl) -> parse-named-pat-f (fuel - 1) sp (concat-all [name, "/", part]) more src applied
             _ -> PBad
           TWord part -> case more of
-            sl : _ | is-qual-slash-t (lt-token sl) -> parse-named-pat-f (fuel - 1) sp (string-concat-all [name, "/", part]) more src applied
+            sl : _ | is-qual-slash-t (lt-token sl) -> parse-named-pat-f (fuel - 1) sp (concat-all [name, "/", part]) more src applied
             _ -> PBad
           other -> PBad
         [] -> PBad)
@@ -793,11 +795,11 @@ tactic-group-to-str toks acc = case toks of
   [] -> acc
   t : rest ->
     let piece = tactic-tok-piece (lt-token t) in
-    if string-length piece == 0 then tactic-group-to-str rest acc
+    if string/length piece == 0 then tactic-group-to-str rest acc
     else
-      let sep = if string-length acc == 0 || piece == ")" || piece == "]" || piece == "," || piece == "."
+      let sep = if string/length acc == 0 || piece == ")" || piece == "]" || piece == "," || piece == "."
                 then "" else " " in
-      tactic-group-to-str rest (string-concat-all [acc, sep, piece])
+      tactic-group-to-str rest (concat-all [acc, sep, piece])
 
 tactic-groups-to-str: List (List LToken) -> String
 tactic-groups-to-str groups = case groups of
@@ -806,9 +808,9 @@ tactic-groups-to-str groups = case groups of
   g : rest ->
     let head = tactic-group-to-str g ""
         tail = tactic-groups-to-str rest
-    in if string-length head == 0 then tail
-    else if string-length tail == 0 then head
-    else string-concat-all [head, " ", tail]
+    in if string/length head == 0 then tail
+    else if string/length tail == 0 then head
+    else concat-all [head, " ", tail]
 
 strip-bracket-tokens: List LToken -> Option (List LToken)
 strip-bracket-tokens toks = case toks of
@@ -856,15 +858,15 @@ parse-tactic-lemma-items fuel toks acc =
 parse-tactic-lemma-list: String -> List LToken -> Option (List String)
 parse-tactic-lemma-list tactic group = case strip-bracket-tokens group of
   None -> None
-  Some inner -> case parse-tactic-lemma-items (list-length inner + 1) inner [] of
+  Some inner -> case parse-tactic-lemma-items (length-nat inner + 1) inner [] of
     None -> None
-    Some items -> if tactic == "rw" && list-length items == 0 then None else Some items
+    Some items -> if tactic == "rw" && length-nat items == 0 then None else Some items
 
 join-strings-with: String -> List String -> String
 join-strings-with sep items = case items of
   [] -> ""
   [only] -> only
-  first : rest -> string-concat-all [first, sep, join-strings-with sep rest]
+  first : rest -> concat-all [first, sep, join-strings-with sep rest]
 
 starts-by-tactic: List LToken -> Bool
 starts-by-tactic toks = case toks of
@@ -914,7 +916,7 @@ parse-tactic-arg-group toks = case toks of
 parse-tactic-arg-groups: Nat -> List LToken -> List (List LToken) -> Ps (List (List LToken))
 parse-tactic-arg-groups step-line toks acc =
   case toks of
-    t : rest | u64-to-nat-clamped (span-line (sp-of t)) == step-line && starts-tactic-arg-tok t -> case parse-tactic-arg-group toks of
+    t : rest | u64-to-nat-clamped (line (sp-of t)) == step-line && starts-tactic-arg-tok t -> case parse-tactic-arg-group toks of
       POk group after -> parse-tactic-arg-groups step-line after (group : acc)
       PBad -> POk (reverse acc) toks
     other -> POk (reverse acc) toks
@@ -1028,7 +1030,7 @@ after-have-assert-body kw-sp toks = case toks of
   sep : more ->
     if is-punct-t (lt-token sep) ";" || is-word-t (lt-token sep) "then" || is-word-t (lt-token sep) "in" then
       Some more
-    else if gt-u64 (span-line (sp-of sep)) (span-line kw-sp)
+    else if gt-u64 (line (sp-of sep)) (line kw-sp)
       && not (is-punct-t (lt-token sep) "}" || is-punct-t (lt-token sep) ")" || is-punct-t (lt-token sep) "]")
       && not (case lt-token sep of TEOF -> True; _ -> False) then
       Some toks
@@ -1176,7 +1178,7 @@ is-comma-t tok = case tok of
 -- one, which is the distinction the seed's `macro_arg_groups` states.
 macro-argument-groups: List LToken -> Nat -> List (List LToken)
 macro-argument-groups tokens arity = case group-split (tree-content tokens) [] 0 [] of
-  [only] -> if arity == 0 then (if list-length only == 0 then [] else [only]) else [only]
+  [only] -> if arity == 0 then (if length-nat only == 0 then [] else [only]) else [only]
   groups -> groups
 
 group-split: List LToken -> List LToken -> Nat -> List (List LToken) -> List (List LToken)
@@ -1196,7 +1198,7 @@ forget-token-groups: LToken -> List LToken -> List (List LToken)
 forget-token-groups open tail = if is-punct-t (lt-token open) "[" then
   (case parse-token-tree open tail of POk tree [] -> macro-argument-groups tree 1; other -> [])
   else [open : tail]
-forget-atom-types: List (List LToken) -> Bytes -> List TypeExpr -> Option (List TypeExpr)
+forget-atom-types: List (List LToken) -> Bytes -> List ast/Expr -> Option (List ast/Expr)
 forget-atom-types groups src reversed = case groups of
   [] -> (case reversed of [] -> None; other -> Some (reverse reversed))
   tokens : rest -> (case parse-type tokens src of
@@ -1257,10 +1259,10 @@ name-atom-paren: List LToken -> Ps String
 name-atom-paren toks = case toks of
   op : rest -> case lt-token op of
     TOp s -> case rest of
-      close : rest2 -> if is-punct-t (lt-token close) ")" then POk (string-concat-all ["(", s, ")"]) rest2 else PBad
+      close : rest2 -> if is-punct-t (lt-token close) ")" then POk (concat-all ["(", s, ")"]) rest2 else PBad
       [] -> PBad
     TPunct s -> case rest of
-      close : rest2 -> if is-punct-t (lt-token close) ")" then POk (string-concat-all ["(", s, ")"]) rest2 else PBad
+      close : rest2 -> if is-punct-t (lt-token close) ")" then POk (concat-all ["(", s, ")"]) rest2 else PBad
       [] -> PBad
     _ -> PBad
   [] -> PBad

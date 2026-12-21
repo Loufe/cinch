@@ -33,17 +33,20 @@
 -- Nothing on the request path allocates. Connection state lives in one slab
 -- mapped when the worker is made; only a handshake in progress is a heap value.
 
+import data/bytes as bytes
+import data/nat as nat
+import data/list as list
 import crypto/tls
 import data/array
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/bytes/word
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
 import effect/concurrent/mvar
 import effect/random
 import engine/mem/dma-pool
@@ -56,7 +59,7 @@ import net/http/v1/conn
 import net/http/v1/parser
 import net/tls/fast
 import prim/atomic
-import prim/sys/io/linux
+import prim/sys/io/linux hiding (is-err)
 
 export UringWorker (..), uring-worker-new, uring-worker-route, uring-worker-asset, uring-worker-run
 export UringTls, uring-tls-new, uring-worker-run-tls
@@ -321,11 +324,11 @@ route-method-of m =
 -- Copy a buffer to an address, eight bytes at a time and then the tail.
 put-bytes: Bytes -> Nat -> I64 -> [MVar] Unit
 put-bytes src i dst =
-  if i + 8 <= bytes-len src then do
-    raw-store-u64 (at dst (nat-to-i64 i)) (bytes-read-le64 src (nat-to-i64 i))
+  if i + 8 <= bytes/len src then do
+    raw-store-u64 (at dst (nat/to-i64 i)) (bytes-read-le64 src (nat/to-i64 i))
     put-bytes src (i + 8) dst
-  else if i < bytes-len src then do
-    raw-store-u8 (at dst (nat-to-i64 i)) (bytes-get-u8 src i)
+  else if i < bytes/len src then do
+    raw-store-u8 (at dst (nat/to-i64 i)) (get-u8 src i)
     put-bytes src (i + 1) dst
   else ()
 
@@ -333,8 +336,8 @@ put-bytes src i dst =
 intern: I64 -> String -> [MVar] Option (U32, U32)
 intern slab s = do
   let
-    b = string-to-bytes s
-    len = wrapping-i64-to-u32 (bytes-len-i64 b)
+    b = to-bytes s
+    len = wrapping-i64-to-u32 (len-i64 b)
   used <- raw-load-u32 (at slab 24)
   if gt-u32 len (saturating-sub-u32 strings-cap used) then None
     else do
@@ -468,9 +471,9 @@ uring-worker-route w id status content-type body =
 -- memory is short.
 uring-worker-asset: UringWorker -> U32 -> String -> String -> Bytes -> [IO, MVar] Bool
 uring-worker-asset w id content-type extra body =
-  if eq-u32 id 0 || ge-u32 id uring-max-routes || bytes-len body >= 4294967296 then False
+  if eq-u32 id 0 || ge-u32 id uring-max-routes || bytes/len body >= 4294967296 then False
   else do
-    let len = wrapping-i64-to-u32 (bytes-len-i64 body)
+    let len = wrapping-i64-to-u32 (len-i64 body)
     mem <- engine-dma-alloc (if eq-u32 len 0 then 4096 else u32-to-u64 len) 4096
     if eq-u64 mem 0 then False
       else do
@@ -815,27 +818,27 @@ on-cipher w fd slot buf len = do
 data UringTls
   | MkUringTls: TlsConfig -> Array (MVar (Option TlsFastHandshake)) -> UringTls
 
-cells: Nat -> List (MVar (Option TlsFastHandshake)) -> [MVar] List (MVar (Option TlsFastHandshake))
+cells: Nat -> list/List (MVar (Option TlsFastHandshake)) -> [MVar] list/List (MVar (Option TlsFastHandshake))
 cells n acc =
   if n == 0 then acc
   else do
     cell <- mvar-new None
-    cells (n - 1) (Cons cell acc)
+    cells (n - 1) (list/Cons cell acc)
 
 -- | TLS state for one worker serving `config`, which must carry a certificate.
 uring-tls-new: TlsConfig -> [MVar] UringTls
 uring-tls-new config = do
-  table <- cells (u32-to-nat uring-max-connections) Nil
+  table <- cells (u32-to-nat uring-max-connections) list/Nil
   MkUringTls config (array-from-list table)
 
 -- Fill a buffer from an address, eight bytes at a time and then the tail.
 take-bytes: I64 -> Bytes -> Nat -> [MVar] Bytes
 take-bytes src dst i =
-  if i + 8 <= bytes-len dst then do
-    bytes-write-le64 dst (nat-to-i64 i) (raw-load-u64 (at src (nat-to-i64 i)))
+  if i + 8 <= bytes/len dst then do
+    bytes-write-le64 dst (nat/to-i64 i) (raw-load-u64 (at src (nat/to-i64 i)))
     take-bytes src dst (i + 8)
-  else if i < bytes-len dst then do
-    bytes-set-u8 dst i (raw-load-u8 (at src (nat-to-i64 i)))
+  else if i < bytes/len dst then do
+    set-u8 dst i (raw-load-u8 (at src (nat/to-i64 i)))
     take-bytes src dst (i + 1)
   else dst
 
@@ -852,7 +855,7 @@ on-handshake w tls fd slot buf len = case tls of
       held <- mvar-swap cell None
       begun <- raw-load-u32 (at slot 116)
       raw-store-u32 (at slot 116) 1
-      incoming <- take-bytes buf (bytes-new (u32-to-nat len)) 0
+      incoming <- take-bytes buf (new (u32-to-nat len)) 0
       started <- case (eq-u32 begun 0, held) of
         (False, Some hs) -> Ok hs
         (False, None) -> Err TlsBadRecordMac
@@ -867,8 +870,8 @@ on-handshake w tls fd slot buf len = case tls of
             end <- raw-load-u32 (at slot 68)
             let
               tx = conn-tx w.uw-slab fd
-              wire-len = wrapping-i64-to-u32 (bytes-len-i64 wire)
-              app-len = wrapping-i64-to-u32 (bytes-len-i64 app)
+              wire-len = wrapping-i64-to-u32 (len-i64 wire)
+              app-len = wrapping-i64-to-u32 (len-i64 app)
             if gt-u32 wire-len (wrapping-sub-u32 tx-cap end) || gt-u32 app-len carry-cap || eof then raw-store-u32 (at slot 64) st-closing
               else do
                 put-bytes wire 0 (at tx (u32-to-i64 end))
@@ -1007,7 +1010,7 @@ drain w secure cqes i n =
 refresh-date: UringWorker -> [IO, MVar] Unit
 refresh-date w = do
   let ts = at w.uw-slab 64
-  sys-clock-gettime clock-realtime ts
+  clock-gettime clock-realtime ts
   sec <- raw-load-u64 ts
   last <- raw-load-u64 w.uw-slab
   if eq-u64 sec last then ()

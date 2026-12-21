@@ -17,21 +17,22 @@
 --     serialization (`static-format-headers-dma`) execute with ZERO heap
 --     allocations and ZERO atomic reference-counting traffic.
 
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/reactor/darwin
 import engine/timer
 import engine/types
 import net/http/types
 import net/http/v1/conn
 import prim/atomic
-import prim/sys/io/darwin
+import prim/sys/io/darwin hiding (is-err, errno)
 
 -- Path confinement constants, POD result, and resolvers
 export static-max-path-len
@@ -667,8 +668,8 @@ static-resolve-full-path-dma root-addr root-len req-addr req-len idx-addr idx-le
 copy-dma-to-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 copy-dma-to-bytes src dst i n =
   if i >= n then ()
-  else if i < bytes-len dst then do
-    _0 <- bytes-set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i)))
+  else if i < bytes/len dst then do
+    _0 <- set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (to-i64 i)))
     copy-dma-to-bytes src dst (i + 1) n
   else ()
 
@@ -676,23 +677,23 @@ copy-dma-to-bytes src dst i n =
 -- or `Err status-code` for any traversal/malformed path.
 static-resolve-path: String -> String -> String -> [MVar] Result U8 String
 static-resolve-path root-dir req-path index-name = do
-  let rb = string-to-bytes root-dir
-  let pb = string-to-bytes req-path
-  let ib = string-to-bytes index-name
-  let rlen = wrapping-i64-to-u32 (bytes-len-i64 rb)
-  let plen = wrapping-i64-to-u32 (bytes-len-i64 pb)
-  let ilen = wrapping-i64-to-u32 (bytes-len-i64 ib)
-  let out-cap-nat = bytes-len rb + bytes-len pb + bytes-len ib + 32
-  let out-buf = bytes-new out-cap-nat
-  let out-cap = wrapping-i64-to-u32 (bytes-len-i64 out-buf)
-  res <- sys-held rb (sys-held pb (sys-held ib (sys-held out-buf (
+  let rb = to-bytes root-dir
+  let pb = to-bytes req-path
+  let ib = to-bytes index-name
+  let rlen = wrapping-i64-to-u32 (len-i64 rb)
+  let plen = wrapping-i64-to-u32 (len-i64 pb)
+  let ilen = wrapping-i64-to-u32 (len-i64 ib)
+  let out-cap-nat = bytes/len rb + bytes/len pb + bytes/len ib + 32
+  let out-buf = new out-cap-nat
+  let out-cap = wrapping-i64-to-u32 (len-i64 out-buf)
+  res <- held rb (held pb (held ib (held out-buf (
     static-resolve-full-path-dma (bytes-data rb) rlen (bytes-data pb) plen (bytes-data ib) ilen (bytes-data out-buf) out-cap))))
   if ne-u8 res.sp-status static-path-ok then Err res.sp-status
     else do
       let n = u32-to-nat res.sp-len
-      let exact = bytes-new n
-      _c <- sys-held out-buf (copy-dma-to-bytes (bytes-data out-buf) exact 0 n)
-      case string-from-bytes exact of
+      let exact = new n
+      _c <- held out-buf (copy-dma-to-bytes (bytes-data out-buf) exact 0 n)
+      case from-bytes exact of
           Some s -> Ok s
           None -> Err static-path-err-control-char
 
@@ -840,8 +841,8 @@ find-last-dot-bytes b i =
   if le-i64 i 0 then -1
   else
     let idx = wrapping-sub-i64 i 1 in
-    if 0 <= idx && idx < bytes-len-i64 b then
-      let c = bytes-get-u8-at b idx in
+    if 0 <= idx && idx < len-i64 b then
+      let c = get-u8-at b idx in
       if eq-u8 c 46 then idx
       else if either (eq-u8 c 47) (eq-u8 c 92) then -1
       else find-last-dot-bytes b idx
@@ -850,8 +851,8 @@ find-last-dot-bytes b i =
 pack-ext-bytes: Bytes -> I64 -> I64 -> U32 -> U64 -> U64
 pack-ext-bytes b pos end-pos shift acc =
   if ge-i64 pos end-pos then acc
-  else if 0 <= pos && pos < bytes-len-i64 b then
-    let c = ascii-lower-u8 (bytes-get-u8-at b pos) in
+  else if 0 <= pos && pos < len-i64 b then
+    let c = ascii-lower-u8 (get-u8-at b pos) in
     let acc1 = bit-or-u64 acc (wrapping-shl-u64 (u8-to-u64 c) shift) in
     pack-ext-bytes b (wrapping-add-i64 pos 1) end-pos (wrapping-add-u32 shift 8) acc1
   else acc
@@ -859,7 +860,7 @@ pack-ext-bytes b pos end-pos shift acc =
 -- | Pure MIME ID lookup from a `Bytes` path.
 static-mime-id-for-bytes: Bytes -> U8
 static-mime-id-for-bytes b =
-  let len = bytes-len-i64 b in
+  let len = len-i64 b in
   if le-i64 len 0 then mime-octet-stream
   else
     let dot = find-last-dot-bytes b len in
@@ -896,7 +897,7 @@ static-mime-string mid =
 -- | Pure MIME `Content-Type` lookup for a file path `String`.
 static-mime-for-path: String -> String
 static-mime-for-path path =
-  static-mime-string (static-mime-id-for-bytes (string-to-bytes path))
+  static-mime-string (static-mime-id-for-bytes (to-bytes path))
 
 -- | Zero-allocation writer appending `"Content-Type: <mime>\r\n"` into DMA buffer.
 #[no-alloc]
@@ -1764,8 +1765,8 @@ init-slots-loop base i cap =
 -- `5000000000`; `0` disables TTL expiry).
 static-cache-new: Bytes -> Bytes -> U32 -> U64 -> [IO, MVar] Option StaticFileCache
 static-cache-new root-dir index-file cap ttl-ns =
-  let rlen0 = bytes-len-i64 root-dir in
-  let ilen0 = bytes-len-i64 index-file in
+  let rlen0 = len-i64 root-dir in
+  let ilen0 = len-i64 index-file in
   if eq-u32 cap 0 || gt-u32 cap 65536 then None
   else if le-i64 rlen0 0 || gt-i64 rlen0 512 then None
   else if gt-i64 ilen0 128 then None
@@ -1781,11 +1782,11 @@ static-cache-new root-dir index-file cap ttl-ns =
       else do
         let rlen-u32 = wrapping-i64-to-u32 rlen0
         let ilen-u32 = wrapping-i64-to-u32 ilen0
-        _cr <- sys-held root-dir (dma-copy-raw (addr-at base sfc-off-root-buf) (bytes-data root-dir) rlen-u32)
+        _cr <- held root-dir (dma-copy-raw (addr-at base sfc-off-root-buf) (bytes-data root-dir) rlen-u32)
         clean-rlen <- trim-root-slashes (addr-at base sfc-off-root-buf) rlen-u32
         _ci <- (
           if gt-u32 ilen-u32 0 then
-            sys-held index-file (dma-copy-raw (addr-at base sfc-off-index-buf) (bytes-data index-file) ilen-u32)
+            held index-file (dma-copy-raw (addr-at base sfc-off-index-buf) (bytes-data index-file) ilen-u32)
           else ())
         idx-ok <- is-valid-index-name (addr-at base sfc-off-index-buf) ilen-u32
         if not idx-ok then do

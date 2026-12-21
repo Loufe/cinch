@@ -8,10 +8,11 @@
 -- 4-byte + 1-byte XORs. Supports arbitrary chunk phase rotation via
 -- `ws-mask-rotate`.
 
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/machine
-import data/nat
+import data/nat hiding (rem)
 import data/wide
 import prim/atomic
 import prim/simd-ext
@@ -39,49 +40,49 @@ ws-mask-rotate mask advance =
 
 #[inline(always)]
 #[no-alloc]
-clamp-u64-to-len: U64 -> (b: Bytes) -> { r: Nat | r <= bytes-len b }
+clamp-u64-to-len: U64 -> (b: Bytes) -> { r: Nat | r <= bytes/len b }
 clamp-u64-to-len x b =
-  let bl = bytes-len b in
-  let bl-u = wrapping-i64-to-u64 (bytes-len-i64 b) in
+  let bl = bytes/len b in
+  let bl-u = wrapping-i64-to-u64 (len-i64 b) in
   if le-u64 x bl-u then
     let xi = wrapping-u64-to-i64 x in
-    if 0 <= xi && nat-from-i64 xi <= bl then nat-from-i64 xi else bl
+    if 0 <= xi && from-i64 xi <= bl then from-i64 xi else bl
   else bl
 
 #[no-alloc]
 #[diverges]
-ws-mask-bytes-tail1: (end <= bytes-len b) => (b: Bytes) -> (pos: I64) -> (end: Nat) -> U32 -> Unit
+ws-mask-bytes-tail1: (end <= bytes/len b) => (b: Bytes) -> (pos: I64) -> (end: Nat) -> U32 -> Unit
 ws-mask-bytes-tail1 b pos end mask =
   if 0 <= pos then
-    if nat-from-i64 pos < end then
+    if from-i64 pos < end then
       let k = wrapping-u32-to-u8 mask in
-      let v = bit-xor-u8 (bytes-get-u8-at b pos) k in
-      let _ = bytes-set-u8-at b pos v in
+      let v = bit-xor-u8 (get-u8-at b pos) k in
+      let _ = set-u8-at b pos v in
       ws-mask-bytes-tail1 b (wrapping-add-i64 pos 1) end (rotate-right-u32 mask 8)
     else ()
   else ()
 
 #[no-alloc]
 #[diverges]
-ws-mask-bytes-tail4: (lim4 + 4 <= bytes-len b, end <= bytes-len b) => (b: Bytes) -> (pos: I64) -> (lim4: Nat) -> (end: Nat) -> U32 -> Unit
+ws-mask-bytes-tail4: (lim4 + 4 <= bytes/len b, end <= bytes/len b) => (b: Bytes) -> (pos: I64) -> (lim4: Nat) -> (end: Nat) -> U32 -> Unit
 ws-mask-bytes-tail4 b pos lim4 end mask =
   if 0 <= pos then
-    if nat-from-i64 pos <= lim4 then
-      let w = bit-xor-u32 (bytes-load-le32-at b pos) mask in
-      let _ = bytes-store-le32-at b pos w in
+    if from-i64 pos <= lim4 then
+      let w = bit-xor-u32 (load-le32-at b pos) mask in
+      let _ = store-le32-at b pos w in
       ws-mask-bytes-tail4 b (wrapping-add-i64 pos 4) lim4 end mask
     else ws-mask-bytes-tail1 b pos end mask
   else ()
 
 #[no-alloc]
 #[diverges]
-ws-mask-bytes-loop16: (lim16 + 16 <= bytes-len b, lim4 + 4 <= bytes-len b, end <= bytes-len b)
+ws-mask-bytes-loop16: (lim16 + 16 <= bytes/len b, lim4 + 4 <= bytes/len b, end <= bytes/len b)
   => (b: Bytes) -> (pos: I64) -> (lim16: Nat) -> (lim4: Nat) -> (end: Nat) -> U128 -> U32 -> Unit
 ws-mask-bytes-loop16 b pos lim16 lim4 end mask128 mask =
   if 0 <= pos then
-    if nat-from-i64 pos <= lim16 then
-      let v = simd-u8x16-xor (bytes-load-u128-at b pos) mask128 in
-      let _ = bytes-store-u128-at b pos v in
+    if from-i64 pos <= lim16 then
+      let v = simd-u8x16-xor (load-u128-at b pos) mask128 in
+      let _ = store-u128-at b pos v in
       ws-mask-bytes-loop16 b (wrapping-add-i64 pos 16) lim16 lim4 end mask128 mask
     else ws-mask-bytes-tail4 b pos lim4 end mask
   else ()
@@ -91,14 +92,14 @@ ws-mask-bytes-loop16 b pos lim16 lim4 end mask128 mask =
 #[no-alloc]
 ws-mask-bytes-in-place: Bytes -> U64 -> U64 -> U32 -> Unit
 ws-mask-bytes-in-place b off len mask =
-  let bl-u = wrapping-i64-to-u64 (bytes-len-i64 b) in
+  let bl-u = wrapping-i64-to-u64 (len-i64 b) in
   let start-u = if le-u64 off bl-u then off else bl-u in
   let rem = wrapping-sub-u64 bl-u start-u in
   let actual = if le-u64 len rem then len else rem in
   let end-u = wrapping-add-u64 start-u actual in
   let end = clamp-u64-to-len end-u b in
   let s = wrapping-u64-to-i64 start-u in
-  if 0 <= s && nat-from-i64 s < end then
+  if 0 <= s && from-i64 s < end then
     if 16 <= end then
       let mask128 = simd-u32x4-splat mask in
       ws-mask-bytes-loop16 b s (end - 16) (end - 4) end mask128 mask
@@ -114,7 +115,7 @@ ws-mask-bytes-in-place b off len mask =
 ws-mask-bytes-in-place-at-phase: Bytes -> U64 -> U64 -> U32 -> U32 -> U32
 ws-mask-bytes-in-place-at-phase b off len mask phase =
   let rotated = ws-mask-rotate mask phase in
-  let bl = bytes-len-i64 b in
+  let bl = len-i64 b in
   let bl-u = wrapping-i64-to-u64 bl in
   if lt-u64 off bl-u then
     let rem = wrapping-sub-u64 bl-u off in

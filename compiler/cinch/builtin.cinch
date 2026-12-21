@@ -2,8 +2,11 @@
 -- Keep capability contexts, region kinds, effect rows, fresh identity
 -- creation and decision evidence here, before checker elaboration.
 
+import data/list as list
+import data/string as string
+import data/bool as bool
 import cinch/soa/index (nat-to-u64-clamped)
-import cinch/ast (Decl, TypeExpr, Program, Module, DExternal, DData, DClass, DMethod, DSig, DFun, PCon, PVar, PArg, PArgsEnd, EVar, TypeParam, forall-param-spine, type-arg-spine, TForall, TIndex, TName, TInfix, TApp, TArg, TArgsEnd, TFun, TBound, TBoundsEnd, TUnmodeled, decl-spine, decls-of)
+import cinch/ast (Decl, Expr, Program, Module, DExternal, DData, DClass, DMethod, DSig, DFun, PCon, PVar, PArg, PArgsEnd, EVar, TypeParam, forall-param-spine, type-arg-spine, TForall, TIndex, TName, TInfix, TApp, TArg, TArgsEnd, TFun, TBound, TBoundsEnd, TUnmodeled, decl-spine, decls-of)
 import algebra/semigroup
 import cinch/builtin/names (portable-builtin-bindings, primitive-type-names, ScalarShape, mvar-type-name, cell-type-name, cell-effect-name, array-type-name)
 import cinch/runtime-abi (runtime-abi-int)
@@ -25,7 +28,7 @@ export primitive-type-names
 
 -- | Retain a closed pure scalar operation from the compiler's intrinsic vocabulary.
 data ScalarOperation = {
-  operation-arguments: List ScalarShape,
+  operation-arguments: list/List ScalarShape,
   operation-result: ScalarShape,
   operation-code: String,
 }
@@ -34,10 +37,10 @@ scalar-operation-scheme: ScalarOperation -> String
 scalar-operation-scheme operation = scalar-argument-scheme (operation.operation-arguments)
   (operation.operation-result.shape-name)
 -- | Preserve scalar arrow order without adding implicit values or constraints.
-scalar-argument-scheme: List ScalarShape -> String -> String
+scalar-argument-scheme: list/List ScalarShape -> String -> String
 scalar-argument-scheme arguments result = case arguments of
   [] -> result
-  first : rest -> string-concat-all [first.shape-name, " -> ", scalar-argument-scheme rest result]
+  first : rest -> concat-all [first.shape-name, " -> ", scalar-argument-scheme rest result]
 -- | Admit only fixed integer nominals supported by the one-word Native scalar ABI.
 scalar-shape: String -> Option ScalarShape
 scalar-shape name =
@@ -57,7 +60,7 @@ scalar-intrinsic symbol = if string-starts-with "cinch.prim." symbol then
   scalar-family (string-drop 11 symbol) scalar-prefixes
   else None
 -- | Enumerate the pure arithmetic, bit, rotate, bitscan, comparison, and masked-shift opcode families.
-scalar-prefixes: List (String, String)
+scalar-prefixes: list/List (String, String)
 scalar-prefixes = [("wrappingAdd", "add"), ("wrappingSub", "sub"), ("wrappingMul", "mul"),
   ("wrappingNeg", "neg"),
   ("bitAnd", "and"), ("bitOr", "or"), ("bitXor", "xor"), ("bitNot", "not"),
@@ -68,12 +71,12 @@ scalar-prefixes = [("wrappingAdd", "add"), ("wrappingSub", "sub"), ("wrappingMul
   ("div", "udiv"), ("rem", "urem"),
   ("eq", "eq"), ("ne", "ne"), ("lt", "lt"), ("le", "le"), ("gt", "gt"), ("ge", "ge")]
 -- | Match a canonical family and require an exact supported nominal suffix.
-scalar-family: String -> List (String, String) -> Option ScalarOperation
+scalar-family: String -> list/List (String, String) -> Option ScalarOperation
 scalar-family body families = case families of
   [] -> if string-starts-with "wrapping" body then scalar-wrapping-conversion body ["I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64"]
     else scalar-widening-conversion body [("i8To", "I8"), ("i16To", "I16"), ("i32To", "I32"), ("i64To", "I64"), ("u8To", "U8"), ("u16To", "U16"), ("u32To", "U32"), ("u64To", "U64")]
   (prefix, code) : rest -> if string-starts-with prefix body then
-    (case scalar-shape (string-drop (nat-to-u64-clamped (string-length prefix)) body) of
+    (case scalar-shape (string-drop (nat-to-u64-clamped (string/length prefix)) body) of
       Some shape -> if (code == "udiv" || code == "urem") && shape.shape-signed
         then scalar-family body rest
         else Some (scalar-family-operation code shape)
@@ -96,26 +99,26 @@ scalar-family-operation code shape =
     ScalarOperation [shape, shape] (ScalarShape "Bool" 1 False) code
   else ScalarOperation [shape, shape] shape code
 -- | Match only wrapping integer conversions whose opcode explicitly names both carriers.
-scalar-wrapping-conversion: String -> List String -> Option ScalarOperation
+scalar-wrapping-conversion: String -> list/List String -> Option ScalarOperation
 scalar-wrapping-conversion body names = case names of
   [] -> None
-  name : rest -> let prefix = string-concat-all ["wrapping", name, "To"] in
+  name : rest -> let prefix = concat-all ["wrapping", name, "To"] in
     if string-starts-with prefix body then
-      (case (scalar-shape name, scalar-shape (string-drop (nat-to-u64-clamped (string-length prefix)) body)) of
+      (case (scalar-shape name, scalar-shape (string-drop (nat-to-u64-clamped (string/length prefix)) body)) of
         (Some source, Some destination) -> Some (ScalarOperation [source] destination "convert")
         other -> None)
     else scalar-wrapping-conversion body rest
 
 -- Only integer conversions preserving every mathematical input value
 -- can grant an equality between the input and the result.
-scalar-widening-conversion: String -> List (String, String) -> Option ScalarOperation
+scalar-widening-conversion: String -> list/List (String, String) -> Option ScalarOperation
 scalar-widening-conversion body names = case names of
   [] -> None
   (prefix, name) : rest -> if string-starts-with prefix body then
-    (case (scalar-shape name, scalar-shape (string-drop (nat-to-u64-clamped (string-length prefix)) body)) of
+    (case (scalar-shape name, scalar-shape (string-drop (nat-to-u64-clamped (string/length prefix)) body)) of
       (Some source, Some destination) -> if
         (source.shape-signed == destination.shape-signed && source.shape-width <= destination.shape-width)
-        || (not (source.shape-signed) && destination.shape-signed && source.shape-width < destination.shape-width)
+        || (bool/not (source.shape-signed) && destination.shape-signed && source.shape-width < destination.shape-width)
         then Some (ScalarOperation [source] destination "widen") else None
       other -> None)
     else scalar-widening-conversion body rest
@@ -130,7 +133,7 @@ nat-arithmetic-extern symbol =
 -- operation applied to its own parameters. Only an intrinsic whose
 -- checked scheme is exactly the operation's plain first-order signature
 -- has one (closed total-body contracts).
-total-primitive: String -> Option (String, List String, String)
+total-primitive: String -> Option (String, list/List String, String)
 total-primitive symbol =
   case symbol of
   "cinch.runtime.natAdd" -> Some ("NatAdd", ["Nat", "Nat"], "Nat")
@@ -233,7 +236,7 @@ ad-plan symbol =
 -- `Result I64 a` a boundary word stands for (a negative word is `Err`
 -- over its negation; otherwise `Ok` over the word as I64 for 2, as a
 -- Nat count for 3, as a fresh counted value for 4, or Unit for 5).
-platform-intrinsic: String -> Option (String, String, List Nat, Nat)
+platform-intrinsic: String -> Option (String, String, list/List Nat, Nat)
 platform-intrinsic symbol = case symbol of
   "cinch.runtime.bytesCopy" -> Some ("(di + n <= bytes-len dst, si + n <= bytes-len src) => (dst: Bytes) -> (src: Bytes) -> (di: Nat) -> (si: Nat) -> (n: Nat) -> Unit", "cinch_bytes_copy", [1, 1, 2, 2, 2], 0)
   "cinch.runtime.bytesCompare" -> Some ("Bytes -> Bytes -> I64", "cinch_bytes_compare", [1, 1], 0)
@@ -325,7 +328,7 @@ platform-intrinsic symbol = case symbol of
 
 -- Visible spelling and canonical kernel identity. Runtime.newIO is the
 -- native compiler's qualified alias; other IO operations are unqualified.
-builtin-bindings: List (String, String)
+builtin-bindings: list/List (String, String)
 builtin-bindings =
   [ ("newIO", "b.newIO"), ("Runtime.newIO", "b.newIO")
   , ("withScope", "b.withScope"), ("spawn", "b.spawn"), ("joinAllOrCancel", "b.joinAllOrCancel")
@@ -371,9 +374,9 @@ builtin-bindings =
 
 entry: String -> String -> String -> Bool -> Decl
 entry name operation scheme fresh = DExternal (Span 0 0 1 1)
-  (string-concat "b." name) "builtin" None
+  (string/concat "b." name) "builtin" None
   (JObj "name" (JStr name)
-    (JObj "symbol" (JStr (string-concat "<builtin>." name))
+    (JObj "symbol" (JStr (string/concat "<builtin>." name))
       (JObj "operation" (JStr operation)
         (JObj "arity" (JNum 1)
           (JObj "runtime_abi" (JNum runtime-abi-int)
@@ -395,7 +398,7 @@ decision-rule = DExternal (Span 0 0 1 1) "b.decide" "builtin-syntax" None
 -- the runtime choice stores only its tag, never a fabricated witness.
 decision-constructor: String -> Int -> String -> Decl
 decision-constructor name tag scheme = DExternal (Span 0 0 1 1)
-  (string-concat "b." name) "builtin-constructor" None
+  (string/concat "b." name) "builtin-constructor" None
   (JObj "name" (JStr name)
     (JObj "family" (JStr "Dec")
       (JObj "parameter_kind" (JStr "Prop")
@@ -407,7 +410,7 @@ decision-constructor name tag scheme = DExternal (Span 0 0 1 1)
                   (JObj "scheme" (JStr scheme) JObjEnd)))))))))
 
 task-rule: String -> String -> Int -> Bool -> Decl
-task-rule name operation arity variadic = DExternal (Span 0 0 1 1) (string-concat "b." name) "builtin-syntax" None
+task-rule name operation arity variadic = DExternal (Span 0 0 1 1) (string/concat "b." name) "builtin-syntax" None
   (JObj "name" (JStr name) (JObj "operation" (JStr operation) (JObj "arity" (JNum arity) (JObj "variadic" (JBool variadic) (JObj "runtime_abi" (JNum runtime-abi-int) (JObj "first_class" (JBool False) JObjEnd))))))
 -- Deterministic pure parallelism (`design/parallel-evaluation.md` sections
 -- 2.1 and 4.1): three compiler-known values whose meaning is their
@@ -428,7 +431,7 @@ task-rule name operation arity variadic = DExternal (Span 0 0 1 1) (string-conca
 par-rule: String -> String -> String -> Decl
 par-rule name operation scheme = par-rule-arity name operation 2 scheme
 par-rule-arity: String -> String -> Int -> String -> Decl
-par-rule-arity name operation arity scheme = DExternal (Span 0 0 1 1) (string-concat "b." name) "builtin-syntax" None
+par-rule-arity name operation arity scheme = DExternal (Span 0 0 1 1) (string/concat "b." name) "builtin-syntax" None
   (JObj "name" (JStr name) (JObj "operation" (JStr operation) (JObj "arity" (JNum arity)
     (JObj "runtime_abi" (JNum runtime-abi-int) (JObj "first_class" (JBool False)
       (JObj "scheme" (JStr scheme) JObjEnd))))))
@@ -463,7 +466,7 @@ parallelism-name = "b.Parallelism"
 -- beside a total one, because `Diverge` is admitted by the row rule and
 -- the caller's own row carries it; measured with the suite's own
 -- `spin`/`nat-to-int 1` program.
-parallelism-methods: List (String, String)
+parallelism-methods: list/List (String, String)
 parallelism-methods =
   [ ("both", "forall (a: Type) (b: Type) (e: Row). (Unit -> [..e] a) -> (Unit -> [..e] b) -> [..e] (a, b)")
   , ("tabulate", "forall (a: Type) (e: Row). Nat -> (Nat -> [..e] a) -> [..e] Array a")
@@ -521,7 +524,7 @@ box-declaration =
   in DData sp "b.Box" [TypeParam sp "a" None False]
     [("b.Box", TFun sp a boxed)]
 
-unbox-declarations: List Decl
+unbox-declarations: list/List Decl
 unbox-declarations =
   let sp = Span 0 0 1 1
       a = TName sp "a"
@@ -542,7 +545,7 @@ represent-class-declaration =
       , DMethod sp "represent-from" "b.represent-from" (TFun sp c t)
       ])
 
-builtin-declarations: List Decl
+builtin-declarations: list/List Decl
 builtin-declarations =
   [ entry "newIO" "NewIO" "forall (r: Region). Unit -> Io r" True
   , entry "ioWrite" "IoWrite" "Bytes -> [IO] Unit" False
@@ -906,7 +909,7 @@ array-extern operation =
 
 builtin-syntax-metadata: String -> Option Json
 builtin-syntax-metadata name = find-builtin-syntax name builtin-declarations
-find-builtin-syntax: String -> List Decl -> Option Json
+find-builtin-syntax: String -> list/List Decl -> Option Json
 find-builtin-syntax name declarations = case declarations of
   [] -> None
   (DExternal sp symbol category syntax metadata) : rest ->

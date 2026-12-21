@@ -1,24 +1,27 @@
 -- Expansion runs in dependency order, after lexical resolution. Inherited
 -- method bodies must keep the globals of their defining module.
-import cinch/ast
+import cinch/ast as ast
+import data/list as list
+import data/bool as bool
+import cinch/ast hiding (Expr)
 import cinch/resolve/scope (Scoped, global-name)
 import text/lex/token (Span)
 import text/show (nat-to-string)
-import data/list (any, elem, filter, filter-map, find, indexed, list-length, lookup, reverse, zip)
+import data/list (any, elem, filter, filter-map, find, indexed, length-nat, lookup, reverse, zip)
 import data/char (is-ascii-lower)
-import data/string (unpack, string-concat-all)
+import data/string (unpack, concat-all)
 import algebra/semigroup
 
 export Ladder, expand-ladders
 
 data Ladder = {
-  target: TypeExpr,
-  variables: List String,
-  clauses: List Decl,
+  target: ast/Expr,
+  variables: list/List String,
+  clauses: list/List Decl,
 }
 
 -- Match a resolved signature and policy, ignoring spans and binder names.
-same-head: List String -> TypeExpr -> TypeExpr -> Bool
+same-head: list/List String -> ast/Expr -> ast/Expr -> Bool
 same-head vars left right = case (left, right) of
   (TName _ a, TName _ b) -> if elem a vars then is-variable b else a == b
   (TApp _ f xs, TApp _ g ys) -> same-head vars f g && same-head vars xs ys
@@ -32,14 +35,14 @@ same-head vars left right = case (left, right) of
 
 is-variable: String -> Bool
 is-variable name = case unpack name of
-  c : rest -> is-ascii-lower c && not (elem '.' rest) && not (elem '/' rest)
+  c : rest -> is-ascii-lower c && bool/not (elem '.' rest) && bool/not (elem '/' rest)
   [] -> False
 
-matches: TypeExpr -> Ladder -> Bool
+matches: ast/Expr -> Ladder -> Bool
 matches requested ladder = same-head ladder.variables ladder.target requested
 
 -- Simultaneous substitution also handles a permutation of parameters.
-substitute: List (String, TypeExpr) -> TypeExpr -> TypeExpr
+substitute: list/List (String, ast/Expr) -> ast/Expr -> ast/Expr
 substitute env ty = case ty of
   TName _ n -> case lookup n env of Some value -> value; None -> ty
   TApp s f args -> TApp s (substitute env f) (substitute env args)
@@ -52,14 +55,14 @@ substitute env ty = case ty of
   TBound s name ty1 more -> TBound s name (substitute env ty1) (substitute env more)
   _ -> ty
 
-rebase: List (String, TypeExpr) -> Decl -> Decl
+rebase: list/List (String, ast/Expr) -> Decl -> Decl
 rebase env d = case d of
   DResolveClause s label edges guard body -> DResolveClause s label edges (substitute env guard) (rebase env body)
   DDecl s first rest -> DDecl s (rebase env first) (rebase env rest)
   DSig s name ty -> DSig s name (substitute env ty)
   _ -> d
 
-inherit: TypeExpr -> Ladder -> Result String (List Decl)
+inherit: ast/Expr -> Ladder -> Result String (list/List Decl)
 inherit target parent = case (parent.target, target) of
   (TApp _ (TName _ base) xs, TApp _ (TName _ child) ys) ->
     let from = type-args-of xs
@@ -67,12 +70,12 @@ inherit target parent = case (parent.target, target) of
         pairs = filter-map (\pair -> case pair of
           (TName _ name, ty) | elem name parent.variables -> Some (name, ty)
           _ -> None) (zip from to)
-    in if base /= child || list-length from /= list-length to then Err "resolve instance parent must have the same signature and arity"
-       else if any (\(_, ty) -> case ty of TName _ name -> not (is-variable name); _ -> True) pairs then Err "resolve instance parent parameter requires a child parameter"
-       else Ok (map (rebase pairs) parent.clauses)
+    in if base /= child || length-nat from /= length-nat to then Err "resolve instance parent must have the same signature and arity"
+       else if any (\(_, ty) -> case ty of TName _ name -> bool/not (is-variable name); _ -> True) pairs then Err "resolve instance parent parameter requires a child parameter"
+       else Ok (list/map (rebase pairs) parent.clauses)
   _ -> Err "resolve instance parent must have the same signature and arity"
 
-inherited-clauses: List Ladder -> TypeExpr -> Option TypeExpr -> Result String (List Decl)
+inherited-clauses: list/List Ladder -> ast/Expr -> Option ast/Expr -> Result String (list/List Decl)
 inherited-clauses known target parent = case parent of
   None -> Ok []
   Some head -> case find (matches head) known of
@@ -82,15 +85,15 @@ inherited-clauses known target parent = case parent of
 clause-label: Decl -> Option String
 clause-label d = case d of DResolveClause _ name _ _ _ -> name; _ -> None
 
-clause-edges: Decl -> List (String, String)
+clause-edges: Decl -> list/List (String, String)
 clause-edges d = case d of DResolveClause _ _ edges _ _ -> edges; _ -> []
 
-validate-edges: List String -> List String -> List Decl -> Option (Span, String)
+validate-edges: list/List String -> list/List String -> list/List Decl -> Option (Span, String)
 validate-edges labels seen clauses = case clauses of
   [] -> None
   d : rest -> case clause-label d of
     Some label | elem label seen -> Some (decl-span d, "duplicate resolve clause `" <> label <> "`")
-    name -> case find (\(_, t) -> not (elem t labels)) (clause-edges d) of
+    name -> case find (\(_, t) -> bool/not (elem t labels)) (clause-edges d) of
       Some (_, t) -> Some (decl-span d, "unknown resolve clause `" <> t <> "`")
       None -> validate-edges labels (case name of Some n -> n : seen; None -> seen) rest
 
@@ -101,14 +104,14 @@ precedes a b =
 
 -- Take the first currently unblocked clause, not the shallowest one.
 -- An earlier clause can become ready before a later independent clause.
-take-ready: List Decl -> List Decl -> List Decl -> Option (Decl, List Decl)
+take-ready: list/List Decl -> list/List Decl -> list/List Decl -> Option (Decl, list/List Decl)
 take-ready pending skipped remaining = case remaining of
   [] -> None
   d : rest -> if any (\other -> precedes other d) pending then take-ready pending (d : skipped) rest
               else Some (d, reverse skipped <> rest)
 
 #[decreases(fuel)]
-order-clauses: Nat -> List Decl -> List Decl -> Result (Span, String) (List Decl)
+order-clauses: Nat -> list/List Decl -> list/List Decl -> Result (Span, String) (list/List Decl)
 order-clauses fuel pending ordered = case pending of
   [] -> Ok (reverse ordered)
   first : _ -> if fuel == 0 then Err (decl-span first, "resolve instance clause order has a cycle")
@@ -116,7 +119,7 @@ order-clauses fuel pending ordered = case pending of
       None -> Err (decl-span first, "resolve instance clause order has a cycle")
       Some (d, rest) -> order-clauses (fuel - 1) rest (d : ordered)
 
-clause-instance: String -> Bool -> String -> List TypeParam -> TypeExpr -> Nat -> (Nat, Decl) -> Decl
+clause-instance: String -> Bool -> String -> list/List TypeParam -> ast/Expr -> Nat -> (Nat, Decl) -> Decl
 clause-instance home implicit ladder params target count entry = case entry of
   (rank, DResolveClause s label _ guard members) ->
     let (binders, head) = case guard of
@@ -125,7 +128,7 @@ clause-instance home implicit ladder params target count entry = case entry of
         suffix = case label of Some n -> n; None -> nat-to-string rank
         prefix = if implicit then "__resolve_" else "__selected__resolve_"
         polarity = if rank + 1 < count then "__fallback" else ""
-        name = string-concat-all [polarity, prefix, nat-to-string rank, "_", ladder, "__clause__", suffix]
+        name = concat-all [polarity, prefix, nat-to-string rank, "_", ladder, "__clause__", suffix]
         selected = if implicit then head else
           let marker = TApp s (TName s (global-name home ("ResolveChoice#" <> ladder))) (type-arg-spine s [TName s "Unit"])
           in case head of
@@ -134,7 +137,7 @@ clause-instance home implicit ladder params target count entry = case entry of
     in DInstance s True (global-name home name) binders selected members
   (_, d) -> DUnmodeled (decl-span d) "expected a resolve clause"
 
-expand-body: String -> List Ladder -> List Decl -> Result (Span, String) (List Decl, List Ladder)
+expand-body: String -> list/List Ladder -> list/List Decl -> Result (Span, String) (list/List Decl, list/List Ladder)
 expand-body home known ds = case ds of
   [] -> Ok ([], known)
   (DResolve s implicit name params target parent body) : rest ->
@@ -146,11 +149,11 @@ expand-body home known ds = case ds of
             labels = filter-map clause-label clauses
         in case validate-edges labels [] clauses of
           Some problem -> Err problem
-          None -> case order-clauses (list-length clauses) clauses [] of
+          None -> case order-clauses (length-nat clauses) clauses [] of
             Err problem -> Err problem
             Ok ordered ->
-              let instances = map (clause-instance home implicit name params target (list-length ordered)) (indexed ordered)
-                  vars = map (\(TypeParam _ n _ _) -> n) params
+              let instances = list/map (clause-instance home implicit name params target (length-nat ordered)) (indexed ordered)
+                  vars = list/map (\(TypeParam _ n _ _) -> n) params
                   next = if implicit then Ladder target vars clauses : known else known
               in case expand-body home next rest of
                 Err problem -> Err problem
@@ -159,7 +162,7 @@ expand-body home known ds = case ds of
     Err problem -> Err problem
     Ok (more, final) -> Ok (d : more, final)
 
-expand-ladders: Scoped -> List Ladder -> Result (Span, String) (Scoped, List Ladder)
+expand-ladders: Scoped -> list/List Ladder -> Result (Span, String) (Scoped, list/List Ladder)
 expand-ladders scoped known = case scoped of
   Scoped home surface body bindings abstracts ->
     if any (\d -> case d of DResolve _ _ _ _ _ _ _ -> True; _ -> False) body then

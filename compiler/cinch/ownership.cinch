@@ -17,6 +17,7 @@
 --   5. Static thread-locality (`program-uses-concurrency`) and nullary enum
 --      detection (`is-immortal-enum-data`).
 
+import data/string as string
 import cinch/nominal (GlobalSymbol)
 import category/foldable (foldr)
 import data/list hiding (foldr)
@@ -96,17 +97,17 @@ hashmap-mono-borrow-key name argc evidence =
   case prefix-opt of
     None -> None
     Some prefix -> case hashmap-mono-suffix-global evidence of
-      Some suffix -> Some (string-concat prefix suffix)
+      Some suffix -> Some (string/concat prefix suffix)
       None -> None
 
 lookup-exact-mask: String -> Nat -> HashMap String (List Bool) -> Option (List Bool)
 lookup-exact-mask key n-args table = case hash-map-lookup key table of
-  Some mask | list-length mask == n-args -> Some mask
+  Some mask | length-nat mask == n-args -> Some mask
   other -> None
 
 lookup-ev-mask: String -> Nat -> Nat -> HashMap String (List Bool) -> Option (List Bool)
 lookup-ev-mask key n-ev n-args table = case hash-map-lookup key table of
-  Some full | list-length full == n-ev + n-args -> Some (drop n-ev full)
+  Some full | length-nat full == n-ev + n-args -> Some (drop n-ev full)
   other -> None
 
 -- Resolve a Core call head against imported cross-object `lent` masks.
@@ -118,12 +119,12 @@ lookup-imported-call-mask h n-args imported = case h of
     (case hashmap-mono-borrow-key name n-args evidence of
       Some mono-key -> (case lookup-exact-mask mono-key n-args (imported.imported-fns) of
         Some m -> Some m
-        None -> lookup-ev-mask name (list-length evidence) n-args (imported.imported-fns))
-      None -> lookup-ev-mask name (list-length evidence) n-args (imported.imported-fns))
+        None -> lookup-ev-mask name (length-nat evidence) n-args (imported.imported-fns))
+      None -> lookup-ev-mask name (length-nat evidence) n-args (imported.imported-fns))
   CMethod sp ty name owner slot actuals evidence ->
     (case evidence of
       [CEInstance _ _ factory _ subdicts] ->
-        let key = string-concat factory (string-concat "#" (nat-to-string slot)) in
+        let key = string/concat factory (string/concat "#" (nat-to-string slot)) in
         lookup-ev-mask key (evidence-arg-count subdicts) n-args (imported.imported-methods)
       other -> None)
   other -> None
@@ -309,7 +310,7 @@ arm-has-reuse-alloc arity term =
     CTuple sp ty fields -> tuple-arg-count fields == arity
     other -> case call-head term of
       CUse sp ty (GlobalSymbol name) role actuals | role == "constructor" ->
-        list-length (call-args term []) == arity
+        length-nat (call-args term []) == arity
       other -> False
 
 #[diverges]
@@ -574,13 +575,13 @@ frame-borrow-app: List (Nat, Nat) -> HashMap String (List Bool) -> Bool -> CoreT
 frame-borrow-app pids fborrows in-case-scrut term unsafe =
   let h = call-head term
       args = call-args term []
-      n-args = list-length args
+      n-args = length-nat args
   in case h of
     CUse sp ty (GlobalSymbol name) role actuals | not in-case-scrut && not (role == "foreign") && not (role == "constructor") ->
       if is-readonly-builtin-name name then
         frame-borrow-readonly-args pids fborrows args unsafe
       else (case hash-map-lookup name fborrows of
-        Some bm | list-length bm == n-args -> frame-borrow-call-args pids fborrows args bm 0 unsafe
+        Some bm | length-nat bm == n-args -> frame-borrow-call-args pids fborrows args bm 0 unsafe
         other -> frame-borrow-list pids fborrows args unsafe)
     other ->
       let u1 = frame-borrow-term pids fborrows False h unsafe in
@@ -638,7 +639,7 @@ init-frame-borrows defs borrows owned-only acc = case defs of
       let blocked = case hash-map-lookup (d.name) owned-only of Some True -> True; other -> False in
       if blocked then (elig, m)
       else case hash-map-lookup (d.name) borrows of
-        Some mask | any-flag mask -> ((d, list-length mask) : elig, hash-map-insert (d.name) mask m)
+        Some mask | any-flag mask -> ((d, length-nat mask) : elig, hash-map-insert (d.name) mask m)
         other -> (elig, m)
 
 apply-bool-updates: List (String, List Bool) -> HashMap String (List Bool) -> Bool -> (HashMap String (List Bool), Bool)
@@ -677,7 +678,7 @@ frame-borrow-merge-batches batches m changed active-rev = case batches of
 
 frame-borrow-sweep: List (CoreDefinition, Nat) -> HashMap String (List Bool) -> (HashMap String (List Bool), Bool, List (CoreDefinition, Nat))
 frame-borrow-sweep elig fborrows =
-  if list-length elig < 32 then
+  if length-nat elig < 32 then
     case frame-borrow-batch fborrows elig [] of
       (us, active) -> case apply-bool-updates us fborrows False of
         (m1, ch1) -> (m1, ch1, active)
@@ -781,7 +782,7 @@ escape-app: List (Nat, Nat) -> List Nat -> HashMap String (List Bool) -> HashMap
 escape-app pids singles borrows consumed imported in-tail in-case-scrut term escaped =
   let h = call-head term
       args = call-args term []
-      n-args = list-length args
+      n-args = length-nat args
   in case h of
     CUse sp ty (GlobalSymbol name) role actuals | not (role == "foreign") && not (role == "constructor") ->
       if is-readonly-builtin-name name then
@@ -789,10 +790,10 @@ escape-app pids singles borrows consumed imported in-tail in-case-scrut term esc
       else
         let (imp-b, imp-c) = imported-frame-masks name n-args imported in
         let bmask = if in-case-scrut then None else (case hash-map-lookup name borrows of
-              Some bm | list-length bm == n-args -> Some bm
+              Some bm | length-nat bm == n-args -> Some bm
               other -> imp-b) in
         let cmask = (case hash-map-lookup name consumed of
-              Some cm | list-length cm == n-args -> Some cm
+              Some cm | length-nat cm == n-args -> Some cm
               other -> imp-c) in
         (case (bmask, cmask) of
           (None, None) -> escape-list pids singles borrows consumed imported False args escaped
@@ -878,7 +879,7 @@ consumed-eligible d =
   if name == "main" || name == "Main.main" then None
   else case (d.givens, d.openings, d.clauses) of
     ([], [], (CoreClause sp pats body) : rest) ->
-      let n = list-length (own-runtime-params pats) in
+      let n = length-nat (own-runtime-params pats) in
       if n == 0 then None else Some n
     other -> None
 
@@ -909,7 +910,7 @@ consumed-batch borrows consumed imported batch updates = case batch of
 
 consumed-sweep: List (CoreDefinition, Nat) -> HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> (HashMap String (List Bool), Bool, List (CoreDefinition, Nat))
 consumed-sweep elig borrows consumed imported =
-  if list-length elig < 32 then
+  if length-nat elig < 32 then
     case consumed-batch borrows consumed imported elig [] of
       (us, active) -> case apply-bool-updates us consumed False of
         (m1, ch1) -> (m1, ch1, active)
@@ -1045,7 +1046,7 @@ frame-use-app: Nat -> HashMap String (List Bool) -> HashMap String (List Bool) -
 frame-use-app needle borrows consumed imported in-tail in-case-scrut term =
   let h = call-head term
       args = call-args term []
-      n-args = list-length args
+      n-args = length-nat args
   in case h of
     CUse sp ty (GlobalSymbol name) role actuals | not (role == "foreign") && not (role == "constructor") ->
       -- Tail call cannot pass a stack frame pointer (D104: musttail/self-loop overwrites frame).
@@ -1055,10 +1056,10 @@ frame-use-app needle borrows consumed imported in-tail in-case-scrut term =
       else
         let (imp-b, imp-c) = imported-frame-masks name n-args imported in
         let bmask = if in-case-scrut then None else (case hash-map-lookup name borrows of
-              Some bm | list-length bm == n-args -> Some bm
+              Some bm | length-nat bm == n-args -> Some bm
               other -> imp-b) in
         let cmask = (case hash-map-lookup name consumed of
-              Some cm | list-length cm == n-args -> Some cm
+              Some cm | length-nat cm == n-args -> Some cm
               other -> imp-c) in
         frame-use-call-args needle borrows consumed imported args bmask cmask 0
     CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence | not (role == "foreign") && not (role == "constructor") ->
@@ -1545,7 +1546,7 @@ uniq-type-head-name ty = case refinement-view ty of
 type-is-non-nullary-unique-in: HashMap String Bool -> UType -> Bool
 type-is-non-nullary-unique-in ret-uniq ty =
   case uniq-type-head-name ty of
-    Some name -> (case hash-map-lookup (string-concat "#uniq:" name) ret-uniq of Some True -> True; _ -> False)
+    Some name -> (case hash-map-lookup (string/concat "#uniq:" name) ret-uniq of Some True -> True; _ -> False)
     None -> False
 
 -- A nonempty tuple or constructor made entirely of static addresses

@@ -1,5 +1,7 @@
 -- | TLS 1.3 PQC (X25519MLKEM768, SecP384r1MLKEM1024, ML-KEM-768/1024, ML-DSA-44/65/87),
 -- P-384, and NSA Advisory policy enforcement suite.
+import data/nat as nat
+import data/string as string
 import crypto/ml-dsa
 import crypto/p384
 import crypto/pkix
@@ -9,10 +11,10 @@ import data/bool
 import data/bytes
 import data/int
 import data/list
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/sha256
 
 -- | Fixed timestamp inside all generated test certificates.
@@ -22,17 +24,17 @@ valid-now = 1700003600
 -- | Deterministic 32-byte seed.
 seed32: Nat -> Bytes
 seed32 tag =
-  let b = bytes-new 32 in
-  let u0 = bytes-set b 0 (nat-rem tag 256) in
-  let u1 = bytes-set b 1 91 in
+  let b = new 32 in
+  let u0 = set b 0 (nat/rem tag 256) in
+  let u1 = set b 1 91 in
   sha256-sum b
 
 -- | Deterministic 48-byte non-zero P-384 scalar.
 p384-seed: Nat -> Bytes
 p384-seed tag =
-  let b = bytes-new 48 in
-  let u = bytes-set b 47 (nat-rem tag 256) in
-  let u2 = bytes-set b 13 77 in
+  let b = new 48 in
+  let u = set b 47 (nat/rem tag 256) in
+  let u2 = set b 13 77 in
   b
 
 -- | Build a 2-cert (Root CA -> Server Leaf) chain for arbitrary key pairs.
@@ -40,7 +42,7 @@ build-chain: String -> PrivateKey -> PrivateKey -> Result X509Error (CertPool, T
 build-chain host root-priv leaf-priv =
   let t0 = (1700000000: I64) in
   let t2 = (1700086400: I64) in
-  let rsub = pkix-with-common-name pkix-name-empty (string-concat "Root " host) in
+  let rsub = pkix-with-common-name pkix-name-empty (string/concat "Root " host) in
   let rtmpl = template-with-key-usage (template-with-ca (cert-template-new 1 rsub t0 t2) True) key-usage-cert-sign in
   case create-certificate rtmpl None (public-key-of root-priv) root-priv of
     Err e -> Err e
@@ -64,7 +66,7 @@ drive cli srv to-srv fuel =
     Ok sout ->
       let srv1 = tls-out-state sout in
       let to-cli = tls-out-wire sout in
-      if bytes-len to-cli == 0 then
+      if len to-cli == 0 then
         if tls-state-handshake-complete (tls-client-state cli) && tls-state-handshake-complete (tls-server-state srv1) then Ok (cli, srv1)
         else Err (TlsProtocolError AlertInternalError "stalled")
       else case tls-client-feed cli to-cli of
@@ -72,7 +74,7 @@ drive cli srv to-srv fuel =
         Ok cout ->
           let cli1 = tls-out-state cout in
           let next-srv = tls-out-wire cout in
-          if bytes-len next-srv == 0 then
+          if len next-srv == 0 then
             if tls-state-handshake-complete (tls-client-state cli1) && tls-state-handshake-complete (tls-server-state srv1) then Ok (cli1, srv1)
             else Err (TlsProtocolError AlertInternalError "stalled after client")
           else drive cli1 srv1 next-srv (fuel - 1)
@@ -86,18 +88,18 @@ run-hs cli-cfg srv-cfg tag =
     (Ok (cli0, ch), Ok srv0) -> case drive cli0 srv0 ch 6 of
       Err e -> Err e
       Ok (cli1, srv1) ->
-        let msg = string-to-bytes "pqc-tls13-payload-check" in
+        let msg = to-bytes "pqc-tls13-payload-check" in
         case tls-client-send cli1 msg of
           Err e -> Err e
           Ok (cli2, w1) -> case tls-server-feed srv1 w1 of
             Err e -> Err e
             Ok so ->
-              if not (eq-i64 (bytes-compare (tls-out-data so) msg) 0) then Ok False
-              else case tls-server-send (tls-out-state so) (string-to-bytes "pqc-ack") of
+              if not (eq-i64 (compare (tls-out-data so) msg) 0) then Ok False
+              else case tls-server-send (tls-out-state so) (to-bytes "pqc-ack") of
                 Err e -> Err e
                 Ok (_, w2) -> case tls-client-feed cli2 w2 of
                   Err e -> Err e
-                  Ok co -> Ok (eq-i64 (bytes-compare (tls-out-data co) (string-to-bytes "pqc-ack")) 0)
+                  Ok co -> Ok (eq-i64 (compare (tls-out-data co) (to-bytes "pqc-ack")) 0)
 
 -- | Return True when Result is `Ok True`.
 is-ok-true: Result TlsError Bool -> Bool
@@ -123,15 +125,15 @@ pool-from-pem pem = case cert-pool-append-pem cert-pool-new pem of (p, _) -> p
 
 -- | Ed25519 reference fixtures from Go 1.24.
 ed-root: Bytes
-ed-root = string-to-bytes {{_n_ed_root}}
+ed-root = to-bytes {{_n_ed_root}}
 
 -- | Ed25519 leaf chain PEM.
 ed-chain: Bytes
-ed-chain = string-to-bytes {{_n_ed_chain}}
+ed-chain = to-bytes {{_n_ed_chain}}
 
 -- | Ed25519 leaf key PEM.
 ed-key: Bytes
-ed-key = string-to-bytes {{_n_ed_key}}
+ed-key = to-bytes {{_n_ed_key}}
 
 -- | Return 200 when all checks pass, or the 0-based index of the first failing check.
 first-fail: List Bool -> Int -> Int

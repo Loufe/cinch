@@ -13,10 +13,10 @@
 import algebra/semigroup
 import data/bytes
 import data/machine
-import data/nat (nat-from-i64)
-import data/option
-import data/result
-import data/string
+import data/nat (from-i64)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, from-i64, compare)
 import text/scan (string-index-of, string-drop, string-take, string-starts-with)
 
 export WatchRoot, WatchClock, WatchBatch, WatchError, WatchConfig (..)
@@ -118,22 +118,22 @@ foreign import ccall "cinch_watch_last_error" raw-watch-last-error: I64 -> I64 -
 #[inline(never)]
 hold-bytes: forall a. Bytes -> a -> a
 hold-bytes b result =
-  let _ = bytes-len b in
+  let _ = len b in
   result
 
 #[inline(never)]
 hold-bytes2: forall a. Bytes -> Bytes -> a -> a
 hold-bytes2 a b result =
-  let _ = bytes-len a in
-  let _ = bytes-len b in
+  let _ = len a in
+  let _ = len b in
   result
 
 #[inline(never)]
 hold-bytes3: forall a. Bytes -> Bytes -> Bytes -> a -> a
 hold-bytes3 a b c result =
-  let _ = bytes-len a in
-  let _ = bytes-len b in
-  let _ = bytes-len c in
+  let _ = len a in
+  let _ = len b in
+  let _ = len c in
   result
 
 bool-json: Bool -> String
@@ -141,8 +141,8 @@ bool-json b = if b then "true" else "false"
 
 config-to-json: WatchConfig -> String
 config-to-json cfg =
-  "{\"settle_ms\":" <> string-from-u64 (cfg.settle-ms)
-  <> ",\"max_settle_ms\":" <> string-from-u64 (cfg.max-settle-ms)
+  "{\"settle_ms\":" <> from-u64 (cfg.settle-ms)
+  <> ",\"max_settle_ms\":" <> from-u64 (cfg.max-settle-ms)
   <> ",\"ignore_unchanged_content\":" <> bool-json (cfg.ignore-unchanged-content)
   <> ",\"use_default_ignores\":" <> bool-json (cfg.use-default-ignores)
   <> ",\"load_project_config\":" <> bool-json (cfg.load-project-config)
@@ -153,19 +153,19 @@ decode-written buf written =
   case decide (0 <= written) of
     No _ -> ""
     Yes _ ->
-      let n = nat-from-i64 written in
-      let dst = bytes-new n in
-      case decide (0 + n <= bytes-len dst && 0 + n <= bytes-len buf) of
+      let n = from-i64 written in
+      let dst = new n in
+      case decide (0 + n <= len dst && 0 + n <= len buf) of
         Yes _ ->
-          let _ = bytes-copy-range dst buf 0 0 n in
-          case string-from-bytes dst of
+          let _ = copy-range dst buf 0 0 n in
+          case from-bytes dst of
             Some s -> s
             None -> ""
         No _ -> ""
 
 read-last-error: [Global, IO] WatchError
 read-last-error = do
-  let buf = bytes-new 1024
+  let buf = new 1024
   n <- hold-bytes buf (raw-watch-last-error (bytes-data buf) 1024)
   let msg = decode-written buf n
   if msg == "" then MkWatchError "file watcher operation failed" else MkWatchError msg
@@ -176,7 +176,7 @@ extract-json-string-field json key =
   case string-index-of needle json of
     None -> ""
     Some pos ->
-      let rest = string-drop (wrapping-add-u64 pos (wrapping-i64-to-u64 (string-byte-length-i64 needle))) json in
+      let rest = string-drop (wrapping-add-u64 pos (wrapping-i64-to-u64 (byte-length-i64 needle))) json in
       case string-index-of "\"" rest of
         None -> ""
         Some end -> string-take end rest
@@ -187,7 +187,7 @@ extract-json-bool-field json key =
   case string-index-of needle json of
     None -> False
     Some pos ->
-      let rest = string-drop (wrapping-add-u64 pos (wrapping-i64-to-u64 (string-byte-length-i64 needle))) json in
+      let rest = string-drop (wrapping-add-u64 pos (wrapping-i64-to-u64 (byte-length-i64 needle))) json in
       string-starts-with "true" rest
 
 parse-batch: String -> WatchBatch
@@ -198,9 +198,9 @@ parse-batch raw =
 
 watch-open: String -> WatchConfig -> [Global, IO] Result WatchError WatchRoot
 watch-open root-path cfg = do
-  let rb = string-to-bytes root-path
-  let cb = string-to-bytes (config-to-json cfg)
-  h <- hold-bytes2 rb cb (raw-watch-open (bytes-data rb) (bytes-len-i64 rb) (bytes-data cb) (bytes-len-i64 cb))
+  let rb = to-bytes root-path
+  let cb = to-bytes (config-to-json cfg)
+  h <- hold-bytes2 rb cb (raw-watch-open (bytes-data rb) (len-i64 rb) (bytes-data cb) (len-i64 cb))
   if lt-i64 h 0 then Err (read-last-error) else Ok (MkWatchRoot h)
 
 watch-open-default: String -> [Global, IO] Result WatchError WatchRoot
@@ -213,54 +213,54 @@ watch-close r = do
 
 watch-clock: WatchRoot -> [Global, IO] Result WatchError WatchClock
 watch-clock r = do
-  let buf = bytes-new 256
+  let buf = new 256
   n <- hold-bytes buf (raw-watch-clock (root-raw r) (bytes-data buf) 256)
   if lt-i64 n 0 then Err (read-last-error) else Ok (MkWatchClock (decode-written buf n))
 
 watch-sync: WatchRoot -> I64 -> [Global, IO] Result WatchError WatchClock
 watch-sync r timeout-ms = do
-  let buf = bytes-new 256
+  let buf = new 256
   n <- hold-bytes buf (raw-watch-sync (root-raw r) timeout-ms (bytes-data buf) 256)
   if lt-i64 n 0 then Err (read-last-error) else Ok (MkWatchClock (decode-written buf n))
 
 watch-recrawl: WatchRoot -> [Global, IO] Result WatchError WatchClock
 watch-recrawl r = do
-  let buf = bytes-new 256
+  let buf = new 256
   n <- hold-bytes buf (raw-watch-recrawl (root-raw r) (bytes-data buf) 256)
   if lt-i64 n 0 then Err (read-last-error) else Ok (MkWatchClock (decode-written buf n))
 
 watch-query-since: WatchRoot -> WatchClock -> String -> [Global, IO] Result WatchError WatchBatch
 watch-query-since r since filter-spec = do
-  let sb = string-to-bytes (watch-clock-text since)
-  let fb = string-to-bytes filter-spec
-  let out = bytes-new 65536
-  n <- hold-bytes3 sb fb out (raw-watch-query (root-raw r) (bytes-data sb) (bytes-len-i64 sb) (bytes-data fb) (bytes-len-i64 fb) (bytes-data out) 65536)
+  let sb = to-bytes (watch-clock-text since)
+  let fb = to-bytes filter-spec
+  let out = new 65536
+  n <- hold-bytes3 sb fb out (raw-watch-query (root-raw r) (bytes-data sb) (len-i64 sb) (bytes-data fb) (len-i64 fb) (bytes-data out) 65536)
   if lt-i64 n 0 then Err (read-last-error) else Ok (parse-batch (decode-written out n))
 
 watch-wait: WatchRoot -> WatchClock -> String -> I64 -> [Global, IO] Result WatchError (Option WatchBatch)
 watch-wait r since filter-spec timeout-ms = do
-  let sb = string-to-bytes (watch-clock-text since)
-  let fb = string-to-bytes filter-spec
-  let out = bytes-new 65536
-  n <- hold-bytes3 sb fb out (raw-watch-wait (root-raw r) (bytes-data sb) (bytes-len-i64 sb) (bytes-data fb) (bytes-len-i64 fb) timeout-ms (bytes-data out) 65536)
+  let sb = to-bytes (watch-clock-text since)
+  let fb = to-bytes filter-spec
+  let out = new 65536
+  n <- hold-bytes3 sb fb out (raw-watch-wait (root-raw r) (bytes-data sb) (len-i64 sb) (bytes-data fb) (len-i64 fb) timeout-ms (bytes-data out) 65536)
   case lt-i64 n 0 of
     True -> Err (read-last-error)
     False -> if eq-i64 n 0 then Ok None else Ok (Some (parse-batch (decode-written out n)))
 
 watch-state-enter: WatchRoot -> String -> [Global, IO] Result WatchError Unit
 watch-state-enter r name = do
-  let nb = string-to-bytes name
-  rc <- hold-bytes nb (raw-watch-state-enter (root-raw r) (bytes-data nb) (bytes-len-i64 nb))
+  let nb = to-bytes name
+  rc <- hold-bytes nb (raw-watch-state-enter (root-raw r) (bytes-data nb) (len-i64 nb))
   if lt-i64 rc 0 then Err (read-last-error) else Ok ()
 
 watch-state-leave: WatchRoot -> String -> [Global, IO] Result WatchError Unit
 watch-state-leave r name = do
-  let nb = string-to-bytes name
-  rc <- hold-bytes nb (raw-watch-state-leave (root-raw r) (bytes-data nb) (bytes-len-i64 nb))
+  let nb = to-bytes name
+  rc <- hold-bytes nb (raw-watch-state-leave (root-raw r) (bytes-data nb) (len-i64 nb))
   if lt-i64 rc 0 then Err (read-last-error) else Ok ()
 
 watch-stats-json: WatchRoot -> [Global, IO] Result WatchError String
 watch-stats-json r = do
-  let out = bytes-new 4096
+  let out = new 4096
   n <- hold-bytes out (raw-watch-stats (root-raw r) (bytes-data out) 4096)
   if lt-i64 n 0 then Err (read-last-error) else Ok (decode-written out n)

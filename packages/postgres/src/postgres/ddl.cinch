@@ -21,10 +21,10 @@ import data/int
 import data/list
 import data/machine
 import data/nat (saturating-sub)
-import data/option hiding (or-else)
+import data/option hiding (or-else, from-list, map)
 import data/result (Result, Ok, Err)
 import data/sql/dialect (DoubleQuoteIdent, quote-ident)
-import data/string
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/io
 import effect/sql/backend (BackendError, RowDecoder, decode-col)
 import effect/stm
@@ -90,32 +90,32 @@ empty-schema-bundle = PgSchemaBundle {
 
 ascii-lower-bytes: Bytes -> Nat -> List U8 -> List U8
 ascii-lower-bytes bs idx rev-acc =
-  if idx >= bytes-len bs then rev-acc
+  if idx >= len bs then rev-acc
   else
     let
-      b = bytes-get-u8 bs idx
+      b = get-u8 bs idx
       lo = if b >= 65 && b <= 90 then wrapping-add-u8 b 32 else b
     in ascii-lower-bytes bs (idx + 1) (lo : rev-acc)
 
 lower-ascii: String -> String
 lower-ascii s =
-  case string-from-bytes (bytes-from-u8s (reverse (ascii-lower-bytes (string-to-bytes s) 0 Nil))) of
+  case from-bytes (from-u8s (reverse (ascii-lower-bytes (to-bytes s) 0 Nil))) of
     Some out -> out
     None -> s
 
 kebab-loop: Bytes -> Nat -> List U8 -> List U8
 kebab-loop bs idx rev-acc =
-  if idx >= bytes-len bs then rev-acc
+  if idx >= len bs then rev-acc
   else
     let
-      b = bytes-get-u8 bs idx
+      b = get-u8 bs idx
       lo = if b >= 65 && b <= 90 then wrapping-add-u8 b 32 else if b == 95 then 45 else b
     in kebab-loop bs (idx + 1) (lo : rev-acc)
 
 -- | Convert SQL `snake_case` identifier to idiomatic Cinch `kebab-case`.
 snake-to-kebab: String -> String
 snake-to-kebab s =
-  case string-from-bytes (bytes-from-u8s (reverse (kebab-loop (string-to-bytes s) 0 Nil))) of
+  case from-bytes (from-u8s (reverse (kebab-loop (to-bytes s) 0 Nil))) of
     Some out ->
       if out == "type" || out == "data" || out == "meta" || out == "module" || out == "where" || out == "case" || out == "let" || out == "in" || out == "spec" then
         out <> "-col"
@@ -124,9 +124,9 @@ snake-to-kebab s =
 
 pascal-loop: Bytes -> Nat -> Bool -> List U8 -> List U8
 pascal-loop bs idx cap-next rev-acc =
-  if idx >= bytes-len bs then rev-acc
+  if idx >= len bs then rev-acc
   else
-    let b = bytes-get-u8 bs idx in
+    let b = get-u8 bs idx in
     if b == 95 || b == 45 || b == 32 then
       pascal-loop bs (idx + 1) True rev-acc
     else
@@ -140,7 +140,7 @@ pascal-loop bs idx cap-next rev-acc =
 -- | Convert SQL `snake_case` identifier to idiomatic Cinch `PascalCase`.
 snake-to-pascal: String -> String
 snake-to-pascal s =
-  case string-from-bytes (bytes-from-u8s (reverse (pascal-loop (string-to-bytes s) 0 True Nil))) of
+  case from-bytes (from-u8s (reverse (pascal-loop (to-bytes s) 0 True Nil))) of
     Some out -> if out == "" then "Unnamed" else out
     None -> "Unnamed"
 
@@ -192,37 +192,37 @@ pg-type-to-cinch-type domains enums raw-ty =
 
 has-array-brackets: String -> Bool
 has-array-brackets s =
-  let bs = string-to-bytes s in
-  let n = bytes-len bs in
+  let bs = to-bytes s in
+  let n = len bs in
   if n < 2 then False
   else
     let i1 = saturating-sub n 2 in
     let i2 = saturating-sub n 1 in
-    if i1 < bytes-len bs && i2 < bytes-len bs then
-      bytes-get-u8 bs i1 == 91 && bytes-get-u8 bs i2 == 93
+    if i1 < len bs && i2 < len bs then
+      get-u8 bs i1 == 91 && get-u8 bs i2 == 93
     else False
 
 take-n-bytes: Bytes -> Nat -> Nat -> List U8 -> String
 take-n-bytes bs idx lim rev-acc =
-  if idx >= lim || idx >= bytes-len bs then
-    case string-from-bytes (bytes-from-u8s (reverse rev-acc)) of
+  if idx >= lim || idx >= len bs then
+    case from-bytes (from-u8s (reverse rev-acc)) of
       Some s -> s
       None -> ""
-  else take-n-bytes bs (idx + 1) lim (bytes-get-u8 bs idx : rev-acc)
+  else take-n-bytes bs (idx + 1) lim (get-u8 bs idx : rev-acc)
 
 strip-brackets: String -> String
 strip-brackets s =
-  let bs = string-to-bytes s in
-  take-n-bytes bs 0 (saturating-sub (bytes-len bs) 2) Nil
+  let bs = to-bytes s in
+  take-n-bytes bs 0 (saturating-sub (len bs) 2) Nil
 
 has-space-loop: Bytes -> Nat -> Bool
 has-space-loop bs idx =
-  if idx >= bytes-len bs then False
-  else bytes-get-u8 bs idx == 32 || has-space-loop bs (idx + 1)
+  if idx >= len bs then False
+  else get-u8 bs idx == 32 || has-space-loop bs (idx + 1)
 
 wrap-parens-if-app: String -> String
 wrap-parens-if-app s =
-  if has-space-loop (string-to-bytes s) 0 then "(" <> s <> ")" else s
+  if has-space-loop (to-bytes s) 0 then "(" <> s <> ")" else s
 
 find-enum-by-name: List PgEnumSpec -> String -> Option PgEnumSpec
 find-enum-by-name es wanted = case es of
@@ -581,7 +581,7 @@ emit-create-table-ddl tbl =
   let
     col-defs = emit-col-ddl <$> tbl.columns
     pk-def =
-      if list-length tbl.primary-key == 0 then Nil
+      if length-nat tbl.primary-key == 0 then Nil
       else ["PRIMARY KEY (" <> join-csv-strs (pg-q <$> tbl.primary-key) <> ")"]
     uq-defs = (\uk -> "UNIQUE (" <> join-csv-strs (pg-q <$> uk) <> ")") <$> tbl.unique-keys
     items = col-defs <> pk-def <> uq-defs
@@ -794,10 +794,10 @@ introspect-live-catalog conn =
 
 json-esc-bytes: Bytes -> Nat -> List U8 -> List U8
 json-esc-bytes bs idx rev-acc =
-  if idx >= bytes-len bs then rev-acc
+  if idx >= len bs then rev-acc
   else
     let
-      b = bytes-get-u8 bs idx
+      b = get-u8 bs idx
       next-acc =
         if b == 34 then 34 : 92 : rev-acc
         else if b == 92 then 92 : 92 : rev-acc
@@ -811,7 +811,7 @@ json-esc-bytes bs idx rev-acc =
 json-str: String -> String
 json-str s =
   let
-    body = case string-from-bytes (bytes-from-u8s (reverse (json-esc-bytes (string-to-bytes s) 0 Nil))) of
+    body = case from-bytes (from-u8s (reverse (json-esc-bytes (to-bytes s) 0 Nil))) of
       Some out -> out
       None -> ""
   in "\"" <> body <> "\""

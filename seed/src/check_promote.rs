@@ -414,11 +414,11 @@ impl Checker {
     fn promoted_binop_of(name: &str) -> Option<crate::promote::PBinOp> {
         use crate::promote::PBinOp;
         Some(match name {
-            "+" | "nat-add" | "int-add" => PBinOp::Add,
-            "-" | "nat-sub" | "int-sub" | "checked-sub" => PBinOp::Sub,
-            "*" | "nat-mul" | "int-mul" => PBinOp::Mul,
-            "/" | "nat-div" | "int-div" => PBinOp::Div,
-            "%" | "nat-rem" | "int-rem" => PBinOp::Rem,
+            "+" | "nat-add" | "int-add" | "add" => PBinOp::Add,
+            "-" | "nat-sub" | "int-sub" | "sub" | "checked-sub" => PBinOp::Sub,
+            "*" | "nat-mul" | "int-mul" | "mul" => PBinOp::Mul,
+            "/" | "nat-div" | "int-div" | "div" => PBinOp::Div,
+            "%" | "nat-rem" | "int-rem" | "rem" => PBinOp::Rem,
             "==" | "string-eq" => PBinOp::Eq,
             "/=" => PBinOp::Ne,
             "<" => PBinOp::Lt,
@@ -427,7 +427,7 @@ impl Checker {
             ">=" => PBinOp::Ge,
             "&&" => PBinOp::And,
             "||" => PBinOp::Or,
-            "string-concat" => PBinOp::StrConcat,
+            "string-concat" | "concat" => PBinOp::StrConcat,
             "++" => PBinOp::ListAppend,
             _ => return None,
         })

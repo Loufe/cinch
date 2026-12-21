@@ -11,12 +11,14 @@
 -- pixel's quantization error to its neighbours (7/16 right, 3/16, 5/16 and
 -- 1/16 below). Every operation returns a fresh raster; inputs are unchanged.
 
+import data/nat as nat
+import data/bool as bool
 import data/bytes
 import data/bytes/word
 import data/int
-import data/list
+import data/list hiding (sum)
 import data/machine
-import data/nat
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add, to-int)
 import data/wide (wrapping-u128-to-u32, wrapping-shr-u128, simd-u32x4-pack)
 import image/raster
 
@@ -66,7 +68,7 @@ byte-of v = if v > 255 then (255: Nat) else v
 
 -- | An 8-bit channel premultiplied by 8-bit alpha, in 16 bits.
 premul8: Nat -> Nat -> Nat
-premul8 c a = nat-div (c * 257 * a) 255
+premul8 c a = nat/div (c * 257 * a) 255
 
 -- ---------------------------------------------------------------------
 -- Clipping.
@@ -80,16 +82,16 @@ clip dst r src sp mask mp = case r of
     (sx, sy) -> case mp of
       (mx, my) ->
         let d = intersect r (DrawRect 0 0 (to-int (raster-width dst)) (to-int (raster-height dst))) in
-        let s = case src of SourceImage img -> intersect d (shifted img (int-sub x0 sx) (int-sub y0 sy)); SourceUniform a b c e -> d in
-        let m = case mask of Some img -> intersect s (shifted img (int-sub x0 mx) (int-sub y0 my)); None -> s in
+        let s = case src of SourceImage img -> intersect d (shifted img (sub x0 sx) (sub y0 sy)); SourceUniform a b c e -> d in
+        let m = case mask of Some img -> intersect s (shifted img (sub x0 mx) (sub y0 my)); None -> s in
         case m of
           DrawRect a0 b0 a1 b1 ->
             if a0 >= a1 || b0 >= b1 then None
-            else Some (m, (int-add sx (int-sub a0 x0), int-add sy (int-sub b0 y0)), (int-add mx (int-sub a0 x0), int-add my (int-sub b0 y0)))
+            else Some (m, (add sx (sub a0 x0), add sy (sub b0 y0)), (add mx (sub a0 x0), add my (sub b0 y0)))
 
 -- | A raster's bounds moved by an offset.
 shifted: Raster -> Int -> Int -> DrawRect
-shifted img dx dy = DrawRect dx dy (int-add dx (to-int (raster-width img))) (int-add dy (to-int (raster-height img)))
+shifted img dx dy = DrawRect dx dy (add dx (to-int (raster-width img))) (add dy (to-int (raster-height img)))
 
 -- | The intersection of two rectangles (possibly empty).
 intersect: DrawRect -> DrawRect -> DrawRect
@@ -155,7 +157,7 @@ vector-row dst out src mask op x0 x1 y sp = case mask of
 
 -- | Whether two formats are the same non-indexed format.
 same-format: PixelFormat -> PixelFormat -> Bool
-same-format a b = not (is-indexed a) && pixel-bytes a == pixel-bytes b && format-code a == format-code b
+same-format a b = bool/not (is-indexed a) && pixel-bytes a == pixel-bytes b && format-code a == format-code b
 
 -- | Whether a format is indexed.
 is-indexed: PixelFormat -> Bool
@@ -168,7 +170,7 @@ format-code f = case f of Gray8 -> 0; Gray16 -> 1; GrayAlpha8 -> 2; GrayAlpha16 
 -- | Copy n pixels of the given size between rows; the count copied.
 copy-row: Bytes -> Bytes -> Nat -> Nat -> Nat -> Nat -> Nat
 copy-row out s d o n size =
-  if d + n * size <= bytes-len out && o + n * size <= bytes-len s then (let c = bytes-copy-range out s d o (n * size) in n) else 0
+  if d + n * size <= len out && o + n * size <= len s then (let c = copy-range out s d o (n * size) in n) else 0
 
 -- | Whether a format is non-premultiplied 8-bit RGBA.
 is-rgba8: PixelFormat -> Bool
@@ -177,9 +179,9 @@ is-rgba8 f = case f of Rgba8 -> True; other -> False
 -- | Four-pixel Over steps from byte offsets; the count of pixels done.
 quads: Bytes -> Bytes -> Nat -> Nat -> Nat -> Nat -> Nat
 quads out s d o n done =
-  if done + 4 > n || d + 16 > bytes-len out || o + 16 > bytes-len s then done
+  if done + 4 > n || d + 16 > len out || o + 16 > len s then done
   else
-    let stored = bytes-store-u128 out d (over4 (bytes-load-u128 out d) (bytes-load-u128 s o)) in
+    let stored = store-u128 out d (over4 (load-u128 out d) (load-u128 s o)) in
     quads out s (d + 16) (o + 16) n (done + 4)
 
 -- | Combine single pixels from x to x1.
@@ -206,7 +208,7 @@ unmasked dst out palette op x y s = case op of
     (sr, sg, sb, sa) -> case pixel-from dst out x y of
       (dr, dg, db, da) ->
         let a = minus 65535 sa in
-        store dst out palette x y (nat-div (dr * a) 65535 + sr, nat-div (dg * a) 65535 + sg, nat-div (db * a) 65535 + sb, nat-div (da * a) 65535 + sa)
+        store dst out palette x y (nat/div (dr * a) 65535 + sr, nat/div (dg * a) 65535 + sg, nat/div (db * a) 65535 + sb, nat/div (da * a) 65535 + sa)
 
 -- | With mask alpha ma: zero leaves Over alone and clears Src; full alpha with Src stores the source; otherwise
 -- Over stores (d * (65535 - sA * ma / 65535) + s * ma) / 65535 and Src stores s * ma / 65535.
@@ -214,12 +216,12 @@ masked: Raster -> Bytes -> List (Nat, Nat, Nat, Nat) -> DrawOp -> Nat -> Nat -> 
 masked dst out palette op x y s ma =
   if ma == 0 then (case op of DrawOver -> (); DrawSrc -> store dst out palette x y (0, 0, 0, 0))
   else case op of
-    DrawSrc -> if ma == 65535 then store dst out palette x y s else (case s of (sr, sg, sb, sa) -> store dst out palette x y (nat-div (sr * ma) 65535, nat-div (sg * ma) 65535, nat-div (sb * ma) 65535, nat-div (sa * ma) 65535))
+    DrawSrc -> if ma == 65535 then store dst out palette x y s else (case s of (sr, sg, sb, sa) -> store dst out palette x y (nat/div (sr * ma) 65535, nat/div (sg * ma) 65535, nat/div (sb * ma) 65535, nat/div (sa * ma) 65535))
     DrawOver -> case s of
       (sr, sg, sb, sa) -> case pixel-from dst out x y of
         (dr, dg, db, da) ->
-          let a = minus 65535 (nat-div (sa * ma) 65535) in
-          store dst out palette x y (nat-div (dr * a + sr * ma) 65535, nat-div (dg * a + sg * ma) 65535, nat-div (db * a + sb * ma) 65535, nat-div (da * a + sa * ma) 65535)
+          let a = minus 65535 (nat/div (sa * ma) 65535) in
+          store dst out palette x y (nat/div (dr * a + sr * ma) 65535, nat/div (dg * a + sg * ma) 65535, nat/div (db * a + sb * ma) 65535, nat/div (da * a + sa * ma) 65535)
 
 -- | The alpha of a premultiplied color.
 alpha16: (Nat, Nat, Nat, Nat) -> Nat
@@ -241,9 +243,9 @@ rgba64-at img x y = case raster-pixel img x y of
 -- | Premultiply widened channels for a format.
 premultiply: PixelFormat -> Nat -> Nat -> Nat -> Nat -> (Nat, Nat, Nat, Nat)
 premultiply f r g b a =
-  if eight-bit-alpha f then (let a8 = nat-div a 257 in (nat-div (r * a8) 255, nat-div (g * a8) 255, nat-div (b * a8) 255, a))
+  if eight-bit-alpha f then (let a8 = nat/div a 257 in (nat/div (r * a8) 255, nat/div (g * a8) 255, nat/div (b * a8) 255, a))
   else if a == 65535 then (r, g, b, a)
-  else (nat-div (r * a) 65535, nat-div (g * a) 65535, nat-div (b * a) 65535, a)
+  else (nat/div (r * a) 65535, nat/div (g * a) 65535, nat/div (b * a) 65535, a)
 
 -- | Formats whose alpha is 8 bits (palette entries included).
 eight-bit-alpha: PixelFormat -> Bool
@@ -262,17 +264,17 @@ store dst out palette x y c = case c of
     let f = raster-format dst in
     let o = y * raster-stride dst + x * pixel-bytes f in
     case f of
-      Gray8 -> put out o (nat-div (luma r g b) 16777216)
-      Gray16 -> put16 out o (nat-div (luma r g b) 65536)
+      Gray8 -> put out o (nat/div (luma r g b) 16777216)
+      Gray16 -> put16 out o (nat/div (luma r g b) 65536)
       Indexed -> put out o (nearest palette r g b a)
       other -> case unpremultiply r g b a of
         (ur, ug, ub) -> case f of
-          Rgba8 -> let w = put out o (nat-div ur 256) in let w2 = put out (o + 1) (nat-div ug 256) in let w3 = put out (o + 2) (nat-div ub 256) in put out (o + 3) (nat-div a 256)
+          Rgba8 -> let w = put out o (nat/div ur 256) in let w2 = put out (o + 1) (nat/div ug 256) in let w3 = put out (o + 2) (nat/div ub 256) in put out (o + 3) (nat/div a 256)
           Rgba16 -> let w = put16 out o ur in let w2 = put16 out (o + 2) ug in let w3 = put16 out (o + 4) ub in put16 out (o + 6) a
-          Rgb8 -> let w = put out o (nat-div ur 256) in let w2 = put out (o + 1) (nat-div ug 256) in put out (o + 2) (nat-div ub 256)
+          Rgb8 -> let w = put out o (nat/div ur 256) in let w2 = put out (o + 1) (nat/div ug 256) in put out (o + 2) (nat/div ub 256)
           Rgb16 -> let w = put16 out o ur in let w2 = put16 out (o + 2) ug in put16 out (o + 4) ub
-          GrayAlpha8 -> let w = put out o (nat-div (luma ur ug ub) 16777216) in put out (o + 1) (nat-div a 256)
-          other2 -> let w = put16 out o (nat-div (luma ur ug ub) 65536) in put16 out (o + 2) a
+          GrayAlpha8 -> let w = put out o (nat/div (luma ur ug ub) 16777216) in put out (o + 1) (nat/div a 256)
+          other2 -> let w = put16 out o (nat/div (luma ur ug ub) 65536) in put16 out (o + 2) a
 
 -- | Luma (ITU-R BT.601 weights) scaled by 2^24, rounded.
 luma: Nat -> Nat -> Nat -> Nat
@@ -280,12 +282,12 @@ luma r g b = 19595 * r + 38470 * g + 7471 * b + 32768
 
 -- | Undo premultiplication (alpha zero and full alpha leave channels as they are).
 unpremultiply: Nat -> Nat -> Nat -> Nat -> (Nat, Nat, Nat)
-unpremultiply r g b a = if a == 0 || a == 65535 then (r, g, b) else (nat-div (r * 65535) a, nat-div (g * 65535) a, nat-div (b * 65535) a)
+unpremultiply r g b a = if a == 0 || a == 65535 then (r, g, b) else (nat/div (r * 65535) a, nat/div (g * 65535) a, nat/div (b * 65535) a)
 
 -- | Palette entries in premultiplied 16-bit form.
 palette-table: Bytes -> Nat -> List (Nat, Nat, Nat, Nat) -> List (Nat, Nat, Nat, Nat)
 palette-table p i acc =
-  if i + 4 > bytes-len p then reverse acc
+  if i + 4 > len p then reverse acc
   else
     let a = at p (i + 3) in
     palette-table p (i + 4) (Cons (premul8 (at p i) a, premul8 (at p (i + 1)) a, premul8 (at p (i + 2)) a, a * 257) acc)
@@ -306,7 +308,7 @@ nearest-from palette r g b a i best sum = case palette of
 
 -- | (x - y)^2 / 4.
 sq-diff: Nat -> Nat -> Nat
-sq-diff x y = let d = if x >= y then x - y else y - x in nat-div (d * d) 4
+sq-diff x y = let d = if x >= y then x - y else y - x in nat/div (d * d) 4
 
 -- ---------------------------------------------------------------------
 -- Floyd-Steinberg dithering.
@@ -322,7 +324,7 @@ draw-floyd-steinberg dst r src sp = case raster-format dst of
       DrawRect x0 y0 x1 y1 ->
         let out = copy (raster-pixels dst) in
         let palette = palette-table (raster-palette dst) 0 Nil in
-        let w = to-nat (int-sub x1 x0) in
+        let w = to-nat (sub x1 x0) in
         let left = to-nat x0 in
         let top = to-nat y0 in
         let bottom = to-nat y1 in
@@ -364,18 +366,18 @@ dither-row dst out palette src x0 w y x sp cur rest n0 n1 n2 done =
         let best = nearest palette (to-nat er) (to-nat eg) (to-nat eb) (to-nat ea) in
         let chosen = nth-color palette best in
         let w2 = put out (y * raster-stride dst + x0 + x) best in
-        let e = (int-sub er (first4 chosen), int-sub eg (second4 chosen), int-sub eb (third4 chosen), int-sub ea (fourth4 chosen)) in
+        let e = (sub er (first4 chosen), sub eg (second4 chosen), sub eb (third4 chosen), sub ea (fourth4 chosen)) in
         let head-next = case rest of Cons h t -> h; Nil -> (0, 0, 0, 0) in
         let tail-next = case rest of Cons h t -> t; Nil -> Nil in
         dither-row dst out palette src x0 w y (x + 1) sp (spread head-next e 7) tail-next (spread n1 e 5) (spread n2 e 1) (0, 0, 0, 0) (Cons (spread n0 e 3) done)
 
 -- | A channel plus a sixteenth of its propagated error (truncated toward zero), clamped to 16 bits.
 with-error: Nat -> Int -> Int
-with-error c err = clamp (int-add (to-int c) (sixteenth err))
+with-error c err = clamp (add (to-int c) (sixteenth err))
 
 -- | x / 16 truncated toward zero.
 sixteenth: Int -> Int
-sixteenth x = if x >= 0 then to-int (nat-div (to-nat x) 16) else int-neg (to-int (nat-div (to-nat (int-neg x)) 16))
+sixteenth x = if x >= 0 then to-int (nat/div (to-nat x) 16) else neg (to-int (nat/div (to-nat (neg x)) 16))
 
 -- | Clamp to [0, 65535].
 clamp: Int -> Int
@@ -385,7 +387,7 @@ clamp x = if x < 0 then (0: Int) else if x > 65535 then (65535: Int) else x
 spread: (Int, Int, Int, Int) -> (Int, Int, Int, Int) -> Int -> (Int, Int, Int, Int)
 spread acc e k = case acc of
   (a0, a1, a2, a3) -> case e of
-    (e0, e1, e2, e3) -> (int-add a0 (int-mul e0 k), int-add a1 (int-mul e1 k), int-add a2 (int-mul e2 k), int-add a3 (int-mul e3 k))
+    (e0, e1, e2, e3) -> (add a0 (mul e0 k), add a1 (mul e1 k), add a2 (mul e2 k), add a3 (mul e3 k))
 
 -- | A palette entry as integers.
 nth-color: List (Nat, Nat, Nat, Nat) -> Nat -> (Int, Int, Int, Int)
@@ -415,19 +417,19 @@ fourth4 t = case t of (a, b, c, d) -> d
 
 -- | A byte or zero past the end.
 at: Bytes -> Nat -> Nat
-at b i = if i < bytes-len b then bytes-get b i else 0
+at b i = if i < len b then get b i else 0
 
 -- | Store a byte when it fits.
 put: Bytes -> Nat -> Nat -> Unit
-put b i v = if i < bytes-len b && v < 256 then bytes-set b i v else ()
+put b i v = if i < len b && v < 256 then set b i v else ()
 
 -- | Store a big-endian 16-bit sample.
 put16: Bytes -> Nat -> Nat -> Unit
-put16 b i v = let w = put b i (nat-rem (nat-div v 256) 256) in put b (i + 1) (nat-rem v 256)
+put16 b i v = let w = put b i (nat/rem (nat/div v 256) 256) in put b (i + 1) (nat/rem v 256)
 
 -- | A fresh copy.
 copy: Bytes -> Bytes
-copy b = let out = bytes-new (bytes-len b) in let c = bytes-copy-range out b 0 0 (bytes-len b) in out
+copy b = let out = new (len b) in let c = copy-range out b 0 0 (len b) in out
 
 -- | Saturating subtraction.
 minus: Nat -> Nat -> Nat
@@ -435,11 +437,11 @@ minus a b = if b <= a then a - b else 0
 
 -- | A natural number as an integer.
 to-int: Nat -> Int
-to-int n = nat-to-int n
+to-int n = nat/to-int n
 
 -- | A non-negative integer as a natural number (negatives become zero).
 to-nat: Int -> Nat
-to-nat n = case checked-int-to-i64 n of Some k -> (if 0 <= k then nat-from-i64 k else 0); None -> 0
+to-nat n = case checked-to-i64 n of Some k -> (if 0 <= k then nat/from-i64 k else 0); None -> 0
 
 -- | Pack four 8-bit channels into a little-endian 32-bit RGBA pixel.
 pack-rgba8: U32 -> U32 -> U32 -> U32 -> U32

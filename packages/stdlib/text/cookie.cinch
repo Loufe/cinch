@@ -10,12 +10,14 @@
 -- Times are Unix seconds. Serialization drops bytes that cannot appear in a value or path, drops an invalid
 -- Domain, and writes Expires only for years from 1601.
 
+import data/bool as bool
+import data/string as string
 import data/bytes
 import data/bytes/build
 import data/list
 import data/nat
-import data/result
-import data/string
+import data/result hiding (map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 import text/show (nat-to-string)
 
 export Cookie (..), cookie-new, cookie-name, cookie-value, cookie-quoted, cookie-path, cookie-domain, cookie-expires
@@ -138,7 +140,7 @@ cookie-error-message e = case e of
 
 -- | The byte at an offset, zero outside the buffer.
 at: Bytes -> Nat -> Nat
-at b i = if i < bytes-len b then bytes-get b i else 0
+at b i = if i < len b then get b i else 0
 
 -- | Saturating subtraction.
 minus: Nat -> Nat -> Nat
@@ -146,11 +148,11 @@ minus a b = if b <= a then a - b else 0
 
 -- | n bytes from an offset, copied.
 slice: Bytes -> Nat -> Nat -> Bytes
-slice b o n = let out = bytes-new n in let c = (if o + n <= bytes-len b then bytes-copy-range out b 0 o n else ()) in out
+slice b o n = let out = new n in let c = (if o + n <= len b then copy-range out b 0 o n else ()) in out
 
 -- | Bytes as text (empty when not UTF-8).
 text: Bytes -> String
-text b = case string-from-bytes b of
+text b = case from-bytes b of
   Some s -> s
   None -> ""
 
@@ -161,14 +163,14 @@ space c = c == 32 || c == 9 || c == 10 || c == 13
 -- | Trim ASCII white space from both ends.
 trim: String -> String
 trim s =
-  let b = string-to-bytes s in
+  let b = to-bytes s in
   let start = skip-space b 0 in
-  let end = back-space b (bytes-len b) start in
+  let end = back-space b (len b) start in
   text (slice b start (minus end start))
 
 -- | The first non-space index from i.
 skip-space: Bytes -> Nat -> Nat
-skip-space b i = if i < bytes-len b && space (at b i) then skip-space b (i + 1) else i
+skip-space b i = if i < len b && space (at b i) then skip-space b (i + 1) else i
 
 -- | The end after dropping trailing spaces, not before start.
 back-space: Bytes -> Nat -> Nat -> Nat
@@ -176,48 +178,48 @@ back-space b end start = if end > start && space (at b (minus end 1)) then back-
 
 -- | Split at every occurrence of a byte, in order.
 split: String -> Nat -> List String
-split s sep = split-from (string-to-bytes s) sep 0 0 Nil
+split s sep = split-from (to-bytes s) sep 0 0 Nil
 
 -- | Pieces from start, scanning at i.
 split-from: Bytes -> Nat -> Nat -> Nat -> List String -> List String
 split-from b sep start i acc =
-  if i >= bytes-len b then reverse (Cons (text (slice b start (minus i start))) acc)
+  if i >= len b then reverse (Cons (text (slice b start (minus i start))) acc)
   else if at b i == sep then split-from b sep (i + 1) (i + 1) (Cons (text (slice b start (minus i start))) acc)
   else split-from b sep start (i + 1) acc
 
 -- | Cut at the first "=": (before, after, found).
 cut-equals: String -> (String, String, Bool)
 cut-equals s =
-  let b = string-to-bytes s in
+  let b = to-bytes s in
   case find-byte b 61 0 of
-    Some i -> (text (slice b 0 i), text (slice b (i + 1) (minus (bytes-len b) (i + 1))), True)
+    Some i -> (text (slice b 0 i), text (slice b (i + 1) (minus (len b) (i + 1))), True)
     None -> (s, "", False)
 
 -- | The first index of a byte from i.
 find-byte: Bytes -> Nat -> Nat -> Option Nat
-find-byte b v i = if i >= bytes-len b then None else if at b i == v then Some i else find-byte b v (i + 1)
+find-byte b v i = if i >= len b then None else if at b i == v then Some i else find-byte b v (i + 1)
 
 -- | ASCII lower case, or None when the text has a non-ASCII byte.
 cookie-ascii-lower: String -> Option String
 cookie-ascii-lower s =
-  let b = string-to-bytes s in
-  if not (all-ascii b 0) then None
+  let b = to-bytes s in
+  if bool/not (all-ascii b 0) then None
   else
-    let out = bytes-new (bytes-len b) in
+    let out = new (len b) in
     let filled = lower-from b out 0 in
     Some (text out)
 
 -- | Whether bytes from i are ASCII.
 all-ascii: Bytes -> Nat -> Bool
-all-ascii b i = if i >= bytes-len b then True else at b i < 128 && all-ascii b (i + 1)
+all-ascii b i = if i >= len b then True else at b i < 128 && all-ascii b (i + 1)
 
 -- | Lower-case bytes from i.
 lower-from: Bytes -> Bytes -> Nat -> Unit
-lower-from b out i = if i >= bytes-len b || i >= bytes-len out then ()
+lower-from b out i = if i >= len b || i >= len out then ()
   else
     let c = at b i in
     let v = if c >= 65 && c <= 90 then c + 32 else c in
-    let s = if v < 256 then bytes-set out i v else () in
+    let s = if v < 256 then set out i v else () in
     lower-from b out (i + 1)
 
 -- | Whether a byte is an HTTP token character.
@@ -229,11 +231,11 @@ token-byte c =
 
 -- | Whether a name is a non-empty HTTP token.
 valid-name: String -> Bool
-valid-name s = let b = string-to-bytes s in bytes-len b > 0 && all-of b 0 0
+valid-name s = let b = to-bytes s in len b > 0 && all-of b 0 0
 
 -- | Whether every byte from i satisfies a test (0 token, 1 value, 2 path).
 all-of: Bytes -> Nat -> Nat -> Bool
-all-of b kind i = if i >= bytes-len b then True else byte-ok kind (at b i) && all-of b kind (i + 1)
+all-of b kind i = if i >= len b then True else byte-ok kind (at b i) && all-of b kind (i + 1)
 
 -- | Whether a byte passes a test (0 token, 1 value, 2 path).
 byte-ok: Nat -> Nat -> Bool
@@ -241,18 +243,18 @@ byte-ok kind c = if kind == 0 then token-byte c else if kind == 1 then value-byt
 
 -- | Whether a byte may appear in a cookie value.
 value-byte: Nat -> Bool
-value-byte c = c >= 32 && c < 127 && not (c == 34) && not (c == 59) && not (c == 92)
+value-byte c = c >= 32 && c < 127 && bool/not (c == 34) && bool/not (c == 59) && bool/not (c == 92)
 
 -- | Whether a byte may appear in a cookie path.
 path-byte: Nat -> Bool
-path-byte c = c >= 32 && c < 127 && not (c == 59)
+path-byte c = c >= 32 && c < 127 && bool/not (c == 59)
 
 -- | A raw value: (value, quoted, ok); surrounding double quotes are removed when allowed.
 parse-value: String -> Bool -> (String, Bool, Bool)
 parse-value raw quotes =
-  let b = string-to-bytes raw in
-  let strip = quotes && bytes-len b > 1 && at b 0 == 34 && at b (minus (bytes-len b) 1) == 34 in
-  let inner = if strip then slice b 1 (minus (bytes-len b) 2) else b in
+  let b = to-bytes raw in
+  let strip = quotes && len b > 1 && at b 0 == 34 && at b (minus (len b) 1) == 34 in
+  let inner = if strip then slice b 1 (minus (len b) 2) else b in
   if all-of inner 1 0 then (text inner, strip, True) else ("", strip, False)
 
 -- ---------------------------------------------------------------------
@@ -273,10 +275,10 @@ pairs parts acc = case parts of
   Nil -> Ok (reverse acc)
   Cons part rest -> (case cut-equals (trim part) of
     (name, raw, found) ->
-      if not found then Err CookieNoEquals
-      else if not (valid-name name) then Err CookieBadName
+      if bool/not found then Err CookieNoEquals
+      else if bool/not (valid-name name) then Err CookieBadName
       else (case parse-value raw True of
-        (value, quoted, ok) -> if not ok then Err CookieBadValue else pairs rest (Cons (with-value (cookie-new name value) quoted) acc)))
+        (value, quoted, ok) -> if bool/not ok then Err CookieBadValue else pairs rest (Cons (with-value (cookie-new name value) quoted) acc)))
 
 -- | A cookie with its quoted flag set.
 with-value: Cookie -> Bool -> Cookie
@@ -296,7 +298,7 @@ read-pairs parts filter acc = case parts of
     else (case cut-equals p of
       (raw-name, raw, found) ->
         let name = trim raw-name in
-        if not (valid-name name) || (not (filter == "") && not (filter == name)) then read-pairs rest filter acc
+        if bool/not (valid-name name) || (bool/not (filter == "") && bool/not (filter == name)) then read-pairs rest filter acc
         else (case parse-value raw True of
           (value, quoted, ok) -> if ok then read-pairs rest filter (Cons (with-value (cookie-new name value) quoted) acc) else read-pairs rest filter acc))
 
@@ -311,11 +313,11 @@ cookie-parse-set line =
       else (case cut-equals (trim first) of
         (raw-name, raw, found) ->
           let name = trim raw-name in
-          if not found then Err CookieNoEquals
-          else if not (valid-name name) then Err CookieBadName
+          if bool/not found then Err CookieNoEquals
+          else if bool/not (valid-name name) then Err CookieBadName
           else (case parse-value raw True of
             (value, quoted, ok) ->
-              if not ok then Err CookieBadValue
+              if bool/not ok then Err CookieBadValue
               else Ok (attributes rest (Cookie name value quoted "" "" None "" 0 False False SameSiteUnset False line Nil))))
 
 -- | Whether a list is empty.
@@ -335,7 +337,7 @@ attributes parts c = case parts of
       (attr, raw, found) -> (case cookie-ascii-lower attr of
         None -> attributes rest c
         Some lower -> (case parse-value raw False of
-          (value, q, ok) -> if not ok then attributes rest (unparsed c part) else attributes rest (attribute c lower value part))))
+          (value, q, ok) -> if bool/not ok then attributes rest (unparsed c part) else attributes rest (attribute c lower value part))))
 
 -- | Reverse the unparsed list into order.
 finish-unparsed: Cookie -> Cookie
@@ -373,23 +375,23 @@ same-site-of value = case cookie-ascii-lower value of
 -- values mean delete (-1).
 max-age-of: String -> Option Int
 max-age-of value =
-  let b = string-to-bytes value in
-  let signed = bytes-len b > 0 && (at b 0 == 43 || at b 0 == 45) in
-  let digits = if signed then slice b 1 (minus (bytes-len b) 1) else b in
-  if bytes-len digits == 0 || bytes-len digits > 18 || not (all-digits digits 0) then None
+  let b = to-bytes value in
+  let signed = len b > 0 && (at b 0 == 43 || at b 0 == 45) in
+  let digits = if signed then slice b 1 (minus (len b) 1) else b in
+  if len digits == 0 || len digits > 18 || bool/not (all-digits digits 0) then None
   else
     let n = decimal digits 0 0 in
-    if not (n == 0) && at b 0 == 48 then None
+    if bool/not (n == 0) && at b 0 == 48 then None
     else if n == 0 || at b 0 == 45 then Some (0 - 1)
-    else Some (nat-to-int n)
+    else Some (to-int n)
 
 -- | Whether bytes from i are decimal digits.
 all-digits: Bytes -> Nat -> Bool
-all-digits b i = if i >= bytes-len b then True else at b i >= 48 && at b i <= 57 && all-digits b (i + 1)
+all-digits b i = if i >= len b then True else at b i >= 48 && at b i <= 57 && all-digits b (i + 1)
 
 -- | The decimal value of bytes from i.
 decimal: Bytes -> Nat -> Nat -> Nat
-decimal b i acc = if i >= bytes-len b then acc else decimal b (i + 1) (10 * acc + minus (at b i) 48)
+decimal b i acc = if i >= len b then acc else decimal b (i + 1) (10 * acc + minus (at b i) 48)
 
 -- ---------------------------------------------------------------------
 -- Times.
@@ -404,29 +406,29 @@ days-of: Nat -> Nat -> Nat -> Nat
 days-of y m d =
   let y1 = y + 400 in
   let yy = if m <= 2 then minus y1 1 else y1 in
-  let era = nat-div yy 400 in
+  let era = div yy 400 in
   let yoe = minus yy (400 * era) in
   let mp = if m > 2 then minus m 3 else m + 9 in
-  let doy = nat-div (153 * mp + 2) 5 + minus d 1 in
-  let doe = minus (365 * yoe + nat-div yoe 4 + doy) (nat-div yoe 100) in
+  let doy = div (153 * mp + 2) 5 + minus d 1 in
+  let doe = minus (365 * yoe + div yoe 4 + doy) (div yoe 100) in
   minus (146097 * era + doe) 146097
 
 -- | The civil date (year, month, day) of a day count since 0000-03-01.
 civil: Nat -> (Nat, Nat, Nat)
 civil z =
-  let era = nat-div z 146097 in
+  let era = div z 146097 in
   let doe = minus z (146097 * era) in
-  let yoe = nat-div (minus (doe + nat-div doe 36524) (nat-div doe 1460 + nat-div doe 146096)) 365 in
-  let doy = minus doe (minus (365 * yoe + nat-div yoe 4) (nat-div yoe 100)) in
-  let mp = nat-div (5 * doy + 2) 153 in
-  let d = minus doy (nat-div (153 * mp + 2) 5) + 1 in
+  let yoe = div (minus (doe + div doe 36524) (div doe 1460 + div doe 146096)) 365 in
+  let doy = minus doe (minus (365 * yoe + div yoe 4) (div yoe 100)) in
+  let mp = div (5 * doy + 2) 153 in
+  let d = minus doy (div (153 * mp + 2) 5) + 1 in
   let m = if mp < 10 then mp + 3 else minus mp 9 in
   (yoe + 400 * era + (if m <= 2 then (1: Nat) else (0: Nat)), m, d)
 
 -- | Days in a month.
 month-days: Nat -> Nat -> Nat
 month-days y m =
-  if m == 2 then (if (nat-rem y 4 == 0 && not (nat-rem y 100 == 0)) || nat-rem y 400 == 0 then (29: Nat) else (28: Nat))
+  if m == 2 then (if (rem y 4 == 0 && bool/not (rem y 100 == 0)) || rem y 400 == 0 then (29: Nat) else (28: Nat))
   else if m == 4 || m == 6 || m == 9 || m == 11 then (30: Nat) else (31: Nat)
 
 -- | The month names.
@@ -459,44 +461,44 @@ lower-or s = case cookie-ascii-lower s of
 cookie-time-format: Int -> String
 cookie-time-format t =
   let s = shifted t in
-  let day = nat-div s 86400 in
-  let secs = nat-rem s 86400 in
+  let day = div s 86400 in
+  let secs = rem s 86400 in
   case civil day of
-    (y, m, d) -> string-concat-all [name-at days (nat-rem (day + 3) 7), ", ", two d, " ", name-at months (minus m 1), " ", four y, " ",
-      two (nat-div secs 3600), ":", two (nat-rem (nat-div secs 60) 60), ":", two (nat-rem secs 60), " GMT"]
+    (y, m, d) -> concat-all [name-at days (rem (day + 3) 7), ", ", two d, " ", name-at months (minus m 1), " ", four y, " ",
+      two (div secs 3600), ":", two (rem (div secs 60) 60), ":", two (rem secs 60), " GMT"]
 
 -- | Unix seconds as seconds since 0000-03-01 (clamped at zero).
 shifted: Int -> Nat
-shifted t = nat-from-int-or (t + nat-to-int epoch-shift)
+shifted t = nat-from-int-or (t + to-int epoch-shift)
 
 -- | A non-negative integer as a natural number (zero for negatives).
 nat-from-int-or: Int -> Nat
-nat-from-int-or i = if 0 <= i then nat-from-int i else 0
+nat-from-int-or i = if 0 <= i then from-int i else 0
 
 -- | Two digits.
 two: Nat -> String
-two n = if n < 10 then string-concat "0" (nat-to-string n) else nat-to-string n
+two n = if n < 10 then string/concat "0" (nat-to-string n) else nat-to-string n
 
 -- | Four digits.
 four: Nat -> String
-four n = if n < 10 then string-concat "000" (nat-to-string n) else if n < 100 then string-concat "00" (nat-to-string n) else if n < 1000 then string-concat "0" (nat-to-string n) else nat-to-string n
+four n = if n < 10 then string/concat "000" (nat-to-string n) else if n < 100 then string/concat "00" (nat-to-string n) else if n < 1000 then string/concat "0" (nat-to-string n) else nat-to-string n
 
 -- | Parse "Mon, 02 Jan 2006 15:04:05 MST" or "Mon, 02-Jan-2006 15:04:05 MST" to Unix seconds.
 cookie-time-parse: String -> Option Int
 cookie-time-parse value =
-  let b = string-to-bytes value in
-  if bytes-len b < 25 then None
+  let b = to-bytes value in
+  if len b < 25 then None
   else case name-index days (text (slice b 0 3)) 0 of
     None -> None
     Some wd ->
-      if not (at b 3 == 44 && at b 4 == 32 && digit-at b 5 && digit-at b 6) then None
+      if bool/not (at b 3 == 44 && at b 4 == 32 && digit-at b 5 && digit-at b 6) then None
       else
         let sep = at b 7 in
-        if not (sep == 32 || sep == 45) || not (at b 11 == sep) then None
+        if bool/not (sep == 32 || sep == 45) || bool/not (at b 11 == sep) then None
         else case name-index months (text (slice b 8 3)) 0 of
           None -> None
           Some mi ->
-            if not (all-digits (slice b 12 4) 0) || not (at b 16 == 32) then None
+            if bool/not (all-digits (slice b 12 4) 0) || bool/not (at b 16 == 32) then None
             else clock b (decimal (slice b 5 2) 0 0) (mi + 1) (decimal (slice b 12 4) 0 0) 17
 
 -- | Whether the byte at an index is a digit.
@@ -509,15 +511,15 @@ clock: Bytes -> Nat -> Nat -> Nat -> Nat -> Option Int
 clock b day month year i =
   let hour-width = if digit-at b (i + 1) then (2: Nat) else (1: Nat) in
   let j = i + hour-width in
-  if not (digit-at b i) || not (at b j == 58) || not (digit-at b (j + 1) && digit-at b (j + 2)) || not (at b (j + 3) == 58) || not (digit-at b (j + 4) && digit-at b (j + 5)) then None
+  if bool/not (digit-at b i) || bool/not (at b j == 58) || bool/not (digit-at b (j + 1) && digit-at b (j + 2)) || bool/not (at b (j + 3) == 58) || bool/not (digit-at b (j + 4) && digit-at b (j + 5)) then None
   else
     let hour = decimal (slice b i hour-width) 0 0 in
     let minute = decimal (slice b (j + 1) 2) 0 0 in
     let second = decimal (slice b (j + 4) 2) 0 0 in
     let k = skip-fraction b (j + 6) in
-    if hour > 23 || minute > 59 || second > 59 || day < 1 || day > month-days year month || not (at b k == 32) then None
-    else if not (zone-valid (slice b (k + 1) (minus (bytes-len b) (k + 1)))) then None
-    else Some (nat-to-int (86400 * days-of year month day + 3600 * hour + 60 * minute + second) - nat-to-int epoch-shift)
+    if hour > 23 || minute > 59 || second > 59 || day < 1 || day > month-days year month || bool/not (at b k == 32) then None
+    else if bool/not (zone-valid (slice b (k + 1) (minus (len b) (k + 1)))) then None
+    else Some (to-int (86400 * days-of year month day + 3600 * hour + 60 * minute + second) - to-int epoch-shift)
 
 -- | Skip a fraction of a second ("." or "," and digits) at i.
 skip-fraction: Bytes -> Nat -> Nat
@@ -533,27 +535,27 @@ skip-digits b i = if digit-at b i then skip-digits b (i + 1) else i
 -- zone never shifts the instant: the clock reading counts as UTC.
 zone-valid: Bytes -> Bool
 zone-valid z =
-  let n = bytes-len z in
+  let n = len z in
   if n < 3 then False
-  else if bytes-content-eq (slice z 0 3) (string-to-bytes "UTC") then n == 3
-  else if n >= 4 && (bytes-content-eq (slice z 0 4) (string-to-bytes "ChST") || bytes-content-eq (slice z 0 4) (string-to-bytes "MeST")) then n == 4
-  else if bytes-content-eq (slice z 0 3) (string-to-bytes "GMT") then n == 3 || signed-hour (slice z 3 (minus n 3))
+  else if content-eq (slice z 0 3) (to-bytes "UTC") then n == 3
+  else if n >= 4 && (content-eq (slice z 0 4) (to-bytes "ChST") || content-eq (slice z 0 4) (to-bytes "MeST")) then n == 4
+  else if content-eq (slice z 0 3) (to-bytes "GMT") then n == 3 || signed-hour (slice z 3 (minus n 3))
   else if at z 0 == 43 || at z 0 == 45 then signed-hour z
   else
     let upper = upper-run z 0 in
     if upper == 3 then n == 3
-    else if upper == 4 then n == 4 && (at z 3 == 84 || bytes-content-eq z (string-to-bytes "WITA"))
+    else if upper == 4 then n == 4 && (at z 3 == 84 || content-eq z (to-bytes "WITA"))
     else if upper == 5 then n == 5 && at z 4 == 84
     else False
 
 -- | The count of leading upper-case ASCII letters from i, stopping at six.
 upper-run: Bytes -> Nat -> Nat
-upper-run b i = if i >= 6 || i >= bytes-len b || at b i < 65 || at b i > 90 then i else upper-run b (i + 1)
+upper-run b i = if i >= 6 || i >= len b || at b i < 65 || at b i > 90 then i else upper-run b (i + 1)
 
 -- | Whether text is a sign followed only by digits whose value is at most 23.
 signed-hour: Bytes -> Bool
 signed-hour z =
-  let n = bytes-len z in
+  let n = len z in
   n >= 2 && (at z 0 == 43 || at z 0 == 45) && all-digits (slice z 1 (minus n 1)) 0 && n <= 20 && decimal (slice z 1 (minus n 1)) 0 0 <= 23
 
 -- ---------------------------------------------------------------------
@@ -563,20 +565,20 @@ signed-hour z =
 -- | Whether a domain is a valid cookie domain: a host name (letters, digits, hyphens, labels of 1 to 63 bytes,
 -- at least one letter, at most 255 bytes, an optional leading dot) or an IPv4 address.
 cookie-domain-valid: String -> Bool
-cookie-domain-valid v = domain-name (string-to-bytes v) || cookie-is-ipv4 v
+cookie-domain-valid v = domain-name (to-bytes v) || cookie-is-ipv4 v
 
 -- | The host-name test.
 domain-name: Bytes -> Bool
 domain-name b0 =
-  if bytes-len b0 == 0 || bytes-len b0 > 255 then False
+  if len b0 == 0 || len b0 > 255 then False
   else
-    let b = if at b0 0 == 46 then slice b0 1 (minus (bytes-len b0) 1) else b0 in
+    let b = if at b0 0 == 46 then slice b0 1 (minus (len b0) 1) else b0 in
     labels b 0 46 False 0
 
 -- | Scan labels from i: last byte, whether a letter was seen, the current label length.
 labels: Bytes -> Nat -> Nat -> Bool -> Nat -> Bool
 labels b i last letter part =
-  if i >= bytes-len b then not (last == 45) && part <= 63 && letter
+  if i >= len b then bool/not (last == 45) && part <= 63 && letter
   else
     let c = at b i in
     if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) then labels b (i + 1) c True (part + 1)
@@ -593,40 +595,40 @@ cookie-is-ipv4 s = case split s 46 of
 
 -- | One IPv4 field.
 octet: String -> Bool
-octet s = let b = string-to-bytes s in bytes-len b >= 1 && bytes-len b <= 3 && all-digits b 0 && not (bytes-len b > 1 && at b 0 == 48) && decimal b 0 0 <= 255
+octet s = let b = to-bytes s in len b >= 1 && len b <= 3 && all-digits b 0 && bool/not (len b > 1 && at b 0 == 48) && decimal b 0 0 <= 255
 
 -- | Keep only the bytes that pass a test (1 value, 2 path).
 keep-valid: String -> Nat -> String
 keep-valid s kind =
-  let b = string-to-bytes s in
+  let b = to-bytes s in
   if all-of b kind 0 then s else text (bytes-concat (kept b kind 0 Nil))
 
 -- | The passing bytes from i, as one-byte buffers.
 kept: Bytes -> Nat -> Nat -> List Bytes -> List Bytes
-kept b kind i acc = if i >= bytes-len b then reverse acc else kept b kind (i + 1) (if byte-ok kind (at b i) then Cons (slice b i 1) acc else acc)
+kept b kind i acc = if i >= len b then reverse acc else kept b kind (i + 1) (if byte-ok kind (at b i) then Cons (slice b i 1) acc else acc)
 
 -- | The value as written: invalid bytes dropped, quoted when it was quoted or holds a space or comma.
 write-value: String -> Bool -> String
 write-value v quoted =
   let clean = keep-valid v 1 in
-  let b = string-to-bytes clean in
-  if bytes-len b == 0 then clean
-  else if quoted || has-byte b 32 0 || has-byte b 44 0 then string-concat-all ["\"", clean, "\""]
+  let b = to-bytes clean in
+  if len b == 0 then clean
+  else if quoted || has-byte b 32 0 || has-byte b 44 0 then concat-all ["\"", clean, "\""]
   else clean
 
 -- | Whether a byte occurs from i.
 has-byte: Bytes -> Nat -> Nat -> Bool
-has-byte b v i = if i >= bytes-len b then False else at b i == v || has-byte b v (i + 1)
+has-byte b v i = if i >= len b then False else at b i == v || has-byte b v (i + 1)
 
 -- | The cookie as a Set-Cookie value (empty when the name is invalid).
 cookie-string: Cookie -> String
 cookie-string c = case c of
   Cookie n v q p d e re m s h ss pt r u ->
-    if not (valid-name n) then ""
-    else string-concat-all [n, "=", write-value v q,
-      (if p == "" then "" else string-concat "; Path=" (keep-valid p 2)),
+    if bool/not (valid-name n) then ""
+    else concat-all [n, "=", write-value v q,
+      (if p == "" then "" else string/concat "; Path=" (keep-valid p 2)),
       write-domain d, write-expires e,
-      (if m > 0 then string-concat "; Max-Age=" (int-text m) else if m < 0 then "; Max-Age=0" else ""),
+      (if m > 0 then string/concat "; Max-Age=" (int-text m) else if m < 0 then "; Max-Age=0" else ""),
       (if h then "; HttpOnly" else ""), (if s then "; Secure" else ""), same-site-text ss, (if pt then "; Partitioned" else "")]
 
 -- | A positive integer in decimal.
@@ -636,16 +638,16 @@ int-text i = nat-to-string (nat-from-int-or i)
 -- | The Domain attribute when valid (without a leading dot).
 write-domain: String -> String
 write-domain d =
-  if d == "" || not (cookie-domain-valid d) then ""
+  if d == "" || bool/not (cookie-domain-valid d) then ""
   else
-    let b = string-to-bytes d in
-    string-concat "; Domain=" (if at b 0 == 46 then text (slice b 1 (minus (bytes-len b) 1)) else d)
+    let b = to-bytes d in
+    string/concat "; Domain=" (if at b 0 == 46 then text (slice b 1 (minus (len b) 1)) else d)
 
 -- | The Expires attribute for years from 1601.
 write-expires: Option Int -> String
 write-expires e = case e of
   None -> ""
-  Some t -> if expires-valid t then string-concat "; Expires=" (cookie-time-format t) else ""
+  Some t -> if expires-valid t then string/concat "; Expires=" (cookie-time-format t) else ""
 
 -- | Whether an expiry's year is at least 1601.
 expires-valid: Int -> Bool
@@ -664,15 +666,15 @@ same-site-text ss = case ss of
 cookie-valid: Cookie -> Result CookieError Unit
 cookie-valid c = case c of
   Cookie n v q p d e re m s h ss pt r u ->
-    if not (valid-name n) then Err (CookieInvalid "http: invalid Cookie.Name")
-    else if not (expiry-ok e) then Err (CookieInvalid "http: invalid Cookie.Expires")
-    else case first-bad (string-to-bytes v) 1 0 of
-      Some x -> Err (CookieInvalid (string-concat-all ["http: invalid byte ", quote-byte x, " in Cookie.Value"]))
-      None -> (case first-bad (string-to-bytes p) 2 0 of
-        Some x -> Err (CookieInvalid (string-concat-all ["http: invalid byte ", quote-byte x, " in Cookie.Path"]))
+    if bool/not (valid-name n) then Err (CookieInvalid "http: invalid Cookie.Name")
+    else if bool/not (expiry-ok e) then Err (CookieInvalid "http: invalid Cookie.Expires")
+    else case first-bad (to-bytes v) 1 0 of
+      Some x -> Err (CookieInvalid (concat-all ["http: invalid byte ", quote-byte x, " in Cookie.Value"]))
+      None -> (case first-bad (to-bytes p) 2 0 of
+        Some x -> Err (CookieInvalid (concat-all ["http: invalid byte ", quote-byte x, " in Cookie.Path"]))
         None ->
-          if not (d == "") && not (cookie-domain-valid d) then Err (CookieInvalid "http: invalid Cookie.Domain")
-          else if pt && not s then Err (CookieInvalid "http: partitioned cookies must be set with Secure")
+          if bool/not (d == "") && bool/not (cookie-domain-valid d) then Err (CookieInvalid "http: invalid Cookie.Domain")
+          else if pt && bool/not s then Err (CookieInvalid "http: partitioned cookies must be set with Secure")
           else Ok ())
 
 -- | Whether an optional expiry is acceptable.
@@ -683,7 +685,7 @@ expiry-ok e = case e of
 
 -- | The first byte from i that fails a test.
 first-bad: Bytes -> Nat -> Nat -> Option Nat
-first-bad b kind i = if i >= bytes-len b then None else if byte-ok kind (at b i) then first-bad b kind (i + 1) else Some (at b i)
+first-bad b kind i = if i >= len b then None else if byte-ok kind (at b i) then first-bad b kind (i + 1) else Some (at b i)
 
 -- | A byte as a quoted character literal of its Latin-1 code point ('x', '\'', '\\', '\n', '\x01', '\u0080', 'é').
 quote-byte: Nat -> String
@@ -697,22 +699,22 @@ quote-byte c =
   else if c == 13 then "'\\r'"
   else if c == 9 then "'\\t'"
   else if c == 11 then "'\\v'"
-  else if c >= 32 && c < 127 then string-concat-all ["'", text (one c), "'"]
-  else if c < 128 then string-concat-all ["'\\x", hex2 c, "'"]
-  else if c < 161 || c == 173 then string-concat-all ["'\\u00", hex2 c, "'"]
-  else string-concat-all ["'", text (latin1 c), "'"]
+  else if c >= 32 && c < 127 then concat-all ["'", text (one c), "'"]
+  else if c < 128 then concat-all ["'\\x", hex2 c, "'"]
+  else if c < 161 || c == 173 then concat-all ["'\\u00", hex2 c, "'"]
+  else concat-all ["'", text (latin1 c), "'"]
 
 -- | A Latin-1 code point (128 to 255) as UTF-8.
 latin1: Nat -> Bytes
-latin1 c = bytes-concat [one (192 + nat-div c 64), one (128 + nat-rem c 64)]
+latin1 c = bytes-concat [one (192 + div c 64), one (128 + rem c 64)]
 
 -- | A single byte.
 one: Nat -> Bytes
-one c = let out = bytes-new 1 in let s = (if c < 256 then bytes-set out 0 c else ()) in out
+one c = let out = new 1 in let s = (if c < 256 then set out 0 c else ()) in out
 
 -- | Two lower-case hex digits.
 hex2: Nat -> String
-hex2 c = string-concat (hex-digit (nat-div c 16)) (hex-digit (nat-rem c 16))
+hex2 c = string/concat (hex-digit (div c 16)) (hex-digit (rem c 16))
 
 -- | One lower-case hex digit.
 hex-digit: Nat -> String

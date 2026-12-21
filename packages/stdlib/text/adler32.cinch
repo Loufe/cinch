@@ -7,12 +7,12 @@
 
 import algebra/arithmetic
 import algebra/bits
-import data/bytes
+import data/bytes hiding (set)
 import data/bytes/word
-import data/machine
-import data/nat
+import data/machine hiding (BigEndian, LittleEndian)
+import data/nat hiding (sub, add)
 import data/result
-import data/string
+import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
 import data/wide
 import text/binary
 
@@ -35,7 +35,7 @@ adler32-update previous input = segments input 0 previous
 #[diverges]
 segments: Bytes -> I64 -> U32 -> U32
 segments input start previous = with (add = WrappingAddI64) in with (sub = WrappingSubI64) in
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 0 <= start && start < n then
     let
       end = if 5552 <= n - start then start + 5552 else n + 0
@@ -50,18 +50,18 @@ segments input start previous = with (add = WrappingAddI64) in with (sub = Wrapp
 #[diverges]
 accumulate: Bytes -> I64 -> I64 -> U32 -> U32 -> (U32, U32)
 accumulate input i end low high =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 16 <= n then
     let stop = if end <= n then end else wrapping-add-i64 n 0 in
     if 16 <= stop then
       let
         stop-lim = with (sub = WrappingSubI64) in stop - 16
-        nn = nat-from-i64 n
+        nn = from-i64 n
         lim = nn - 16
-      in if 0 <= i && i <= stop-lim && i <= (with (sub = WrappingSubI64) in n - 16) && nat-from-i64 i <= lim then
+      in if 0 <= i && i <= stop-lim && i <= (with (sub = WrappingSubI64) in n - 16) && from-i64 i <= lim then
         with (add = WrappingAddI64) in with (add = WrappingAddU32) in
         let
-          chunk = bytes-load-u128-at input i
+          chunk = load-u128-at input i
           w0 = wrapping-u128-to-u64 chunk
           w1 = wrapping-u128-to-u64 (chunk >> 64)
           sums = adler16 w0 w1
@@ -75,9 +75,9 @@ accumulate input i end low high =
 -- | Finish remaining bytes after the final complete 16-byte block within one segment.
 accumulate-tail: Bytes -> I64 -> I64 -> U32 -> U32 -> (U32, U32)
 accumulate-tail input i end low high = with (add = WrappingAddI64) in with (add = WrappingAddU32) in
-  if 0 <= i && i < end && i < bytes-len-i64 input then
+  if 0 <= i && i < end && i < len-i64 input then
     let
-      b = u8-to-u32 (bytes-get-u8-at input i)
+      b = u8-to-u32 (get-u8-at input i)
       next = low + b
     in accumulate-tail input (i + 1) end next (high + next)
   else (low, high)
@@ -123,10 +123,10 @@ adler32-state-sum state = binary-u32 BigEndian (adler32-state-word state)
 join: Bytes -> Bytes -> Bytes
 join first last = do
   let
-    n = bytes-len first
-    out = bytes-new (n + bytes-len last)
-  bytes-copy-range out first 0 0 n
-  bytes-copy-range out last n 0 (bytes-len last)
+    n = len first
+    out = new (n + len last)
+  copy-range out first 0 0 n
+  copy-range out last n 0 (len last)
   out
 
 -- | Append the network-order digest to a copied prefix without changing either argument.
@@ -135,7 +135,7 @@ adler32-state-append prefix state = join prefix (adler32-state-sum state)
 
 -- | Return an eight-byte checkpoint: ASCII adl, version byte 1, and the network-order checksum.
 adler32-state-save: Adler32State -> Bytes
-adler32-state-save state = adler32-state-append (bytes-from-u8s [97, 100, 108, 1]) state
+adler32-state-save state = adler32-state-append (from-u8s [97, 100, 108, 1]) state
 
 -- | Append a complete binary checkpoint to a copied prefix, preserving the state.
 adler32-state-append-save: Bytes -> Adler32State -> Bytes
@@ -152,19 +152,19 @@ data Adler32StateError
 adler32-state-error-message: Adler32StateError -> String
 adler32-state-error-message error = case error of
   InvalidAdler32StateIdentifier -> "Adler-32 state identifier is invalid"
-  InvalidAdler32StateSize expected actual -> string-concat "Adler-32 state requires " (string-concat (nat-to-string expected) (string-concat " bytes; received " (nat-to-string actual)))
+  InvalidAdler32StateSize expected actual -> concat "Adler-32 state requires " (concat (nat-to-string expected) (concat " bytes; received " (nat-to-string actual)))
 
 -- | Restore a complete checkpoint without retaining its mutable input buffer.
 -- Identifier checks precede exact-size checks. Every stored word is accepted;
 -- ordinary checksum states should be produced by initialization and updates.
 adler32-state-load: Bytes -> Result Adler32StateError Adler32State
 adler32-state-load input =
-  if 4 <= bytes-len input then
-    if bytes-get input 0 == 97 && bytes-get input 1 == 100 && bytes-get input 2 == 108 && bytes-get input 3 == 1 then
-      if bytes-len input == 8 then case binary-read-u32 BigEndian input 4 of
+  if 4 <= len input then
+    if get input 0 == 97 && get input 1 == 100 && get input 2 == 108 && get input 3 == 1 then
+      if len input == 8 then case binary-read-u32 BigEndian input 4 of
         Ok word -> Ok (AdlerState word)
-        Err error -> Err (InvalidAdler32StateSize 8 (bytes-len input))
-      else Err (InvalidAdler32StateSize 8 (bytes-len input))
+        Err error -> Err (InvalidAdler32StateSize 8 (len input))
+      else Err (InvalidAdler32StateSize 8 (len input))
     else Err InvalidAdler32StateIdentifier
   else Err InvalidAdler32StateIdentifier
 

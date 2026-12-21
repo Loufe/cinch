@@ -5,6 +5,8 @@
 -- acceptor loop, an HTTP POST JSON-RPC 2.0 handler returning 204 for notifications, and
 -- stateful clients threading sequence numbers and read buffers without ambient mutable state.
 
+import data/string as string
+import data/nat as nat
 import data/bool
 import data/bytes
 import data/bytes/build
@@ -12,10 +14,10 @@ import data/int
 import data/json
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import effect/http/server (HttpHandler, http-handler-func)
 import effect/net
 import text/gob (GobValue)
@@ -65,8 +67,8 @@ render-net-error ne = case ne of
 rpc-call-error-message: RpcCallError -> String
 rpc-call-error-message err = case err of
   RpcRemoteError re ->
-    string-concat-all ["rpc remote error (", int-to-string (int-from-i64 (rpc-error-code re)), "): ", rpc-error-message re]
-  RpcProtocolError detail -> string-concat "rpc protocol error: " detail
+    concat-all ["rpc remote error (", int-to-string (from-i64 (rpc-error-code re)), "): ", rpc-error-message re]
+  RpcProtocolError detail -> string/concat "rpc protocol error: " detail
   RpcNetError ne -> render-net-error ne
   RpcClosed -> "rpc: connection closed"
 
@@ -262,60 +264,60 @@ rpc-dispatch-gob srv req = case srv of
 -- | Exact private conversion from `U64` to `Nat` for unmigrated M4 framing.
 u64-to-nat: U64 -> Nat
 u64-to-nat w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then nat/from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    nat/add (nat/mul hi 4294967296) lo
 
 -- | Clamp a `Nat` port to `U64` (saturating at `max-bound-u64`).
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case nat/checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None -> max-bound-u64
 
 -- | Copy bytes in the half-open interval [start, stop) into a fresh buffer.
 slice-bytes: Bytes -> Nat -> Nat -> Bytes
 slice-bytes buf start stop =
-  if start <= stop && stop <= bytes-len buf then
-    let out = bytes-new (stop - start) in
-    let copied = bytes-copy-range out buf 0 start (stop - start) in
+  if start <= stop && stop <= len buf then
+    let out = new (stop - start) in
+    let copied = copy-range out buf 0 start (stop - start) in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Write an entire byte buffer to a TCP socket, looping until every byte is transmitted.
 #[diverges]
 write-all-bytes: Socket -> Bytes -> [IO] Result RpcCallError Unit
 write-all-bytes sock bs =
-  if bytes-len bs == 0 then Ok ()
+  if len bs == 0 then Ok ()
   else case net-write sock bs of
     Err ne -> Err (RpcNetError ne)
     Ok n ->
       let written = u64-to-nat n in
       if written == 0 then Err RpcClosed
-      else if written >= bytes-len bs then Ok ()
-      else write-all-bytes sock (slice-bytes bs written (bytes-len bs))
+      else if written >= len bs then Ok ()
+      else write-all-bytes sock (slice-bytes bs written (len bs))
 
 -- | Find the first index of byte value 10 (LF) in a buffer starting at pos.
 find-lf: Bytes -> Nat -> Option Nat
 find-lf buf pos =
-  if pos < bytes-len buf then
-    if bytes-get buf pos == 10 then Some pos
+  if pos < len buf then
+    if get buf pos == 10 then Some pos
     else find-lf buf (pos + 1)
   else None
 
 -- | Strip a single trailing ASCII CR (byte 13) from a line buffer if present.
 strip-trailing-cr: Bytes -> Bytes
 strip-trailing-cr buf =
-  let n = bytes-len buf in
-  if n > 0 && bytes-get buf (n - 1) == 13 then slice-bytes buf 0 (n - 1)
+  let n = len buf in
+  if n > 0 && get buf (n - 1) == 13 then slice-bytes buf 0 (n - 1)
   else buf
 
 -- | Check whether a buffer consists solely of ASCII whitespace bytes.
 is-blank-bytes: Bytes -> Nat -> Bool
 is-blank-bytes buf pos =
-  if pos < bytes-len buf then
-    let b = bytes-get buf pos in
+  if pos < len buf then
+    let b = get buf pos in
     if b == 32 || b == 9 || b == 10 || b == 13 then is-blank-bytes buf (pos + 1)
     else False
   else True
@@ -327,19 +329,19 @@ read-json-line: Socket -> Bytes -> Nat -> [IO] Result RpcCallError (Option Bytes
 read-json-line sock buf max-size = case find-lf buf 0 of
   Some idx ->
     let line = strip-trailing-cr (slice-bytes buf 0 idx) in
-    let rest = slice-bytes buf (idx + 1) (bytes-len buf) in
-    if max-size > 0 && bytes-len line > max-size then
+    let rest = slice-bytes buf (idx + 1) (len buf) in
+    if max-size > 0 && len line > max-size then
       Err (RpcProtocolError "JSON-RPC line exceeds maximum frame size")
     else Ok (Some line, rest)
   None ->
-    if max-size > 0 && bytes-len buf > max-size then
+    if max-size > 0 && len buf > max-size then
       Err (RpcProtocolError "JSON-RPC line exceeds maximum frame size")
     else case net-read sock 4096 of
       Err ne -> Err (RpcNetError ne)
       Ok chunk ->
-        if bytes-len chunk == 0 then
-          if bytes-len buf == 0 then Ok (None, bytes-new 0)
-          else Ok (Some (strip-trailing-cr buf), bytes-new 0)
+        if len chunk == 0 then
+          if len buf == 0 then Ok (None, new 0)
+          else Ok (Some (strip-trailing-cr buf), new 0)
         else
           let combined = bytes-concat [buf, chunk] in
           read-json-line sock combined max-size
@@ -349,7 +351,7 @@ read-json-line sock buf max-size = case find-lf buf 0 of
 #[diverges]
 read-binary-frame: Socket -> Bytes -> Nat -> [IO] Result RpcCallError (Option Bytes, Bytes)
 read-binary-frame sock buf max-size =
-  if bytes-len buf > 0 then
+  if len buf > 0 then
     case rpc-frame-decode max-size buf of
       Ok (frame, rest) -> Ok (Some frame, rest)
       Err RpcFrameIncomplete -> pull-binary-frame sock buf max-size
@@ -362,8 +364,8 @@ pull-binary-frame: Socket -> Bytes -> Nat -> [IO] Result RpcCallError (Option By
 pull-binary-frame sock buf max-size = case net-read sock 4096 of
   Err ne -> Err (RpcNetError ne)
   Ok chunk ->
-    if bytes-len chunk == 0 then
-      if bytes-len buf == 0 then Ok (None, bytes-new 0)
+    if len chunk == 0 then
+      if len buf == 0 then Ok (None, new 0)
       else Err (RpcProtocolError "unexpected EOF in length-prefixed RPC frame")
     else
       let combined = bytes-concat [buf, chunk] in
@@ -391,7 +393,7 @@ serve-jsonrpc-loop srv sock pending served =
 -- | Serve newline-delimited JSON-RPC 1.0 and 2.0 requests (including batches and notifications) over a TCP socket until EOF.
 -- Returns the total number of dispatched request lines.
 rpc-serve-jsonrpc-socket: RpcServer -> Socket -> [IO] Result RpcCallError Nat
-rpc-serve-jsonrpc-socket srv sock = serve-jsonrpc-loop srv sock (bytes-new 0) 0
+rpc-serve-jsonrpc-socket srv sock = serve-jsonrpc-loop srv sock (new 0) 0
 
 -- | Tail-recursive JSON-RPC listener accept loop bounded by max-conns.
 #[diverges]
@@ -435,7 +437,7 @@ serve-gob-loop srv sock pending served =
 -- | Serve length-prefixed binary gob-RPC requests over a TCP socket until clean EOF.
 -- Returns the total number of served RPC calls.
 rpc-serve-gob-socket: RpcServer -> Socket -> [IO] Result RpcCallError Nat
-rpc-serve-gob-socket srv sock = serve-gob-loop srv sock (bytes-new 0) 0
+rpc-serve-gob-socket srv sock = serve-gob-loop srv sock (new 0) 0
 
 -- | Tail-recursive gob-RPC listener accept loop bounded by max-conns.
 #[diverges]
@@ -463,7 +465,7 @@ handle-http-rpc srv req =
   if not (req-method req == method-post) then
     resp-with-header (http-response-error status-method-not-allowed "405 method not allowed") "Allow" "POST"
   else case rpc-dispatch-json-bytes srv (req-body req) of
-    None -> http-response-new status-no-content http-header-empty (bytes-new 0)
+    None -> http-response-new status-no-content http-header-empty (new 0)
     Some body -> http-response-bytes status-ok "application/json" body
 
 -- | Adapt an RpcServer into an Effect.Http.Server HttpHandler serving HTTP POST JSON-RPC 2.0 requests.
@@ -483,7 +485,7 @@ data RpcClient
 
 -- | Wrap an already-connected TCP Socket as an RpcClient using the specified wire codec.
 rpc-client-from-socket: Socket -> RpcCodecKind -> RpcClient
-rpc-client-from-socket sock codec = RpcClient sock codec (bytes-new 0) 1 rpc-default-max-frame-bytes False
+rpc-client-from-socket sock codec = RpcClient sock codec (new 0) 1 rpc-default-max-frame-bytes False
 
 -- | Configure the maximum frame or line size in bytes accepted by an RpcClient.
 rpc-client-with-max-frame: Nat -> RpcClient -> RpcClient
@@ -542,7 +544,7 @@ rpc-call-json client method params = case client of
         case write-all-bytes sock wire of
           Err err -> (Err err, RpcClient sock codec buf next-seq limit closed)
           Ok _ -> case read-nonblank-json-line sock buf limit of
-            Err err -> (Err err, RpcClient sock codec (bytes-new 0) next-seq limit closed)
+            Err err -> (Err err, RpcClient sock codec (new 0) next-seq limit closed)
             Ok (None, rest) -> (Err RpcClosed, RpcClient sock codec rest next-seq limit True)
             Ok (Some line, rest) ->
               let next-client = RpcClient sock codec rest next-seq limit closed in
@@ -598,7 +600,7 @@ rpc-call-json-batch client reqs = case client of
           Ok _ ->
             if not (batch-has-non-notification reqs) then (Ok Nil, client)
             else case read-nonblank-json-line sock buf limit of
-              Err err -> (Err err, RpcClient sock codec (bytes-new 0) seq limit closed)
+              Err err -> (Err err, RpcClient sock codec (new 0) seq limit closed)
               Ok (None, rest) -> (Err RpcClosed, RpcClient sock codec rest seq limit True)
               Ok (Some line, rest) ->
                 let next-client = RpcClient sock codec rest seq limit closed in
@@ -620,7 +622,7 @@ rpc-call-gob client method arg = case client of
           Ok wire -> case write-all-bytes sock wire of
             Err err -> (Err err, RpcClient sock codec buf next-seq limit closed)
             Ok _ -> case read-binary-frame sock buf limit of
-              Err err -> (Err err, RpcClient sock codec (bytes-new 0) next-seq limit closed)
+              Err err -> (Err err, RpcClient sock codec (new 0) next-seq limit closed)
               Ok (None, rest) -> (Err RpcClosed, RpcClient sock codec rest next-seq limit True)
               Ok (Some frame, rest) ->
                 let next-client = RpcClient sock codec rest next-seq limit closed in

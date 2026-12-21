@@ -5,6 +5,7 @@
 -- UTF-8 before ordering names. Decoded objects retain the last occurrence of a name.
 -- Explicit typed payloads retain their application value and descriptor capability;
 -- arbitrary mutable application storage follows that descriptor's ownership contract.
+import data/string as string
 import text/json/value
 import text/json/codec
 import data/bool
@@ -14,9 +15,9 @@ import data/char
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 
 export JsonAny, json-any-type, json-any-kind, json-any-is-null, json-any-container-is-null
 export json-any-null, json-any-bool, json-any-float64, json-any-number, json-any-string, json-any-bytes
@@ -54,7 +55,7 @@ data JsonAny
 
 -- | Snapshot bytes before retaining them in an immutable dynamic value.
 copy-bytes: Bytes -> Bytes
-copy-bytes input = let size = bytes-len input in let output = bytes-new size in let copied = bytes-copy-range output input 0 0 size in output
+copy-bytes input = let size = len input in let output = new size in let copied = copy-range output input 0 0 size in output
 
 -- | Construct the absent dynamic application value.
 json-any-null: JsonAny
@@ -74,7 +75,7 @@ json-any-number value = AnyNumber value
 
 -- | Construct a present scalar string with independently owned UTF-8 bytes.
 json-any-string: String -> JsonAny
-json-any-string value = AnyString (string-to-bytes value)
+json-any-string value = AnyString (to-bytes value)
 
 -- | Snapshot arbitrary application string bytes, preserving malformed sequences until encoding.
 json-any-bytes: Bytes -> JsonAny
@@ -109,7 +110,7 @@ json-any-array values = array-from-reversed (reverse values) AnyArrayEnd
 
 -- | An exact byte comparator and inert conversion capabilities for private application-key storage.
 raw-key: JsonKey Bytes
-raw-key = json-byte-key "Bytes" bytes-compare (\options name -> Ok name) (\options member -> Ok (string-to-bytes (json-member-name member)))
+raw-key = json-byte-key "Bytes" compare (\options name -> Ok name) (\options member -> Ok (to-bytes (json-member-name member)))
 
 -- | Snapshot every application name before using it as an immutable ordered-map key.
 object-index: List (Bytes, JsonAny) -> JsonMap Bytes JsonAny -> JsonMap Bytes JsonAny
@@ -169,7 +170,7 @@ json-any-as-bytes value = case value of AnyString present -> Some (copy-bytes pr
 
 -- | Project application string bytes to scalars, replacing each malformed byte with U+FFFD.
 json-any-as-string: JsonAny -> Option String
-json-any-as-string value = case value of AnyString present -> string-from-bytes (utf8-replace-invalid present); other -> None
+json-any-as-string value = case value of AnyString present -> from-bytes (utf8-replace-invalid present); other -> None
 
 -- | Enumerate a valid private array spine without retaining a native activation per item.
 array-values: JsonAny -> List JsonAny -> List JsonAny
@@ -209,22 +210,22 @@ path-text reversed = path-pieces (reverse reversed) Nil
 -- | Escape pointer components and interleave dotted path separators without repeatedly copying a growing prefix.
 path-pieces: List String -> List String -> String
 path-pieces ordered pieces = case ordered of
-  Nil -> string-concat-all (reverse pieces)
+  Nil -> concat-all (reverse pieces)
   Cons first rest -> path-pieces rest (Cons (pointer-escape (unpack first) Nil) (case pieces of Nil -> Nil; other -> Cons "." pieces))
 
 -- | Retain a first numeric type error without evaluating or rebuilding later error paths.
 number-error: JsonReadOptions -> JsonValue -> JsonNumber -> List String -> Option JsonError -> Option JsonError
 number-error options source number path prior = case prior of
   Some error -> prior
-  None -> let actual = string-concat "number " (json-number-text number) in
+  None -> let actual = string/concat "number " (json-number-text number) in
     if json-policy-enabled (json-read-policies options) JsonContinueAfterTypeErrors then Some (JsonTypeError "F64" actual (json-value-end source) (path-text path))
     else Some (JsonSemanticError (json-semantic-info "unmarshal" (json-value-start source) (pointer-text path) (json-value-source source) "F64") (JsonTypeCause "F64" actual (json-value-end source) "" (JsonValueError "F64" "value out of range")))
 
 -- | Escape one pointer component using scalar traversal without repeated prefix concatenation.
 pointer-escape: List Char -> List String -> String
 pointer-escape characters pieces = case characters of
-  Nil -> string-concat-all (reverse pieces)
-  Cons first rest -> pointer-escape rest (Cons (if char-code first == 126 then "~0" else if char-code first == 47 then "~1" else pack (Cons first Nil)) pieces)
+  Nil -> concat-all (reverse pieces)
+  Cons first rest -> pointer-escape rest (Cons (if code first == 126 then "~0" else if code first == 47 then "~1" else pack (Cons first Nil)) pieces)
 
 -- | Render a reversed application path as an escaped JSON pointer only after a first failure.
 pointer-text: List String -> String
@@ -233,14 +234,14 @@ pointer-text reversed = pointer-pieces (reverse reversed) Nil
 -- | Accumulate escaped pointer separators and components with an explicit constant-stack loop.
 pointer-pieces: List String -> List String -> String
 pointer-pieces ordered pieces = case ordered of
-  Nil -> string-concat-all (reverse pieces)
+  Nil -> concat-all (reverse pieces)
   Cons first rest -> pointer-pieces rest (Cons (pointer-escape (unpack first) Nil) (Cons "/" pieces))
 
 -- | Finalize sorted decoded object members from their scalar-key storage.
 decoded-object: List (String, JsonAny) -> JsonAny -> JsonAny
 decoded-object entries tail = case entries of
   Nil -> tail
-  Cons first rest -> case first of (name, value) -> decoded-object rest (AnyObject (string-to-bytes name) value tail)
+  Cons first rest -> case first of (name, value) -> decoded-object rest (AnyObject (to-bytes name) value tail)
 
 -- | Resume an explicit container continuation, preserving complete or stopped partial values.
 decode-finish: JsonReadOptions -> JsonAny -> List DecodeFrame -> Option JsonError -> JsonDecoded JsonAny
@@ -266,7 +267,7 @@ decode-node: JsonReadOptions -> JsonValue -> List DecodeFrame -> List String -> 
 decode-node options source frames path error = case json-value-kind source of
   JsonNullKind -> decode-finish options AnyNull frames error
   JsonBooleanKind -> decode-finish options (AnyBool (case json-value-bool source of Some value -> value; None -> False)) frames error
-  JsonStringKind -> decode-finish options (AnyString (string-to-bytes (case json-value-string source of Some value -> value; None -> ""))) frames error
+  JsonStringKind -> decode-finish options (AnyString (to-bytes (case json-value-string source of Some value -> value; None -> ""))) frames error
   JsonNumberKind -> case json-value-number source of
     None -> if json-value-complete source then json-decoded-failure AnyNull (JsonTargetError "dynamic number source has no number spelling") else decode-finish options (if json-read-use-number options then AnyNumber json-zero-number else AnyFloat (i64-to-f64 0)) frames error
     Some number -> if json-read-use-number options then decode-finish options (AnyNumber number) frames error
@@ -301,11 +302,11 @@ data PreparedMember
 
 -- | Compare normalized names first and their original raw names second without dropping equal repaired names.
 prepared-compare: (Bytes, Bytes) -> (Bytes, Bytes) -> I64
-prepared-compare left right = case left of (ln, lr) -> case right of (rn, rr) -> let order = bytes-compare ln rn in if eq-i64 order 0 then bytes-compare lr rr else order
+prepared-compare left right = case left of (ln, lr) -> case right of (rn, rr) -> let order = compare ln rn in if eq-i64 order 0 then compare lr rr else order
 
 -- | Private normalized-name ordering capability, independent of child-value conversion.
 prepared-key: JsonKey (Bytes, Bytes)
-prepared-key = json-key "dynamic member" prepared-compare (\options key -> Ok "") (\options member -> Ok (bytes-new 0, bytes-new 0))
+prepared-key = json-key "dynamic member" prepared-compare (\options key -> Ok "") (\options member -> Ok (new 0, new 0))
 
 -- | Normalize and snapshot every object name before any child value is encoded.
 prepare-object: JsonAny -> JsonMap (Bytes, Bytes) PreparedMember -> List PreparedMember
@@ -330,18 +331,18 @@ data EncodeTask
 
 -- | Sum fragment lengths with a constant-stack traversal.
 fragments-size: List Bytes -> Nat -> Nat
-fragments-size fragments size = case fragments of Nil -> size; Cons first rest -> fragments-size rest (size + bytes-len first)
+fragments-size fragments size = case fragments of Nil -> size; Cons first rest -> fragments-size rest (size + len first)
 
 -- | Copy complete fragments into disjoint checked final-output intervals.
 fragments-copy: List Bytes -> Bytes -> Nat -> Unit
 fragments-copy fragments output at = case fragments of
   Nil -> ()
-  Cons first rest -> let size = bytes-len first in
-    if at + size <= bytes-len output then let copied = bytes-copy-range output first at 0 size in fragments-copy rest output (at + size) else ()
+  Cons first rest -> let size = len first in
+    if at + size <= len output then let copied = copy-range output first at 0 size in fragments-copy rest output (at + size) else ()
 
 -- | Allocate one exact-size output after every node has been converted successfully.
 fragments-join: List Bytes -> Bytes
-fragments-join reversed = let pieces = reverse reversed in let output = bytes-new (fragments-size pieces 0) in let copied = fragments-copy pieces output 0 in output
+fragments-join reversed = let pieces = reverse reversed in let output = new (fragments-size pieces 0) in let copied = fragments-copy pieces output 0 in output
 
 -- | Convert one primitive using its existing typed descriptor, then resume the dynamic work list.
 encode-primitive: forall a. JsonType a -> JsonWriteOptions -> a -> List EncodeTask -> List Bytes -> Result JsonError Bytes
@@ -357,25 +358,25 @@ encode-tasks options tasks pieces = case tasks of
   Cons first rest -> case first of
     EncodeFragment output -> encode-tasks options rest (Cons output pieces)
     EncodeArray value comma depth -> case value of
-      AnyArray child tail -> encode-tasks options (Cons (EncodeValue child depth) (Cons (EncodeArray tail True depth) rest)) (if comma then Cons (string-to-bytes ",") pieces else pieces)
-      other -> encode-tasks options rest (Cons (string-to-bytes "]") pieces)
+      AnyArray child tail -> encode-tasks options (Cons (EncodeValue child depth) (Cons (EncodeArray tail True depth) rest)) (if comma then Cons (to-bytes ",") pieces else pieces)
+      other -> encode-tasks options rest (Cons (to-bytes "]") pieces)
     EncodeObject entries comma depth -> case entries of
-      Nil -> encode-tasks options rest (Cons (string-to-bytes "}") pieces)
+      Nil -> encode-tasks options rest (Cons (to-bytes "}") pieces)
       Cons entry more -> case entry of
-        Prepared name child -> encode-tasks options (Cons (EncodeValue child depth) (Cons (EncodeObject more True depth) rest)) (Cons (string-to-bytes ":") (Cons (json-quote-bytes name (json-write-html options)) (if comma then Cons (string-to-bytes ",") pieces else pieces)))
+        Prepared name child -> encode-tasks options (Cons (EncodeValue child depth) (Cons (EncodeObject more True depth) rest)) (Cons (to-bytes ":") (Cons (json-quote-bytes name (json-write-html options)) (if comma then Cons (to-bytes ",") pieces else pieces)))
     EncodeValue value depth -> case value of
-      AnyNull -> encode-tasks options rest (Cons (string-to-bytes "null") pieces)
+      AnyNull -> encode-tasks options rest (Cons (to-bytes "null") pieces)
       AnyBool present -> encode-primitive json-bool-type options present rest pieces
       AnyFloat present -> encode-primitive json-float64-type options present rest pieces
       AnyNumber present -> encode-primitive json-number-type options present rest pieces
       AnyString present -> encode-tasks options rest (Cons (json-quote-bytes present (json-write-html options)) pieces)
-      AnyNullArray -> encode-tasks options rest (Cons (string-to-bytes "null") pieces)
-      AnyNullObject -> encode-tasks options rest (Cons (string-to-bytes "null") pieces)
+      AnyNullArray -> encode-tasks options rest (Cons (to-bytes "null") pieces)
+      AnyNullObject -> encode-tasks options rest (Cons (to-bytes "null") pieces)
       AnyTyped label encode -> case encode options of Err error -> Err error; Ok output -> encode-tasks options rest (Cons output pieces)
-      AnyArrayEnd -> if depth >= 10000 then Err (JsonValueError "JsonAny" "JSON nesting exceeds 10000") else encode-tasks options rest (Cons (string-to-bytes "[]") pieces)
-      AnyArray child tail -> if depth >= 10000 then Err (JsonValueError "JsonAny" "JSON nesting exceeds 10000") else encode-tasks options (Cons (EncodeArray value False (depth + 1)) rest) (Cons (string-to-bytes "[") pieces)
-      AnyObjectEnd -> if depth >= 10000 then Err (JsonValueError "JsonAny" "JSON nesting exceeds 10000") else encode-tasks options rest (Cons (string-to-bytes "{}") pieces)
-      AnyObject name child tail -> if depth >= 10000 then Err (JsonValueError "JsonAny" "JSON nesting exceeds 10000") else encode-tasks options (Cons (EncodeObject (prepare-object value (json-map-empty prepared-key)) False (depth + 1)) rest) (Cons (string-to-bytes "{") pieces)
+      AnyArrayEnd -> if depth >= 10000 then Err (JsonValueError "JsonAny" "JSON nesting exceeds 10000") else encode-tasks options rest (Cons (to-bytes "[]") pieces)
+      AnyArray child tail -> if depth >= 10000 then Err (JsonValueError "JsonAny" "JSON nesting exceeds 10000") else encode-tasks options (Cons (EncodeArray value False (depth + 1)) rest) (Cons (to-bytes "[") pieces)
+      AnyObjectEnd -> if depth >= 10000 then Err (JsonValueError "JsonAny" "JSON nesting exceeds 10000") else encode-tasks options rest (Cons (to-bytes "{}") pieces)
+      AnyObject name child tail -> if depth >= 10000 then Err (JsonValueError "JsonAny" "JSON nesting exceeds 10000") else encode-tasks options (Cons (EncodeObject (prepare-object value (json-map-empty prepared-key)) False (depth + 1)) rest) (Cons (to-bytes "{") pieces)
 
 -- | Start one dynamic conversion with explicit depth and no nested prefix copies.
 dynamic-encode: JsonWriteOptions -> JsonAny -> Result JsonError Bytes

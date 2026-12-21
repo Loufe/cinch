@@ -14,18 +14,20 @@
 -- permitted on IPv6 addresses and must be non-empty, and prefixes forbid zones
 -- and leading zeros in the prefix bit length.
 
+import data/string as string
+import data/bytes as bytes
 import relation/eq
 import relation/ord
 import data/ordering
 import data/bool
-import data/nat (nat-from-i64)
-import data/option
-import data/result
+import data/nat (from-i64)
+import data/option hiding (map)
+import data/result hiding (from, map)
 import data/list
 import data/machine
 import data/wide
-import data/bytes
-import data/string
+import data/bytes hiding (from-list, len)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/hash
 import data/ip-addr
 import text/show (Show, show)
@@ -72,12 +74,12 @@ data NetIpError
 -- | Human-readable diagnostic message for a `NetIpError`.
 netip-error-message: NetIpError -> String
 netip-error-message err = case err of
-  NetIpInvalidAddr msg -> string-concat "invalid IP address: " msg
-  NetIpInvalidAddrPort msg -> string-concat "invalid address-port: " msg
-  NetIpInvalidPrefix msg -> string-concat "invalid prefix: " msg
+  NetIpInvalidAddr msg -> string/concat "invalid IP address: " msg
+  NetIpInvalidAddrPort msg -> string/concat "invalid address-port: " msg
+  NetIpInvalidPrefix msg -> string/concat "invalid prefix: " msg
   NetIpInvalidPrefixBits bits max-bits ->
-    string-concat-all ["prefix length ", string-from-i64 bits, " out of range [0, ", string-from-u64 max-bits, "]"]
-  NetIpInvalidBinary msg -> string-concat "invalid binary encoding: " msg
+    concat-all ["prefix length ", string/from-i64 bits, " out of range [0, ", from-u64 max-bits, "]"]
+  NetIpInvalidBinary msg -> string/concat "invalid binary encoding: " msg
 
 -- | Structural equality on `NetIpError`.
 instance Eq_NetIpError: Eq NetIpError
@@ -131,30 +133,30 @@ i64-to-ordering c =
 
 -- | Convert an ASCII byte buffer into a `String` (all bytes produced are valid UTF-8).
 bytes-to-string-ascii: Bytes -> String
-bytes-to-string-ascii b = case string-from-bytes b of
+bytes-to-string-ascii b = case from-bytes b of
   Some s -> s
-  None -> empty-string
+  None -> empty
 
 -- | Extract the byte range `[start, end)` from a `Bytes` buffer.
 bytes-slice: Bytes -> I64 -> I64 -> Bytes
 bytes-slice b start end =
-  let blen = bytes-len-i64 b in
+  let blen = len-i64 b in
   if 0 <= start && start <= end && end <= blen then
     let n = wrapping-sub-i64 end start in
     if 0 <= n then
-      let out = bytes-new (nat-from-i64 n) in
-      let sn = nat-from-i64 start in
-      let nn = nat-from-i64 n in
-      let u = if sn + nn <= bytes-len b && nn <= bytes-len out then bytes-copy-range out b 0 sn nn else () in
+      let out = new (from-i64 n) in
+      let sn = from-i64 start in
+      let nn = from-i64 n in
+      let u = if sn + nn <= bytes/len b && nn <= bytes/len out then copy-range out b 0 sn nn else () in
       out
-    else bytes-new 0
-  else bytes-new 0
+    else new 0
+  else new 0
 
 -- | Find the first occurrence of a byte in `[start, end)`, or `end` if absent.
 find-byte: Bytes -> I64 -> I64 -> U8 -> I64
 find-byte b i end needle =
-  if 0 <= i && i < end && i < bytes-len-i64 b then
-    if eq-u8 (bytes-get-u8-at b i) needle then i
+  if 0 <= i && i < end && i < len-i64 b then
+    if eq-u8 (get-u8-at b i) needle then i
     else find-byte b (wrapping-add-i64 i 1) end needle
   else end
 
@@ -164,8 +166,8 @@ rfind-byte b pos needle =
   if pos <= 0 then None
   else
     let prev = wrapping-sub-i64 pos 1 in
-    if 0 <= prev && prev < bytes-len-i64 b then
-      if eq-u8 (bytes-get-u8-at b prev) needle then Some prev
+    if 0 <= prev && prev < len-i64 b then
+      if eq-u8 (get-u8-at b prev) needle then Some prev
       else rfind-byte b prev needle
     else None
 
@@ -181,30 +183,30 @@ pack-u32 b0 b1 b2 b3 =
 -- | Read a big-endian `U32` from four bytes starting at `off`.
 read-be-u32: Bytes -> I64 -> U32
 read-be-u32 b off =
-  let blen = bytes-len-i64 b in
+  let blen = len-i64 b in
   let o1 = wrapping-add-i64 off 1 in
   let o2 = wrapping-add-i64 off 2 in
   let o3 = wrapping-add-i64 off 3 in
   if 0 <= off && off < blen && 0 <= o1 && o1 < blen && 0 <= o2 && o2 < blen && 0 <= o3 && o3 < blen then
     pack-u32
-      (bytes-get-u8-at b off)
-      (bytes-get-u8-at b o1)
-      (bytes-get-u8-at b o2)
-      (bytes-get-u8-at b o3)
+      (get-u8-at b off)
+      (get-u8-at b o1)
+      (get-u8-at b o2)
+      (get-u8-at b o3)
   else 0
 
 -- | Write a big-endian `U32` into four bytes starting at `off`.
 write-be-u32: Bytes -> I64 -> U32 -> Unit
 write-be-u32 b off v =
-  let blen = bytes-len-i64 b in
+  let blen = len-i64 b in
   let o1 = wrapping-add-i64 off 1 in
   let o2 = wrapping-add-i64 off 2 in
   let o3 = wrapping-add-i64 off 3 in
   if 0 <= off && off < blen && 0 <= o1 && o1 < blen && 0 <= o2 && o2 < blen && 0 <= o3 && o3 < blen then
-    let u0 = bytes-set-u8-at b off (wrapping-u32-to-u8 (wrapping-shr-u32 v 24)) in
-    let u1 = bytes-set-u8-at b o1 (wrapping-u32-to-u8 (wrapping-shr-u32 v 16)) in
-    let u2 = bytes-set-u8-at b o2 (wrapping-u32-to-u8 (wrapping-shr-u32 v 8)) in
-    bytes-set-u8-at b o3 (wrapping-u32-to-u8 v)
+    let u0 = set-u8-at b off (wrapping-u32-to-u8 (wrapping-shr-u32 v 24)) in
+    let u1 = set-u8-at b o1 (wrapping-u32-to-u8 (wrapping-shr-u32 v 16)) in
+    let u2 = set-u8-at b o2 (wrapping-u32-to-u8 (wrapping-shr-u32 v 8)) in
+    set-u8-at b o3 (wrapping-u32-to-u8 v)
   else ()
 
 -- | Read a big-endian `U128` from 16 bytes starting at `off`.
@@ -215,8 +217,8 @@ read-be-u128 b off = read-be-u128-loop b off 0 0
 read-be-u128-loop: Bytes -> I64 -> I64 -> U128 -> U128
 read-be-u128-loop b off i acc =
   let idx = wrapping-add-i64 off i in
-  if 0 <= i && i < 16 && 0 <= idx && idx < bytes-len-i64 b then
-    let byte = u8-to-u128 (bytes-get-u8-at b idx) in
+  if 0 <= i && i < 16 && 0 <= idx && idx < len-i64 b then
+    let byte = u8-to-u128 (get-u8-at b idx) in
     let next = bit-or-u128 (wrapping-shl-u128 acc 8) byte in
     read-be-u128-loop b off (wrapping-add-i64 i 1) next
   else acc
@@ -229,10 +231,10 @@ write-be-u128 b off v = write-be-u128-loop b off v 0
 write-be-u128-loop: Bytes -> I64 -> U128 -> I64 -> Unit
 write-be-u128-loop b off v i =
   let idx = wrapping-add-i64 off i in
-  if 0 <= i && i < 16 && 0 <= idx && idx < bytes-len-i64 b then
+  if 0 <= i && i < 16 && 0 <= idx && idx < len-i64 b then
     let shift = wrapping-shl-u32 (wrapping-i64-to-u32 (wrapping-sub-i64 15 i)) 3 in
     let byte = wrapping-u128-to-u8 (wrapping-shr-u128 v shift) in
-    let u = bytes-set-u8-at b idx byte in
+    let u = set-u8-at b idx byte in
     write-be-u128-loop b off v (wrapping-add-i64 i 1)
   else ()
 
@@ -337,14 +339,14 @@ addr-from-u128 v = AddrV6 v ""
 -- sequence stays an IPv6 address; call `addr-unmap` to unwrap it.
 addr-from16: Bytes -> Option Addr
 addr-from16 b =
-  if bytes-len-i64 b == 16 then Some (AddrV6 (read-be-u128 b 0) "")
+  if len-i64 b == 16 then Some (AddrV6 (read-be-u128 b 0) "")
   else None
 
 -- | Construct an IPv4 address from 4 bytes or an IPv6 address from 16 bytes.
 -- Returns `None` for any other buffer length.
 addr-from-slice: Bytes -> Option Addr
 addr-from-slice b =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if n == 4 then Some (AddrV4 (read-be-u32 b 0))
   else if n == 16 then Some (AddrV6 (read-be-u128 b 0) "")
   else None
@@ -357,14 +359,14 @@ addr-from-slice b =
 -- IPv6 scoped addressing zones such as `fe80::1%eth0`).
 parse-addr: String -> Result NetIpError Addr
 parse-addr s =
-  let b = string-to-bytes s in
-  parse-addr-dispatch b 0 (bytes-len-i64 b)
+  let b = to-bytes s in
+  parse-addr-dispatch b 0 (len-i64 b)
 
 -- | Scan for the first `.`, `:`, or `%` to choose the IPv4 or IPv6 parser.
 parse-addr-dispatch: Bytes -> I64 -> I64 -> Result NetIpError Addr
 parse-addr-dispatch b i n = with (add = WrappingAddI64) in
-  if 0 <= i && i < n && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if 0 <= i && i < n && i < len-i64 b then
+    let c = get-u8-at b i in
     if eq-u8 c 46 then
       case parse-ipv4-slice b 0 n of
         Ok v -> Ok (AddrV4 v)
@@ -382,8 +384,8 @@ parse-ipv4-slice b start end = parse-ipv4-loop b start start end 0 0 0 0
 parse-ipv4-loop: Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> U32 -> Result NetIpError U32
 parse-ipv4-loop b start i end pos dig-len val acc =
   with (add = WrappingAddI64) in with (mul = WrappingMulI64) in
-  if 0 <= i && i < end && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if 0 <= i && i < end && i < len-i64 b then
+    let c = get-u8-at b i in
     if ge-u8 c 48 && le-u8 c 57 then
       if dig-len == 1 && val == 0 then
         Err (NetIpInvalidAddr "IPv4 field has octet with leading zero")
@@ -418,7 +420,7 @@ parse-ipv6-bytes b n = with (add = WrappingAddI64) in
     if pct + 1 >= n then Err (NetIpInvalidAddr "zone must be a non-empty string")
     else
       let zone-bytes = bytes-slice b (pct + 1) n in
-      case string-from-bytes zone-bytes of
+      case from-bytes zone-bytes of
         None -> Err (NetIpInvalidAddr "invalid UTF-8 in zone")
         Some zone ->
           case parse-ipv6-body b pct of
@@ -434,8 +436,8 @@ parse-ipv6-body: Bytes -> I64 -> Result NetIpError U128
 parse-ipv6-body b end =
   if end <= 0 then Err (NetIpInvalidAddr "missing IPv6 address")
   else
-    let buf = bytes-new 16 in
-    if end >= 2 && end <= bytes-len-i64 b && eq-u8 (bytes-get-u8-at b 0) 58 && eq-u8 (bytes-get-u8-at b 1) 58 then
+    let buf = new 16 in
+    if end >= 2 && end <= len-i64 b && eq-u8 (get-u8-at b 0) 58 && eq-u8 (get-u8-at b 1) 58 then
       if end == 2 then Ok 0
       else parse-ipv6-loop b 2 end buf 0 (Some 0)
     else parse-ipv6-loop b 0 end buf 0 None
@@ -443,8 +445,8 @@ parse-ipv6-body b end =
 -- | Scan up to four hexadecimal digits starting at `pos` in `b[0..end)`.
 scan-hex-group: Bytes -> I64 -> I64 -> I64 -> U32 -> Result NetIpError (I64, I64, U32)
 scan-hex-group b pos end digits acc = with (add = WrappingAddI64) in
-  if 0 <= pos && pos < end && pos < bytes-len-i64 b then
-    case hex-byte-value (bytes-get-u8-at b pos) of
+  if 0 <= pos && pos < end && pos < len-i64 b then
+    case hex-byte-value (get-u8-at b pos) of
       None -> Ok (pos, digits, acc)
       Some d ->
         if digits >= 4 then
@@ -467,22 +469,22 @@ parse-ipv6-loop b pos end buf out-idx ellipsis = with (add = WrappingAddI64) in
         (next-pos, digits, acc) ->
           if digits == 0 then
             Err (NetIpInvalidAddr "each colon-separated field must have at least one digit")
-          else if 0 <= next-pos && next-pos < end && next-pos < bytes-len-i64 b && eq-u8 (bytes-get-u8-at b next-pos) 46 then
+          else if 0 <= next-pos && next-pos < end && next-pos < len-i64 b && eq-u8 (get-u8-at b next-pos) 46 then
             parse-ipv6-embedded-v4 b pos end buf out-idx ellipsis
           else
             let hi = wrapping-u32-to-u8 (wrapping-shr-u32 acc 8) in
             let lo = wrapping-u32-to-u8 acc in
             let o1 = wrapping-add-i64 out-idx 1 in
-            let u0 = if 0 <= out-idx && out-idx < bytes-len-i64 buf then bytes-set-u8-at buf out-idx hi else () in
-            let u1 = if 0 <= o1 && o1 < bytes-len-i64 buf then bytes-set-u8-at buf o1 lo else () in
+            let u0 = if 0 <= out-idx && out-idx < len-i64 buf then set-u8-at buf out-idx hi else () in
+            let u1 = if 0 <= o1 && o1 < len-i64 buf then set-u8-at buf o1 lo else () in
             let next-out = out-idx + 2 in
             if next-pos == end then finish-ipv6 buf next-out ellipsis
-            else if 0 <= next-pos && next-pos < bytes-len-i64 b && eq-u8 (bytes-get-u8-at b next-pos) 58 then
+            else if 0 <= next-pos && next-pos < len-i64 b && eq-u8 (get-u8-at b next-pos) 58 then
               if next-pos + 1 == end then
                 Err (NetIpInvalidAddr "colon must be followed by more characters")
               else
                 let after-colon = next-pos + 1 in
-                if 0 <= after-colon && after-colon < bytes-len-i64 b && eq-u8 (bytes-get-u8-at b after-colon) 58 then
+                if 0 <= after-colon && after-colon < len-i64 b && eq-u8 (get-u8-at b after-colon) 58 then
                   case ellipsis of
                     Some _ -> Err (NetIpInvalidAddr "multiple :: in IPv6 address")
                     None ->
@@ -515,13 +517,13 @@ finish-ipv6 buf out-idx ellipsis =
       Some ell ->
         let gap = wrapping-sub-i64 16 out-idx in
         let tail-len = if ell <= out-idx then wrapping-sub-i64 out-idx ell else 0 in
-        let out = bytes-new 16 in
-        let ell-n = if 0 <= ell then nat-from-i64 ell else 0 in
-        let tail-n = if 0 <= tail-len then nat-from-i64 tail-len else 0 in
+        let out = new 16 in
+        let ell-n = if 0 <= ell then from-i64 ell else 0 in
+        let tail-n = if 0 <= tail-len then from-i64 tail-len else 0 in
         let dest-i = wrapping-add-i64 ell gap in
-        let dest-n = if 0 <= dest-i then nat-from-i64 dest-i else 0 in
-        let u0 = if ell-n <= bytes-len buf && ell-n <= bytes-len out then bytes-copy-range out buf 0 0 ell-n else () in
-        let u1 = if ell-n + tail-n <= bytes-len buf && dest-n + tail-n <= bytes-len out then bytes-copy-range out buf dest-n ell-n tail-n else () in
+        let dest-n = if 0 <= dest-i then from-i64 dest-i else 0 in
+        let u0 = if ell-n <= bytes/len buf && ell-n <= bytes/len out then copy-range out buf 0 0 ell-n else () in
+        let u1 = if ell-n + tail-n <= bytes/len buf && dest-n + tail-n <= bytes/len out then copy-range out buf dest-n ell-n tail-n else () in
         Ok (read-be-u128 out 0)
   else
     case ellipsis of
@@ -564,12 +566,12 @@ addr-unmap a = case a of
 addr-as4: Addr -> Option Bytes
 addr-as4 a = case a of
   AddrV4 v ->
-    let out = bytes-new 4 in
+    let out = new 4 in
     let u = write-be-u32 out 0 v in
     Some out
   AddrV6 v _ ->
     if is4-in6-u128 v then
-      let out = bytes-new 4 in
+      let out = new 4 in
       let u = write-be-u32 out 0 (wrapping-u128-to-u32 v) in
       Some out
     else None
@@ -578,7 +580,7 @@ addr-as4 a = case a of
 -- IPv4 addresses are represented as IPv4-mapped IPv6 bytes; IPv6 zones are omitted.
 addr-as16: Addr -> Bytes
 addr-as16 a =
-  let out = bytes-new 16 in
+  let out = new 16 in
   let u = (case a of
     AddrV4 v -> write-be-u128 out 0 (v4-to-mapped-u128 v)
     AddrV6 v _ -> write-be-u128 out 0 v) in
@@ -588,11 +590,11 @@ addr-as16 a =
 addr-as-slice: Addr -> Bytes
 addr-as-slice a = case a of
   AddrV4 v ->
-    let out = bytes-new 4 in
+    let out = new 4 in
     let u = write-be-u32 out 0 v in
     out
   AddrV6 v _ ->
-    let out = bytes-new 16 in
+    let out = new 16 in
     let u = write-be-u128 out 0 v in
     out
 
@@ -630,7 +632,7 @@ addr-compare a b = case a of
     AddrV6 y zy ->
       if lt-u128 x y then LT
       else if gt-u128 x y then GT
-      else i64-to-ordering (string-compare zx zy)
+      else i64-to-ordering (string/compare zx zy)
 
 -- | Report whether `a` sorts strictly before `b` under `addr-compare`.
 addr-less: Addr -> Addr -> Bool
@@ -762,26 +764,26 @@ decimal-digit-byte d = wrapping-add-u8 48 (rem-u8 d 10)
 -- | Write an octet in decimal into `buf` at `pos`, returning the new offset.
 write-octet-decimal: Bytes -> I64 -> U8 -> I64
 write-octet-decimal buf pos x = with (add = WrappingAddI64) in
-  let blen = bytes-len-i64 buf in
+  let blen = len-i64 buf in
   let p1 = wrapping-add-i64 pos 1 in
   let p2 = wrapping-add-i64 pos 2 in
   if ge-u8 x 100 then
     let d0 = decimal-digit-byte (div-u8 x 100) in
     let d1 = decimal-digit-byte (div-u8 x 10) in
     let d2 = decimal-digit-byte x in
-    let u0 = if 0 <= pos && pos < blen then bytes-set-u8-at buf pos d0 else () in
-    let u1 = if 0 <= p1 && p1 < blen then bytes-set-u8-at buf p1 d1 else () in
-    let u2 = if 0 <= p2 && p2 < blen then bytes-set-u8-at buf p2 d2 else () in
+    let u0 = if 0 <= pos && pos < blen then set-u8-at buf pos d0 else () in
+    let u1 = if 0 <= p1 && p1 < blen then set-u8-at buf p1 d1 else () in
+    let u2 = if 0 <= p2 && p2 < blen then set-u8-at buf p2 d2 else () in
     pos + 3
   else if ge-u8 x 10 then
     let d0 = decimal-digit-byte (div-u8 x 10) in
     let d1 = decimal-digit-byte x in
-    let u0 = if 0 <= pos && pos < blen then bytes-set-u8-at buf pos d0 else () in
-    let u1 = if 0 <= p1 && p1 < blen then bytes-set-u8-at buf p1 d1 else () in
+    let u0 = if 0 <= pos && pos < blen then set-u8-at buf pos d0 else () in
+    let u1 = if 0 <= p1 && p1 < blen then set-u8-at buf p1 d1 else () in
     pos + 2
   else
     let d0 = decimal-digit-byte x in
-    let u0 = if 0 <= pos && pos < blen then bytes-set-u8-at buf pos d0 else () in
+    let u0 = if 0 <= pos && pos < blen then set-u8-at buf pos d0 else () in
     pos + 1
 
 -- | Format an IPv4 `U32` in canonical dotted-decimal form.
@@ -792,13 +794,13 @@ format-v4 v = with (add = WrappingAddI64) in
   let o2 = v4-octet v 2 in
   let o3 = v4-octet v 3 in
   let len = octet-decimal-len o0 + octet-decimal-len o1 + octet-decimal-len o2 + octet-decimal-len o3 + 3 in
-  let buf = if 0 <= len then bytes-new (nat-from-i64 len) else bytes-new 0 in
+  let buf = if 0 <= len then new (from-i64 len) else new 0 in
   let p1 = write-octet-decimal buf 0 o0 in
-  let u1 = if 0 <= p1 && p1 < bytes-len-i64 buf then bytes-set-u8-at buf p1 46 else () in
+  let u1 = if 0 <= p1 && p1 < len-i64 buf then set-u8-at buf p1 46 else () in
   let p2 = write-octet-decimal buf (p1 + 1) o1 in
-  let u2 = if 0 <= p2 && p2 < bytes-len-i64 buf then bytes-set-u8-at buf p2 46 else () in
+  let u2 = if 0 <= p2 && p2 < len-i64 buf then set-u8-at buf p2 46 else () in
   let p3 = write-octet-decimal buf (p2 + 1) o2 in
-  let u3 = if 0 <= p3 && p3 < bytes-len-i64 buf then bytes-set-u8-at buf p3 46 else () in
+  let u3 = if 0 <= p3 && p3 < len-i64 buf then set-u8-at buf p3 46 else () in
   let p4 = write-octet-decimal buf (p3 + 1) o3 in
   bytes-to-string-ascii buf
 
@@ -813,34 +815,34 @@ hex-group-len g =
 -- | Write minimal lowercase hex digits of a 16-bit group into `buf` at `pos`.
 write-hex-group: Bytes -> I64 -> U16 -> I64
 write-hex-group buf pos g = with (add = WrappingAddI64) in
-  let blen = bytes-len-i64 buf in
+  let blen = len-i64 buf in
   let p1 = (if ge-u16 g 4096 then
-      let u = if 0 <= pos && pos < blen then bytes-set-u8-at buf pos (hex-nibble-byte (wrapping-u16-to-u8 (wrapping-shr-u16 g 12))) else () in
+      let u = if 0 <= pos && pos < blen then set-u8-at buf pos (hex-nibble-byte (wrapping-u16-to-u8 (wrapping-shr-u16 g 12))) else () in
       pos + 1
     else pos) in
   let p2 = (if ge-u16 g 256 then
-      let u = if 0 <= p1 && p1 < blen then bytes-set-u8-at buf p1 (hex-nibble-byte (wrapping-u16-to-u8 (wrapping-shr-u16 g 8))) else () in
+      let u = if 0 <= p1 && p1 < blen then set-u8-at buf p1 (hex-nibble-byte (wrapping-u16-to-u8 (wrapping-shr-u16 g 8))) else () in
       p1 + 1
     else p1) in
   let p3 = (if ge-u16 g 16 then
-      let u = if 0 <= p2 && p2 < blen then bytes-set-u8-at buf p2 (hex-nibble-byte (wrapping-u16-to-u8 (wrapping-shr-u16 g 4))) else () in
+      let u = if 0 <= p2 && p2 < blen then set-u8-at buf p2 (hex-nibble-byte (wrapping-u16-to-u8 (wrapping-shr-u16 g 4))) else () in
       p2 + 1
     else p2) in
-  let u = if 0 <= p3 && p3 < blen then bytes-set-u8-at buf p3 (hex-nibble-byte (wrapping-u16-to-u8 g)) else () in
+  let u = if 0 <= p3 && p3 < blen then set-u8-at buf p3 (hex-nibble-byte (wrapping-u16-to-u8 g)) else () in
   p3 + 1
 
 -- | Write a zero-padded 4-character lowercase hex group into `buf` at `pos`.
 write-hex-group-pad: Bytes -> I64 -> U16 -> I64
 write-hex-group-pad buf pos g = with (add = WrappingAddI64) in
-  let blen = bytes-len-i64 buf in
+  let blen = len-i64 buf in
   let p1 = wrapping-add-i64 pos 1 in
   let p2 = wrapping-add-i64 pos 2 in
   let p3 = wrapping-add-i64 pos 3 in
   if 0 <= pos && pos < blen && 0 <= p1 && p1 < blen && 0 <= p2 && p2 < blen && 0 <= p3 && p3 < blen then
-    let u0 = bytes-set-u8-at buf pos (hex-nibble-byte (wrapping-u16-to-u8 (wrapping-shr-u16 g 12))) in
-    let u1 = bytes-set-u8-at buf p1 (hex-nibble-byte (wrapping-u16-to-u8 (wrapping-shr-u16 g 8))) in
-    let u2 = bytes-set-u8-at buf p2 (hex-nibble-byte (wrapping-u16-to-u8 (wrapping-shr-u16 g 4))) in
-    let u3 = bytes-set-u8-at buf p3 (hex-nibble-byte (wrapping-u16-to-u8 g)) in
+    let u0 = set-u8-at buf pos (hex-nibble-byte (wrapping-u16-to-u8 (wrapping-shr-u16 g 12))) in
+    let u1 = set-u8-at buf p1 (hex-nibble-byte (wrapping-u16-to-u8 (wrapping-shr-u16 g 8))) in
+    let u2 = set-u8-at buf p2 (hex-nibble-byte (wrapping-u16-to-u8 (wrapping-shr-u16 g 4))) in
+    let u3 = set-u8-at buf p3 (hex-nibble-byte (wrapping-u16-to-u8 g)) in
     pos + 4
   else pos + 4
 
@@ -871,7 +873,7 @@ format-v6-bare: U128 -> String
 format-v6-bare v =
   case find-longest-zero-run v of
     (z-start, z-end) ->
-      let buf = bytes-new 39 in
+      let buf = new 39 in
       let used = format-v6-loop v 0 z-start z-end buf 0 in
       bytes-to-string-ascii (bytes-slice buf 0 used)
 
@@ -879,12 +881,12 @@ format-v6-bare v =
 #[diverges]
 format-v6-loop: U128 -> U64 -> U64 -> U64 -> Bytes -> I64 -> I64
 format-v6-loop v i z-start z-end buf pos = with (add = WrappingAddI64) in
-  let blen = bytes-len-i64 buf in
+  let blen = len-i64 buf in
   if ge-u64 i 8 then pos
   else if eq-u64 i z-start then
     let p1 = wrapping-add-i64 pos 1 in
-    let u0 = if 0 <= pos && pos < blen then bytes-set-u8-at buf pos 58 else () in
-    let u1 = if 0 <= p1 && p1 < blen then bytes-set-u8-at buf p1 58 else () in
+    let u0 = if 0 <= pos && pos < blen then set-u8-at buf pos 58 else () in
+    let u1 = if 0 <= p1 && p1 < blen then set-u8-at buf p1 58 else () in
     let next-pos = pos + 2 in
     if ge-u64 z-end 8 then next-pos
     else
@@ -892,7 +894,7 @@ format-v6-loop v i z-start z-end buf pos = with (add = WrappingAddI64) in
       format-v6-loop v (wrapping-add-u64 z-end 1) z-start z-end buf p2
   else
     let p1 = (if gt-u64 i 0 then
-        let u = if 0 <= pos && pos < blen then bytes-set-u8-at buf pos 58 else () in
+        let u = if 0 <= pos && pos < blen then set-u8-at buf pos 58 else () in
         pos + 1
       else pos) in
     let p2 = write-hex-group buf p1 (v6-group v i) in
@@ -902,7 +904,7 @@ format-v6-loop v i z-start z-end buf pos = with (add = WrappingAddI64) in
 append-zone: String -> String -> String
 append-zone base zone =
   if zone == "" then base
-  else string-concat-all [base, "%", zone]
+  else concat-all [base, "%", zone]
 
 -- | Render an address in canonical text form (dotted decimal for IPv4,
 -- `::ffff:a.b.c.d` for IPv4-mapped IPv6, RFC 5952 for IPv6, with `%zone` if present).
@@ -910,7 +912,7 @@ addr-to-string: Addr -> String
 addr-to-string a = case a of
   AddrV4 v -> format-v4 v
   AddrV6 v z ->
-    let base = (if is4-in6-u128 v then string-concat "::ffff:" (format-v4 (wrapping-u128-to-u32 v)) else format-v6-bare v) in
+    let base = (if is4-in6-u128 v then string/concat "::ffff:" (format-v4 (wrapping-u128-to-u32 v)) else format-v6-bare v) in
     append-zone base z
 
 -- | Render an address in expanded form: IPv4 renders normally, while IPv6 (including
@@ -919,7 +921,7 @@ addr-string-expanded: Addr -> String
 addr-string-expanded a = case a of
   AddrV4 v -> format-v4 v
   AddrV6 v z ->
-    let buf = bytes-new 39 in
+    let buf = new 39 in
     let u = format-v6-expanded-loop v 0 buf 0 in
     append-zone (bytes-to-string-ascii buf) z
 
@@ -929,7 +931,7 @@ format-v6-expanded-loop v i buf pos = with (add = WrappingAddI64) in
   if ge-u64 i 8 then ()
   else
     let p1 = (if gt-u64 i 0 then
-        let u = if 0 <= pos && pos < bytes-len-i64 buf then bytes-set-u8-at buf pos 58 else () in
+        let u = if 0 <= pos && pos < len-i64 buf then set-u8-at buf pos 58 else () in
         pos + 1
       else pos) in
     let p2 = write-hex-group-pad buf p1 (v6-group v i) in
@@ -944,28 +946,28 @@ format-v6-expanded-loop v i buf pos = with (add = WrappingAddI64) in
 addr-marshal-binary: Addr -> Bytes
 addr-marshal-binary a = case a of
   AddrV4 v ->
-    let out = bytes-new 4 in
+    let out = new 4 in
     let u = write-be-u32 out 0 v in
     out
   AddrV6 v z ->
-    let zb = string-to-bytes z in
-    let zn-i = bytes-len-i64 zb in
-    let zn = bytes-len zb in
+    let zb = to-bytes z in
+    let zn-i = len-i64 zb in
+    let zn = bytes/len zb in
     let out-i = wrapping-add-i64 16 zn-i in
-    let out = if 0 <= out-i then bytes-new (nat-from-i64 out-i) else bytes-new (nat-from-i64 9223372036854775807) in
+    let out = if 0 <= out-i then new (from-i64 out-i) else new (from-i64 9223372036854775807) in
     let u0 = write-be-u128 out 0 v in
-    let u1 = if zn > 0 && 16 + zn <= bytes-len out && zn <= bytes-len zb then bytes-copy-range out zb 16 0 zn else () in
+    let u1 = if zn > 0 && 16 + zn <= bytes/len out && zn <= bytes/len zb then copy-range out zb 16 0 zn else () in
     out
 
 -- | Decode an address from the binary format produced by `addr-marshal-binary`.
 addr-unmarshal-binary: Bytes -> Result NetIpError Addr
 addr-unmarshal-binary b =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if n == 4 then Ok (AddrV4 (read-be-u32 b 0))
   else if n == 16 then Ok (AddrV6 (read-be-u128 b 0) "")
   else if n > 16 then
     let zb = bytes-slice b 16 n in
-    case string-from-bytes zb of
+    case from-bytes zb of
       Some z -> Ok (AddrV6 (read-be-u128 b 0) z)
       None -> Err (NetIpInvalidBinary "invalid UTF-8 in IPv6 zone")
   else Err (NetIpInvalidBinary "unexpected byte length for Addr")
@@ -1038,8 +1040,8 @@ fnv-mix-u64 h w =
 -- | Fold a `Bytes` buffer into an FNV-1a 64-bit accumulator.
 fnv-mix-bytes: U64 -> Bytes -> I64 -> U64
 fnv-mix-bytes h b i = with (add = WrappingAddI64) in
-  if 0 <= i && i < bytes-len-i64 b then
-    fnv-mix-bytes (fnv-mix-byte h (bytes-get-u8-at b i)) b (i + 1)
+  if 0 <= i && i < len-i64 b then
+    fnv-mix-bytes (fnv-mix-byte h (get-u8-at b i)) b (i + 1)
   else h
 
 -- | Mix an `Addr` into an FNV-1a 64-bit accumulator.
@@ -1051,11 +1053,11 @@ fnv-mix-addr h a = case a of
     let h1 = fnv-mix-u64 h0 (wrapping-u128-to-u64 (wrapping-shr-u128 v 64)) in
     let h2 = fnv-mix-u64 h1 (wrapping-u128-to-u64 v) in
     if z == "" then h2
-    else fnv-mix-bytes (fnv-mix-byte h2 37) (string-to-bytes z) 0
+    else fnv-mix-bytes (fnv-mix-byte h2 37) (to-bytes z) 0
 
 -- | Reduce a 64-bit hash word to a non-negative `Nat` bucket digest.
 fnv-finish: U64 -> Nat
-fnv-finish w = nat-from-i64 (mask-i64 (wrapping-u64-to-i64 w) 9223372036854775807)
+fnv-finish w = from-i64 (mask-i64 (wrapping-u64-to-i64 w) 9223372036854775807)
 
 -- | Structural equality on `Addr` (distinguishes IPv4 from 4-in-6 and includes IPv6 zone).
 instance Eq_Addr: Eq Addr
@@ -1103,8 +1105,8 @@ parse-port-slice b start end =
 -- | Tail-recursive decimal port parser checking overflow against `65535`.
 parse-port-loop: Bytes -> I64 -> I64 -> U64 -> Result NetIpError U16
 parse-port-loop b i end acc = with (add = WrappingAddI64) in
-  if 0 <= i && i < end && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if 0 <= i && i < end && i < len-i64 b then
+    let c = get-u8-at b i in
     if ge-u8 c 48 && le-u8 c 57 then
       let next = wrapping-add-u64 (wrapping-mul-u64 acc 10) (u8-to-u64 (wrapping-sub-u8 c 48)) in
       if gt-u64 next 65535 then Err (NetIpInvalidAddrPort "port out of range")
@@ -1118,8 +1120,8 @@ parse-port-loop b i end acc = with (add = WrappingAddI64) in
 -- Performs no name resolution: both address and port must be numeric.
 parse-addr-port: String -> Result NetIpError AddrPort
 parse-addr-port s = with (add = WrappingAddI64) in with (sub = WrappingSubI64) in
-  let b = string-to-bytes s in
-  let n = bytes-len-i64 b in
+  let b = to-bytes s in
+  let n = len-i64 b in
   case rfind-byte b n 58 of
     None -> Err (NetIpInvalidAddrPort "not an ip:port")
     Some colon ->
@@ -1129,14 +1131,14 @@ parse-addr-port s = with (add = WrappingAddI64) in with (sub = WrappingSubI64) i
         case parse-port-slice b (colon + 1) n of
           Err e -> Err e
           Ok port ->
-            let bracketed = colon > 0 && colon <= n && eq-u8 (bytes-get-u8-at b 0) 91 in
+            let bracketed = colon > 0 && colon <= n && eq-u8 (get-u8-at b 0) 91 in
             if bracketed then
               let c1 = wrapping-sub-i64 colon 1 in
-              if colon < 2 || not (0 <= c1 && c1 < n && eq-u8 (bytes-get-u8-at b c1) 93) then
+              if colon < 2 || not (0 <= c1 && c1 < n && eq-u8 (get-u8-at b c1) 93) then
                 Err (NetIpInvalidAddrPort "missing ]")
               else
                 let ip-bytes = bytes-slice b 1 (colon - 1) in
-                case string-from-bytes ip-bytes of
+                case from-bytes ip-bytes of
                   None -> Err (NetIpInvalidAddrPort "invalid UTF-8 in IP")
                   Some ip-str ->
                     case parse-addr ip-str of
@@ -1147,7 +1149,7 @@ parse-addr-port s = with (add = WrappingAddI64) in with (sub = WrappingSubI64) i
                         else Ok (MkAddrPort ip port)
             else
               let ip-bytes = bytes-slice b 0 colon in
-              case string-from-bytes ip-bytes of
+              case from-bytes ip-bytes of
                 None -> Err (NetIpInvalidAddrPort "invalid UTF-8 in IP")
                 Some ip-str ->
                   case parse-addr ip-str of
@@ -1161,11 +1163,11 @@ parse-addr-port s = with (add = WrappingAddI64) in with (sub = WrappingSubI64) i
 addr-port-to-string: AddrPort -> String
 addr-port-to-string ap = case ap of
   MkAddrPort ip port ->
-    let p-str = string-from-u64 (u16-to-u64 port) in
+    let p-str = from-u64 (u16-to-u64 port) in
     if addr-is4 ip then
-      string-concat-all [addr-to-string ip, ":", p-str]
+      concat-all [addr-to-string ip, ":", p-str]
     else
-      string-concat-all ["[", addr-to-string ip, "]:", p-str]
+      concat-all ["[", addr-to-string ip, "]:", p-str]
 
 -- | Total order on `AddrPort`: sorts by `Addr` first, then by port number.
 addr-port-compare: AddrPort -> AddrPort -> Ordering
@@ -1185,23 +1187,23 @@ addr-port-marshal-binary: AddrPort -> Bytes
 addr-port-marshal-binary ap = case ap of
   MkAddrPort ip port ->
     let ab = addr-marshal-binary ip in
-    let an-i = bytes-len-i64 ab in
-    let an = bytes-len ab in
+    let an-i = len-i64 ab in
+    let an = bytes/len ab in
     let out-i = wrapping-add-i64 an-i 2 in
-    let out = if 0 <= out-i then bytes-new (nat-from-i64 out-i) else bytes-new (nat-from-i64 9223372036854775807) in
-    let u0 = if an <= bytes-len out && an <= bytes-len ab then bytes-copy-range out ab 0 0 an else () in
+    let out = if 0 <= out-i then new (from-i64 out-i) else new (from-i64 9223372036854775807) in
+    let u0 = if an <= bytes/len out && an <= bytes/len ab then copy-range out ab 0 0 an else () in
     let lo = wrapping-u16-to-u8 port in
     let hi = wrapping-u16-to-u8 (wrapping-shr-u16 port 8) in
-    let out-len = bytes-len-i64 out in
+    let out-len = len-i64 out in
     let an1 = wrapping-add-i64 an-i 1 in
-    let u1 = if 0 <= an-i && an-i < out-len then bytes-set-u8-at out an-i lo else () in
-    let u2 = if 0 <= an1 && an1 < out-len then bytes-set-u8-at out an1 hi else () in
+    let u1 = if 0 <= an-i && an-i < out-len then set-u8-at out an-i lo else () in
+    let u2 = if 0 <= an1 && an1 < out-len then set-u8-at out an1 hi else () in
     out
 
 -- | Decode an `AddrPort` from the binary format produced by `addr-port-marshal-binary`.
 addr-port-unmarshal-binary: Bytes -> Result NetIpError AddrPort
 addr-port-unmarshal-binary b =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if n < 2 then Err (NetIpInvalidBinary "unexpected byte length for AddrPort")
   else
     let addr-len = wrapping-sub-i64 n 2 in
@@ -1210,8 +1212,8 @@ addr-port-unmarshal-binary b =
       Ok ip ->
         let a1 = wrapping-add-i64 addr-len 1 in
         if 0 <= addr-len && addr-len < n && 0 <= a1 && a1 < n then
-          let lo = u8-to-u16 (bytes-get-u8-at b addr-len) in
-          let hi = u8-to-u16 (bytes-get-u8-at b a1) in
+          let lo = u8-to-u16 (get-u8-at b addr-len) in
+          let hi = u8-to-u16 (get-u8-at b a1) in
           let port = bit-or-u16 lo (wrapping-shl-u16 hi 8) in
           Ok (MkAddrPort ip port)
         else Err (NetIpInvalidBinary "unexpected byte length for AddrPort")
@@ -1261,7 +1263,7 @@ parse-prefix-bits: Bytes -> I64 -> I64 -> U64 -> Result NetIpError U64
 parse-prefix-bits b start end max-bits = with (sub = WrappingSubI64) in
   if start >= end then Err (NetIpInvalidPrefix "empty prefix length")
   else
-    let first = if 0 <= start && start < bytes-len-i64 b then bytes-get-u8-at b start else 0 in
+    let first = if 0 <= start && start < len-i64 b then get-u8-at b start else 0 in
     if end - start > 1 && (lt-u8 first 49 || gt-u8 first 57) then
       Err (NetIpInvalidPrefix "bad bits after slash")
     else parse-prefix-bits-loop b start end max-bits 0
@@ -1269,8 +1271,8 @@ parse-prefix-bits b start end max-bits = with (sub = WrappingSubI64) in
 -- | Tail-recursive decimal scanner for prefix bit lengths.
 parse-prefix-bits-loop: Bytes -> I64 -> I64 -> U64 -> U64 -> Result NetIpError U64
 parse-prefix-bits-loop b i end max-bits acc = with (add = WrappingAddI64) in
-  if 0 <= i && i < end && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if 0 <= i && i < end && i < len-i64 b then
+    let c = get-u8-at b i in
     if ge-u8 c 48 && le-u8 c 57 then
       let next = wrapping-add-u64 (wrapping-mul-u64 acc 10) (u8-to-u64 (wrapping-sub-u8 c 48)) in
       if gt-u64 next max-bits then Err (NetIpInvalidPrefix "prefix length out of range")
@@ -1285,13 +1287,13 @@ parse-prefix-bits-loop b i end max-bits acc = with (add = WrappingAddI64) in
 -- leading zeros in the bit length are rejected.
 parse-prefix: String -> Result NetIpError Prefix
 parse-prefix s = with (add = WrappingAddI64) in
-  let b = string-to-bytes s in
-  let n = bytes-len-i64 b in
+  let b = to-bytes s in
+  let n = len-i64 b in
   case rfind-byte b n 47 of
     None -> Err (NetIpInvalidPrefix "no '/'")
     Some slash ->
       let ip-bytes = bytes-slice b 0 slash in
-      case string-from-bytes ip-bytes of
+      case from-bytes ip-bytes of
         None -> Err (NetIpInvalidPrefix "invalid UTF-8 in prefix")
         Some ip-str ->
           case parse-addr ip-str of
@@ -1367,7 +1369,7 @@ prefix-overlaps a b = case a of
 -- | Format a `Prefix` in CIDR notation (`"<ip>/<bits>"`).
 prefix-to-string: Prefix -> String
 prefix-to-string p = case p of
-  MkPrefix ip bits -> string-concat-all [addr-to-string ip, "/", string-from-u64 bits]
+  MkPrefix ip bits -> concat-all [addr-to-string ip, "/", from-u64 bits]
 
 -- | Total order on `Prefix`: sorts by `Addr` first (IPv4 before IPv6, then numeric value),
 -- then by prefix bit length.
@@ -1385,18 +1387,18 @@ prefix-marshal-binary: Prefix -> Bytes
 prefix-marshal-binary p = case p of
   MkPrefix ip bits ->
     let ab = addr-marshal-binary (addr-with-zone ip "") in
-    let an-i = bytes-len-i64 ab in
-    let an = bytes-len ab in
+    let an-i = len-i64 ab in
+    let an = bytes/len ab in
     let out-i = wrapping-add-i64 an-i 1 in
-    let out = if 0 <= out-i then bytes-new (nat-from-i64 out-i) else bytes-new (nat-from-i64 9223372036854775807) in
-    let u0 = if an <= bytes-len out && an <= bytes-len ab then bytes-copy-range out ab 0 0 an else () in
-    let u1 = if 0 <= an-i && an-i < bytes-len-i64 out && le-u64 bits 255 then bytes-set-u8-at out an-i (wrapping-u64-to-u8 bits) else () in
+    let out = if 0 <= out-i then new (from-i64 out-i) else new (from-i64 9223372036854775807) in
+    let u0 = if an <= bytes/len out && an <= bytes/len ab then copy-range out ab 0 0 an else () in
+    let u1 = if 0 <= an-i && an-i < len-i64 out && le-u64 bits 255 then set-u8-at out an-i (wrapping-u64-to-u8 bits) else () in
     out
 
 -- | Decode a `Prefix` from the binary format produced by `prefix-marshal-binary`.
 prefix-unmarshal-binary: Bytes -> Result NetIpError Prefix
 prefix-unmarshal-binary b =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if n < 1 then Err (NetIpInvalidBinary "unexpected byte length for Prefix")
   else
     let addr-len = wrapping-sub-i64 n 1 in
@@ -1406,7 +1408,7 @@ prefix-unmarshal-binary b =
       case addr-unmarshal-binary (bytes-slice b 0 addr-len) of
         Err e -> Err e
         Ok ip ->
-          let bits = if 0 <= addr-len && addr-len < n then u8-to-i64 (bytes-get-u8-at b addr-len) else 255 in
+          let bits = if 0 <= addr-len && addr-len < n then u8-to-i64 (get-u8-at b addr-len) else 255 in
           prefix-from ip bits
 
 -- | Structural equality on `Prefix`.

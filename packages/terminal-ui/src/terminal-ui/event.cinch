@@ -1,14 +1,16 @@
 -- | TerminalUi.Event: unified keyboard, mouse, resize, paste, focus, and tick
 -- events with a complete ANSI/VT100/xterm/Kitty/SGR-1006/X10 byte-stream parser.
 
+import data/string as string
+import data/bytes as bytes
 import algebra/arithmetic
 import data/bool
-import data/bytes
-import data/char
+import data/bytes hiding (len)
+import data/char hiding (code)
 import data/list
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list, map)
+import data/string hiding (Builder, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import relation/ord
 import text/builder
@@ -112,7 +114,7 @@ key-event c m = KeyEvent { ke-code = c, ke-mods = m, ke-kind = KeyPress }
 
 key-char: Char -> KeyEvent
 key-char c =
-  if eq-char c ' ' then KeyEvent { ke-code = KeySpace, ke-mods = mods-none, ke-kind = KeyPress }
+  if eq c ' ' then KeyEvent { ke-code = KeySpace, ke-mods = mods-none, ke-kind = KeyPress }
   else KeyEvent { ke-code = KeyChar c, ke-mods = mods-none, ke-kind = KeyPress }
 
 key-ctrl: Char -> KeyEvent
@@ -132,7 +134,7 @@ key-is-release ke = key-event-kind-eq ke.ke-kind KeyRelease
 
 key-code-eq: KeyCode -> KeyCode -> Bool
 key-code-eq a b = case a of
-  KeyChar x -> case b of KeyChar y -> eq-char x y; _ -> False
+  KeyChar x -> case b of KeyChar y -> eq x y; _ -> False
   KeyEnter -> case b of KeyEnter -> True; _ -> False
   KeyTab -> case b of KeyTab -> True; _ -> False
   KeyBackTab -> case b of KeyBackTab -> True; _ -> False
@@ -182,7 +184,7 @@ key-code-name c = case c of
   KeyPageDown -> "pgdown"
   KeyInsert -> "insert"
   KeyDelete -> "delete"
-  KeyF n -> string-concat "f" (nat-to-string n)
+  KeyF n -> string/concat "f" (nat-to-string n)
   KeyNull -> "null"
 
 -- | Canonical Bubble Tea key string (e.g. `"ctrl+c"`, `"alt+enter"`, `"up"`, `"shift+tab"`, `"a"`).
@@ -195,7 +197,7 @@ key-event-to-string ke =
   let p2 = if m.mod-alt then "alt+" else "" in
   let p3 = if m.mod-super then "super+" else "" in
   let p4 = if m.mod-shift && not is-backtab then "shift+" else "" in
-  string-concat-all [p1, p2, p3, p4, base]
+  concat-all [p1, p2, p3, p4, base]
 
 -- ------------------------------------------------------------------
 -- Mouse & terminal events
@@ -243,7 +245,7 @@ data Event
 -- ------------------------------------------------------------------
 
 byte-at: Bytes -> Nat -> Nat
-byte-at b i = if i < bytes-len b then bytes-get b i else 0
+byte-at b i = if i < bytes/len b then get b i else 0
 
 mods-from-xterm: Nat -> KeyModifiers
 mods-from-xterm raw =
@@ -367,13 +369,13 @@ find-paste-end b i len =
 
 bytes-slice-to-string: Bytes -> Nat -> Nat -> String
 bytes-slice-to-string b start end =
-  if end <= start || end > bytes-len b then ""
+  if end <= start || end > bytes/len b then ""
   else
     let n = end - start in
-    let out = bytes-new n in
-    if start + n <= bytes-len b then
-      let u = bytes-copy-range out b 0 start n in
-      case string-from-bytes out of
+    let out = new n in
+    if start + n <= bytes/len b then
+      let u = copy-range out b 0 start n in
+      case from-bytes out of
         Some s -> s
         None -> ""
     else ""
@@ -415,7 +417,7 @@ parse-kitty-u cp mods kind =
   else if cp == 27 then key-event-with-kind KeyEsc mods kind
   else if cp == 32 then key-event-with-kind KeySpace mods kind
   else if cp == 127 || cp == 8 then key-event-with-kind KeyBackspace mods kind
-  else case char-from-code cp of
+  else case from-code cp of
     Some c -> key-event-with-kind (KeyChar c) mods kind
     None -> key-event-with-kind KeyNull mods kind
 
@@ -488,7 +490,7 @@ parse-csi b start len =
               let pasted = bytes-slice-to-string b next-i paste-end in
               let after = if paste-end + 6 <= len then paste-end + 6 else len in
               Some (EventPaste pasted, after)
-            else if p0 == 27 && list-length groups >= 3 then
+            else if p0 == 27 && length-nat groups >= 3 then
               -- xterm modifyOtherKeys: `CSI 27 ; <mod> ; <codepoint> ~`
               let cp = group-sub-or 2 0 0 groups in
               Some (EventKey (parse-kitty-u cp mods kind), next-i)
@@ -526,17 +528,17 @@ parse-single-byte byte base-mods =
   else if byte == 32 then key-event KeySpace base-mods
   else if byte == 127 || byte == 8 then key-event KeyBackspace base-mods
   else if byte >= 1 && byte <= 26 then
-    let c = case char-from-code (byte + 96) of Some ch -> ch; None -> 'a' in
+    let c = case from-code (byte + 96) of Some ch -> ch; None -> 'a' in
     key-event (KeyChar c) (KeyModifiers { mod-shift = base-mods.mod-shift, mod-alt = base-mods.mod-alt, mod-ctrl = True, mod-super = base-mods.mod-super })
   else
-    let c = case char-from-code byte of Some ch -> ch; None -> ' ' in
+    let c = case from-code byte of Some ch -> ch; None -> ' ' in
     key-event (KeyChar c) base-mods
 
 -- | Parse one terminal `Event` starting at byte offset `i` in `b`, returning
 -- `(Event, next-byte-offset)`.
 parse-next-event: Bytes -> Nat -> Option (Event, Nat)
 parse-next-event b i =
-  let len = bytes-len b in
+  let len = bytes/len b in
   if i >= len then None
   else
     let byte = byte-at b i in
@@ -563,7 +565,7 @@ parse-next-event b i =
 #[decreases(bytes-len b - i)]
 parse-events-loop: Bytes -> Nat -> List Event -> List Event
 parse-events-loop b i acc =
-  if i >= bytes-len b then reverse acc
+  if i >= bytes/len b then reverse acc
   else case parse-next-event b i of
     None -> reverse acc
     Some (ev, next-i) ->
@@ -587,7 +589,7 @@ data InputParser = {
 }
 input-parser-new: InputParser
 input-parser-new = InputParser
-  { ip-buf = bytes-new 0
+  { ip-buf = new 0
   , ip-in-paste = False
   , ip-paste-chunks = Nil
   }
@@ -595,30 +597,30 @@ input-parser-new = InputParser
 -- | True when trailing bytes (e.g. lone `ESC` or partial sequence) are held
 -- awaiting the next chunk or a short (~30 ms) ESC disambiguation timeout.
 input-parser-has-pending: InputParser -> Bool
-input-parser-has-pending p = not p.ip-in-paste && bytes-len p.ip-buf > 0
+input-parser-has-pending p = not p.ip-in-paste && bytes/len p.ip-buf > 0
 
 bytes-concat-two: Bytes -> Bytes -> Bytes
 bytes-concat-two a b =
-  let la = bytes-len a in
-  let lb = bytes-len b in
+  let la = bytes/len a in
+  let lb = bytes/len b in
   if la == 0 then b
   else if lb == 0 then a
   else
-    let out = bytes-new (la + lb) in
-    let _c1 = bytes-copy-range out a 0 0 la in
-    let _c2 = bytes-copy-range out b la 0 lb in
+    let out = new (la + lb) in
+    let _c1 = copy-range out a 0 0 la in
+    let _c2 = copy-range out b la 0 lb in
     out
 
 bytes-sub: Bytes -> Nat -> Nat -> Bytes
 bytes-sub bs start end =
-  if end <= start || end > bytes-len bs then bytes-new 0
+  if end <= start || end > bytes/len bs then new 0
   else
     let n = end - start in
-    let out = bytes-new n in
-    if start + n <= bytes-len bs then
-      let _c = bytes-copy-range out bs 0 start n in
+    let out = new n in
+    if start + n <= bytes/len bs then
+      let _c = copy-range out bs 0 start n in
       out
-    else bytes-new 0
+    else new 0
 
 utf8-expected-len: Nat -> Nat
 utf8-expected-len b =
@@ -676,7 +678,7 @@ stream-loop bs i len in-paste pchunks acc =
     case find-paste-end-opt bs i len of
       Some end-pos ->
         let piece = bytes-slice-to-string bs i end-pos in
-        let full = string-concat-all (reverse (Cons piece pchunks)) in
+        let full = concat-all (reverse (Cons piece pchunks)) in
         stream-loop bs (end-pos + 6) len False Nil (Cons (EventPaste full) acc)
       None ->
         -- Keep up to 5 trailing bytes in case `ESC[201~` spans the chunk boundary
@@ -690,7 +692,7 @@ stream-loop bs i len in-paste pchunks acc =
         let tail = bytes-sub bs safe-end len in
         (reverse acc, InputParser { ip-buf = tail, ip-in-paste = True, ip-paste-chunks = pchunks1 })
   else if i >= len then
-    (reverse acc, InputParser { ip-buf = bytes-new 0, ip-in-paste = False, ip-paste-chunks = Nil })
+    (reverse acc, InputParser { ip-buf = new 0, ip-in-paste = False, ip-paste-chunks = Nil })
   else
     let b0 = byte-at bs i in
     if b0 == 27 then
@@ -724,12 +726,12 @@ stream-loop bs i len in-paste pchunks acc =
           if i + 1 + need > len then
             (reverse acc, InputParser { ip-buf = bytes-sub bs i len, ip-in-paste = False, ip-paste-chunks = Nil })
           else case parse-next-event bs i of
-            None -> (reverse acc, InputParser { ip-buf = bytes-new 0, ip-in-paste = False, ip-paste-chunks = Nil })
+            None -> (reverse acc, InputParser { ip-buf = new 0, ip-in-paste = False, ip-paste-chunks = Nil })
             Some (ev, next-i) ->
               let step = if next-i > i then next-i else i + 1 in
               stream-loop bs step len False Nil (Cons ev acc)
         else case parse-next-event bs i of
-          None -> (reverse acc, InputParser { ip-buf = bytes-new 0, ip-in-paste = False, ip-paste-chunks = Nil })
+          None -> (reverse acc, InputParser { ip-buf = new 0, ip-in-paste = False, ip-paste-chunks = Nil })
           Some (ev, next-i) ->
             let step = if next-i > i then next-i else i + 1 in
             stream-loop bs step len False Nil (Cons ev acc)
@@ -738,12 +740,12 @@ stream-loop bs i len in-paste pchunks acc =
       if i + need > len then
         (reverse acc, InputParser { ip-buf = bytes-sub bs i len, ip-in-paste = False, ip-paste-chunks = Nil })
       else case parse-next-event bs i of
-        None -> (reverse acc, InputParser { ip-buf = bytes-new 0, ip-in-paste = False, ip-paste-chunks = Nil })
+        None -> (reverse acc, InputParser { ip-buf = new 0, ip-in-paste = False, ip-paste-chunks = Nil })
         Some (ev, next-i) ->
           let step = if next-i > i then next-i else i + 1 in
           stream-loop bs step len False Nil (Cons ev acc)
     else case parse-next-event bs i of
-      None -> (reverse acc, InputParser { ip-buf = bytes-new 0, ip-in-paste = False, ip-paste-chunks = Nil })
+      None -> (reverse acc, InputParser { ip-buf = new 0, ip-in-paste = False, ip-paste-chunks = Nil })
       Some (ev, next-i) ->
         let step = if next-i > i then next-i else i + 1 in
         stream-loop bs step len False Nil (Cons ev acc)
@@ -753,11 +755,11 @@ stream-loop bs i len in-paste pchunks acc =
 input-parser-feed: Bytes -> InputParser -> (List Event, InputParser)
 input-parser-feed chunk p =
   let combined = bytes-concat-two p.ip-buf chunk in
-  stream-loop combined 0 (bytes-len combined) p.ip-in-paste p.ip-paste-chunks Nil
+  stream-loop combined 0 (bytes/len combined) p.ip-in-paste p.ip-paste-chunks Nil
 
 -- | Flush any pending lone `ESC` (or truncated sequence) after the SSH
 -- disambiguation timeout expires with no additional bytes arriving.
 input-parser-flush-esc: InputParser -> (List Event, InputParser)
 input-parser-flush-esc p =
-  if p.ip-in-paste || bytes-len p.ip-buf == 0 then (Nil, p)
+  if p.ip-in-paste || bytes/len p.ip-buf == 0 then (Nil, p)
   else (parse-events p.ip-buf, input-parser-new)

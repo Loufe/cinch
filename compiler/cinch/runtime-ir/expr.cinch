@@ -1,3 +1,5 @@
+import data/list as list
+import data/bytes as bytes
 import cinch/nominal (GlobalSymbol)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
@@ -24,8 +26,8 @@ import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string, int-to-string)
 import text/scan (string-split-on, string-starts-with)
-import data/string (string-to-bytes)
-import data/bytes (bytes-len)
+import data/string (to-bytes)
+import data/bytes (len)
 import data/list (all, filter-map)
 import text/lex/token (Span)
 import data/array
@@ -60,12 +62,12 @@ expr-hooks _ = ExprHooks {
   hook-eval-let-body = \defs locals w id ty val body -> eval-let-body (expr-hooks ()) defs locals w id ty val body,
   hook-simple-word-let = \defs w term -> simple-word-let defs w term
 }
-expression: List CoreDefinition -> List Local -> Writer -> CoreTerm -> (Writer, String)
+expression: list/List CoreDefinition -> list/List Local -> Writer -> CoreTerm -> (Writer, String)
 expression definitions locals w term = case w.globals.source-trace of
   None -> expression-inner definitions locals w term
   Some actual -> case expression-inner definitions locals (runtime-source-push term w) term of
     (done, result) -> (runtime-source-pop done, result)
-expression-inner: List CoreDefinition -> List Local -> Writer -> CoreTerm -> (Writer, String)
+expression-inner: list/List CoreDefinition -> list/List Local -> Writer -> CoreTerm -> (Writer, String)
 expression-inner definitions locals w input = let term = late-case locals w input in case term of
   CInt sp ty text -> if number ty then decimal w ty text else if raw-integer ty then (w, text)
     else if wide-scalar ty then (w, wide-literal ty text)
@@ -266,13 +268,13 @@ expression-inner definitions locals w input = let term = late-case locals w inpu
 -- Handled direct calls have already been rewritten by handler-cps.
 -- Constructing an operation value is pure. Applying its final argument
 -- outside that lexical dispatch takes the language's unhandled fault.
-call-known-worker: List CoreDefinition -> List Local -> Writer -> Span -> String -> List (UType, String) -> List UType -> UType -> List CoreTerm -> (Writer, String)
+call-known-worker: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List (UType, String) -> list/List UType -> UType -> list/List CoreTerm -> (Writer, String)
 call-known-worker definitions locals w sp wname caps param-tys ret-ty args =
-  let arity = list-length param-tys in
+  let arity = length-nat param-tys in
   let rem-args = drop-terms arity args in
   let over-ret-class = (case rem-args of
     [] -> 0
-    more -> case word-class (w.context) (peel-arrows (list-length rem-args) ret-ty) of Some c -> c; None -> 0) in
+    more -> case word-class (w.context) (peel-arrows (length-nat rem-args) ret-ty) of Some c -> c; None -> 0) in
   case dup-capture-pairs caps w of
     (captured, cap-tys, cap-vals) -> case expressions definitions locals captured (take-terms arity args) of
       (ready, arg-vals) ->
@@ -282,7 +284,7 @@ call-known-worker definitions locals w sp wname caps param-tys ret-ty args =
 
 -- Object workers and local workers share the direct-call ABI. A large record
 -- lives in caller storage, never at an address returned by the callee.
-call-with-result: Writer -> UType -> String -> List (String, String) -> (Writer, String)
+call-with-result: Writer -> UType -> String -> list/List (String, String) -> (Writer, String)
 call-with-result w ty target args = case value-sret-info (w.context) ty of
   None -> typed-call w (value-llvm (w.context) ty) target args
   Some (attr, size, align) ->
@@ -290,7 +292,7 @@ call-with-result w ty target args = case value-sret-info (w.context) ty of
         ready = insn6 next "  " buf " = alloca [" (nat-to-string size) " x i8], align " (nat-to-string align)
         params = cat [attr, " ", buf] : typed-arguments args
     in (insn5 ready "  call void " target "(" (join params) ")", buf)
-self-method-call: List CoreDefinition -> List Local -> Writer -> Span -> String -> String -> Nat -> List UType -> List CoreEvidence -> List CoreTerm -> Option (Writer, String)
+self-method-call: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> String -> Nat -> list/List UType -> list/List CoreEvidence -> list/List CoreTerm -> Option (Writer, String)
 self-method-call definitions locals w sp name owner slot actuals evidence args = case evidence of
   (CEGiven at given-ty given-name) : extra -> case known-self given-name locals of
     Some (KnownSelf key instance-name classes context) -> case (find-class owner ((writer-program w).classes), instance-named instance-name ((writer-program w).instances)) of
@@ -309,7 +311,7 @@ self-method-call definitions locals w sp name owner slot actuals evidence args =
       other -> None
     other -> None
   other -> None
-application: List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> CoreTerm -> CoreTerm -> (Writer, String)
+application: list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreTerm -> CoreTerm -> CoreTerm -> (Writer, String)
 application definitions locals w sp term f x = case head term of
     -- A closed callback summary may name an exported worker that the
     -- source never mentions. Demand the exact base unit. The ordinary
@@ -318,7 +320,7 @@ application definitions locals w sp term f x = case head term of
       let args = arguments term [] in
       case (writer-program w).object of
         Some provider -> case object-exported-unit name provider of
-          Some unit | list-length args == list-length unit.params ->
+          Some unit | length-nat args == length-nat unit.params ->
             external-call-unit definitions locals w sp unit (mono function) [] args
           _ -> unsupported w sp "callback target must be an exported, saturated runtime unit"
         None -> unsupported w sp "callback target has no runtime object"
@@ -327,9 +329,9 @@ application definitions locals w sp term f x = case head term of
           arity = ev-op-arity function
       in if arity == 0 then
         (ev-perform (expr-hooks ())) definitions locals w sp name function []
-      else if list-length args == arity then
+      else if length-nat args == arity then
         (ev-perform (expr-hooks ())) definitions locals w sp name function args
-      else if list-length args > arity then
+      else if length-nat args > arity then
         case (ev-perform (expr-hooks ())) definitions locals w sp name function (take-terms arity args) of
           (ready, res) -> case emit-yield-guard locals (UFun (UCon "Unit" KType) (UCon "Unit" KType)) res ready of
             (checked, fn-res) -> apply-terms definitions locals checked fn-res (drop-terms arity args)
@@ -338,7 +340,7 @@ application definitions locals w sp term f x = case head term of
     CLocal at function id name [] ->
       let args = arguments term [] in
       (case lookup-known-worker id locals of
-        Some (wname, caps, param-tys, ret-ty) | list-length args >= list-length param-tys ->
+        Some (wname, caps, param-tys, ret-ty) | length-nat args >= length-nat param-tys ->
           call-known-worker definitions locals w sp wname caps param-tys ret-ty args
         other -> indirect-spine definitions locals w sp (head term) args (core-type term))
     -- Checked evidence is a prefix of the same known call, not an unknown
@@ -351,7 +353,7 @@ application definitions locals w sp term f x = case head term of
             arity = ev-op-arity function
         in if arity == 0 then
           (ev-perform (expr-hooks ())) definitions locals w sp name function []
-        else if list-length args == arity then
+        else if length-nat args == arity then
           (ev-perform (expr-hooks ())) definitions locals w sp name function args
         else (case expression definitions locals w (CUse at function (GlobalSymbol name) "operation" actuals) of (ready, closure-word) -> apply-terms definitions locals ready closure-word args)
       else case specialize-hashmap-call definitions locals w sp (core-type term) name actuals evidence (arguments term []) of
@@ -365,7 +367,7 @@ application definitions locals w sp term f x = case head term of
           let noted = note-version owner slot own-codes w in
           -- Rechecking an imported body can also expose its dictionary.
           -- A closed method still has the provider's checked total body.
-          let direct = case checked-method-body w (head term) (list-length args) of
+          let direct = case checked-method-body w (head term) (length-nat args) of
                 Some body -> inline-checked-total definitions locals noted body args
                 None -> None
           in case direct of
@@ -380,14 +382,14 @@ application definitions locals w sp term f x = case head term of
               (case imported-method-unit w name owner slot actuals factory factory-actuals of
                 Some (unit, own-codes, inst-sc) ->
                   let reqs = scheme-requirements inst-sc
-                      ctx-arity = list-length reqs
-                      ulen = list-length (unit.params)
+                      ctx-arity = length-nat reqs
+                      ulen = length-nat (unit.params)
                       method-sc = qualified [] reqs function
                   in if ulen >= ctx-arity
-                    && list-length args >= ulen - ctx-arity
+                    && length-nat args >= ulen - ctx-arity
                     && external-call-compatible w unit method-sc then
                     (let noted = note-version owner slot own-codes w in
-                     if ctx-arity == 0 && list-length args == ulen then
+                     if ctx-arity == 0 && length-nat args == ulen then
                        if string-starts-with "data/from-list.FromList_List.from-list" (unit.symbol) then
                          (case args of [xs] -> expression definitions locals noted xs; other -> external-call-unit definitions locals noted sp unit method-sc [] args)
                        else
@@ -405,16 +407,16 @@ application definitions locals w sp term f x = case head term of
       None -> indirect-spine definitions locals w sp (head term) (arguments term []) (core-type term))
 -- A checked proposition argument occupies no runtime field. Continue
 -- gathering positional values through proof applications of constructors.
-erased-constructor-or-function: List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> (Writer, String)
+erased-constructor-or-function: list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreTerm -> (Writer, String)
 erased-constructor-or-function definitions locals w sp function = case erased-constructor-call function [] of
   Some (name, actuals, args) -> direct-call definitions locals w sp name actuals args
   None -> erased-application definitions locals w function
-indirect-spine: List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> List CoreTerm -> UType -> (Writer, String)
+indirect-spine: list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreTerm -> list/List CoreTerm -> UType -> (Writer, String)
 indirect-spine definitions locals w sp callee-term args result-ty =
   let ret-class = (case word-class (w.context) result-ty of Some c -> c; None -> 0) in
   case expression definitions locals w callee-term of
     (callee, function) -> apply-terms-class definitions locals callee function args ret-class
-scope-expression: List CoreDefinition -> List Local -> Writer -> Span -> CoreEvidence -> CoreTerm -> (Writer, String)
+scope-expression: list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreEvidence -> CoreTerm -> (Writer, String)
 scope-expression definitions locals w sp evidence callback = case evidence of
   CEArgumentsEnd _ -> (case expression definitions locals w callback of
     (ready, closure) -> case call ready "@cinch_scope_open" [] of
@@ -427,7 +429,7 @@ scope-expression definitions locals w sp evidence callback = case evidence of
           (called, result) -> case call called "@cinch_scope_close" [scope] of
             (closed, ignored) -> (count-op False (evidence-type evidence) capability closed, result))
     other -> unsupported w sp "scope requires one checked Io capability"
-task-join-success: Writer -> Span -> UType -> List String -> (Writer, String)
+task-join-success: Writer -> Span -> UType -> list/List String -> (Writer, String)
 task-join-success w sp ty values = case task-result-types ty of
   Some (error, payload) -> (case (task-tuple-types payload, data-declaration (global-data-core-result) (writer-program w)) of
     (Some types, Some d) -> (case class-vector (w.context) types of
@@ -439,16 +441,16 @@ task-join-success w sp ty values = case task-result-types ty of
       None -> unsupported w sp "joined tuple needs checked runtime representations")
     other -> unsupported w sp "joined task result must use its checked tuple and Result declarations")
   None -> unsupported w sp "join has no checked Result carrier"
-join-expression: List CoreDefinition -> List Local -> Writer -> Span -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
+join-expression: list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 join-expression definitions locals w sp ty token handles = case term-fields handles of
   None -> unsupported w sp "malformed join handle spine"
   Some terms -> if list-null terms then unsupported w sp "join needs at least one handle" else
     (case expression definitions locals w token of
       (scoped, scope) -> case expressions definitions locals scoped terms of
         (evaluated, values) -> case task-stack-array evaluated values of
-          (array, input-pointer, input-word) -> case task-stack-array array (task-zero-words (list-length values)) of
-            (output, output-pointer, output-word) -> case call output "@cinch_task_join_all_or_cancel" [scope, input-word, nat-to-string (list-length values), output-word] of
-              (joined, status) -> if list-is-singleton values then load-word joined output-pointer "0" else task-join-branches joined sp ty output-pointer status (list-length values))
+          (array, input-pointer, input-word) -> case task-stack-array array (task-zero-words (length-nat values)) of
+            (output, output-pointer, output-word) -> case call output "@cinch_task_join_all_or_cancel" [scope, input-word, nat-to-string (length-nat values), output-word] of
+              (joined, status) -> if list-is-singleton values then load-word joined output-pointer "0" else task-join-branches joined sp ty output-pointer status (length-nat values))
 task-join-branches: Writer -> Span -> UType -> String -> String -> Nat -> (Writer, String)
 task-join-branches w sp ty output status count =
   let (one, failed) = fresh w "%v" in let (two, slot) = fresh one "%ptr" in
@@ -460,18 +462,18 @@ task-join-branches w sp ty output status count =
         (loaded, values) -> case task-join-success loaded sp ty values of
           (good, result) -> let merged = line-label (insn2 (insn4 good "  store i64 " result ", ptr " slot) "  br label %" end) end in
             case fresh merged "%v" of (done, word) -> (insn4 done "  " word " = load i64, ptr " slot, word)
-expressions: List CoreDefinition -> List Local -> Writer -> List CoreTerm -> (Writer, List String)
+expressions: list/List CoreDefinition -> list/List Local -> Writer -> list/List CoreTerm -> (Writer, list/List String)
 expressions definitions locals w terms = case terms of
   [] -> (w, [])
   term : rest -> case expression definitions locals w term of
     (first, value) -> case expressions definitions ((Discard (core-type term) value) : locals) first rest of (done, values) -> (done, value : values)
 -- A closure's description covers every parameter word; its saved
 -- fields follow the three raw prefix words (code, arity, filled count).
-erased-application: List CoreDefinition -> List Local -> Writer -> CoreTerm -> (Writer, String)
+erased-application: list/List CoreDefinition -> list/List Local -> Writer -> CoreTerm -> (Writer, String)
 erased-application definitions locals w f = case expression definitions locals w f of
   (callee, function) -> let (ready, result) = fresh callee "%v" in
     (insn-parts ready ["  ", result, " = call i64 @__apply(i64 ", function, ", i64 0, ptr null)"], result)
-apply-terms-class: List CoreDefinition -> List Local -> Writer -> String -> List CoreTerm -> Nat -> (Writer, String)
+apply-terms-class: list/List CoreDefinition -> list/List Local -> Writer -> String -> list/List CoreTerm -> Nat -> (Writer, String)
 apply-terms-class definitions locals w function terms ret-class = case terms of
   [] -> (w, function)
   other ->
@@ -511,7 +513,7 @@ apply-terms-class definitions locals w function terms ret-class = case terms of
             let (w4, result) = fresh w3 "%v" in
             (insn-parts w4 ["  ", result, " = call i64 @__apply(i64 ", function, ", i64 ", nat-to-string total-words, ", ptr ", argv, ")"], result)
 #[diverges]
-apply-terms: List CoreDefinition -> List Local -> Writer -> String -> List CoreTerm -> (Writer, String)
+apply-terms: list/List CoreDefinition -> list/List Local -> Writer -> String -> list/List CoreTerm -> (Writer, String)
 apply-terms definitions locals w function terms = case terms of
   [] -> (w, function)
   first : rest ->
@@ -521,7 +523,7 @@ apply-terms definitions locals w function terms = case terms of
         case expressions definitions ((Discard (UFun (core-type first) (UCon "Int" KType)) function) : locals) w (first : batch-tail) of
           (ready, values) -> case apply-word-batch ready function values of
             (called, next-fn) -> apply-terms definitions locals called next-fn after
-box-constructor: List CoreDefinition -> List Local -> Writer -> Span -> CoreData -> List Nat -> Nat -> List CoreTerm -> (Writer, String)
+box-constructor: list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreData -> list/List Nat -> Nat -> list/List CoreTerm -> (Writer, String)
 box-constructor definitions locals w sp d classes tag args = case request-data sp d classes w of
   (planned, descriptor) -> case core-data-layout d of
     UnpackedRecord slots -> case (flatten-unpacked-terms (expr-hooks ())) definitions locals planned slots args of
@@ -532,7 +534,7 @@ box-constructor definitions locals w sp d classes tag args = case request-data s
         case class-vector (ready.context) arg-tys of
           Some codes -> allocate-constructor-fields d ready (shape-description 1 tag (word-codes codes)) arg-tys values
           None -> allocate-constructor-fields d ready (data-descriptor descriptor tag) arg-tys values
-box-gadt-constructor: List CoreDefinition -> List Local -> Writer -> Span -> CoreData -> RuntimeContext -> CoreConstructor -> Nat -> List CoreTerm -> (Writer, String)
+box-gadt-constructor: list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreData -> RuntimeContext -> CoreConstructor -> Nat -> list/List CoreTerm -> (Writer, String)
 box-gadt-constructor definitions locals w sp d cctx c tag args =
   case expressions definitions locals w args of
     (ready, values) ->
@@ -542,13 +544,13 @@ box-gadt-constructor definitions locals w sp d cctx c tag args =
         None -> case class-vector cctx (storage-fields d c) of
           None -> unsupported ready sp "constructor field representation is unknown"
           Some codes -> allocate-constructor-fields d ready (shape-description 1 tag (word-codes codes)) arg-tys values
-direct-call: List CoreDefinition -> List Local -> Writer -> Span -> String -> List UType -> List CoreTerm -> (Writer, String)
+direct-call: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List UType -> list/List CoreTerm -> (Writer, String)
 direct-call definitions locals w sp name actuals args = call-name definitions locals w sp name actuals [] args
-call-name: List CoreDefinition -> List Local -> Writer -> Span -> String -> List UType -> List String -> List CoreTerm -> (Writer, String)
+call-name: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List UType -> list/List String -> list/List CoreTerm -> (Writer, String)
 call-name definitions locals w sp name actuals givens args = if (case program-foreign-binding name (writer-program w) of Some plan -> True; None -> False) then foreign-call definitions locals w sp name givens args else if (case mvar-plan name of Some plan -> True; None -> False) then (mvar-call (expr-hooks ())) definitions locals w sp name actuals givens args else if (case array-plan name of Some plan -> True; None -> False) then (array-call (expr-hooks ())) definitions locals w sp name actuals givens args else if builtin-known name then (builtin-call (expr-hooks ())) definitions locals w sp name actuals givens args else
   case instance-named name ((writer-program w).instances) of
     Some factory -> case scheme-classes (w.context) (scheme-params (factory.scheme)) actuals of
-      Some classes -> if (case args of [] -> True; other -> False) && list-length givens == list-length (scheme-requirements (factory.scheme)) then
+      Some classes -> if (case args of [] -> True; other -> False) && length-nat givens == length-nat (scheme-requirements (factory.scheme)) then
         call (request-demand (DictionaryDemand name classes) w) (symbol-for-dictionary name classes) givens else unsupported w sp "factory constructor arguments disagree with its checked context"
       None -> unsupported w sp "factory needs runtime representation specialization"
     None -> case constructor name (writer-program w) of
@@ -557,7 +559,7 @@ call-name definitions locals w sp name actuals givens args = if (case program-fo
           None -> unsupported w sp "constructor parameters need runtime representation classes"
           Some classes -> case constructor-call-context d c classes w of
             None -> unsupported w sp "constructor parameters need first-order representation classes"
-            Some context -> if list-length args == list-length (core-constructor-fields c) then
+            Some context -> if length-nat args == length-nat (core-constructor-fields c) then
               (case (active-niche-layout d classes, core-data-layout d, args) of
                 (Some (word, ctors), _, _) -> (case niche-ctor-lookup name ctors of
                   Some (NicheNullary cname sentinel) -> (w, niche-word-literal False sentinel)
@@ -574,7 +576,7 @@ call-name definitions locals w sp name actuals givens args = if (case program-fo
                 other -> if regular-constructor d c
                   then box-constructor definitions locals w sp d classes tag args
                   else box-gadt-constructor definitions locals w sp d context c tag args)
-              else if list-length args < list-length (core-constructor-fields c) then
+              else if length-nat args < length-nat (core-constructor-fields c) then
                 (case class-vector context (core-constructor-fields c) of
                   Some parameters -> case expressions definitions locals (request-demand (ConstructorDemand name classes) w) args of
                     (ready, values) -> closure-with sp (specialized-name name classes) parameters 0 (term-types args) values ready
@@ -620,7 +622,7 @@ call-name definitions locals w sp name actuals givens args = if (case program-fo
             None -> (case (ev-external-reader (expr-hooks ())) definitions locals w sp dname actuals givens args of
               Some lowered -> lowered
               None -> external-call definitions locals w sp name actuals givens args))
-foreign-call: List CoreDefinition -> List Local -> Writer -> Span -> String -> List String -> List CoreTerm -> (Writer, String)
+foreign-call: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List String -> list/List CoreTerm -> (Writer, String)
 foreign-call definitions locals w sp name givens args = case program-foreign-binding name (writer-program w) of
   None -> unsupported w sp "foreign call has no checked ABI plan"
   Some plan -> if list-non-empty givens || not (foreign-argument-types ((plan.boundary).parameters) args) then
@@ -666,7 +668,7 @@ external-word-worker entry width w =
 external-dict-worker: RuntimeUnit -> Writer -> Writer
 external-dict-worker unit w = global (global-parts w ["declare ", (case unit.result of Some code -> class-llvm code; None -> "i64"), " ", llvm-object-symbol (unit.symbol), "(", join (external-param-types (unit.params)), ") nounwind willreturn memory(none)"])
   (cat ["declare i64 ", llvm-object-symbol (unit.closure), "() nounwind willreturn memory(none)"])
-external-call: List CoreDefinition -> List Local -> Writer -> Span -> String -> List UType -> List String -> List CoreTerm -> (Writer, String)
+external-call: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List UType -> list/List String -> list/List CoreTerm -> (Writer, String)
 external-call definitions locals w sp name actuals givens args = case (writer-program w).object of
   None -> unsupported w sp (cat ["external runtime implementation is unavailable: ", name])
   Some provider -> (case external-binding name (writer-program w) of
@@ -703,9 +705,9 @@ external-call definitions locals w sp name actuals givens args = case (writer-pr
 -- and decide those in place; a heap operand, or a sum that leaves the
 -- immediate range, goes to the runtime entry that the library's own body
 -- reaches.
-inline-external: List CoreDefinition -> List Local -> Writer -> String -> RuntimeUnit -> Scheme -> List String -> List CoreTerm -> Option (Writer, String)
+inline-external: list/List CoreDefinition -> list/List Local -> Writer -> String -> RuntimeUnit -> Scheme -> list/List String -> list/List CoreTerm -> Option (Writer, String)
 inline-external definitions locals w name unit sc givens args =
-  if (name == "data/from-list.FromList_List.from-list" || display-global-name name == "data/from-list.FromList_List.from-list" || string-starts-with "data/from-list.FromList_List.from-list" (unit.symbol)) && list-length givens == 0 then
+  if (name == "data/from-list.FromList_List.from-list" || display-global-name name == "data/from-list.FromList_List.from-list" || string-starts-with "data/from-list.FromList_List.from-list" (unit.symbol)) && length-nat givens == 0 then
     (case args of
       [xs] -> Some (expression definitions locals w xs)
       other -> None)
@@ -717,9 +719,9 @@ inline-external definitions locals w name unit sc givens args =
 -- only where the call would have been admitted: the provider's word ABI
 -- for the unit agrees with the checked scheme. Where it does not, the
 -- call path refuses the program, as it did before any body was inlined.
-inline-total: List CoreDefinition -> List Local -> Writer -> Option TotalFunction -> RuntimeUnit -> Scheme -> List String -> List CoreTerm -> Option (Writer, String)
+inline-total: list/List CoreDefinition -> list/List Local -> Writer -> Option TotalFunction -> RuntimeUnit -> Scheme -> list/List String -> list/List CoreTerm -> Option (Writer, String)
 inline-total definitions locals w found unit sc givens args = case givens of
-  [] -> if list-length args /= list-length (unit.params) || not (inline-abi-agrees w unit sc) then None else
+  [] -> if length-nat args /= length-nat (unit.params) || not (inline-abi-agrees w unit sc) then None else
     (case found of
       None -> inline-known-unit definitions locals w (unit.symbol) args
       Some function -> case inline-checked-total definitions locals w function args of
@@ -733,11 +735,11 @@ checked-method-body w method count = case method of
   CMethod _ function name owner slot actuals evidence -> case evidence of
     [CEInstance _ _ factory ts (CEArgumentsEnd _)] | string-starts-with "i." factory ->
       (case imported-method-unit w name owner slot actuals factory ts of
-        Some (unit, _, sc) | list-length (scheme-requirements sc) == 0 ->
+        Some (unit, _, sc) | length-nat (scheme-requirements sc) == 0 ->
           (case imported-native-body unit.symbol (writer-program w) of
             Some body ->
               let method-sc = qualified [] [] function in
-              if count == list-length (unit.params)
+              if count == length-nat (unit.params)
                 && external-call-compatible w unit method-sc && inline-abi-agrees w unit method-sc then
                 Some body
               else None
@@ -757,11 +759,11 @@ checked-binary w method = case checked-method-body w method 2 of
     None -> None)
   None -> None
 
-inline-checked-total: List CoreDefinition -> List Local -> Writer -> TotalFunction -> List CoreTerm -> Option (Writer, String)
+inline-checked-total: list/List CoreDefinition -> list/List Local -> Writer -> TotalFunction -> list/List CoreTerm -> Option (Writer, String)
 inline-checked-total definitions locals w function args =
   let parameters = total-parameters function
-      count = list-length parameters
-  in if count /= list-length args || not (inline-sort (total-result function)) || not (inline-sorts parameters) then None
+      count = length-nat parameters
+  in if count /= length-nat args || not (inline-sort (total-result function)) || not (inline-sorts parameters) then None
   else case total-term function of
     Some body -> (case plan-imported-operations body [] of
       Some (plan, slots) | inline-linear slots count -> (case borrowed-operands definitions locals w args of
@@ -771,7 +773,7 @@ inline-checked-total definitions locals w function args =
     None -> None
 
 -- Borrow `#closure-env` on a live borrowed/local closure without dup/drop.
-borrowed-operands: List CoreDefinition -> List Local -> Writer -> List CoreTerm -> (Writer, List (String, Bool))
+borrowed-operands: list/List CoreDefinition -> list/List Local -> Writer -> list/List CoreTerm -> (Writer, list/List (String, Bool))
 borrowed-operands definitions locals w terms = case terms of
   [] -> (w, [])
   term : rest -> case (borrowed-operand (expr-hooks ())) definitions locals w term of
@@ -779,19 +781,19 @@ borrowed-operands definitions locals w terms = case terms of
       let next-locals = if needs-drop then (Discard (core-type term) value) : locals else locals in
       case borrowed-operands definitions next-locals first rest of
         (done, values) -> (done, (value, needs-drop) : values)
-specialize-hashmap-call: List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> List UType -> List CoreEvidence -> List CoreTerm -> Option (Writer, String)
+specialize-hashmap-call: list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> String -> list/List UType -> list/List CoreEvidence -> list/List CoreTerm -> Option (Writer, String)
 specialize-hashmap-call definitions locals w sp result-ty name actuals evidence args =
   case (writer-program w).object of
     None -> None
     Some provider -> case actuals of
-      [_, v-ty] -> case hashmap-mono-target name (list-length args) evidence of
+      [_, v-ty] -> case hashmap-mono-target name (length-nat args) evidence of
         Some mono-name -> case (word-class (w.context) v-ty, class-vector (w.context) (term-types args), word-class (w.context) result-ty) of
           (Some v-code, Some arg-codes, Some res-code) ->
             case object-variant mono-name [v-code] provider of
               Some unit ->
                 if same-classes arg-codes (unit.params) && (case unit.result of Some rc -> rc == res-code; None -> False) then
                   (case (wide-code (res-code : arg-codes), unit.lent) of
-                    (False, Some (LentContract modes entry width)) | list-length modes == list-length args ->
+                    (False, Some (LentContract modes entry width)) | length-nat modes == length-nat args ->
                       let ready = request-demand (ExternalWordDemand entry width) w in
                       Some (case (eval-borrow-args (expr-hooks ())) definitions locals ready args modes of
                         (next, values, post-drops) -> case call next (llvm-object-symbol entry) (pad-word-args width values) of
@@ -806,7 +808,7 @@ specialize-hashmap-call definitions locals w sp result-ty name actuals evidence 
           other -> None
         None -> None
       other -> None
-inline-known-unit: List CoreDefinition -> List Local -> Writer -> String -> List CoreTerm -> Option (Writer, String)
+inline-known-unit: list/List CoreDefinition -> list/List Local -> Writer -> String -> list/List CoreTerm -> Option (Writer, String)
 inline-known-unit definitions locals w sym args = case args of
   [a] ->
     case inline-known-unary-op sym of
@@ -838,7 +840,7 @@ inline-known-unit definitions locals w sym args = case args of
 -- or calling `@cinch_bytes_compare`.
 inline-string-eq-literal: Writer -> Bool -> UType -> String -> Bool -> String -> (Writer, String)
 inline-string-eq-literal w invert ty val drop-v text =
-  let len = bytes-len (string-to-bytes text) in
+  let len = bytes/len (to-bytes text) in
   case string-bytes w val of
     (w1, bytes-reg) -> case call w1 "@cinch_bytes_len" [bytes-reg] of
       (w2, len-reg) ->
@@ -902,7 +904,7 @@ inline-known-binary w op ty-a ty-b left drop-a right drop-b = case op of
 -- compare their backing `Bytes` via `@cinch_bytes_compare` and drop only
 -- non-borrowed, non-immortal operands.
 #[diverges]
-plan-imported-operations: TotalTerm -> List Nat -> Option (ImportedOperations, List Nat)
+plan-imported-operations: TotalTerm -> list/List Nat -> Option (ImportedOperations, list/List Nat)
 plan-imported-operations term slots = case term-node term of
   LocalTerm slot -> Some (ImportedLocal slot, slot : slots)
   NumberTerm sort decimal | (sort == "I64") && constant-word decimal -> Some (ImportedConstant decimal, slots)
@@ -911,7 +913,7 @@ plan-imported-operations term slots = case term-node term of
     None -> None)
   other -> None
 #[diverges]
-plan-imported-primitive: Nat -> String -> TotalArguments -> List Nat -> Option (ImportedOperations, List Nat)
+plan-imported-primitive: Nat -> String -> TotalArguments -> list/List Nat -> Option (ImportedOperations, list/List Nat)
 plan-imported-primitive arity operation arguments slots = case argument-node arguments of
   NextArgument first rest -> (case plan-imported-operations first slots of
     Some (left, next) -> (case argument-node rest of
@@ -969,11 +971,11 @@ inline-binary w operation left drop-l right drop-r =
   else case inline-arithmetic w (UCon "Int" KType) operation "@cinch_int_sub" left drop-l right drop-r of (w1, r) -> (w1, r, True)
 -- Both words odd means both are immediates. `fast` is where control goes
 -- when they are and `slow` where it goes otherwise.
-external-call-unit: List CoreDefinition -> List Local -> Writer -> Span -> RuntimeUnit -> Scheme -> List String -> List CoreTerm -> (Writer, String)
+external-call-unit: list/List CoreDefinition -> list/List Local -> Writer -> Span -> RuntimeUnit -> Scheme -> list/List String -> list/List CoreTerm -> (Writer, String)
 external-call-unit definitions locals w sp unit sc givens args =
-      let evidence-count = list-length (scheme-requirements sc)
-          native-count = list-length (unit.params)
-      in if list-length givens /= evidence-count then unsupported w sp "external function context disagrees with its checked scheme" else
+      let evidence-count = length-nat (scheme-requirements sc)
+          native-count = length-nat (unit.params)
+      in if length-nat givens /= evidence-count then unsupported w sp "external function context disagrees with its checked scheme" else
       if evidence-count <= native-count then
       (case external-shape (native-count - evidence-count) (scheme-body sc) [] of
         Some (params, result-type) -> case unit.result of
@@ -996,12 +998,12 @@ external-call-unit definitions locals w sp unit sc givens args =
                   other -> None) in
                 let ev-types = requirement-types (scheme-requirements sc)
                     typed = value-llvms (w.context) (ev-types <> params)
-                in if list-length args == list-length params then
+                in if length-nat args == length-nat params then
                   (case probe-const of
                     Some cval -> (case expressions definitions locals w args of (next, values) -> (next, cval))
                     None ->
                       (case (wide-code (result : expected), eff-unit.lent) of
-                        (False, Some (LentContract modes entry width)) | list-length modes == native-count ->
+                        (False, Some (LentContract modes entry width)) | length-nat modes == native-count ->
                           let ready = request-demand (ExternalWordDemand entry width) w
                               ev-drops = given-borrow-drops givens ev-types (take-bools evidence-count modes)
                               arg-mask = drop-bools evidence-count modes
@@ -1013,30 +1015,30 @@ external-call-unit definitions locals w sp unit sc givens args =
                           (case expressions definitions locals ready args of
                             (next, values) -> call-with-result next result-type (llvm-object-symbol (eff-unit.symbol)) (typed-values typed (givens <> values)))))
                 else if wide-code (result : expected) then unsupported w sp wide-refusal
-                else if list-length args < list-length params then
+                else if length-nat args < length-nat params then
                   (let ready = request-demand (ExternalDemand eff-unit) w in
                   case call ready (llvm-object-symbol (unit.closure)) [] of
                     (next, closure-value) -> case apply-words next closure-value givens of (applied, value) -> apply-terms definitions locals applied value args)
                 else
                   (case eff-unit.lent of
-                    Some (LentContract modes entry width) | list-length modes == native-count ->
+                    Some (LentContract modes entry width) | length-nat modes == native-count ->
                       let ready = request-demand (ExternalWordDemand entry width) w
                           ev-drops = given-borrow-drops givens ev-types (take-bools evidence-count modes)
                           arg-mask = drop-bools evidence-count modes
-                      in (case (eval-borrow-args (expr-hooks ())) definitions locals ready (take-terms (list-length params) args) arg-mask of
+                      in (case (eval-borrow-args (expr-hooks ())) definitions locals ready (take-terms (length-nat params) args) arg-mask of
                         (next, values, post-drops) -> case call next (llvm-object-symbol entry) (pad-word-args width (givens <> values)) of
-                          (called, value) -> apply-terms definitions locals (drop-locals (ev-drops <> post-drops) called) value (drop-terms (list-length params) args))
+                          (called, value) -> apply-terms definitions locals (drop-locals (ev-drops <> post-drops) called) value (drop-terms (length-nat params) args))
                     other ->
                       let ready = request-demand (ExternalDemand eff-unit) w in
-                      (case expressions definitions locals ready (take-terms (list-length params) args) of
+                      (case expressions definitions locals ready (take-terms (length-nat params) args) of
                         (next, values) -> case call-with-result next result-type (llvm-object-symbol (unit.symbol)) (typed-values typed (givens <> values)) of
-                          (called, value) -> apply-terms definitions locals called value (drop-terms (list-length params) args)))
+                          (called, value) -> apply-terms definitions locals called value (drop-terms (length-nat params) args)))
               None -> unsupported w sp (cat ["external function lacks concrete checked word representations: ", unit.symbol, " with checked type ", type-text (scheme-body sc)])
             None -> unsupported w sp (cat ["external function lacks concrete checked word representations: ", unit.symbol, " with checked type ", type-text (scheme-body sc)])
           None -> unsupported w sp (cat ["external function lacks concrete checked word representations: ", unit.symbol, " with checked type ", type-text (scheme-body sc)])
         None -> unsupported w sp "external unit arity exceeds its checked function telescope")
       else unsupported w sp "external function context disagrees with its checked scheme"
-index-expression: List Local -> Writer -> Span -> UType -> (Writer, String)
+index-expression: list/List Local -> Writer -> Span -> UType -> (Writer, String)
 index-expression locals w sp value = if not (typed-index-admissible value) then unsupported w sp "implicit value argument has no solved checked index witness" else case value of
   UIndexConstructor name (UCon owner KType) UEnd -> (case constructor name (writer-program w) of
     Some (declared, tag, ctor) | (owner == declared) && (case core-constructor-fields ctor of [] -> True; other -> False)
@@ -1070,7 +1072,7 @@ index-expression locals w sp value = if not (typed-index-admissible value) then 
     Some carrier -> case index-of-type value of
       Some (IRigid id name level) -> read-index-local locals w sp id carrier
       Some (IGlobal name) -> direct-call [] locals w sp (index-global-target w name) [] []
-      Some (ICharacter c) -> if named carrier "Char" then (w, nat-to-string (char-code c)) else unsupported w sp "character index needs its Char carrier"
+      Some (ICharacter c) -> if named carrier "Char" then (w, nat-to-string (code c)) else unsupported w sp "character index needs its Char carrier"
       Some (IInteger n) -> if number carrier then decimal w carrier (int-to-string n) else if raw-integer carrier then (w, int-to-string n) else if wide-scalar carrier then (w, wide-literal carrier (int-to-string n)) else unsupported w sp "index literal needs a runtime integer carrier"
       Some (IAdd first second) -> index-math-expression locals w sp carrier "+" (UIndex carrier first) (UIndex carrier second)
       Some (ISubtract first second) -> index-math-expression locals w sp carrier "-" (UIndex carrier first) (UIndex carrier second)
@@ -1089,14 +1091,14 @@ index-global-target w name = case worker-definition name w of
       case worker-definition local-name w of
         Some _ -> local-name
         None -> interface-global name
-index-math-expression: List Local -> Writer -> Span -> UType -> String -> UType -> UType -> (Writer, String)
+index-math-expression: list/List Local -> Writer -> Span -> UType -> String -> UType -> UType -> (Writer, String)
 index-math-expression locals w sp carrier operation first second = if not (number carrier) then unsupported w sp "index arithmetic requires a mathematical runtime carrier" else
   let suffix = if operation == "+" then "add" else if operation == "*" then "mul" else "sub" in
   case index-expression locals w sp first of
     (one, a) -> case index-expression locals one sp second of
       (two, b) -> case call two (cat ["@cinch_", runtime-number carrier, "_", suffix]) [a, b] of
         (done, result) -> (count-op False carrier b (count-op False carrier a done), result)
-implicit-value-words: List Local -> Writer -> Span -> List Quant -> List UType -> (Writer, List String)
+implicit-value-words: list/List Local -> Writer -> Span -> list/List Quant -> list/List UType -> (Writer, list/List String)
 implicit-value-words locals w sp params actuals = case params of
   [] -> case actuals of [] -> (w, []); other -> (refuse w sp "implicit value argument arity disagrees with the checked scheme", [])
   q : rest -> case actuals of
@@ -1105,24 +1107,24 @@ implicit-value-words locals w sp params actuals = case params of
         (ready, word) -> case implicit-value-words locals ready sp rest more of (done, values) -> (done, word : values))
       None -> implicit-value-words locals w sp rest more)
     [] -> (refuse w sp "implicit value argument arity disagrees with the checked scheme", [])
-function-call: List CoreDefinition -> List Local -> Writer -> Span -> CoreDefinition -> List UType -> List Nat -> List String -> List CoreTerm -> (Writer, String)
+function-call: list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreDefinition -> list/List UType -> list/List Nat -> list/List String -> list/List CoreTerm -> (Writer, String)
 function-call definitions locals w sp d actuals classes givens args =
   worker-call definitions locals w sp (analyze-worker d) actuals classes givens args
-worker-call: List CoreDefinition -> List Local -> Writer -> Span -> WorkerBinding -> List UType -> List Nat -> List String -> List CoreTerm -> (Writer, String)
+worker-call: list/List CoreDefinition -> list/List Local -> Writer -> Span -> WorkerBinding -> list/List UType -> list/List Nat -> list/List String -> list/List CoreTerm -> (Writer, String)
 worker-call definitions locals w sp binding actuals classes givens args =
   case function-call-inner definitions locals w sp binding actuals classes givens args of
     (done, result) -> (runtime-source-invocation result (binding.worker) actuals args done, result)
-function-call-inner: List CoreDefinition -> List Local -> Writer -> Span -> WorkerBinding -> List UType -> List Nat -> List String -> List CoreTerm -> (Writer, String)
+function-call-inner: list/List CoreDefinition -> list/List Local -> Writer -> Span -> WorkerBinding -> list/List UType -> list/List Nat -> list/List String -> list/List CoreTerm -> (Writer, String)
 function-call-inner definitions locals w sp (WorkerBinding d uses-ev has-val-ops) actuals classes givens args = case definition-context d classes w of
   Some context -> let parameters = definition-parameters d in
     let required = runtime-givens w d
         dependencies = definition-value-dependencies w d
         indices = opening-value-types (d.openings)
         all-types = value-field-types dependencies <> given-types required <> value-types indices <> pattern-types parameters
-        count = list-length parameters
-    in if list-length givens > list-length required then unsupported w sp "function context exceeds its checked ABI" else
-      if list-length givens < list-length required && (list-length args > 0 || list-length indices > 0) then unsupported w sp "implicit values require the complete checked dictionary context" else
-      if list-length indices > 0 && (case field-owner (d.name) ((writer-program w).instances) of Some owner -> True; None -> False) then unsupported w sp "dictionary method value parameters need their checked runtime ABI" else
+        count = length-nat parameters
+    in if length-nat givens > length-nat required then unsupported w sp "function context exceeds its checked ABI" else
+      if length-nat givens < length-nat required && (length-nat args > 0 || length-nat indices > 0) then unsupported w sp "implicit values require the complete checked dictionary context" else
+      if length-nat indices > 0 && (case field-owner (d.name) ((writer-program w).instances) of Some owner -> True; None -> False) then unsupported w sp "dictionary method value parameters need their checked runtime ABI" else
       case definition-self-values d locals w of
         (prepared, saved) -> case (if list-null indices then (prepared, []) else implicit-value-words locals prepared sp (scheme-params (d.scheme)) actuals) of
           (indexed, witnesses) ->
@@ -1134,12 +1136,12 @@ function-call-inner definitions locals w sp (WorkerBinding d uses-ev has-val-ops
                 [_] -> (case word-class context (core-type body) of Some c -> c; None -> 0)
                 other -> 0)
               [] -> 0) in
-            if list-length givens < list-length required || list-length args < count then
+            if length-nat givens < length-nat required || length-nat args < count then
             (case class-vector context all-types of
               Some parameter-classes -> case expressions definitions locals (request-fn indexed) args of
                 (ready, values) ->
                   let saved-vals = saved <> givens <> witnesses <> values
-                      saved-tys = take-types (list-length saved-vals) all-types
+                      saved-tys = take-types (length-nat saved-vals) all-types
                   in closure-with sp target-name parameter-classes def-ret-class saved-tys saved-vals ready
               None -> unsupported indexed sp "function parameters need known closure representations")
             else let non-word = has-val-ops || non-word-signature context d all-types in
@@ -1147,7 +1149,7 @@ function-call-inner definitions locals w sp (WorkerBinding d uses-ev has-val-ops
               let over-ret-class = (case rem-args of
                 [] -> 0
                 more -> case d.clauses of
-                  (CoreClause _ _ body) : _ -> (case word-class context (peel-arrows (list-length rem-args) (core-type body)) of Some c -> c; None -> 0)
+                  (CoreClause _ _ body) : _ -> (case word-class context (peel-arrows (length-nat rem-args) (core-type body)) of Some c -> c; None -> 0)
                   [] -> 0) in
               let ww-hit = (if non-word || uses-ev then None else case saved of
                   [] -> (case givens of
@@ -1165,7 +1167,7 @@ function-call-inner definitions locals w sp (WorkerBinding d uses-ev has-val-ops
                         other -> None)
                       other -> None)
                     other -> None) of
-                  Some mask | list-length mask == count && any-borrowed mask ->
+                  Some mask | length-nat mask == count && any-borrowed mask ->
                     let planned = request-demand (BorrowDemand (d.name) classes) indexed in
                     (case (eval-borrow-args (expr-hooks ())) definitions locals planned (take-terms count args) mask of
                       (ready, values, post-drops) ->
@@ -1189,8 +1191,8 @@ function-call-inner definitions locals w sp (WorkerBinding d uses-ev has-val-ops
                               called = insn5 w2 "  call void " (symbol target-name) "(" (join (sret-arg : (typed-arguments call-args))) ")"
                           in apply-terms-class definitions locals called retbuf rem-args over-ret-class
                         None ->
-                          let callee-mask = if not poly-ev && not non-word && not uses-ev && list-length saved == 0 && list-length givens == 0 && list-length witnesses == 0 && (case external-binding (d.name) (writer-program ready) of None -> True; Some eb -> False) && (case hash-map-lookup (d.name) ((writer-program ready).tail-groups) of Some (tg, tw) -> count == tw && self-tail-present (d.name) classes count (d.clauses); None -> True) then def-isa-mask (writer-program ready) definitions d else 0 in
-                          let has-mv = callee-mask /= 0 && (function-is-multiversion (writer-program ready) (d.name) || self-tail-present (d.name) classes count (d.clauses)) && list-length (proof-stage-arities (definition-parameters d) 0) == 1 in
+                          let callee-mask = if not poly-ev && not non-word && not uses-ev && length-nat saved == 0 && length-nat givens == 0 && length-nat witnesses == 0 && (case external-binding (d.name) (writer-program ready) of None -> True; Some eb -> False) && (case hash-map-lookup (d.name) ((writer-program ready).tail-groups) of Some (tg, tw) -> count == tw && self-tail-present (d.name) classes count (d.clauses); None -> True) then def-isa-mask (writer-program ready) definitions d else 0 in
+                          let has-mv = callee-mask /= 0 && (function-is-multiversion (writer-program ready) (d.name) || self-tail-present (d.name) classes count (d.clauses)) && length-nat (proof-stage-arities (definition-parameters d) 0) == 1 in
                           let call-sym = if not has-mv then target-name else (case local-isa-scope locals of
                             Some (cm, True) | isa-mask-covers cm callee-mask -> cat [target-name, "$mv_hw_", nat-to-string callee-mask]
                             Some (cm, False) -> cat [target-name, "$mv_base"]
@@ -1208,7 +1210,7 @@ function-call-inner definitions locals w sp (WorkerBinding d uses-ev has-val-ops
 -- directly without dup/drop; computed expressions at borrowed positions are
 -- dropped right after the call.
 #[diverges]
-initialize-values: List CoreDefinition -> CoreInstance -> List Nat -> List CoreGiven -> List Local -> String -> List CoreDictionaryField -> Writer -> (Writer, List Local)
+initialize-values: list/List CoreDefinition -> CoreInstance -> list/List Nat -> list/List CoreGiven -> list/List Local -> String -> list/List CoreDictionaryField -> Writer -> (Writer, list/List Local)
 initialize-values definitions owner classes context locals pointer fields w = case fields of
   [] -> (w, locals)
   first : rest -> case ready-value w owner locals [] fields of
@@ -1217,18 +1219,18 @@ initialize-values definitions owner classes context locals pointer fields w = ca
       case copy-givens context locals w of
         (copied, values) -> case function-call definitions locals copied (Span 0 0 1 1) d [] classes values [] of
           (ready, word) -> initialize-values definitions owner classes context ((SelfValue (owner.name) (selected.field-slot) (scheme-body (d.scheme)) word) : locals) pointer pending (store-one ready pointer (1 + selected.field-slot) word)
-evidence-values: List CoreDefinition -> List Local -> Writer -> CoreEvidence -> (Writer, List String)
+evidence-values: list/List CoreDefinition -> list/List Local -> Writer -> CoreEvidence -> (Writer, list/List String)
 evidence-values definitions locals w args = case args of
   CEArgumentsEnd sp -> (w, [])
   CEArgument sp first rest -> case evidence-value definitions locals w first of
     (ready, value) -> case evidence-values definitions locals ready rest of (done, values) -> (done, value : values)
   other -> (refuse w (Span 0 0 1 1) "malformed dictionary evidence argument spine", [])
-evidences: List CoreDefinition -> List Local -> Writer -> List CoreEvidence -> (Writer, List String)
+evidences: list/List CoreDefinition -> list/List Local -> Writer -> list/List CoreEvidence -> (Writer, list/List String)
 evidences definitions locals w args = case args of
   [] -> (w, [])
   first : rest -> case evidence-value definitions locals w first of
     (ready, value) -> case evidences definitions locals ready rest of (done, values) -> (done, value : values)
-evidence-value: List CoreDefinition -> List Local -> Writer -> CoreEvidence -> (Writer, String)
+evidence-value: list/List CoreDefinition -> list/List Local -> Writer -> CoreEvidence -> (Writer, String)
 evidence-value definitions locals w evidence = case evidence of
   CECopy sp carrier -> if copy-marker-carrier carrier then (w, "0") else unsupported w sp "invalid structural Copy marker"
   CEKernel sp carrier -> if kernel-marker-carrier carrier then (w, "0") else unsupported w sp "invalid structural Kernel marker"
@@ -1247,13 +1249,13 @@ evidence-value definitions locals w evidence = case evidence of
   CEInstance sp ty name actuals args -> case instance-named name ((writer-program w).instances) of
     Some factory -> case scheme-classes (w.context) (scheme-params (factory.scheme)) actuals of
       Some classes -> case evidence-values definitions locals w args of
-        (ready, values) -> if list-length values == list-length (scheme-requirements (factory.scheme)) then
+        (ready, values) -> if length-nat values == length-nat (scheme-requirements (factory.scheme)) then
           call (request-demand (DictionaryDemand name classes) ready) (symbol-for-dictionary name classes) values
           else unsupported ready sp "factory factory context arity disagrees with checked evidence"
       None -> unsupported w sp "factory factory needs runtime representation specialization"
     None -> external-evidence definitions locals w sp ty name actuals args
   other -> unsupported w (Span 0 0 1 1) "unresolved dictionary evidence cannot be lowered"
-external-evidence: List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> List UType -> CoreEvidence -> (Writer, String)
+external-evidence: list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> String -> list/List UType -> CoreEvidence -> (Writer, String)
 external-evidence definitions locals w sp ty name actuals args = case (writer-program w).object of
   Some provider -> case instance-binding name (writer-program w) of
     Some binding -> (case scheme-classes (w.context) (scheme-params (checked-scheme binding)) actuals of
@@ -1264,7 +1266,7 @@ external-evidence definitions locals w sp ty name actuals args = case (writer-pr
           in (case class-owner (scheme-body sc) of
             Some actual-owner -> case find-class owner ((writer-program w).classes) of
               Some description -> case object-family owner provider of
-                Some (declared, slots) -> if owner /= actual-owner || declared /= list-length (description.methods) || context-count /= list-length (scheme-requirements sc) then unsupported w sp "external factory disagrees with its checked class or context" else
+                Some (declared, slots) -> if owner /= actual-owner || declared /= length-nat (description.methods) || context-count /= length-nat (scheme-requirements sc) then unsupported w sp "external factory disagrees with its checked class or context" else
                   -- Specialize the closed declaration. The instantiated use can
                   -- contain caller-local rigid variables, including phantom types.
                   (case unit.result of
@@ -1272,7 +1274,7 @@ external-evidence definitions locals w sp ty name actuals args = case (writer-pr
                       Some expected-fields -> case class-vector (w.context) (requirement-types (scheme-requirements sc)) of
                         Some expected-params -> if not (same-classes expected-fields fields && same-classes expected-params (unit.params)) then unsupported w sp "external factory word ABI disagrees with its checked class fields" else
                           (case evidence-values definitions locals w args of
-                            (ready, values) -> if list-length values /= context-count then unsupported ready sp "external factory context arity disagrees with checked evidence" else
+                            (ready, values) -> if length-nat values /= context-count then unsupported ready sp "external factory context arity disagrees with checked evidence" else
                               let demand = if context-count == 0 then ExternalDictDemand unit else ExternalDemand unit in
                               call (request-demand demand ready) (llvm-object-symbol (unit.symbol)) values)
                         None -> unsupported w sp "external factory lacks checked runtime field representations"
@@ -1285,12 +1287,12 @@ external-evidence definitions locals w sp ty name actuals args = case (writer-pr
       None -> unsupported w sp "external factory needs checked representation specialization")
     None -> unsupported w sp (cat ["checked factory has no executable source factory: ", name])
   None -> unsupported w sp (cat ["checked factory has no executable source factory: ", name])
-method-value: List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> String -> Nat -> List UType -> List CoreEvidence -> (Writer, String)
+method-value: list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> String -> String -> Nat -> list/List UType -> list/List CoreEvidence -> (Writer, String)
 method-value definitions locals w sp ty name owner slot actuals evidence =
   case static-instance-method w name owner slot actuals evidence of
     Some (codes, own-codes, d) -> function-call definitions locals (note-version owner slot own-codes w) sp d [] codes [] []
     None -> projected-method-value definitions locals w sp ty name owner slot actuals evidence
-projected-method-value: List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> String -> Nat -> List UType -> List CoreEvidence -> (Writer, String)
+projected-method-value: list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> String -> String -> Nat -> list/List UType -> list/List CoreEvidence -> (Writer, String)
 projected-method-value definitions locals w sp ty name owner slot actuals evidence = case find-class owner ((writer-program w).classes) of
   Some description -> case method-at slot (description.methods) of
     Some member -> if not (method-reference name owner slot (writer-program w)) then unsupported w sp (cat ["dictionary field does not belong to the checked global method: ", name]) else
@@ -1307,12 +1309,12 @@ projected-method-value definitions locals w sp ty name owner slot actuals eviden
             [] -> unsupported w sp "method has no checked receiver evidence"))
     None -> unsupported w sp "method slot is absent from its declaring class"
   None -> unsupported w sp (cat ["method has no checked declaring class: ", owner, ".", name])
-self-method: List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> String -> Nat -> List Nat -> List Nat -> String -> List CoreGiven -> List CoreEvidence -> (Writer, String)
+self-method: list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> String -> String -> Nat -> list/List Nat -> list/List Nat -> String -> list/List CoreGiven -> list/List CoreEvidence -> (Writer, String)
 self-method definitions locals w sp ty name owner slot classes own-codes factory context extra = case instance-named factory ((writer-program w).instances) of
   Some factory -> if (case class-owner (scheme-body (factory.scheme)) of Some actual -> owner == actual; None -> False) then
     (case field-at slot (factory.fields) of
       Some field -> if strict-value-field w factory field then
-        if list-length own-codes > 0 then unsupported w sp "polymorphic strict self values need representation-indexed initialization" else
+        if length-nat own-codes > 0 then unsupported w sp "polymorphic strict self values need representation-indexed initialization" else
         (case self-value-word (factory.name) slot locals of
           Some (actual, word) -> if list-null extra then (count-op True actual word w, word) else unsupported w sp "a strict value field cannot consume extra method evidence"
           None -> unsupported w sp "self value was used before its dictionary slot was initialized")
@@ -1322,11 +1324,11 @@ self-method definitions locals w sp ty name owner slot classes own-codes factory
       None -> unsupported w sp "self method is absent from its actual factory")
     else unsupported w sp "self evidence disagrees with the selected declaring class"
   None -> unsupported w sp "self method has no actual checked factory"
-project-method: List CoreDefinition -> List Local -> Writer -> Span -> UType -> CoreClass -> Nat -> List Nat -> CoreEvidence -> List CoreEvidence -> (Writer, String)
+project-method: list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> CoreClass -> Nat -> list/List Nat -> CoreEvidence -> list/List CoreEvidence -> (Writer, String)
 project-method definitions locals w sp ty description slot own-codes receiver extra = case method-physical-slot slot own-codes (class-method-slots w description) of
   Some physical -> dynamic-method definitions locals w sp ty physical receiver extra
   None -> unsupported w sp (cat ["method representation has no planned declaring-class slot: ", description.name, ":", nat-to-string slot, " [", native-classes own-codes, "]"])
-dynamic-method: List CoreDefinition -> List Local -> Writer -> Span -> UType -> Nat -> CoreEvidence -> List CoreEvidence -> (Writer, String)
+dynamic-method: list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> Nat -> CoreEvidence -> list/List CoreEvidence -> (Writer, String)
 dynamic-method definitions locals w sp ty slot receiver extra = case evidence-value definitions locals w receiver of
   (ready, dictionary) -> let (one, pointer) = inttoptr-word ready dictionary in
     case load-word one pointer (nat-to-string (1 + slot)) of
@@ -1336,7 +1338,7 @@ dynamic-method definitions locals w sp ty slot receiver extra = case evidence-va
             released = count-op False (evidence-type receiver) dictionary retained
         in case evidences definitions locals released extra of
           (given, values) -> apply-values given field values
-dictionary-fields: List CoreDefinition -> CoreInstance -> List Nat -> List CoreGiven -> List Local -> String -> List MethodSlot -> Writer -> Writer
+dictionary-fields: list/List CoreDefinition -> CoreInstance -> list/List Nat -> list/List CoreGiven -> list/List Local -> String -> list/List MethodSlot -> Writer -> Writer
 dictionary-fields definitions owner classes context locals pointer fields w = case fields of
   [] -> w
   (MethodSlot logical physical own-codes) : rest -> case field-at logical (owner.fields) of
@@ -1348,7 +1350,7 @@ dictionary-fields definitions owner classes context locals pointer fields w = ca
           (ready, value) -> let stored = store-one ready pointer (1 + physical) value in
             dictionary-fields definitions owner classes context locals pointer rest stored)
     None -> refuse w (Span 0 0 1 1) "planned dictionary slot has no actual instance method"
-dictionary-worker: List CoreDefinition -> String -> List Nat -> Writer -> Writer
+dictionary-worker: list/List CoreDefinition -> String -> list/List Nat -> Writer -> Writer
 dictionary-worker definitions name classes w = case instance-named name ((writer-program w).instances) of
   Some factory -> case class-owner (scheme-body (factory.scheme)) of
     Some owner -> (case find-class owner ((writer-program w).classes) of
@@ -1356,7 +1358,7 @@ dictionary-worker definitions name classes w = case instance-named name ((writer
       None -> refuse w (Span 0 0 1 1) "dictionary has no checked declaring class")
     None -> refuse w (Span 0 0 1 1) "dictionary target has no declaring class identity"
   None -> refuse w (Span 0 0 1 1) "factory has no checked source implementation"
-dictionary-worker-planned: List CoreDefinition -> CoreInstance -> List Nat -> List MethodSlot -> Writer -> Writer
+dictionary-worker-planned: list/List CoreDefinition -> CoreInstance -> list/List Nat -> list/List MethodSlot -> Writer -> Writer
 dictionary-worker-planned definitions factory classes plans w = case class-bindings (scheme-params (factory.scheme)) classes of
     Some bounds ->
       let scoped = with-representations bounds [] w
@@ -1364,11 +1366,11 @@ dictionary-worker-planned definitions factory classes plans w = case class-bindi
       in case dictionary-map factory plans scoped of
         Some fields -> case request-dictionary-shape (Span 0 0 1 1) fields scoped of
           (planned, descriptor) ->
-            let count = list-length fields
+            let count = length-nat fields
                 fixed = if list-null context && not (has-strict-values planned factory (factory.fields)) then static-dictionary-fields factory classes count plans planned else None
             in case fixed of
               Some (ready, words) ->
-                let started = line (line ready (cat ["define ", worker-linkage ready (dictionary-name (factory.name) classes), "i64 ", symbol-for-dictionary (factory.name) classes, "(", join (argument-words (value-parameters (list-length context) 0)), ") nounwind willreturn memory(none)", worker-open w])) "entry:" in
+                let started = line (line ready (cat ["define ", worker-linkage ready (dictionary-name (factory.name) classes), "i64 ", symbol-for-dictionary (factory.name) classes, "(", join (argument-words (value-parameters (length-nat context) 0)), ") nounwind willreturn memory(none)", worker-open w])) "entry:" in
                 let (declared, storage) = fresh-scoped started "dictionary" in
                 let skip = static-prefix-words descriptor in
                 let block = cat ["[", nat-to-string (count + 2 + skip), " x i64]"] in
@@ -1376,7 +1378,7 @@ dictionary-worker-planned definitions factory classes plans w = case class-bindi
                 let (done, result) = fresh stored "%v" in
                 line (insn2 (insn-parts done ["  ", result, " = ptrtoint ptr getelementptr inbounds (", block, ", ptr ", storage, ", i64 0, i64 ", nat-to-string (1 + skip), ") to i64"]) "  ret i64 " result) "}"
               None ->
-                let started = line (line planned (cat ["define ", worker-linkage planned (dictionary-name (factory.name) classes), "i64 ", symbol-for-dictionary (factory.name) classes, "(", join (argument-words (value-parameters (list-length context) 0)), ")", worker-open w])) "entry:" in
+                let started = line (line planned (cat ["define ", worker-linkage planned (dictionary-name (factory.name) classes), "i64 ", symbol-for-dictionary (factory.name) classes, "(", join (argument-words (value-parameters (length-nat context) 0)), ")", worker-open w])) "entry:" in
                 let (one, pointer) = fresh started "%ptr" in
                 let allocated = shaped-allocation one pointer (nat-to-string (8 * (1 + count))) 3 descriptor
                     initialized = store-fields allocated pointer 0 ((nat-to-string count) : (zeros count))
@@ -1389,7 +1391,7 @@ dictionary-worker-planned definitions factory classes plans w = case class-bindi
 -- A factory without context whose every method lowers to a closure that
 -- saves nothing returns one immortal data-section dictionary
 -- { nmeth; methods... } whose methods are static closures.
-static-dictionary-fields: CoreInstance -> List Nat -> Nat -> List MethodSlot -> Writer -> Option (Writer, List (Nat, String))
+static-dictionary-fields: CoreInstance -> list/List Nat -> Nat -> list/List MethodSlot -> Writer -> Option (Writer, list/List (Nat, String))
 static-dictionary-fields owner classes count plans w = case plans of
   [] -> Some (w, [])
   (MethodSlot logical physical own-codes) : rest -> if physical >= count then None else case field-at logical (owner.fields) of
@@ -1406,7 +1408,7 @@ static-dictionary-fields owner classes count plans w = case plans of
 -- context and no arguments, to a closure saving nothing: no self value
 -- dependencies, no implicit index values, and some given or parameter
 -- still to come.
-captures-from: CorePattern -> CoreTerm -> List Local -> List Local -> List Local
+captures-from: CorePattern -> CoreTerm -> list/List Local -> list/List Local -> list/List Local
 captures-from parameter body all locals = filter-map (\l -> case l of
   Local id ty value -> if not (pattern-binds id parameter) && term-uses id body then Some (Local id ty value) else None
   MovedLocal id ty value -> None
@@ -1428,7 +1430,7 @@ captures-from parameter body all locals = filter-map (\l -> case l of
   CauseScope -> None
   UsingCleanup _ _ _ _ _ -> None
   KnownWorker id name caps param-tys ret-ty -> None) locals
-spawn-term-deep-unique: List Local -> Writer -> CoreTerm -> Bool
+spawn-term-deep-unique: list/List Local -> Writer -> CoreTerm -> Bool
 spawn-term-deep-unique locals w term = case term of
   CLambda _ _ pat body ->
     let (peeled-pats, peeled-body) = if erased-pattern pat then ([pat], body) else lambda-parameters [pat] body
@@ -1442,7 +1444,7 @@ spawn-term-deep-unique locals w term = case term of
   CRefineProof _ _ _ inner -> spawn-term-deep-unique locals w inner
   CDischarge _ _ _ _ inner -> spawn-term-deep-unique locals w inner
   _ -> False
-emit-unique-channel-new: List CoreDefinition -> List Local -> Writer -> CoreTerm -> (Writer, String)
+emit-unique-channel-new: list/List CoreDefinition -> list/List Local -> Writer -> CoreTerm -> (Writer, String)
 emit-unique-channel-new definitions locals w cap-term =
   case expression definitions locals w cap-term of
     (w1, cap-word) ->
@@ -1467,13 +1469,13 @@ using-local: CoreTerm -> Option (UType, Nat)
 using-local term = case using-strip term of
   CLocal _ ty id _ _ -> Some (ty, id)
   other -> None
-using-value: List CoreDefinition -> List Local -> Writer -> CoreTerm -> (Writer, UType, String)
+using-value: list/List CoreDefinition -> list/List Local -> Writer -> CoreTerm -> (Writer, UType, String)
 using-value definitions locals w term = case using-local term of
   Some (ty, id) -> (case local id locals of
     Some (_, word) -> (w, ty, word)
     None -> case expression definitions locals w term of (w1, word) -> (w1, core-type term, word))
   None -> case expression definitions locals w term of (w1, word) -> (w1, core-type term, word)
-using-cleanup-expression: List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> CoreTerm -> (Writer, String)
+using-cleanup-expression: list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> String -> CoreTerm -> (Writer, String)
 using-cleanup-expression definitions locals w sp ty op args =
   if op == "using-consumed" then
     (case args of
@@ -1501,7 +1503,7 @@ using-cleanup-expression definitions locals w sp ty op args =
                       in (w10, value)))
     other -> unsupported w sp "using cleanup needs resource, close, and body arguments")
 
-lambda: List CoreDefinition -> List Local -> Writer -> Span -> CorePattern -> CoreTerm -> (Writer, String)
+lambda: list/List CoreDefinition -> list/List Local -> Writer -> Span -> CorePattern -> CoreTerm -> (Writer, String)
 lambda definitions locals w sp parameter body =
   let (peeled-pats, peeled-body) = if erased-pattern parameter then ([parameter], body) else lambda-parameters [parameter] body in
   let saved-peeled = captures-from-patterns peeled-pats peeled-body locals locals in
@@ -1509,7 +1511,7 @@ lambda definitions locals w sp parameter body =
   let ret-peeled = (case word-class (w.context) (core-type peeled-body) of Some c -> c; None -> 0) in
   let use-peeled = not (erased-pattern parameter) && (case class-vector (w.context) (capture-types saved-peeled <> params-peeled) of
     Some cls -> let wcls = closure-word-classes cls ret-peeled in
-      val-code cls || wide-code cls || apply-ret-needs-sret ret-peeled || list-length wcls <= 13
+      val-code cls || wide-code cls || apply-ret-needs-sret ret-peeled || length-nat wcls <= 13
     None -> False) in
   let patterns = if use-peeled then peeled-pats else [parameter] in
   let actual-body = if use-peeled then peeled-body else body in
@@ -1524,7 +1526,7 @@ lambda definitions locals w sp parameter body =
           let planned = request-demand (LambdaDemand name bounds rigids saved patterns actual-body) named in
           case capture-values saved planned of
             (ready, values) -> closure-with sp name classes ret-class (capture-types saved) values ready)
-qual-intro: List CoreDefinition -> List Local -> Writer -> Span -> List CoreGiven -> CoreTerm -> (Writer, String)
+qual-intro: list/List CoreDefinition -> list/List Local -> Writer -> Span -> list/List CoreGiven -> CoreTerm -> (Writer, String)
 qual-intro definitions locals w sp givens body = case givens of
   [] -> expression definitions locals w body
   g : rest ->
@@ -1533,11 +1535,11 @@ qual-intro definitions locals w sp givens body = case givens of
     let next = case rest of [] -> body; more -> CQualIntro sp (core-type body) more body in
     let wrapped = CWith sp (core-type next) g (CLocal sp (g.ty) id "#qual-arg" []) next in
     lambda definitions locals w1 sp (CPVar sp (g.ty) id "#qual-arg") wrapped
-qual-elim: List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> List CoreEvidence -> (Writer, String)
+qual-elim: list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreTerm -> list/List CoreEvidence -> (Writer, String)
 qual-elim definitions locals w sp value evs = case expression definitions locals w value of
   (ready, fn-word) -> case evidences definitions locals ready evs of
     (ready2, ev-words) -> apply-words ready2 fn-word ev-words
-plan-recursive-workers: CoreTerm -> Writer -> (Writer, List RecursiveWorker)
+plan-recursive-workers: CoreTerm -> Writer -> (Writer, list/List RecursiveWorker)
 plan-recursive-workers members w = case members of
   CRecursiveBindingsEnd -> (w, [])
   CRecursiveBinding id display value rest -> let (named, name) = fresh-scoped w ".rec" in
@@ -1545,19 +1547,19 @@ plan-recursive-workers members w = case members of
     case plan-recursive-workers rest named of
       (done, more) -> (done, (RecursiveWorker id (core-type value) name parameters body) : more)
   other -> (refuse w (Span 0 0 1 1) "malformed recursive function group", [])
-request-recursive-workers: List RecursiveWorker -> List RecursiveWorker -> List Local -> Writer -> Writer
+request-recursive-workers: list/List RecursiveWorker -> list/List RecursiveWorker -> list/List Local -> Writer -> Writer
 request-recursive-workers group pending saved w = case pending of
   [] -> w
   member : rest -> case w.context of
     RuntimeContext datas bounds rigids queue inlining ->
       request-recursive-workers group rest saved (request-demand (RecursiveDemand member group bounds rigids saved) w)
-recursive-locals: Span -> List UType -> List Local -> List RecursiveWorker -> CoreTerm -> Writer -> (Writer, List Local)
+recursive-locals: Span -> list/List UType -> list/List Local -> list/List RecursiveWorker -> CoreTerm -> Writer -> (Writer, list/List Local)
 recursive-locals sp captures saved group used w = case group of
   [] -> (w, [])
   (RecursiveWorker id ty name patterns body) : rest ->
     let rparams = runtime-parameters patterns in
     let is-erased = (case patterns of [p] | erased-pattern p -> True; other -> False) in
-    let arity = if is-erased then 0 else list-length rparams in
+    let arity = if is-erased then 0 else length-nat rparams in
     if not (term-uses id used) || not (rec-needs-closure id arity used) then
       recursive-locals sp captures saved rest used w
     else let ret-class = (case word-class (w.context) (core-type body) of Some c -> c; None -> 0) in
@@ -1567,7 +1569,7 @@ recursive-locals sp captures saved group used w = case group of
         (captured, values) -> case closure-with sp name classes ret-class captures values captured of
           (ready, word) -> case recursive-locals sp captures saved rest used ready of
             (done, more) -> (done, (Local id ty word) : more))
-recursive-expression: List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> CoreTerm -> (Writer, String)
+recursive-expression: list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreTerm -> CoreTerm -> (Writer, String)
 recursive-expression definitions locals w sp members body =
   let unit = UCon "Unit" KType
       scope = CRecursiveFunctions sp unit members (CUnit sp unit)
@@ -1586,9 +1588,9 @@ recursive-expression definitions locals w sp members body =
 -- a caller inlines the stub. Saved fields are duplicated before the
 -- original closure is dropped; argv fields transfer directly.
 -- Skip no-op `getelementptr i64, ptr %p, i64 0` (offset 0 is `%p` itself).
-app-partial: String -> List Nat -> BlockShape -> String -> String -> Writer -> Writer
+app-partial: String -> list/List Nat -> BlockShape -> String -> String -> Writer -> Writer
 app-partial entry-word classes descriptor total filled w =
-  let arity = list-length classes in
+  let arity = length-nat classes in
   let (one, words) = fresh w "%v" in
   let (two, bytes) = fresh one "%v" in
   let (three, pointer) = fresh two "%ptr" in
@@ -1607,7 +1609,7 @@ app-partial entry-word classes descriptor total filled w =
   let released = count-line False self-word (insn3 nine "  " self-word " = ptrtoint ptr %self to i64") in
   let (ten, closure-word) = fresh released "%v" in
   insn2 (insn5 ten "  " closure-word " = ptrtoint ptr " pointer " to i64") "  ret i64 " closure-word
-unpack-app-arguments: List Nat -> Nat -> String -> Writer -> (Writer, List (String, String), Nat)
+unpack-app-arguments: list/List Nat -> Nat -> String -> Writer -> (Writer, list/List (String, String), Nat)
 unpack-app-arguments classes index frame w = case classes of
   [] -> (w, [], index)
   code : rest ->
@@ -1648,12 +1650,12 @@ unpack-app-arguments classes index frame w = case classes of
         (loaded, word) -> case unpack-app-arguments rest (index + 1) frame loaded of
           (done, more, next-idx) -> (done, ("i64", word) : more, next-idx)
 -- Only aggregate and wide ABIs need an addressable argument frame.
-store-app-words: Writer -> String -> Nat -> List String -> Writer
+store-app-words: Writer -> String -> Nat -> list/List String -> Writer
 store-app-words w frame index words = case words of
   [] -> w
   word : rest -> store-app-words (store-one w frame index word) frame (index + 1) rest
 
-app-saturate: String -> List Nat -> Nat -> Nat -> List String -> String -> String -> Writer -> Writer
+app-saturate: String -> list/List Nat -> Nat -> Nat -> list/List String -> String -> String -> Writer -> Writer
 app-saturate target param-classes ret-class arity words saved-bytes total w =
   if val-code param-classes || wide-code param-classes || apply-ret-needs-sret ret-class then
     let (one, frame) = fresh w "%ptr" in
@@ -1706,7 +1708,7 @@ finish-app arity saved-bytes total called result =
 -- every slot has a word behind it. Retain the saved references before
 -- dropping self and transfer incoming words directly. When a typed ABI
 -- needs storage, keep its size static for AArch64 stack probing.
-app-stub: String -> List Nat -> Nat -> Writer -> Writer
+app-stub: String -> list/List Nat -> Nat -> Writer -> Writer
 app-stub name param-classes ret-class w =
   let stub = cat [name, ".app"]
       entry-word = cat ["ptrtoint (ptr ", symbol stub, " to i64)"]
@@ -1726,16 +1728,16 @@ app-stub name param-classes ret-class w =
         called = insn-parts planned ["  %result = tail call i64 ", symbol key, "(ptr %self, i64 %argc, ptr %argv, ptr ", symbol name, ", i64 ", entry-word, ")"]
     in line (line called "  ret i64 %result") "}"
 
-apply-shape: String -> List Nat -> Nat -> Writer -> Writer
+apply-shape: String -> list/List Nat -> Nat -> Writer -> Writer
 apply-shape key param-classes ret-class w =
   let header = line (line w (cat ["define internal i64 ", symbol key, "(ptr %self, i64 %argc, ptr %argv, ptr %target, i64 %entryword) noinline optsize", worker-open w])) "entry:" in
   apply-body "%target" "%entryword" param-classes ret-class header
 
-apply-body: String -> String -> List Nat -> Nat -> Writer -> Writer
+apply-body: String -> String -> list/List Nat -> Nat -> Writer -> Writer
 apply-body target entry-word param-classes ret-class w = case request-shape-for (Span 0 0 1 1) param-classes ret-class w of
   (header, descriptor) ->
     let wclasses = closure-word-classes param-classes ret-class in
-    let arity = list-length wclasses in
+    let arity = length-nat wclasses in
     let (loaded, filled) = load-word header "%self" "2" in
     let (one, total) = fresh loaded "%v" in
     let total-line = insn5 one "  " total " = add i64 " filled ", %argc" in
@@ -1747,29 +1749,29 @@ apply-body target entry-word param-classes ret-class w = case request-shape-for 
           partial = app-partial entry-word wclasses descriptor total filled split
       in saturated-stub target param-classes ret-class wclasses filled total (line-label partial full-label)
 -- Keep selected words in SSA until the worker ABI requires storage.
-saturated-stub: String -> List Nat -> Nat -> List Nat -> String -> String -> Writer -> Writer
+saturated-stub: String -> list/List Nat -> Nat -> list/List Nat -> String -> String -> Writer -> Writer
 saturated-stub target param-classes ret-class wclasses filled total started =
-  let arity = list-length wclasses in
+  let arity = length-nat wclasses in
   let (one, saved-bytes) = fresh started "%v" in
   let saved-line = insn5 one "  " saved-bytes " = mul i64 " filled ", 8" in
   let (merged, words) = merged-arguments saved-line wclasses 0 filled saved-bytes in
   let (two, self-word) = fresh merged "%v" in
   let released = count-line False self-word (insn3 two "  " self-word " = ptrtoint ptr %self to i64") in
   app-saturate target param-classes ret-class arity words saved-bytes total released
-poly-bundle: List CoreDefinition -> List Local -> Writer -> Span -> UType -> List Nat -> CoreTerm -> (Writer, String)
+poly-bundle: list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> list/List Nat -> CoreTerm -> (Writer, String)
 poly-bundle definitions locals w sp ty ids body = case ty of
   UForall qs inner -> let binders = poly-class-binders (quants-list qs) ids in
-    if list-length binders > 2 then unsupported w sp "a polymorphic value with more than two type binders needs an extended runtime descriptor (its 3^k bundle exceeds 16 words)" else
-    case (poly-components (expr-hooks ())) definitions locals w sp binders body (class-vectors (list-length binders)) of
+    if length-nat binders > 2 then unsupported w sp "a polymorphic value with more than two type binders needs an extended runtime descriptor (its 3^k bundle exceeds 16 words)" else
+    case (poly-components (expr-hooks ())) definitions locals w sp binders body (class-vectors (length-nat binders)) of
       -- The bundle is laid out as a dictionary: a raw component-count
       -- word, then the components, so a seed-built library function
       -- taking a polytype reads component i at word i + 1 as it reads a
       -- `#poly` dictionary's method slot.
-      (built, values, classes) -> if list-length (built.errors) > list-length (w.errors) then (built, "0") else
+      (built, values, classes) -> if length-nat (built.errors) > length-nat (w.errors) then (built, "0") else
         (case request-class-layout sp (0 : classes) built of
-          (planned, descriptor) -> allocate planned descriptor (nat-to-string (list-length values) : values))
+          (planned, descriptor) -> allocate planned descriptor (nat-to-string (length-nat values) : values))
   other -> unsupported w sp "a generalisation needs a polymorphic type"
-construct-value-data: List CoreDefinition -> List Local -> Writer -> Nat -> Nat -> List ValueField -> List CoreTerm -> (Writer, String)
+construct-value-data: list/List CoreDefinition -> list/List Local -> Writer -> Nat -> Nat -> list/List ValueField -> list/List CoreTerm -> (Writer, String)
 construct-value-data definitions locals w sz al vfields args =
   case expressions definitions locals w args of
     (w1, vals) ->
@@ -1805,7 +1807,7 @@ construct-value-data definitions locals w sz al vfields args =
             let (w11, p0) = fresh w10 "%agg" in
             let (w12, p1) = fresh w11 "%agg" in
             ((insn-parts (insn5 w12 "  " p0 " = insertvalue { i64, i64 } undef, i64 " lo ", 0") ["  ", p1, " = insertvalue { i64, i64 } ", p0, ", i64 ", hi, ", 1"]), p1)
-try-ww-call: List CoreDefinition -> List Local -> Writer -> CoreDefinition -> List Nat -> List CoreTerm -> Option (Writer, String)
+try-ww-call: list/List CoreDefinition -> list/List Local -> Writer -> CoreDefinition -> list/List Nat -> list/List CoreTerm -> Option (Writer, String)
 try-ww-call definitions locals w d classes args =
   if args-have-frame-borrowed locals args then None
   else case ww-plan w d classes of

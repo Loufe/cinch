@@ -15,15 +15,15 @@ import cinch/parse (parse-program-with-index)
 import cinch/resolve (resolve-program-with)
 import cinch/report (render-diagnostic)
 import data/bool (not)
-import data/bytes (bytes-data, bytes-len-i64)
+import data/bytes (bytes-data, len-i64)
 import data/hash-map (hash-map-empty)
 import data/list (List, lookup, map, reverse)
 import data/option (Option, None, Some)
 import data/path (path-basename, path-dirname, path-from-string, path-join, path-to-string)
-import data/string (pack, string-from-bytes, string-length, string-to-bytes, unpack)
+import data/string (pack, from-bytes, length, to-bytes, unpack)
 import effect/fs (fs-read, fs-write)
 import text/parse (Parsed, Failed, render-bundle)
-import text/scan (string-contains, string-join, string-lines, string-split-on, string-starts-with, string-strip)
+import text/scan (string-contains, join, string-lines, string-split-on, string-starts-with, string-strip)
 import text/show (nat-to-string)
 
 export FixSummary (..), run-fix-cli
@@ -46,12 +46,12 @@ data FileEdit = {
 }
 
 write-str: String -> [IO] Unit
-write-str s = case ioWrite (string-to-bytes s) of _ -> ()
+write-str s = case ioWrite (to-bytes s) of _ -> ()
 
 write-err: String -> [IO] Int
 write-err msg = do
-  let bs = string-to-bytes (msg <> "\n")
-  _ <- c-write-fd 2 (bytes-data bs) (bytes-len-i64 bs)
+  let bs = to-bytes (msg <> "\n")
+  _ <- c-write-fd 2 (bytes-data bs) (len-i64 bs)
   1
 
 parse-fix-args: List String -> Bool -> Option String -> Result String (Bool, String)
@@ -73,7 +73,7 @@ discover-project-files file =
       pkg-p = path-join (path-from-string dir) (path-from-string "package.toml")
   in case fs-read pkg-p of
     Err _ -> [file]
-    Ok bs -> case string-from-bytes bs of
+    Ok bs -> case from-bytes bs of
       None -> [file]
       Some txt ->
         let mods = extract-pkg-paths dir (string-split-on "\"path\": \"" txt) []
@@ -99,15 +99,15 @@ load-files-texts paths acc = case paths of
   [] -> Ok (reverse acc)
   p : rest -> case fs-read (path-from-string p) of
     Err _ -> Err ("cannot read `" <> p <> "`")
-    Ok bs -> case string-from-bytes bs of
+    Ok bs -> case from-bytes bs of
       None -> Err ("invalid UTF-8 in `" <> p <> "`")
       Some txt -> load-files-texts rest ((p, txt) : acc)
 
 -- Extract `diag/fix` suggestions from source lines (matching `diag/fix <span > "<repl>" "<desc>"`).
 unescape-fix: String -> String
 unescape-fix s =
-  let a = string-join "\n" (string-split-on "\\n" s)
-  in string-join "\"" (string-split-on "\\\"" a)
+  let a = join "\n" (string-split-on "\\n" s)
+  in join "\"" (string-split-on "\\\"" a)
 
 extract-old-fn: List String -> Option String
 extract-old-fn lines = case lines of
@@ -156,7 +156,7 @@ find-call-line lines fn-name cur = case lines of
 apply-edit-to-text: String -> FileEdit -> String
 apply-edit-to-text text ed =
   let lines = string-lines text
-  in string-join "\n" (replace-at-line lines ed.fe-line ed.fe-target-fn ed.fe-replacement 0)
+  in join "\n" (replace-at-line lines ed.fe-line ed.fe-target-fn ed.fe-replacement 0)
 
 replace-at-line: List String -> Nat -> String -> String -> Nat -> List String
 replace-at-line lines target fn-name repl cur = case lines of
@@ -164,7 +164,7 @@ replace-at-line lines target fn-name repl cur = case lines of
   raw : rest ->
     if cur == target && fn-name /= "" then
       (case string-split-on fn-name raw of
-        before : after : more -> (before <> repl <> string-join fn-name (after : more)) : rest
+        before : after : more -> (before <> repl <> join fn-name (after : more)) : rest
         _ -> raw : rest)
     else raw : replace-at-line rest target fn-name repl (cur + 1)
 
@@ -185,7 +185,7 @@ merge-docs-loop docs acc = case docs of
     [] -> Err "no modules"
     m : _ -> Ok (Program (m: Module).span (reverse acc))
   (path, text) : rest ->
-    case parse-program-with-index path (string-to-bytes text) hash-map-empty of
+    case parse-program-with-index path (to-bytes text) hash-map-empty of
       Parsed prog [] -> merge-docs-loop rest (reverse (prog: Program).modules <> acc)
       Failed bundle -> Err (render-bundle bundle)
       Parsed _ _ -> Err ("parse errors in `" <> path <> "`")
@@ -218,7 +218,7 @@ write-changed-docs origs updated modified = case (origs, updated) of
   ([], []) -> Ok modified
   ((p, old-t) : ro, (_, new-t) : ru) ->
     if old-t == new-t then write-changed-docs ro ru modified
-    else case fs-write (path-from-string p) (string-to-bytes new-t) of
+    else case fs-write (path-from-string p) (to-bytes new-t) of
       Err _ -> Err ("cannot write `" <> p <> "`")
       Ok () -> write-changed-docs ro ru (modified + 1)
   _ -> Ok modified

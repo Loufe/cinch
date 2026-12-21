@@ -1,3 +1,4 @@
+import data/nat as nat
   import crypto/tls
   import crypto/x509
   import data/bool
@@ -6,10 +7,10 @@
   import data/int
   import data/list
   import data/machine
-  import data/nat
-  import data/option
-  import data/result
-  import data/string
+  import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+  import data/option hiding (from-list, map)
+  import data/result hiding (from, map)
+  import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
   import engine/types
   import net/http/server
   import net/tls/fast
@@ -19,22 +20,22 @@
 {{_n_preamble}}
 
   bytes-eq: Bytes -> Bytes -> Bool
-  bytes-eq a b = eq-i64 (bytes-compare a b) 0
+  bytes-eq a b = eq-i64 (compare a b) 0
 
   copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
   copy-bytes-to-dma src i dst n =
     if i >= n then ()
-    else if i < bytes-len src then do
-      _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i)
+    else if i < len src then do
+      _ <- raw-store-u8 (wrapping-add-i64 dst (nat/to-i64 i)) (get-u8 src i)
       copy-bytes-to-dma src (i + 1) dst n
     else ()
 
   copy-dma-to-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
   copy-dma-to-bytes src dst i n =
     if i >= n then ()
-    else if i < bytes-len dst then do
-      b <- raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i))
-      let _ = bytes-set-u8 dst i b
+    else if i < len dst then do
+      b <- raw-load-u8 (wrapping-add-i64 src (nat/to-i64 i))
+      let _ = set-u8 dst i b
       copy-dma-to-bytes src dst (i + 1) n
     else ()
 
@@ -55,20 +56,20 @@
               False -> do
                 let rec-addr = wrapping-u64-to-i64 buf-dma
                 let hdr-len = tls-fast-tls12-header-len k
-                let plen = bytes-len payload
-                let plen-u32 = wrapping-i64-to-u32 (bytes-len-i64 payload)
+                let plen = len payload
+                let plen-u32 = wrapping-i64-to-u32 (len-i64 payload)
                 _ <- copy-bytes-to-dma payload 0 (wrapping-add-i64 rec-addr (u32-to-i64 hdr-len)) plen
                 wire-len <- tls-fast-record-seal-in-place-tls12 k seq-u rec-addr plen-u32 23
                 let wire-nat = u32-to-nat wire-len
-                let fast-wire = bytes-new wire-nat
+                let fast-wire = new wire-nat
                 _ <- copy-dma-to-bytes rec-addr fast-wire 0 wire-nat
-                let seal-match = wire-nat == bytes-len ref-wire && bytes-eq fast-wire ref-wire
+                let seal-match = wire-nat == len ref-wire && bytes-eq fast-wire ref-wire
                 -- Open the exact wire record back in-place via Fast
                 opened <- tls-fast-record-open-in-place-tls12 k seq-u rec-addr wire-len
                 let open-ok = (tls-fast-record-ok opened
                       && eq-u8 (tls-fast-record-type opened) 23
                       && eq-u32 (tls-fast-record-len opened) plen-u32)
-                let out-pt = bytes-new plen
+                let out-pt = new plen
                 _ <- copy-dma-to-bytes (tls-fast-record-addr opened) out-pt 0 plen
                 let pt-match = bytes-eq out-pt payload
                 -- Cross-open Fast wire using Crypto.Tls reference decoder
@@ -95,7 +96,7 @@
       Ok cert ->
         let cli-cfg = tls-config-with-now valid-now (tls-config-with-roots (pool-from-pem ec-root) (tls-config-with-server-name "ecdsa.test" tls-config-client-default)) in
         let srv-cfg = tls-config-with-cipher-suites [want-suite] (tls-config-with-versions [Tls12] (tls-config-with-certificate cert tls-config-server-default)) in
-        case (tls-client-start cli-cfg (sha256-sum (string-to-bytes "ho-c12")), tls-server-new srv-cfg (sha256-sum (string-to-bytes "ho-s12"))) of
+        case (tls-client-start cli-cfg (sha256-sum (to-bytes "ho-c12")), tls-server-new srv-cfg (sha256-sum (to-bytes "ho-s12"))) of
           (Ok (cli0, ch), Ok srv0) ->
             case drive-hs cli0 srv0 ch 12 of
               Err _ -> False
@@ -116,14 +117,14 @@
                         let fver-ok = eq-u8 fv-cli 1 && eq-u8 fv-srv 1
                         buf-dma <- engine-dma-alloc 32768 4096
                         let rec-addr = wrapping-u64-to-i64 buf-dma
-                        let msg = bytes-repeat 64 (string-to-bytes "TLS12-FAST-0SPILL!")
-                        let mlen = bytes-len msg
+                        let msg = bytes-repeat 64 (to-bytes "TLS12-FAST-0SPILL!")
+                        let mlen = len msg
                         let hdr-len = tls-fast-tls12-header-len (tls-fast-conn-tx-key fcli)
                         _ <- copy-bytes-to-dma msg 0 (wrapping-add-i64 rec-addr (u32-to-i64 hdr-len)) mlen
-                        wlen <- http-server-tls-seal-record fcli rec-addr (wrapping-i64-to-u32 (bytes-len-i64 msg)) 23
+                        wlen <- http-server-tls-seal-record fcli rec-addr (wrapping-i64-to-u32 (len-i64 msg)) 23
                         -- Exercise public server adapters in both directions over TLS 1.2.
                         rec <- http-server-tls-open-record fsrv rec-addr wlen
-                        let got = bytes-new (u32-to-nat (tls-fast-record-len rec))
+                        let got = new (u32-to-nat (tls-fast-record-len rec))
                         _ <- copy-dma-to-bytes (tls-fast-record-addr rec) got 0 (u32-to-nat (tls-fast-record-len rec))
                         let ok = ver-ok && fver-ok && tls-fast-record-ok rec && bytes-eq got msg
                         _ <- engine-dma-free buf-dma 32768
@@ -135,15 +136,15 @@
 
   main: [IO, MVar] Int
   main _ = do
-    let k16 = bytes-from-u8s [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let k16 = from-u8s [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     let k32 = bytes-concat [k16, k16]
-    let iv4 = bytes-from-u8s [0xaa, 0xbb, 0xcc, 0xdd]
-    let iv12 = bytes-from-u8s [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b]
-    let p0 = bytes-new 0
-    let p1 = string-to-bytes "A"
-    let p13 = string-to-bytes "hello-tls-1.2"
-    let p257 = bytes-concat [bytes-repeat 16 (string-to-bytes "0123456789abcdef"), string-to-bytes "!"]
-    let p4096 = bytes-repeat 256 (string-to-bytes "0123456789abcdef")
+    let iv4 = from-u8s [0xaa, 0xbb, 0xcc, 0xdd]
+    let iv12 = from-u8s [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b]
+    let p0 = new 0
+    let p1 = to-bytes "A"
+    let p13 = to-bytes "hello-tls-1.2"
+    let p257 = bytes-concat [bytes-repeat 16 (to-bytes "0123456789abcdef"), to-bytes "!"]
+    let p4096 = bytes-repeat 256 (to-bytes "0123456789abcdef")
     r0 <- check-parity-case TlsEcdheEcdsaWithAes128GcmSha256 k16 iv4 0 0 p0
     r1 <- check-parity-case TlsEcdheEcdsaWithAes128GcmSha256 k16 iv4 1 1 p1
     r2 <- check-parity-case TlsEcdheEcdsaWithAes128GcmSha256 k16 iv4 7 7 p257

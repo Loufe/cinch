@@ -1439,10 +1439,10 @@ impl Checker {
         expected: Option<&Ty>,
         span: ast::Span,
     ) -> Result<(ECore, Ty)> {
-        let prelude = self.prelude_module.clone();
+        let home = if map { "data/from-map" } else { "data/from-list" };
         let method = if map { "from-map" } else { "from-list" };
         let minfo = self
-            .lookup_value(Some(&prelude), method)
+            .lookup_home_value(home, method)
             .map_err(|e| Error::at(span, e.message))?;
         let (mcore, mty) = self.value_use(&minfo, span, env)?;
         let mut cores: Vec<ECore> = Vec::new();
@@ -1482,10 +1482,10 @@ impl Checker {
         };
         let list_ty = Ty::Adt(crate::known::LIST.into(), vec![elem.clone()]);
         let nil = self
-            .lookup_value(Some(&prelude), "Nil")
+            .lookup_home_value("data/core", "Nil")
             .map_err(|e| Error::at(span, e.message))?;
         let cons = self
-            .lookup_value(Some(&prelude), "Cons")
+            .lookup_home_value("data/core", "Cons")
             .map_err(|e| Error::at(span, e.message))?;
         let (mut core, nil_ty) = self.value_use(&nil, span, env)?;
         self.uni
@@ -1549,14 +1549,13 @@ impl Checker {
         expected: Option<&Ty>,
         span: ast::Span,
     ) -> Result<(ECore, Ty)> {
-        let prelude = self.prelude_module.clone();
         let method = if step.is_some() {
-            "enum-from-then-to"
+            "from-then-to"
         } else {
-            "enum-from-to"
+            "from-to"
         };
         let einfo = self
-            .lookup_value(Some(&prelude), method)
+            .lookup_home_value("data/enum", method)
             .map_err(|e| Error::at(span, e.message))?;
         let (ecore, ety) = self.value_use(&einfo, span, env)?;
         let a = self.uni.fresh();
@@ -1581,7 +1580,7 @@ impl Checker {
         // The P19 expected-type boundary: `from-list` at the expected
         // type's `FromList c e` instance.
         let minfo = self
-            .lookup_value(Some(&prelude), "from-list")
+            .lookup_home_value("data/from-list", "from-list")
             .map_err(|e| Error::at(span, e.message))?;
         let (mcore, mty) = self.value_use(&minfo, span, env)?;
         let result = match expected {
@@ -8030,8 +8029,8 @@ impl Checker {
             return None;
         }
         match (value.module.as_str(), value.name.as_str(), arity) {
-            ("data/machine", "is-finite-f64" | "is-finite-f32", 1) => Some("is-finite"),
-            ("data/machine", "is-na-nf64" | "is-na-nf32", 1)
+            ("data/machine", "is-finite-f64" | "is-finite-f32" | "is-f64" | "is-f32", 1) => Some("is-finite"),
+            ("data/machine", "is-na-nf64" | "is-na-nf32" | "is-nf64" | "is-nf32", 1)
             | ("data/float", "is-nan-f64", 1) => Some("is-nan"),
             ("data/machine", "feq-f64" | "feq-f32", 2) => Some("feq"),
             ("data/machine", "fne-f64" | "fne-f32", 2) => Some("fne"),
@@ -10499,8 +10498,8 @@ impl Checker {
                             other => Err(Error::at(
                                 term.span(),
                                 crate::diagnostic!(
-                                    "`{}` has type {}, which is not a proposition",
-                                    p.name.text, other
+                                    "`{}` has type {}, which is not a proposition (proof obligation {})",
+                                    p.name.text, other, prop
                                 ),
                             )),
                         };
@@ -15310,9 +15309,9 @@ impl Checker {
                             return Some(self.reduce_idx_fuel(&ITerm::Force(Box::new(inner)), fuel - 1));
                         }
                         let exact_prim = match p.name.text.as_str() {
-                            "nat-add" | "int-add" => Some(IdxOp::Add),
-                            "nat-sub" | "int-sub" => Some(IdxOp::Sub),
-                            "nat-mul" | "int-mul" => Some(IdxOp::Mul),
+                            "nat-add" | "int-add" | "add" => Some(IdxOp::Add),
+                            "nat-sub" | "int-sub" | "sub" => Some(IdxOp::Sub),
+                            "nat-mul" | "int-mul" | "mul" => Some(IdxOp::Mul),
                             _ => None,
                         };
                         if let (Some(opc), 2) = (exact_prim, args.len()) {

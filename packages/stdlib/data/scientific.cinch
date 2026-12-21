@@ -5,15 +5,17 @@
 -- (`VNumber`) so JSON numbers preserve exact precision without lossy float conversion and
 -- support safe bounded integer conversions with exponent-explosion guards.
 
+import data/nat as nat
+import data/int as int
 import data/bool
 import data/bytes
 import data/bytes-builder (BytesBuilder, bb-with-capacity, bb-push-u8, bb-push-bytes, bb-push-i64-dec, bb-finish)
-import data/int
+import data/int hiding (neg, cmp)
 import data/machine
-import data/nat
-import data/option
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list)
 import data/ordering
-import data/string
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import data/wide
 import relation/eq
 import relation/ord
@@ -55,29 +57,29 @@ base10-exponent s = case s of
 
 -- | Compute `10^k` as an arbitrary-precision `Int`.
 int-pow10: Nat -> Int
-int-pow10 k = int-pow10-acc k (int-from-i64 10) (int-from-i64 1)
+int-pow10 k = int-pow10-acc k (from-i64 10) (from-i64 1)
 
 int-pow10-acc: Nat -> Int -> Int -> Int
 int-pow10-acc k base acc =
   if k == 0 then acc
   else
-    let half = nat-div k 2 in
-    let odd = nat-rem k 2 in
-    let next-acc = if odd == 1 then int-mul acc base else acc in
-    int-pow10-acc half (int-mul base base) next-acc
+    let half = nat/div k 2 in
+    let odd = nat/rem k 2 in
+    let next-acc = if odd == 1 then mul acc base else acc in
+    int-pow10-acc half (mul base base) next-acc
 
 -- | Strip trailing factors of 10 from the coefficient; zero normalizes to `Scientific 0 0`.
 normalize-scientific: Scientific -> Scientific
 normalize-scientific s = case s of
   Scientific c e ->
-    if eq-i64 (int-cmp c 0) 0 then Scientific 0 0
+    if eq-i64 (int/cmp c 0) 0 then Scientific 0 0
     else normalize-loop c e
 
 normalize-loop: Int -> I64 -> Scientific
 normalize-loop c e =
-  if eq-i64 (int-cmp (int-rem c 10) 0) 0 then
+  if eq-i64 (int/cmp (rem c 10) 0) 0 then
     case checked-add-i64 e 1 of
-      Some next-e -> normalize-loop (int-div c 10) next-e
+      Some next-e -> normalize-loop (div c 10) next-e
       None -> Scientific c e
   else Scientific c e
 
@@ -89,23 +91,23 @@ scientific-compare a b =
   case na of
     Scientific ca ea -> case nb of
       Scientific cb eb ->
-        let sa = int-cmp ca 0 in
-        let sb = int-cmp cb 0 in
+        let sa = int/cmp ca 0 in
+        let sb = int/cmp cb 0 in
         if lt-i64 sa sb then LT
         else if gt-i64 sa sb then GT
         else if eq-i64 sa 0 then EQ
         else if eq-i64 ea eb then
-          let cmp = int-cmp ca cb in
+          let cmp = int/cmp ca cb in
           if lt-i64 cmp 0 then LT else if gt-i64 cmp 0 then GT else EQ
         else
           -- Same non-zero sign, different exponents. Compare magnitude orders first
           -- so huge exponents never materialize giant powers of 10.
           let neg = lt-i64 sa 0 in
-          let abs-a = if neg then int-neg ca else ca in
-          let abs-b = if neg then int-neg cb else cb in
-          let mag-a = int-add (int-from-i64 ea) (nat-to-int (int-digit-count abs-a)) in
-          let mag-b = int-add (int-from-i64 eb) (nat-to-int (int-digit-count abs-b)) in
-          let mcmp = int-cmp mag-a mag-b in
+          let abs-a = if neg then int/neg ca else ca in
+          let abs-b = if neg then int/neg cb else cb in
+          let mag-a = add (from-i64 ea) (to-int (int-digit-count abs-a)) in
+          let mag-b = add (from-i64 eb) (to-int (int-digit-count abs-b)) in
+          let mcmp = int/cmp mag-a mag-b in
           if ne-i64 mcmp 0 then
             let ord = if lt-i64 mcmp 0 then LT else GT in
             if neg then flip-ord ord else ord
@@ -115,15 +117,15 @@ scientific-compare a b =
               if gt-i64 ea eb then
                 case checked-sub-i64 ea eb of
                   Some d | 0 <= d ->
-                    let scaled = int-mul abs-a (int-pow10 (nat-from-i64 d)) in
-                    let c = int-cmp scaled abs-b in
+                    let scaled = mul abs-a (int-pow10 (nat/from-i64 d)) in
+                    let c = int/cmp scaled abs-b in
                     if lt-i64 c 0 then LT else if gt-i64 c 0 then GT else EQ
                   _ -> GT
               else
                 case checked-sub-i64 eb ea of
                   Some d | 0 <= d ->
-                    let scaled = int-mul abs-b (int-pow10 (nat-from-i64 d)) in
-                    let c = int-cmp abs-a scaled in
+                    let scaled = mul abs-b (int-pow10 (nat/from-i64 d)) in
+                    let c = int/cmp abs-a scaled in
                     if lt-i64 c 0 then LT else if gt-i64 c 0 then GT else EQ
                   _ -> LT) in
             if neg then flip-ord ord else ord
@@ -136,13 +138,13 @@ flip-ord o = case o of
 
 int-digit-count: Int -> Nat
 int-digit-count n =
-  if lt-i64 (int-cmp n 0) 0 then int-digit-count-pos (int-neg n) 1
+  if lt-i64 (int/cmp n 0) 0 then int-digit-count-pos (int/neg n) 1
   else int-digit-count-pos n 1
 
 #[diverges]
 int-digit-count-pos: Int -> Nat -> Nat
 int-digit-count-pos n acc =
-  if ge-i64 (int-cmp n 10) 0 then int-digit-count-pos (int-div n 10) (acc + 1)
+  if ge-i64 (int/cmp n 10) 0 then int-digit-count-pos (div n 10) (acc + 1)
   else acc
 
 instance Eq_Scientific: Eq Scientific
@@ -179,34 +181,34 @@ scientific-from-int: Int -> Scientific
 scientific-from-int n = Scientific n 0
 
 scientific-from-nat: Nat -> Scientific
-scientific-from-nat n = Scientific (nat-to-int n) 0
+scientific-from-nat n = Scientific (to-int n) 0
 
 scientific-from-i8: I8 -> Scientific
-scientific-from-i8 n = Scientific (int-from-i64 (i8-to-i64 n)) 0
+scientific-from-i8 n = Scientific (from-i64 (i8-to-i64 n)) 0
 
 scientific-from-i16: I16 -> Scientific
-scientific-from-i16 n = Scientific (int-from-i64 (i16-to-i64 n)) 0
+scientific-from-i16 n = Scientific (from-i64 (i16-to-i64 n)) 0
 
 scientific-from-i32: I32 -> Scientific
-scientific-from-i32 n = Scientific (int-from-i64 (i32-to-i64 n)) 0
+scientific-from-i32 n = Scientific (from-i64 (i32-to-i64 n)) 0
 
 scientific-from-i64: I64 -> Scientific
-scientific-from-i64 n = Scientific (int-from-i64 n) 0
+scientific-from-i64 n = Scientific (from-i64 n) 0
 
 scientific-from-i128: I128 -> Scientific
 scientific-from-i128 n = Scientific (int-from-i128 n) 0
 
 scientific-from-isize: Isize -> Scientific
-scientific-from-isize n = Scientific (int-from-i64 (isize-to-i64 n)) 0
+scientific-from-isize n = Scientific (from-i64 (isize-to-i64 n)) 0
 
 scientific-from-u8: U8 -> Scientific
-scientific-from-u8 n = Scientific (int-from-i64 (u8-to-i64 n)) 0
+scientific-from-u8 n = Scientific (from-i64 (u8-to-i64 n)) 0
 
 scientific-from-u16: U16 -> Scientific
-scientific-from-u16 n = Scientific (int-from-i64 (u16-to-i64 n)) 0
+scientific-from-u16 n = Scientific (from-i64 (u16-to-i64 n)) 0
 
 scientific-from-u32: U32 -> Scientific
-scientific-from-u32 n = Scientific (int-from-i64 (u32-to-i64 n)) 0
+scientific-from-u32 n = Scientific (from-i64 (u32-to-i64 n)) 0
 
 scientific-from-u64: U64 -> Scientific
 scientific-from-u64 n = Scientific (int-from-u128 (u64-to-u128 n)) 0
@@ -220,13 +222,13 @@ scientific-from-usize n = Scientific (int-from-u128 (u64-to-u128 (usize-to-u64 n
 -- | Convert a finite `F64` to its exact shortest decimal `Scientific`; `None` for NaN/Inf.
 scientific-from-f64: F64 -> Option Scientific
 scientific-from-f64 f =
-  if is-na-nf64 f || is-infinite-f64 f then None
+  if is-nf64 f || is-infinite-f64 f then None
   else scientific-from-bytes (sci-f64-to-decimal f)
 
 -- | Convert a finite `F32` to `Scientific`; `None` for NaN/Inf.
 scientific-from-f32: F32 -> Option Scientific
 scientific-from-f32 f =
-  if is-na-nf32 f || is-infinite-f32 f then None
+  if is-nf32 f || is-infinite-f32 f then None
   else scientific-from-f64 (f32-to-f64 f)
 
 -- ---------------------------------------------------------------------------
@@ -242,9 +244,9 @@ max-int-exponent = 1024
 scientific-to-int: Scientific -> Option Int
 scientific-to-int s = case normalize-scientific s of
   Scientific c e ->
-    if eq-i64 (int-cmp c 0) 0 then Some 0
+    if eq-i64 (int/cmp c 0) 0 then Some 0
     else if 0 <= e && le-i64 e max-int-exponent then
-      Some (int-mul c (int-pow10 (nat-from-i64 e)))
+      Some (mul c (int-pow10 (nat/from-i64 e)))
     else None
 
 -- | Convert to an exact non-negative `Nat`.
@@ -252,22 +254,22 @@ scientific-to-nat: Scientific -> Option Nat
 scientific-to-nat s = case scientific-to-int s of
   None -> None
   Some n ->
-    if 0 <= n then Some (nat-from-int n)
+    if 0 <= n then Some (from-int n)
     else None
 
 -- | Bounded integer conversion helper: avoids materializing exponents > 40 (more than U128's 39 digits).
 scientific-to-bounded-int: Scientific -> Option Int
 scientific-to-bounded-int s = case normalize-scientific s of
   Scientific c e ->
-    if eq-i64 (int-cmp c 0) 0 then Some 0
+    if eq-i64 (int/cmp c 0) 0 then Some 0
     else if 0 <= e && le-i64 e 40 then
-      Some (int-mul c (int-pow10 (nat-from-i64 e)))
+      Some (mul c (int-pow10 (nat/from-i64 e)))
     else None
 
 scientific-to-i64: Scientific -> Option I64
 scientific-to-i64 s = case scientific-to-bounded-int s of
   None -> None
-  Some n -> checked-int-to-i64 n
+  Some n -> checked-to-i64 n
 
 scientific-to-i8: Scientific -> Option I8
 scientific-to-i8 s = case scientific-to-i64 s of
@@ -341,22 +343,22 @@ scientific-to-f32 s = f64-to-f32 (scientific-to-f64 s)
 -- ---------------------------------------------------------------------------
 
 scientific-from-string: String -> Option Scientific
-scientific-from-string s = scientific-from-bytes (string-to-bytes s)
+scientific-from-string s = scientific-from-bytes (to-bytes s)
 
 scientific-from-bytes: Bytes -> Option Scientific
 scientific-from-bytes raw =
-  if bytes-len raw == 0 then None
+  if len raw == 0 then None
   else
-    let neg = bytes-get raw 0 == 45 in
+    let neg = get raw 0 == 45 in
     let start = if neg then 1 else 0 in
-    if start < bytes-len raw then
-      let first = bytes-get raw start in
+    if start < len raw then
+      let first = get raw start in
       if first == 48 then
         let after0 = start + 1 in
-        if after0 < bytes-len raw && is-ascii-digit (bytes-get raw after0) then None
+        if after0 < len raw && is-ascii-digit (get raw after0) then None
         else parse-sci-frac raw after0 neg 0
       else if first >= 49 && first <= 57 then
-        parse-sci-int raw (start + 1) neg (nat-to-int (first - 48))
+        parse-sci-int raw (start + 1) neg (to-int (first - 48))
       else None
     else None
 
@@ -365,58 +367,58 @@ is-ascii-digit b = b >= 48 && b <= 57
 
 parse-sci-int: Bytes -> Nat -> Bool -> Int -> Option Scientific
 parse-sci-int raw i neg acc =
-  if i < bytes-len raw then
-    let b = bytes-get raw i in
+  if i < len raw then
+    let b = get raw i in
     if b >= 48 && b <= 57 then
-      parse-sci-int raw (i + 1) neg (int-add (int-mul acc 10) (nat-to-int (b - 48)))
+      parse-sci-int raw (i + 1) neg (add (mul acc 10) (to-int (b - 48)))
     else parse-sci-frac raw i neg acc
-  else Some (Scientific (if neg then int-neg acc else acc) 0)
+  else Some (Scientific (if neg then int/neg acc else acc) 0)
 
 parse-sci-frac: Bytes -> Nat -> Bool -> Int -> Option Scientific
 parse-sci-frac raw i neg coeff =
-  if i < bytes-len raw && bytes-get raw i == 46 then
+  if i < len raw && get raw i == 46 then
     let start = i + 1 in
-    if start < bytes-len raw && is-ascii-digit (bytes-get raw start) then
+    if start < len raw && is-ascii-digit (get raw start) then
       parse-sci-frac-digits raw start neg coeff 0
     else None
   else parse-sci-exp raw i neg coeff 0
 
 parse-sci-frac-digits: Bytes -> Nat -> Bool -> Int -> I64 -> Option Scientific
 parse-sci-frac-digits raw i neg coeff fexp =
-  if i < bytes-len raw then
-    let b = bytes-get raw i in
+  if i < len raw then
+    let b = get raw i in
     if b >= 48 && b <= 57 then
       case checked-sub-i64 fexp 1 of
         Some next-exp ->
-          parse-sci-frac-digits raw (i + 1) neg (int-add (int-mul coeff 10) (nat-to-int (b - 48))) next-exp
+          parse-sci-frac-digits raw (i + 1) neg (add (mul coeff 10) (to-int (b - 48))) next-exp
         None -> None
     else parse-sci-exp raw i neg coeff fexp
-  else Some (Scientific (if neg then int-neg coeff else coeff) fexp)
+  else Some (Scientific (if neg then int/neg coeff else coeff) fexp)
 
 parse-sci-exp: Bytes -> Nat -> Bool -> Int -> I64 -> Option Scientific
 parse-sci-exp raw i neg coeff fexp =
-  if i < bytes-len raw then
-    let b = bytes-get raw i in
+  if i < len raw then
+    let b = get raw i in
     if b == 101 || b == 69 then
       let i1 = i + 1 in
-      if i1 < bytes-len raw then
-        let sb = bytes-get raw i1 in
+      if i1 < len raw then
+        let sb = get raw i1 in
         let eneg = sb == 45 in
         let i2 = if sb == 43 || sb == 45 then i1 + 1 else i1 in
-        if i2 < bytes-len raw && is-ascii-digit (bytes-get raw i2) then
+        if i2 < len raw && is-ascii-digit (get raw i2) then
           parse-sci-exp-digits raw i2 neg coeff fexp eneg 0
         else None
       else None
     else None
   else
-    Some (Scientific (if neg then int-neg coeff else coeff) fexp)
+    Some (Scientific (if neg then int/neg coeff else coeff) fexp)
 
 parse-sci-exp-digits: Bytes -> Nat -> Bool -> Int -> I64 -> Bool -> I64 -> Option Scientific
 parse-sci-exp-digits raw i neg coeff fexp eneg acc =
-  if i < bytes-len raw then
-    let b = bytes-get raw i in
+  if i < len raw then
+    let b = get raw i in
     if b >= 48 && b <= 57 then
-      let digit = nat-to-i64 (b - 48) in
+      let digit = nat/to-i64 (b - 48) in
       -- Clamp huge exponents cleanly at I64 bounds while rejecting malformed trailing bytes.
       let next-acc = (if gt-i64 acc 900000000000000000 then acc else wrapping-add-i64 (wrapping-mul-i64 acc 10) digit) in
       parse-sci-exp-digits raw (i + 1) neg coeff fexp eneg next-acc
@@ -424,7 +426,7 @@ parse-sci-exp-digits raw i neg coeff fexp eneg acc =
   else
     let signed-exp = if eneg then wrapping-neg-i64 acc else acc in
     let total-exp = saturating-add-i64 fexp signed-exp in
-    Some (Scientific (if neg then int-neg coeff else coeff) total-exp)
+    Some (Scientific (if neg then int/neg coeff else coeff) total-exp)
 
 -- ---------------------------------------------------------------------------
 -- Fast `%1`-linear serialization into `BytesBuilder`.
@@ -432,15 +434,15 @@ parse-sci-exp-digits raw i neg coeff fexp eneg acc =
 
 scientific-to-string: Scientific -> String
 scientific-to-string s =
-  case string-from-bytes (bb-finish (scientific-push-bytes s (bb-with-capacity 32))) of
+  case from-bytes (bb-finish (scientific-push-bytes s (bb-with-capacity 32))) of
     Some str -> str
     None -> "0"
 
 push-int-dec: Int -> BytesBuilder %1 -> BytesBuilder
 push-int-dec n b =
-  case checked-int-to-i64 n of
+  case checked-to-i64 n of
     Some i -> bb-push-i64-dec b i
-    None -> bb-push-bytes b (string-to-bytes (int-to-string n))
+    None -> bb-push-bytes b (to-bytes (int-to-string n))
 
 push-zeros: Nat -> BytesBuilder %1 -> BytesBuilder
 push-zeros count b =
@@ -452,21 +454,21 @@ push-zeros count b =
 scientific-push-bytes: Scientific -> BytesBuilder %1 -> BytesBuilder
 scientific-push-bytes s b = case s of
   Scientific c e ->
-    if eq-i64 (int-cmp c 0) 0 then bb-push-u8 b 48
+    if eq-i64 (int/cmp c 0) 0 then bb-push-u8 b 48
     else if eq-i64 e 0 then push-int-dec c b
     else
-      let neg = lt-i64 (int-cmp c 0) 0 in
+      let neg = lt-i64 (int/cmp c 0) 0 in
       let b1 = if neg then bb-push-u8 b 45 else b in
-      let abs-c = if neg then int-neg c else c in
-      let digits = string-to-bytes (int-to-string abs-c) in
-      let dlen = bytes-len digits in
+      let abs-c = if neg then int/neg c else c in
+      let digits = to-bytes (int-to-string abs-c) in
+      let dlen = len digits in
       -- Use fixed decimal when exponent is small and won't bloat output (`-6 <= e <= 16`).
       if 0 <= e && le-i64 e 16 then
-        push-zeros (nat-from-i64 e) (bb-push-bytes b1 digits)
+        push-zeros (nat/from-i64 e) (bb-push-bytes b1 digits)
       else if lt-i64 e 0 && ge-i64 e (-6) then
         case checked-sub-i64 0 e of
           Some pos | 0 <= pos ->
-            let frac-places = nat-from-i64 pos in
+            let frac-places = nat/from-i64 pos in
             if frac-places < dlen then
               let int-len = dlen - frac-places in
               push-slice-bytes digits int-len dlen
@@ -479,7 +481,7 @@ scientific-push-bytes s b = case s of
           _ -> bb-push-i64-dec (bb-push-u8 (bb-push-bytes b1 digits) 101) e
       else if dlen > 1 then
         -- Scientific notation: `d.ddddeE`.
-        let adj-exp = saturating-add-i64 e (nat-to-i64 (dlen - 1)) in
+        let adj-exp = saturating-add-i64 e (nat/to-i64 (dlen - 1)) in
         let b2 = push-slice-bytes digits 1 dlen (bb-push-u8 (push-slice-bytes digits 0 1 b1) 46) in
         bb-push-i64-dec (bb-push-u8 b2 101) adj-exp
       else
@@ -488,12 +490,12 @@ scientific-push-bytes s b = case s of
 
 push-slice-bytes: Bytes -> Nat -> Nat -> BytesBuilder %1 -> BytesBuilder
 push-slice-bytes src start end b =
-  if start < end && end <= bytes-len src then
+  if start < end && end <= len src then
     push-slice-loop src start end b
   else b
 
 push-slice-loop: Bytes -> Nat -> Nat -> BytesBuilder %1 -> BytesBuilder
 push-slice-loop src i end b =
-  if i < end && i < bytes-len src then
-    push-slice-loop src (i + 1) end (bb-push-u8 b (bytes-get-u8 src i))
+  if i < end && i < len src then
+    push-slice-loop src (i + 1) end (bb-push-u8 b (get-u8 src i))
   else b

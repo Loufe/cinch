@@ -1,17 +1,18 @@
 
+import data/int as int
 import data/bool
 import data/bytes
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/reactor/darwin
 import engine/ring/spsc
 import engine/runtime
 import engine/types
 import prim/atomic
-import prim/sys/io/darwin
+import prim/sys/io/darwin hiding (is-err, errno)
 import store/wal/format
 import store/wal/engine
 import stream/log/partition
@@ -164,7 +165,7 @@ accept-and-sendfile-loop ws b part0 lfd peer-raw sent-so-far total-want coord =
     if ge-i32 cur-peer 0 && lt-u64 sent-so-far total-want then do
         sf <- partition-fetch-sendfile-fd-darwin part0 (fd-of cur-peer) 0 sent-so-far (wrapping-sub-u64 total-want sent-so-far)
         let next-sent = if eq-u32 sf.sfr-status part-status-ok && gt-i64 sf.sfr-sent-bytes 0 then wrapping-add-u64 sent-so-far (wrapping-i64-to-u64 sf.sfr-sent-bytes) else sent-so-far
-        _mark <- if ge-u64 next-sent total-want then atomic-store-release-i64 (wrapping-add-i64 coord 104) 1
+        _mark <- if ge-u64 next-sent total-want then store-release-i64 (wrapping-add-i64 coord 104) 1
           else ()
         _p <- cpu-pause
         accept-and-sendfile-loop ws b part0 lfd cur-peer next-sent total-want coord
@@ -189,7 +190,7 @@ id-opt-part o = o
 open-part: U32 -> String -> [IO, MVar] Option LogPartition
 open-part pid path-str =
   let flags = wrapping-i64-to-i32 (bit-or-i64 (bit-or-i64 o-rdwr o-creat) o-trunc) in
-  case darwin-open-direct (string-to-bytes path-str) flags of
+  case darwin-open-direct (to-bytes path-str) flags of
     Err _ -> id-opt-part None
     Ok fd ->
       case partition-new pid fd 524288 32768 512 4096 1 of
@@ -237,7 +238,7 @@ worker-entry slot-addr = do
                 True ->
                   case open-part 0 "__PART0_PATH__" of
                     None -> do
-                      _e <- atomic-store-release-i64 (wrapping-add-i64 coord 56) (-10)
+                      _e <- store-release-i64 (wrapping-add-i64 coord 56) (-10)
                       _r <- runtime-boot-mark-ready slot-addr
                       _fw <- engine-dma-free work-dma 32768
                       _db <- broker-destroy b0
@@ -246,7 +247,7 @@ worker-entry slot-addr = do
                     Some p0 ->
                       case open-part 2 "__PART2_PATH__" of
                         None -> do
-                          _e <- atomic-store-release-i64 (wrapping-add-i64 coord 56) (-11)
+                          _e <- store-release-i64 (wrapping-add-i64 coord 56) (-11)
                           _r <- runtime-boot-mark-ready slot-addr
                           fd0 <- partition-active-fd p0
                           _dp0 <- partition-destroy p0
@@ -262,7 +263,7 @@ worker-entry slot-addr = do
                           b2 <- broker-register-partition b1 p2
                           case darwin-tcp-listen-reuseport 0 32 of
                             Err _ -> do
-                              _e <- atomic-store-release-i64 (wrapping-add-i64 coord 56) (-12)
+                              _e <- store-release-i64 (wrapping-add-i64 coord 56) (-12)
                               _r <- runtime-boot-mark-ready slot-addr
                               _dp2 <- partition-destroy p2
                               _c2 <- darwin-close-fd fd2
@@ -273,7 +274,7 @@ worker-entry slot-addr = do
                               _dw <- worker-state-destroy ws
                               -12
                             Ok (lfd, port) -> do
-                              _sp <- atomic-store-release-i64 (wrapping-add-i64 coord 40) (u16-to-i64 port)
+                              _sp <- store-release-i64 (wrapping-add-i64 coord 40) (u16-to-i64 port)
                               _rdy <- runtime-boot-mark-ready slot-addr
                               -- Run 64 end-to-end PRODUCE -> FETCH -> COMMIT_OFFSET wire cycles across all 4 partitions!
                               ok-w0 <- run-core0-workload b2 kbuf vbuf rx-buf tx-buf lat-arr 0 64
@@ -290,12 +291,12 @@ worker-entry slot-addr = do
                               p50 <- raw-load-u64 (wrapping-add-i64 lat-arr (wrapping-shl-i64 32 3))
                               p99 <- raw-load-u64 (wrapping-add-i64 lat-arr (wrapping-shl-i64 62 3))
                               pmax <- raw-load-u64 (wrapping-add-i64 lat-arr (wrapping-shl-i64 63 3))
-                              _l0 <- atomic-store-release-i64 (wrapping-add-i64 coord 80) (wrapping-u64-to-i64 p50)
-                              _l1 <- atomic-store-release-i64 (wrapping-add-i64 coord 88) (wrapping-u64-to-i64 p99)
-                              _l2 <- atomic-store-release-i64 (wrapping-add-i64 coord 96) (wrapping-u64-to-i64 pmax)
-                              _e1 <- if not (ok-w0 && ok-meta && ok-co) then atomic-store-release-i64 (wrapping-add-i64 coord 56) (-13)
+                              _l0 <- store-release-i64 (wrapping-add-i64 coord 80) (wrapping-u64-to-i64 p50)
+                              _l1 <- store-release-i64 (wrapping-add-i64 coord 88) (wrapping-u64-to-i64 p99)
+                              _l2 <- store-release-i64 (wrapping-add-i64 coord 96) (wrapping-u64-to-i64 pmax)
+                              _e1 <- if not (ok-w0 && ok-meta && ok-co) then store-release-i64 (wrapping-add-i64 coord 56) (-13)
                                 else ()
-                              _d1 <- atomic-fetch-add-acqrel-i64 (wrapping-add-i64 coord 48) 1
+                              _d1 <- fetch-add-acqrel-i64 (wrapping-add-i64 coord 48) 1
                               -- Wait until Core 1 finishes phase 1 so Partition 0's durable-end is stable for sendfile!
                               _wait <- wait-peer-phase1 b2 (wrapping-add-i64 coord 48) 20000000
                               -- Stage one uncommitted record on Partition 0 to prove sendfile NEVER exposes it!
@@ -307,9 +308,9 @@ worker-entry slot-addr = do
                               sf-end <- partition-durable-end-pos p0
                               let sf-total = saturating-sub-u64 sf-end sf-start
                               p0-hwm-u <- partition-hwm p0
-                              _p0h <- atomic-store-release-i64 (wrapping-add-i64 coord 72) (wrapping-u64-to-i64 p0-hwm-u)
-                              _p0p <- atomic-store-release-i64 (wrapping-add-i64 coord 112) (wrapping-u64-to-i64 sf-start)
-                              _p0b <- atomic-store-release-i64 (wrapping-add-i64 coord 64) (wrapping-u64-to-i64 sf-total)
+                              _p0h <- store-release-i64 (wrapping-add-i64 coord 72) (wrapping-u64-to-i64 p0-hwm-u)
+                              _p0p <- store-release-i64 (wrapping-add-i64 coord 112) (wrapping-u64-to-i64 sf-start)
+                              _p0b <- store-release-i64 (wrapping-add-i64 coord 64) (wrapping-u64-to-i64 sf-total)
                               last-peer <- accept-and-sendfile-loop ws b2 p0 lfd (-1) 0 sf-total coord
                               _cp <- if ge-i32 last-peer 0 then darwin-close-fd (fd-of last-peer)
                                 else IoOk
@@ -329,7 +330,7 @@ worker-entry slot-addr = do
                 False ->
                   case open-part 1 "__PART1_PATH__" of
                     None -> do
-                      _e <- atomic-store-release-i64 (wrapping-add-i64 coord 56) (-20)
+                      _e <- store-release-i64 (wrapping-add-i64 coord 56) (-20)
                       _r <- runtime-boot-mark-ready slot-addr
                       _fw <- engine-dma-free work-dma 32768
                       _db <- broker-destroy b0
@@ -338,7 +339,7 @@ worker-entry slot-addr = do
                     Some p1 ->
                       case open-part 3 "__PART3_PATH__" of
                         None -> do
-                          _e <- atomic-store-release-i64 (wrapping-add-i64 coord 56) (-21)
+                          _e <- store-release-i64 (wrapping-add-i64 coord 56) (-21)
                           _r <- runtime-boot-mark-ready slot-addr
                           fd1 <- partition-active-fd p1
                           _dp1 <- partition-destroy p1
@@ -354,9 +355,9 @@ worker-entry slot-addr = do
                           b2 <- broker-register-partition b1 p3
                           _rdy <- runtime-boot-mark-ready slot-addr
                           ok-w1 <- run-core1-workload b2 kbuf vbuf tx-buf 0 16
-                          _e1 <- if not ok-w1 then atomic-store-release-i64 (wrapping-add-i64 coord 56) (-22)
+                          _e1 <- if not ok-w1 then store-release-i64 (wrapping-add-i64 coord 56) (-22)
                             else ()
-                          _d1 <- atomic-fetch-add-acqrel-i64 (wrapping-add-i64 coord 48) 1
+                          _d1 <- fetch-add-acqrel-i64 (wrapping-add-i64 coord 48) 1
                           _pmp <- peer-pump-loop ws b2
                           ops-l <- broker-ops-local b2
                           ops-r <- broker-ops-remote b2
@@ -373,7 +374,7 @@ worker-entry slot-addr = do
 
 wait-peer-phase1: StreamBroker -> I64 -> U64 -> [IO, MVar] Unit
 wait-peer-phase1 b addr budget =
-  if ge-i64 (atomic-load-acquire-i64 addr) 2 || eq-u64 budget 0 then ()
+  if ge-i64 (load-acquire-i64 addr) 2 || eq-u64 budget 0 then ()
   else do
     _in <- broker-mesh-poll-inbox-darwin b 16
     _p <- cpu-pause
@@ -383,7 +384,7 @@ foreign export ccall "stream_broker_worker_entry" worker-entry: I64 -> [IO, MVar
 
 wait-atomic-gt: I64 -> I64 -> U64 -> [MVar] Bool
 wait-atomic-gt addr thresh rem =
-  if gt-i64 (atomic-load-acquire-i64 addr) thresh then True
+  if gt-i64 (load-acquire-i64 addr) thresh then True
   else if eq-u64 rem 0 then False
   else do
     _p <- cpu-pause
@@ -446,7 +447,7 @@ verify-live-sendfile-loopback port start-pos total-bytes expect-hwm = do
               rec-cnt <- verify-sendfile-wal-blocks rx-buf 0 total-bytes 1 wal-initial-chain-seed 0
               -- Read exact same bytes from disk and verify 100% byte-for-byte identity!
               let ro-flags = wrapping-i64-to-i32 o-rdonly
-              case darwin-open-direct (string-to-bytes "__PART0_PATH__") ro-flags of
+              case darwin-open-direct (to-bytes "__PART0_PATH__") ro-flags of
                 Err _ -> do
                   _f <- engine-dma-free dma (wrapping-mul-u64 rx-cap 2)
                   53
@@ -476,7 +477,7 @@ main = do
           _3 <- raw-store-u64 (wrapping-add-i64 coord 24) bxpool.bxp-slots-off
           _4 <- raw-store-u32 (wrapping-add-i64 coord 32) bxpool.bxp-cores
           _5 <- raw-store-u32 (wrapping-add-i64 coord 36) bxpool.bxp-slots-per-core
-          _fn <- atomic-fence-release
+          _fn <- fence-release
           let cfg = WorkerConfig 2 4096 8 32 32 32 256 2 16384 128 500000 coord
           clo-raw <- getStreamWorkerClo
           let clo = wrapping-i64-to-u64 clo-raw
@@ -491,38 +492,38 @@ main = do
                 else False
               sf-ready <- if p1-ok then wait-atomic-gt (wrapping-add-i64 coord 64) 0 100000000
                 else False
-              port-i <- atomic-load-acquire-i64 (wrapping-add-i64 coord 40)
-              sf-bytes <- atomic-load-acquire-i64 (wrapping-add-i64 coord 64)
-              p0-hwm <- atomic-load-acquire-i64 (wrapping-add-i64 coord 72)
-              p0-pos <- atomic-load-acquire-i64 (wrapping-add-i64 coord 112)
+              port-i <- load-acquire-i64 (wrapping-add-i64 coord 40)
+              sf-bytes <- load-acquire-i64 (wrapping-add-i64 coord 64)
+              p0-hwm <- load-acquire-i64 (wrapping-add-i64 coord 72)
+              p0-pos <- load-acquire-i64 (wrapping-add-i64 coord 112)
               sf-rc <- if sf-ready && gt-i64 port-i 0 && gt-i64 sf-bytes 0 then verify-live-sendfile-loopback (wrapping-i64-to-u16 port-i) (wrapping-i64-to-u64 p0-pos) (wrapping-i64-to-u64 sf-bytes) (wrapping-i64-to-u64 p0-hwm)
                 else 49
               _sh <- runtime-request-shutdown rt
               join-rc <- runtime-join-all rt
-              err-c <- atomic-load-acquire-i64 (wrapping-add-i64 coord 56)
-              p50-ns <- atomic-load-acquire-i64 (wrapping-add-i64 coord 80)
-              p99-ns <- atomic-load-acquire-i64 (wrapping-add-i64 coord 88)
-              max-ns <- atomic-load-acquire-i64 (wrapping-add-i64 coord 96)
+              err-c <- load-acquire-i64 (wrapping-add-i64 coord 56)
+              p50-ns <- load-acquire-i64 (wrapping-add-i64 coord 80)
+              p99-ns <- load-acquire-i64 (wrapping-add-i64 coord 88)
+              max-ns <- load-acquire-i64 (wrapping-add-i64 coord 96)
               ops0 <- runtime-worker-slot-user-out rt (core-id 0)
               ops1 <- runtime-worker-slot-user-out rt (core-id 1)
               let p50-us = wrapping-u64-to-i64 (div-u64 (wrapping-i64-to-u64 p50-ns) 1000)
               let p99-us = wrapping-u64-to-i64 (div-u64 (wrapping-i64-to-u64 p99-ns) 1000)
               let max-us = wrapping-u64-to-i64 (div-u64 (wrapping-i64-to-u64 max-ns) 1000)
-              let line0 = string-concat "stream-log-metrics: p50_us=" (show (int-from-i64 p50-us))
-              let line1 = string-concat line0 (string-concat " p99_us=" (show (int-from-i64 p99-us)))
-              let line2 = string-concat line1 (string-concat " max_us=" (show (int-from-i64 max-us)))
-              let line3 = string-concat line2 (string-concat " sendfile_bytes=" (show (int-from-i64 sf-bytes)))
-              let line4 = string-concat line3 (string-concat " p0_hwm=" (show (int-from-i64 p0-hwm)))
-              let line5 = string-concat line4 (string-concat " ops0=" (show (int-from-i64 ops0)))
-              let line6 = string-concat line5 (string-concat " ops1=" (string-concat (show (int-from-i64 ops1)) "\n"))
-              let out-b = string-to-bytes line6
-              _pr <- sys-held out-b (darwin-send-dma (fd-of 1) (bytes-data out-b) (wrapping-i64-to-u32 (bytes-len-i64 out-b)))
+              let line0 = concat "stream-log-metrics: p50_us=" (show (int/from-i64 p50-us))
+              let line1 = concat line0 (concat " p99_us=" (show (int/from-i64 p99-us)))
+              let line2 = concat line1 (concat " max_us=" (show (int/from-i64 max-us)))
+              let line3 = concat line2 (concat " sendfile_bytes=" (show (int/from-i64 sf-bytes)))
+              let line4 = concat line3 (concat " p0_hwm=" (show (int/from-i64 p0-hwm)))
+              let line5 = concat line4 (concat " ops0=" (show (int/from-i64 ops0)))
+              let line6 = concat line5 (concat " ops1=" (concat (show (int/from-i64 ops1)) "\n"))
+              let out-b = to-bytes line6
+              _pr <- held out-b (darwin-send-dma (fd-of 1) (bytes-data out-b) (wrapping-i64-to-u32 (len-i64 out-b)))
               _dr <- runtime-destroy rt
               _dx <- broker-xcore-pool-destroy bxpool
               _fc <- engine-dma-free coord-u 4096
               if not rdy then 4
                 else if not p1-ok || ne-i64 err-c 0 then 5
-                else if ne-u32 sf-rc 0 then int-from-i64 (u32-to-i64 sf-rc)
+                else if ne-u32 sf-rc 0 then int/from-i64 (u32-to-i64 sf-rc)
                 else if ne-i64 join-rc 0 then 6
                 else if lt-i64 p0-hwm 20 then 7
                 -- Assert sub-2 ms (2,000,000 ns) p99 produce-to-consume latency!

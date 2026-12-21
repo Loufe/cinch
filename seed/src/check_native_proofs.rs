@@ -147,7 +147,8 @@ impl Checker {
             .lookup_qualified_by_head(name)
             .or_else(|| self.lookup_qualified_by_prim_unit(name))?;
         if value.module == "data/string" && matches!(value.name.as_str(),
-            "string-length" | "string-byte-length" | "string-byte-length-i64") {
+            "string-length" | "string-byte-length" | "string-byte-length-i64"
+                | "length" | "byte-length" | "byte-length-i64") {
             return Some(false);
         }
         match &value.kind {

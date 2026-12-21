@@ -11571,7 +11571,8 @@ impl Checker {
             || value.is_some_and(|value| matches!(value.kind,
                 ValueKind::Prim(PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64 | BytesOp::Data)))
                 || (value.module == "data/string" && matches!(value.name.as_str(),
-                    "string-length" | "string-byte-length" | "string-byte-length-i64")));
+                    "string-length" | "string-byte-length" | "string-byte-length-i64"
+                        | "length" | "byte-length" | "byte-length-i64")));
         if immutable_measure { return false; }
         let takes_bytes = value.is_some_and(|value| {
             let mut ty = &value.scheme.ty;
@@ -16991,6 +16992,14 @@ impl Checker {
         out
     }
 
+    fn lookup_home_value(&self, module: &str, name: &str) -> Result<ValueInfo> {
+        self.values
+            .get(name)
+            .and_then(|vs| vs.iter().find(|v| v.module == module))
+            .cloned()
+            .ok_or_else(|| Error::plain(format!("unknown name {module}/{name}")))
+    }
+
     fn lookup_value(&self, module: Option<&str>, name: &str) -> Result<ValueInfo> {
         let visible_here = |v: &ValueInfo| -> bool {
             v.module == self.current_module
@@ -22401,7 +22410,16 @@ impl Checker {
     /// site.
     pub(crate) fn termination_vocab(&self, module: &str, name: &str, site: Option<ast::Span>) -> Option<&'static str> {
         let value = self.resolve_call_head(module, name)?;
-        let (canonical, home) = Self::termination_vocab_home(&value.name)?;
+        self.termination_vocab_value(module, &value, site)
+    }
+
+    pub(crate) fn termination_vocab_path(&self, module: &str, path: &ast::VarPath, site: Option<ast::Span>) -> Option<&'static str> {
+        let value = self.resolve_var(path, path.span()).ok()?;
+        self.termination_vocab_value(module, &value, site)
+    }
+
+    fn termination_vocab_value(&self, module: &str, value: &ValueInfo, site: Option<ast::Span>) -> Option<&'static str> {
+        let (canonical, home) = Self::termination_vocab_home(&value.name, &value.module)?;
         let declared_at_home = value.module == home
             || (!self.prelude_default.is_empty() && value.module == self.prelude_default);
         if !declared_at_home || !crate::driver::is_prelude_module(&value.module) {
@@ -22468,7 +22486,7 @@ impl Checker {
             .iter()
             .find(|(prefix, _, spelled)| *spelled == operator && rest.strip_prefix(prefix) == Some(carrier.name()))
             .map(|(_, op, _)| *op)?;
-        Self::termination_vocab_home(&format!("{family}-{op}-{}", carrier.lower_name())).map(|(canonical, _)| canonical)
+        Self::termination_vocab_home(&format!("{family}-{op}-{}", carrier.lower_name()), &info.module).map(|(canonical, _)| canonical)
     }
 
     /// The instance a live method want selects, resolved as the solver
@@ -23058,60 +23076,77 @@ impl Checker {
     /// meaning: each name's canonical spelling and the module that defines
     /// it. Names outside this table are ordinary functions to the reader,
     /// whatever they are called (see `termination_vocab`).
-    fn termination_vocab_home(name: &str) -> Option<(&'static str, &'static str)> {
-        const FIXED: &[(&str, &str)] = &[
-            ("bytes-len", "data/bytes"),
-            ("bytes-len-i64", "data/bytes"),
-            ("string-length", "data/string"),
-            ("length", "data/list"),
-            ("nat-from-i64", "data/nat"),
-            ("nat-to-i64", "data/nat"),
-            ("nat-from-int", "data/nat"),
-            ("nat-to-int", "data/nat"),
-            ("nat-add", "data/nat"),
-            ("nat-sub", "data/nat"),
-            ("nat-mul", "data/nat"),
-            ("nat-div", "data/nat"),
-            ("nat-rem", "data/nat"),
-            ("saturating-sub", "data/nat"),
-            ("saturating-sub-bounded", "data/nat"),
-            ("int-to-i64", "data/int"),
-            ("int-add", "data/int"),
-            ("int-sub", "data/int"),
-            ("u32-to-nat", "data/machine"),
-            ("div-u64", "data/machine"),
-            ("div-u32", "data/machine"),
-            ("div-u16", "data/machine"),
-            ("div-u8", "data/machine"),
-            ("div-usize", "data/machine"),
-            ("raw-div-u64", "prim/machine"),
-            ("raw-div-u32", "prim/machine"),
-            ("raw-div-u16", "prim/machine"),
-            ("raw-div-u8", "prim/machine"),
-            ("wrapping-shr-u64", "prim/machine"),
-            ("wrapping-shr-u32", "prim/machine"),
-            ("wrapping-shr-u16", "prim/machine"),
-            ("wrapping-shr-u8", "prim/machine"),
-            ("wrapping-shr-usize", "data/machine"),
-            ("shr-u64", "data/float"),
-            ("sub-sat-u64", "effect/test/property"),
-            ("not", "data/bool"),
-            ("+", "algebra/arithmetic"),
-            ("-", "algebra/arithmetic"),
-            ("*", "algebra/arithmetic"),
-            ("/", "algebra/arithmetic"),
-            ("%", "algebra/arithmetic"),
-            ("==", "relation/eq"),
-            ("/=", "relation/eq"),
-            ("<", "relation/ord"),
-            ("<=", "relation/ord"),
-            (">", "relation/ord"),
-            (">=", "relation/ord"),
+    fn termination_vocab_home(name: &str, module: &str) -> Option<(&'static str, &'static str)> {
+        const FIXED: &[(&str, &str, &str)] = &[
+            ("bytes-len", "bytes-len", "data/bytes"),
+            ("bytes-len-i64", "bytes-len-i64", "data/bytes"),
+            ("string-length", "string-length", "data/string"),
+            ("length", "length", "data/list"),
+            ("nat-from-i64", "nat-from-i64", "data/nat"),
+            ("nat-to-i64", "nat-to-i64", "data/nat"),
+            ("nat-from-int", "nat-from-int", "data/nat"),
+            ("nat-to-int", "nat-to-int", "data/nat"),
+            ("nat-add", "nat-add", "data/nat"),
+            ("nat-sub", "nat-sub", "data/nat"),
+            ("nat-mul", "nat-mul", "data/nat"),
+            ("nat-div", "nat-div", "data/nat"),
+            ("nat-rem", "nat-rem", "data/nat"),
+            ("saturating-sub", "saturating-sub", "data/nat"),
+            ("saturating-sub-bounded", "saturating-sub-bounded", "data/nat"),
+            ("int-to-i64", "int-to-i64", "data/int"),
+            ("int-add", "int-add", "data/int"),
+            ("int-sub", "int-sub", "data/int"),
+            ("len", "bytes-len", "data/bytes"),
+            ("len-i64", "bytes-len-i64", "data/bytes"),
+            ("length", "string-length", "data/string"),
+            ("byte-length", "string-byte-length", "data/string"),
+            ("byte-length-i64", "string-byte-length-i64", "data/string"),
+            ("from-i64", "nat-from-i64", "data/nat"),
+            ("to-i64", "nat-to-i64", "data/nat"),
+            ("from-int", "nat-from-int", "data/nat"),
+            ("to-int", "nat-to-int", "data/nat"),
+            ("add", "nat-add", "data/nat"),
+            ("sub", "nat-sub", "data/nat"),
+            ("mul", "nat-mul", "data/nat"),
+            ("div", "nat-div", "data/nat"),
+            ("rem", "nat-rem", "data/nat"),
+            ("to-i64", "int-to-i64", "data/int"),
+            ("add", "int-add", "data/int"),
+            ("sub", "int-sub", "data/int"),
+            ("u32-to-nat", "u32-to-nat", "data/machine"),
+            ("div-u64", "div-u64", "data/machine"),
+            ("div-u32", "div-u32", "data/machine"),
+            ("div-u16", "div-u16", "data/machine"),
+            ("div-u8", "div-u8", "data/machine"),
+            ("div-usize", "div-usize", "data/machine"),
+            ("raw-div-u64", "raw-div-u64", "prim/machine"),
+            ("raw-div-u32", "raw-div-u32", "prim/machine"),
+            ("raw-div-u16", "raw-div-u16", "prim/machine"),
+            ("raw-div-u8", "raw-div-u8", "prim/machine"),
+            ("wrapping-shr-u64", "wrapping-shr-u64", "prim/machine"),
+            ("wrapping-shr-u32", "wrapping-shr-u32", "prim/machine"),
+            ("wrapping-shr-u16", "wrapping-shr-u16", "prim/machine"),
+            ("wrapping-shr-u8", "wrapping-shr-u8", "prim/machine"),
+            ("wrapping-shr-usize", "wrapping-shr-usize", "data/machine"),
+            ("shr-u64", "shr-u64", "data/float"),
+            ("sub-sat-u64", "sub-sat-u64", "effect/test/property"),
+            ("not", "not", "data/bool"),
+            ("+", "+", "algebra/arithmetic"),
+            ("-", "-", "algebra/arithmetic"),
+            ("*", "*", "algebra/arithmetic"),
+            ("/", "/", "algebra/arithmetic"),
+            ("%", "%", "algebra/arithmetic"),
+            ("==", "==", "relation/eq"),
+            ("/=", "/=", "relation/eq"),
+            ("<", "<", "relation/ord"),
+            ("<=", "<=", "relation/ord"),
+            (">", ">", "relation/ord"),
+            (">=", ">=", "relation/ord"),
         ];
         if name == "string-count-add" {
             return Some(("wrapping-add-i64", "data/string"));
         }
-        if let Some(&(canonical, home)) = FIXED.iter().find(|(n, _)| *n == name) {
+        if let Some(&(_, canonical, home)) = FIXED.iter().find(|(n, _, h)| *n == name && (*h == module || module.is_empty())) {
             return Some((canonical, home));
         }
         // The machine families: the stepping intrinsics and the
@@ -26149,7 +26184,7 @@ impl Checker {
                                 // free value.
                                 let is_measure = matches!(
                                     v.as_str(),
-                                    "length" | "toNat" | "bytes-len" | "byte-length"
+                                    "length" | "toNat" | "bytes-len" | "byte-length" | "len"
                                 );
                                 if v.is_empty()
                                     || is_measure

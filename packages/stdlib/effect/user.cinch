@@ -7,19 +7,21 @@
 -- `Effect.Process` (`id` and `printenv`) paired with `/etc/passwd`.
 -- Explicit-path variants allow hermetic testing against custom account files.
 
+import prim/sys as sys
+import data/string as string
 import algebra/arithmetic
 import data/bool
-import data/bytes
+import data/bytes hiding (find-byte-from)
 import data/list
 import data/machine
-import data/nat (nat-from-i64)
-import data/option
+import data/nat (from-i64)
+import data/option hiding (from-list, map)
 import data/path
-import data/result
-import data/string
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/fs
 import effect/process
-import prim/sys
+import prim/sys hiding (NotFound, PermissionDenied, AlreadyExists, NotADirectory, IsADirectory, InvalidName, IoError)
 import relation/eq
 import relation/ord
 import text/user
@@ -48,28 +50,28 @@ group-path = path-from-string "/etc/group"
 -- | Copy the first `count` bytes of `chunk` into a tight fresh buffer.
 copy-prefix: Bytes -> I64 -> Bytes
 copy-prefix chunk count =
-  if 0 <= count && count <= bytes-len-i64 chunk then
-    let n = nat-from-i64 count in
-    let out = bytes-new n in
+  if 0 <= count && count <= len-i64 chunk then
+    let n = from-i64 count in
+    let out = new n in
     let copied = (
-      if n <= bytes-len out && n <= bytes-len chunk then
-        bytes-copy-range out chunk 0 0 n
+      if n <= len out && n <= len chunk then
+        copy-range out chunk 0 0 n
       else ()
     ) in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Copy a list of byte chunks sequentially into a pre-sized buffer.
 copy-chunks-into: Bytes -> I64 -> List Bytes -> Unit
 copy-chunks-into dst pos chunks = case chunks of
   Nil -> ()
   Cons piece rest ->
-    let plen = bytes-len-i64 piece in
+    let plen = len-i64 piece in
     if 0 <= pos && 0 <= plen then
-      let npos = nat-from-i64 pos in
-      let nlen = nat-from-i64 plen in
-      if npos + nlen <= bytes-len dst && nlen <= bytes-len piece then
-        let copied = bytes-copy-range dst piece npos 0 nlen in
+      let npos = from-i64 pos in
+      let nlen = from-i64 plen in
+      if npos + nlen <= len dst && nlen <= len piece then
+        let copied = copy-range dst piece npos 0 nlen in
         copy-chunks-into dst (wrapping-add-i64 pos plen) rest
       else ()
     else ()
@@ -78,10 +80,10 @@ copy-chunks-into dst pos chunks = case chunks of
 concat-chunks: List Bytes -> I64 -> Bytes
 concat-chunks chunks total =
   if 0 <= total then
-    let out = bytes-new (nat-from-i64 total) in
+    let out = new (from-i64 total) in
     let filled = copy-chunks-into out 0 chunks in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Test whether an ASCII byte is whitespace (space, tab, LF, or CR).
 is-ascii-space: U8 -> Bool
@@ -90,40 +92,40 @@ is-ascii-space b = eq-u8 b 32 || eq-u8 b 9 || eq-u8 b 10 || eq-u8 b 13
 -- | Find the first non-whitespace byte offset from `pos` to `end`.
 trim-start: Bytes -> I64 -> I64 -> I64
 trim-start buf pos end =
-  if 0 <= pos && pos < end && pos < bytes-len-i64 buf then
-    if is-ascii-space (bytes-get-u8-at buf pos) then trim-start buf (wrapping-add-i64 pos 1) end else pos
+  if 0 <= pos && pos < end && pos < len-i64 buf then
+    if is-ascii-space (get-u8-at buf pos) then trim-start buf (wrapping-add-i64 pos 1) end else pos
   else pos
 
 -- | Find one past the last non-whitespace byte offset in `[start, end)`.
 #[diverges]
 trim-end: Bytes -> I64 -> I64 -> I64
 trim-end buf start end =
-  if start < end && end <= bytes-len-i64 buf then
+  if start < end && end <= len-i64 buf then
     let prev = wrapping-sub-i64 end 1 in
-    if 0 <= prev && prev < bytes-len-i64 buf then
-      if is-ascii-space (bytes-get-u8-at buf prev) then trim-end buf start prev else end
+    if 0 <= prev && prev < len-i64 buf then
+      if is-ascii-space (get-u8-at buf prev) then trim-end buf start prev else end
     else end
   else end
 
 -- | Strip leading and trailing ASCII spaces, tabs, and line endings from a string.
 trim-ascii: String -> String
 trim-ascii text =
-  let raw = string-to-bytes text in
-  let total = bytes-len-i64 raw in
+  let raw = to-bytes text in
+  let total = len-i64 raw in
   let lo = trim-start raw 0 total in
   let hi = trim-end raw lo total in
   if 0 <= lo && lo <= hi && hi <= total then
-    let nlo = nat-from-i64 lo in
-    let nhi = nat-from-i64 hi in
-    if nhi <= bytes-len raw && nlo <= nhi then
+    let nlo = from-i64 lo in
+    let nhi = from-i64 hi in
+    if nhi <= len raw && nlo <= nhi then
       let count = nhi - nlo in
-      let out = bytes-new count in
-      let copied = bytes-copy-range out raw 0 nlo count in
-      case string-from-bytes out of
+      let out = new count in
+      let copied = copy-range out raw 0 nlo count in
+      case from-bytes out of
         Some trimmed -> trimmed
-        None -> empty-string
-    else empty-string
-  else empty-string
+        None -> empty
+    else empty
+  else empty
 
 -- | Convert an `FsError` into a short descriptive text phrase.
 fs-error-text: FsError -> String
@@ -137,37 +139,37 @@ fs-error-text err = case err of
   IoError -> "i/o error"
 
 -- | Convert a `SysError` into a short descriptive text phrase.
-sys-error-text: SysError -> String
+sys-error-text: Error -> String
 sys-error-text err = case err of
-  SysNotFound -> "not found"
-  SysPermissionDenied -> "permission denied"
-  SysAlreadyExists -> "already exists"
-  SysNotADirectory -> "not a directory"
-  SysIsADirectory -> "is a directory"
-  SysInvalidName -> "invalid name"
-  SysIoError -> "i/o error"
+  sys/NotFound -> "not found"
+  sys/PermissionDenied -> "permission denied"
+  sys/AlreadyExists -> "already exists"
+  sys/NotADirectory -> "not a directory"
+  sys/IsADirectory -> "is a directory"
+  sys/InvalidName -> "invalid name"
+  sys/IoError -> "i/o error"
 
 -- | Build a `UserIoError` describing a failed read of `path`.
 read-io-error: String -> String -> UserError
 read-io-error path reason =
-  UserIoError (string-concat "cannot read " (string-concat path (string-concat ": " reason)))
+  UserIoError (string/concat "cannot read " (string/concat path (string/concat ": " reason)))
 
 -- ---------------------------------------------------------------------------
 -- Streaming file and procfs readers.
 -- ---------------------------------------------------------------------------
 
 -- | Read up to `limit` 4096-byte chunks from an open descriptor until EOF.
-read-fd-chunks: I64 -> U64 -> List Bytes -> I64 -> [IO] Result SysError Bytes
+read-fd-chunks: I64 -> U64 -> List Bytes -> I64 -> [IO] Result Error Bytes
 read-fd-chunks fd limit chunks total =
   if eq-u64 limit 0 then Ok (concat-chunks (reverse chunks) total)
   else do
-    let buf = bytes-new 4096
-    read-res <- sys-read fd buf 0 4096
+    let buf = new 4096
+    read-res <- read fd buf 0 4096
     case read-res of
       Err err -> Err err
       Ok got ->
         if eq-i64 got 0 then Ok (concat-chunks (reverse chunks) total)
-        else if lt-i64 got 0 then Err SysIoError
+        else if lt-i64 got 0 then Err sys/IoError
         else
           let piece = copy-prefix buf got in
           read-fd-chunks fd (wrapping-sub-u64 limit 1) (Cons piece chunks) (wrapping-add-i64 total got)
@@ -175,12 +177,12 @@ read-fd-chunks fd limit chunks total =
 -- | Read all bytes of `path` using streaming `Prim.Sys` reads without requiring `lseek`.
 read-streaming-bytes: String -> [IO] Result UserError Bytes
 read-streaming-bytes path = do
-  opened <- sys-open-read path
+  opened <- open-read path
   case opened of
     Err err -> Err (read-io-error path (sys-error-text err))
     Ok fd -> do
       body <- read-fd-chunks fd 1024 Nil 0
-      closed <- sys-close fd
+      closed <- close fd
       case closed of
         _ -> case body of
           Err err -> Err (read-io-error path (sys-error-text err))
@@ -192,7 +194,7 @@ read-file-text file-path = do
   let path-str = path-to-string file-path
   read-res <- fs-read file-path
   case read-res of
-    Ok raw -> case string-from-bytes raw of
+    Ok raw -> case from-bytes raw of
       Some text -> Ok text
       None -> Err (read-io-error path-str "invalid UTF-8")
     Err err -> case err of
@@ -200,7 +202,7 @@ read-file-text file-path = do
         stream-res <- read-streaming-bytes path-str
         case stream-res of
           Err io-err -> Err io-err
-          Ok raw -> case string-from-bytes raw of
+          Ok raw -> case from-bytes raw of
             Some text -> Ok text
             None -> Err (read-io-error path-str "invalid UTF-8")
       _ -> Err (read-io-error path-str (fs-error-text err))
@@ -211,7 +213,7 @@ read-proc-identity = do
   res <- read-streaming-bytes "/proc/self/status"
   case res of
     Err _ -> None
-    Ok raw -> case string-from-bytes raw of
+    Ok raw -> case from-bytes raw of
       None -> None
       Some text -> parse-proc-status text
 
@@ -222,18 +224,18 @@ read-proc-identity = do
 -- | Find the next occurrence of byte `needle` in `buf` starting at `pos`.
 find-byte-from: Bytes -> U8 -> I64 -> I64 -> Option I64
 find-byte-from buf needle pos total =
-  if 0 <= pos && pos < total && pos < bytes-len-i64 buf then
-    if eq-u8 (bytes-get-u8-at buf pos) needle then Some pos
+  if 0 <= pos && pos < total && pos < len-i64 buf then
+    if eq-u8 (get-u8-at buf pos) needle then Some pos
     else find-byte-from buf needle (wrapping-add-i64 pos 1) total
   else None
 
 -- | Check whether `buf` at `[pos, end)` begins with `key` followed immediately by `=`.
 env-entry-matches: Bytes -> I64 -> I64 -> Bytes -> Bool
 env-entry-matches buf pos end key =
-  let klen = bytes-len-i64 key in
+  let klen = len-i64 key in
   let eq-pos = wrapping-add-i64 pos klen in
-  if 0 <= pos && 0 <= eq-pos && eq-pos < end && eq-pos < bytes-len-i64 buf then
-    if eq-u8 (bytes-get-u8-at buf eq-pos) 61 then
+  if 0 <= pos && 0 <= eq-pos && eq-pos < end && eq-pos < len-i64 buf then
+    if eq-u8 (get-u8-at buf eq-pos) 61 then
       env-bytes-eq buf pos key 0 klen
     else False
   else False
@@ -244,8 +246,8 @@ env-bytes-eq buf pos key idx klen =
   if ge-i64 idx klen then True
   else
     let bidx = wrapping-add-i64 pos idx in
-    if 0 <= idx && 0 <= bidx && bidx < bytes-len-i64 buf && idx < bytes-len-i64 key then
-      if eq-u8 (bytes-get-u8-at buf bidx) (bytes-get-u8-at key idx) then
+    if 0 <= idx && 0 <= bidx && bidx < len-i64 buf && idx < len-i64 key then
+      if eq-u8 (get-u8-at buf bidx) (get-u8-at key idx) then
         env-bytes-eq buf pos key (wrapping-add-i64 idx 1) klen
       else False
     else False
@@ -253,8 +255,8 @@ env-bytes-eq buf pos key idx klen =
 -- | Look up `key` inside a NUL-delimited `KEY=VALUE` byte buffer (such as `/proc/self/environ`).
 lookup-environ-bytes: Bytes -> String -> Option String
 lookup-environ-bytes buf key =
-  let key-bytes = string-to-bytes key in
-  lookup-environ-scan buf 0 (bytes-len-i64 buf) key-bytes
+  let key-bytes = to-bytes key in
+  lookup-environ-scan buf 0 (len-i64 buf) key-bytes
 
 -- | Scan NUL-terminated entries in an environ buffer for a matching key prefix.
 #[diverges]
@@ -269,15 +271,15 @@ lookup-environ-scan buf pos total key-bytes =
     ) in
     let next-pos = if lt-i64 entry-end total then wrapping-add-i64 entry-end 1 else total in
     if env-entry-matches buf pos entry-end key-bytes then
-      let val-start = wrapping-add-i64 (wrapping-add-i64 pos (bytes-len-i64 key-bytes)) 1 in
-      if 0 <= val-start && val-start <= entry-end && entry-end <= bytes-len-i64 buf then
-        let nstart = nat-from-i64 val-start in
-        let nend = nat-from-i64 entry-end in
-        if nend <= bytes-len buf && nstart <= nend then
+      let val-start = wrapping-add-i64 (wrapping-add-i64 pos (len-i64 key-bytes)) 1 in
+      if 0 <= val-start && val-start <= entry-end && entry-end <= len-i64 buf then
+        let nstart = from-i64 val-start in
+        let nend = from-i64 entry-end in
+        if nend <= len buf && nstart <= nend then
           let count = nend - nstart in
-          let out = bytes-new count in
-          let copied = bytes-copy-range out buf 0 nstart count in
-          string-from-bytes out
+          let out = new count in
+          let copied = copy-range out buf 0 nstart count in
+          from-bytes out
         else None
       else None
     else lookup-environ-scan buf next-pos total key-bytes
@@ -291,20 +293,20 @@ synthesize-from-proc-environ uid gid = do
     Ok raw ->
       let uname-opt = (
         case lookup-environ-bytes raw "USER" of
-          Some u -> if string-byte-length u > 0 then Some u else lookup-environ-bytes raw "LOGNAME"
+          Some u -> if byte-length u > 0 then Some u else lookup-environ-bytes raw "LOGNAME"
           None -> lookup-environ-bytes raw "LOGNAME"
       ) in
       case uname-opt of
         None -> None
         Some uname ->
-          if string-byte-length uname == 0 then None
+          if byte-length uname == 0 then None
           else
             let home = (
               case lookup-environ-bytes raw "HOME" of
                 Some h -> h
-                None -> empty-string
+                None -> empty
             ) in
-            Some (UserInfo uid gid uname uname home empty-string)
+            Some (UserInfo uid gid uname uname home empty)
 
 -- ---------------------------------------------------------------------------
 -- Bounded subprocess fallback helpers for non-procfs platforms.
@@ -319,7 +321,7 @@ read-child-chunks child limit chunks total =
     case chunk-res of
       Err _ -> None
       Ok chunk ->
-        let n = bytes-len-i64 chunk in
+        let n = len-i64 chunk in
         if eq-i64 n 0 then Some (concat-chunks (reverse chunks) total)
         else read-child-chunks child (wrapping-sub-u64 limit 1) (Cons chunk chunks) (wrapping-add-i64 total n)
 
@@ -344,7 +346,7 @@ run-helper-stdout prog args = do
                 if exit-code == 0 then
                   case output of
                     None -> None
-                    Some raw -> case string-from-bytes raw of
+                    Some raw -> case from-bytes raw of
                       None -> None
                       Some text -> Some (trim-ascii text)
                 else None
@@ -355,7 +357,7 @@ read-env-via-process key = do
   res <- run-helper-stdout "printenv" (Cons key Nil)
   case res of
     None -> None
-    Some val -> if string-byte-length val > 0 then Some val else None
+    Some val -> if byte-length val > 0 then Some val else None
 
 -- | Fallback current-user resolution for systems without `/proc/self/status`.
 current-user-fallback: [IO] Result UserError UserInfo
@@ -363,7 +365,7 @@ current-user-fallback = do
   uid-opt <- run-helper-stdout "id" (Cons "-u" Nil)
   case uid-opt of
     Some uid ->
-      if string-byte-length uid > 0 then do
+      if byte-length uid > 0 then do
         by-uid <- user-lookup-id uid
         case by-uid of
           Ok info -> Ok info
@@ -383,8 +385,8 @@ current-user-by-env-name = do
         Ok info -> Ok info
         Err _ -> do
           home-opt <- read-env-via-process "HOME"
-          let home = case home-opt of Some h -> h; None -> empty-string
-          Ok (UserInfo empty-string empty-string uname uname home empty-string)
+          let home = case home-opt of Some h -> h; None -> empty
+          Ok (UserInfo empty empty uname uname home empty)
 
 -- | Try to synthesize a `UserInfo` when a known UID is absent from `/etc/passwd`.
 current-user-from-env-or-err: Option String -> UserError -> [IO] Result UserError UserInfo
@@ -395,10 +397,10 @@ current-user-from-env-or-err uid-opt fallback-err = do
     Some uname -> do
       gid-opt <- run-helper-stdout "id" (Cons "-g" Nil)
       home-opt <- read-env-via-process "HOME"
-      let uid = case uid-opt of Some u -> u; None -> empty-string
-      let gid = case gid-opt of Some g -> g; None -> empty-string
-      let home = case home-opt of Some h -> h; None -> empty-string
-      Ok (UserInfo uid gid uname uname home empty-string)
+      let uid = case uid-opt of Some u -> u; None -> empty
+      let gid = case gid-opt of Some g -> g; None -> empty
+      let home = case home-opt of Some h -> h; None -> empty
+      Ok (UserInfo uid gid uname uname home empty)
 
 -- | Read the first non-empty username from `USER`, `LOGNAME`, or `id -un`.
 first-env-username: [IO] Option String
@@ -413,7 +415,7 @@ first-env-username = do
         None -> do
           id-name <- run-helper-stdout "id" (Cons "-un" Nil)
           case id-name of
-            Some n -> if string-byte-length n > 0 then Some n else None
+            Some n -> if byte-length n > 0 then Some n else None
             None -> None
 
 -- ---------------------------------------------------------------------------
@@ -437,7 +439,7 @@ merge-unique-acc: List String -> List String -> List String
 merge-unique-acc extra rev-acc = case extra of
   Nil -> rev-acc
   Cons item rest ->
-    if string-byte-length item == 0 || list-has-string item rev-acc then
+    if byte-length item == 0 || list-has-string item rev-acc then
       merge-unique-acc rest rev-acc
     else merge-unique-acc rest (Cons item rev-acc)
 

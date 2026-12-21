@@ -2,15 +2,17 @@
 -- (`ByteReader` and `ByteWriter`), providing streaming reader
 -- and `NewWriter` so archives larger than memory stream entry by entry.
 
+import data/string as string
+import data/nat as nat
 import data/bool
 import data/bytes
-import data/int
+import data/int hiding (rem)
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/stream
 import text/tar
 
@@ -37,7 +39,7 @@ tar-stream-error-message err = case err of
   TarStreamIo _ -> "tar stream: I/O error"
   TarStreamFormat te -> tar-error-message te
   TarStreamWriteTooLong -> "tar stream: write too long"
-  TarStreamIncompleteEntry rem -> string-concat "tar stream: incomplete entry, missing bytes: " (nat-to-string rem)
+  TarStreamIncompleteEntry rem -> string/concat "tar stream: incomplete entry, missing bytes: " (nat-to-string rem)
   TarStreamClosed -> "tar stream: writer already closed"
 
 -- | Streaming tar reader over a `ByteReader`.
@@ -51,15 +53,15 @@ tar-stream-reader reader = TarStreamReader reader 0 0 0 Nil False
 
 -- | Compute the padding needed after `n` bytes to reach a 512-byte boundary.
 pad-for: Nat -> Nat
-pad-for n = let r = nat-rem n 512 in if r == 0 || r > 512 then 0 else 512 - r
+pad-for n = let r = nat/rem n 512 in if r == 0 || r > 512 then 0 else 512 - r
 
 -- | Convert a Nat to U64, clamping above max-bound-u64.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case nat/checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None ->
     let trimmed = saturating-sub n 9223372036854775808 in
-    case checked-nat-to-i64 trimmed of
+    case nat/checked-to-i64 trimmed of
       Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
       None -> max-bound-u64
 
@@ -78,7 +80,7 @@ discard-exact reader offset count =
 -- | Read exactly `count` bytes from `reader`, mapping EOF truncation to `TarTruncated`.
 read-exact-tar: ByteReader -> Nat -> Nat -> [IO] (Result TarStreamError Bytes, ByteReader, Nat)
 read-exact-tar reader offset count =
-  if count == 0 then (Ok (bytes-new 0), reader, offset)
+  if count == 0 then (Ok (new 0), reader, offset)
   else case stream-read-exact reader (nat-to-u64-clamped count) of
     (Err (StreamUnexpectedEnd _ _), next-r) -> (Err (TarStreamFormat (TarTruncated offset)), next-r, offset)
     (Err se, next-r) -> (Err (TarStreamIo se), next-r, offset)
@@ -86,15 +88,15 @@ read-exact-tar reader offset count =
 
 -- | Trim trailing NUL byte(s) from a GNU long name/link payload.
 trim-gnu-nul: Bytes -> Bytes
-trim-gnu-nul b = trim-nul-at b 0 (bytes-len b)
+trim-gnu-nul b = trim-nul-at b 0 (len b)
 
 -- | Slice bytes before the first NUL byte.
 trim-nul-at: Bytes -> Nat -> Nat -> Bytes
 trim-nul-at b i n =
-  if i >= n || i >= bytes-len b then b
-  else if bytes-get b i == 0 then
-    let out = bytes-new i in
-    let done = if i > 0 then bytes-copy-range out b 0 0 i else () in
+  if i >= n || i >= len b then b
+  else if get b i == 0 then
+    let out = new i in
+    let done = if i > 0 then copy-range out b 0 0 i else () in
     out
   else trim-nul-at b (i + 1) n
 
@@ -179,13 +181,13 @@ next-header-loop reader offset global pax-local long-names long-links =
 tar-stream-read: TarStreamReader -> Nat -> [IO] (Result TarStreamError Bytes, TarStreamReader)
 tar-stream-read tr max-bytes = case tr of
   TarStreamReader reader offset rem pad global eof ->
-    if rem == 0 || max-bytes == 0 then (Ok (bytes-new 0), tr)
+    if rem == 0 || max-bytes == 0 then (Ok (new 0), tr)
     else
       let want = if max-bytes < rem then max-bytes else rem in
       case stream-read reader (nat-to-u64-clamped want) of
         (Err se, r1) -> (Err (TarStreamIo se), TarStreamReader r1 offset rem pad global eof)
         (Ok chunk, r1) ->
-          let got = bytes-len chunk in
+          let got = len chunk in
           if got == 0 then (Err (TarStreamFormat (TarTruncated offset)), TarStreamReader r1 offset rem pad global True)
           else if got > rem then (Err (TarStreamIo (StreamInvalidCount (nat-to-u64-clamped rem) (nat-to-u64-clamped got))), TarStreamReader r1 offset rem pad global eof)
           else (Ok chunk, TarStreamReader r1 (offset + got) (rem - got) pad global eof)
@@ -200,28 +202,28 @@ read-all-entry-loop: TarStreamReader -> List Bytes -> [IO] (Result TarStreamErro
 read-all-entry-loop tr acc = case tar-stream-read tr 4096 of
   (Err e, tr1) -> (Err e, tr1)
   (Ok chunk, tr1) ->
-    if bytes-len chunk == 0 then (Ok (concat-list (reverse acc)), tr1)
+    if len chunk == 0 then (Ok (concat-list (reverse acc)), tr1)
     else read-all-entry-loop tr1 (Cons chunk acc)
 
 -- | Concatenate a list of byte chunks into one `Bytes`.
 concat-list: List Bytes -> Bytes
 concat-list xs =
   let total = sum-lens xs 0 in
-  let out = bytes-new total in
+  let out = new total in
   let done = copy-list out xs 0 in
   out
 
 -- | Sum lengths of a list of `Bytes`.
 sum-lens: List Bytes -> Nat -> Nat
-sum-lens xs acc = case xs of Nil -> acc; Cons b rest -> sum-lens rest (acc + bytes-len b)
+sum-lens xs acc = case xs of Nil -> acc; Cons b rest -> sum-lens rest (acc + len b)
 
 -- | Copy a list of `Bytes` sequentially into `out`.
 copy-list: Bytes -> List Bytes -> Nat -> Unit
 copy-list out xs pos = case xs of
   Nil -> ()
   Cons b rest ->
-    let n = bytes-len b in
-    let done = if pos + n <= bytes-len out && n > 0 then bytes-copy-range out b pos 0 n else () in
+    let n = len b in
+    let done = if pos + n <= len out && n > 0 then copy-range out b pos 0 n else () in
     copy-list out rest (pos + n)
 
 -- ---------------------------------------------------------------------
@@ -261,7 +263,7 @@ tar-stream-write tw chunk = case tw of
   TarStreamWriter w rem pad closed ->
     if closed then (Err TarStreamClosed, tw)
     else
-      let n = bytes-len chunk in
+      let n = len chunk in
       if n > rem then (Err TarStreamWriteTooLong, tw)
       else if n == 0 then (Ok 0, tw)
       else case stream-write-all w chunk of
@@ -269,7 +271,7 @@ tar-stream-write tw chunk = case tw of
         (Ok _, w1) ->
           let rem1 = rem - n in
           if rem1 == 0 && pad > 0 then
-            case stream-write-all w1 (bytes-new pad) of
+            case stream-write-all w1 (new pad) of
               (Err se, w2) -> (Err (TarStreamIo se), TarStreamWriter w2 0 pad False)
               (Ok _, w2) -> (Ok n, TarStreamWriter w2 0 0 False)
           else (Ok n, TarStreamWriter w1 rem1 pad False)
@@ -277,10 +279,10 @@ tar-stream-write tw chunk = case tw of
 -- | Convenience helper to write a complete `(TarHeader, Bytes)` entry in one step.
 tar-stream-write-entry: TarStreamWriter -> TarHeader -> Bytes -> [IO] (Result TarStreamError Unit, TarStreamWriter)
 tar-stream-write-entry tw hdr payload =
-  case tar-stream-write-header tw hdr (bytes-len payload) of
+  case tar-stream-write-header tw hdr (len payload) of
     (Err e, tw1) -> (Err e, tw1)
     (Ok _, tw1) ->
-      if bytes-len payload == 0 then (Ok (), tw1)
+      if len payload == 0 then (Ok (), tw1)
       else case tar-stream-write tw1 payload of
         (Err e, tw2) -> (Err e, tw2)
         (Ok _, tw2) -> (Ok (), tw2)
@@ -291,6 +293,6 @@ tar-stream-close tw = case tw of
   TarStreamWriter w rem pad closed ->
     if closed then (Ok (), tw)
     else if rem > 0 then (Err (TarStreamIncompleteEntry rem), tw)
-    else case stream-write-all w (bytes-new 1024) of
+    else case stream-write-all w (new 1024) of
       (Err se, w1) -> (Err (TarStreamIo se), TarStreamWriter w1 0 0 False)
       (Ok _, w1) -> (Ok (), TarStreamWriter w1 0 0 True)

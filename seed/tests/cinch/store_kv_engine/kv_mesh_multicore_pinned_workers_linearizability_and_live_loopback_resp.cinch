@@ -1,11 +1,13 @@
 
+import data/bytes as bytes
+import data/int as int
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/reactor/darwin
 import engine/ring/spsc
 import engine/runtime
@@ -44,30 +46,30 @@ load-xpool coord =
 
 copy-str-dma: String -> I64 -> [MVar] U32
 copy-str-dma s dst = do
-  let b = string-to-bytes s
-  let n = bytes-len b
+  let b = to-bytes s
+  let n = bytes/len b
   _ <- copy-bytes-dma b 0 dst n
-  wrapping-i64-to-u32 (nat-to-i64 n)
+  wrapping-i64-to-u32 (to-i64 n)
 
 copy-bytes-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-dma b i dst n =
   if i >= n then ()
-  else if i < bytes-len b then do
-    _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 b i)
+  else if i < bytes/len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 b i)
     copy-bytes-dma b (i + 1) dst n
   else ()
 
 dma-eq-str: I64 -> U32 -> String -> [MVar] Bool
 dma-eq-str addr len expected =
-  let b = string-to-bytes expected in
-  if u32-to-nat len /= bytes-len b then False
-  else dma-eq-bytes addr b 0 (bytes-len b)
+  let b = to-bytes expected in
+  if u32-to-nat len /= bytes/len b then False
+  else dma-eq-bytes addr b 0 (bytes/len b)
 
 dma-eq-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Bool
 dma-eq-bytes addr b i n =
   if i >= n then True
-  else if i < bytes-len b then
-    if eq-u8 (raw-load-u8 (wrapping-add-i64 addr (nat-to-i64 i))) (bytes-get-u8 b i) then
+  else if i < bytes/len b then
+    if eq-u8 (raw-load-u8 (wrapping-add-i64 addr (to-i64 i))) (get-u8 b i) then
       dma-eq-bytes addr b (i + 1) n
     else False
   else False
@@ -196,20 +198,20 @@ worker-entry slot-addr = do
                 True ->
                   case darwin-tcp-listen-reuseport 0 64 of
                     Err _ -> do
-                      _a <- atomic-store-release-i64 (wrapping-add-i64 coord 56) (-10)
+                      _a <- store-release-i64 (wrapping-add-i64 coord 56) (-10)
                       _rdy <- runtime-boot-mark-ready slot-addr
                       _fw <- engine-dma-free work-dma 65536
                       _ds <- kv-shard-destroy sh
                       _dw <- worker-state-destroy ws
                       -10
                     Ok (lfd, port) -> do
-                      _sp <- atomic-store-release-i64 (wrapping-add-i64 coord 40) (u16-to-i64 port)
+                      _sp <- store-release-i64 (wrapping-add-i64 coord 40) (u16-to-i64 port)
                       _rdy <- runtime-boot-mark-ready slot-addr
                       -- Wait for both workers ready before starting concurrent Phase 1 INCRs
                       ok-p1 <- run-phase1-incrs srv k0 k0-len k1 k1-len scratch 0 100
-                      _e1 <- if not ok-p1 then atomic-store-release-i64 (wrapping-add-i64 coord 56) (-11)
+                      _e1 <- if not ok-p1 then store-release-i64 (wrapping-add-i64 coord 56) (-11)
                         else ()
-                      _d1 <- atomic-fetch-add-acqrel-i64 (wrapping-add-i64 coord 48) 1
+                      _d1 <- fetch-add-acqrel-i64 (wrapping-add-i64 coord 48) 1
                       last-peer <- server-worker-loop ws srv lfd (-1) rx-buf tx-buf cmds-buf args-buf rx-used-addr proto-addr
                       _cp <- if ge-i32 last-peer 0 then darwin-close-fd (fd-of last-peer)
                         else IoOk
@@ -223,9 +225,9 @@ worker-entry slot-addr = do
                 False -> do
                   _rdy <- runtime-boot-mark-ready slot-addr
                   ok-p1 <- run-phase1-incrs srv k0 k0-len k1 k1-len scratch 0 100
-                  _e1 <- if not ok-p1 then atomic-store-release-i64 (wrapping-add-i64 coord 56) (-21)
+                  _e1 <- if not ok-p1 then store-release-i64 (wrapping-add-i64 coord 56) (-21)
                     else ()
-                  _d1 <- atomic-fetch-add-acqrel-i64 (wrapping-add-i64 coord 48) 1
+                  _d1 <- fetch-add-acqrel-i64 (wrapping-add-i64 coord 48) 1
                   _lp <- peer-worker-loop ws srv
                   ops-cnt <- kv-shard-ops-count sh
                   _pub <- runtime-boot-publish-and-done slot-addr ws 0 0 (wrapping-u64-to-i64 ops-cnt)
@@ -238,7 +240,7 @@ foreign export ccall "kv_mesh_worker_entry" worker-entry: I64 -> [IO, MVar] I64
 
 wait-atomic-ge: I64 -> I64 -> U64 -> [MVar] Bool
 wait-atomic-ge addr want rem =
-  if ge-i64 (atomic-load-acquire-i64 addr) want then True
+  if ge-i64 (load-acquire-i64 addr) want then True
   else if eq-u64 rem 0 then False
   else do
     _p <- cpu-pause
@@ -345,7 +347,7 @@ run-loopback-resp-client port k0 k0-len k1 k1-len =
           p16 <- append-cmd1 tx p15 tmp "QUIT"
 
           let expected = "+PONG\r\n$3\r\n200\r\n$3\r\n200\r\n+OK\r\n+OK\r\n$5\r\nalpha\r\n$4\r\nbeta\r\n*2\r\n$5\r\nalpha\r\n$4\r\nbeta\r\n:1\r\n:1\r\n:60\r\n:201\r\n:1\r\n%2\r\n$6\r\nserver\r\n$5\r\ncinch\r\n$5\r\nproto\r\n:3\r\n_\r\n+OK\r\n"
-          let exp-len = wrapping-i64-to-u32 (nat-to-i64 (bytes-len (string-to-bytes expected)))
+          let exp-len = wrapping-i64-to-u32 (to-i64 (bytes/len (to-bytes expected)))
           sent-ok <- send-all-cli cfd tx 0 p16 200000
           recv-ok <- if sent-ok then recv-exact-cli cfd rx 0 exp-len 5000000
             else False
@@ -381,7 +383,7 @@ main = do
           k1-len <- find-key-for-core k1 1 0
           _6 <- raw-store-u32 (wrapping-add-i64 coord 64) k0-len
           _7 <- raw-store-u32 (wrapping-add-i64 coord 68) k1-len
-          _fn <- atomic-fence-release
+          _fn <- fence-release
           let cfg = WorkerConfig 2 4096 8 32 32 32 256 2 16384 128 500000 coord
           clo-raw <- getKvWorkerClo
           let clo = wrapping-i64-to-u64 clo-raw
@@ -394,12 +396,12 @@ main = do
               rdy <- runtime-wait-all-ready rt 100000000
               p1-ok <- if rdy then wait-atomic-ge (wrapping-add-i64 coord 48) 2 200000000
                 else False
-              port-i <- atomic-load-acquire-i64 (wrapping-add-i64 coord 40)
+              port-i <- load-acquire-i64 (wrapping-add-i64 coord 40)
               cli-rc <- if p1-ok && gt-i64 port-i 0 then run-loopback-resp-client (wrapping-i64-to-u16 port-i) k0 k0-len k1 k1-len
                 else 49
               _sh <- runtime-request-shutdown rt
               join-rc <- runtime-join-all rt
-              err-c <- atomic-load-acquire-i64 (wrapping-add-i64 coord 56)
+              err-c <- load-acquire-i64 (wrapping-add-i64 coord 56)
               ops0 <- runtime-worker-slot-user-out rt (core-id 0)
               ops1 <- runtime-worker-slot-user-out rt (core-id 1)
               _dr <- runtime-destroy rt
@@ -407,7 +409,7 @@ main = do
               _fc <- engine-dma-free coord-u 4096
               if not rdy then 4
                 else if not p1-ok || ne-i64 err-c 0 then 5
-                else if ne-u32 cli-rc 0 then int-from-i64 (u32-to-i64 cli-rc)
+                else if ne-u32 cli-rc 0 then int/from-i64 (u32-to-i64 cli-rc)
                 else if ne-i64 join-rc 0 then 6
                 else if lt-i64 ops0 200 || lt-i64 ops1 200 then 7
                 else 0

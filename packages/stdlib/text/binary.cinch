@@ -8,9 +8,9 @@
 
 import data/bytes
 import data/list
-import data/machine
+import data/machine hiding (BigEndian, LittleEndian)
 import data/nat
-import data/result
+import data/result hiding (map)
 
 export ByteOrder, LittleEndian, BigEndian
 export BinaryError, UnexpectedBinaryEnd, BinaryVarintOverflow
@@ -42,8 +42,8 @@ word-bytes x n =
 -- | Allocate a fixed-width encoding, reversing byte order when the wire format requires it.
 encode-word: ByteOrder -> U64 -> Nat -> Bytes
 encode-word order x n = case order of
-  LittleEndian -> bytes-from-list (word-bytes x n)
-  BigEndian -> bytes-from-list (reverse (word-bytes x n))
+  LittleEndian -> from-list (word-bytes x n)
+  BigEndian -> from-list (reverse (word-bytes x n))
 
 -- | Allocate exactly 2 bytes encoding an unsigned 16-bit value in the selected byte order.
 binary-u16: ByteOrder -> U16 -> Bytes
@@ -52,23 +52,23 @@ binary-u16 order x = encode-word order (u16-to-u64 x) 2
 -- | Allocate exactly 4 bytes encoding an unsigned 32-bit value in the selected byte order.
 binary-u32: ByteOrder -> U32 -> Bytes
 binary-u32 order x =
-  let out = bytes-new 4 in
-  let stored = bytes-store-le32 out 0 (ordered32 order x) in
+  let out = new 4 in
+  let stored = store-le32 out 0 (ordered32 order x) in
   out
 
 -- | Allocate exactly 8 bytes encoding an unsigned 64-bit value in the selected byte order.
 binary-u64: ByteOrder -> U64 -> Bytes
 binary-u64 order x =
-  let out = bytes-new 8 in
-  let stored = bytes-store-le64 out 0 (ordered64 order x) in
+  let out = new 8 in
+  let stored = store-le64 out 0 (ordered64 order x) in
   out
 
 -- | Read a short fixed-width field while preserving the requested byte order; stop with a named error at the first missing byte.
 read-word: ByteOrder -> Bytes -> Nat -> Nat -> U32 -> U64 -> Result BinaryError U64
 read-word order b pos n shift acc =
   if n == 0 then Ok acc
-  else if pos < bytes-len b then
-    let v = wrapping-i64-to-u64 (nat-to-i64 (bytes-get b pos)) in
+  else if pos < len b then
+    let v = wrapping-i64-to-u64 (to-i64 (get b pos)) in
     case order of
       LittleEndian -> read-word order b (pos + 1) (n - 1) (wrapping-add-u32 shift 8) (bit-or-u64 acc (wrapping-shl-u64 v shift))
       BigEndian -> read-word order b (pos + 1) (n - 1) shift (bit-or-u64 (wrapping-shl-u64 acc 8) v)
@@ -83,19 +83,19 @@ binary-read-u16 order b pos = case read-word order b pos 2 0 0 of
 -- | Read an unsigned 32-bit field at the zero-based byte offset. Fewer than 4 available bytes returns UnexpectedBinaryEnd; trailing bytes are untouched.
 binary-read-u32: ByteOrder -> Bytes -> Nat -> Result BinaryError U32
 binary-read-u32 order b pos =
-  if pos + 4 <= bytes-len b then Ok (ordered32 order (bytes-load-le32 b pos))
+  if pos + 4 <= len b then Ok (ordered32 order (load-le32 b pos))
   else Err UnexpectedBinaryEnd
 
 -- | Read an unsigned 64-bit field at the zero-based byte offset. Fewer than 8 available bytes returns UnexpectedBinaryEnd; trailing bytes are untouched.
 binary-read-u64: ByteOrder -> Bytes -> Nat -> Result BinaryError U64
 binary-read-u64 order b pos =
-  if pos + 8 <= bytes-len b then Ok (ordered64 order (bytes-load-le64 b pos))
+  if pos + 8 <= len b then Ok (ordered64 order (load-le64 b pos))
   else Err UnexpectedBinaryEnd
 
 -- | Copy a complete encoded field only after proving that its entire destination range fits.
 put-word: Bytes -> Nat -> Bytes -> Result BinaryError Unit
 put-word dst pos src =
-  if pos + bytes-len src <= bytes-len dst then Ok (bytes-copy-range dst src pos 0 (bytes-len src))
+  if pos + len src <= len dst then Ok (copy-range dst src pos 0 (len src))
   else Err UnexpectedBinaryEnd
 
 -- | Write an unsigned 16-bit field into an existing buffer at the zero-based offset. Check all 2 destination bytes before mutation; failure leaves the buffer unchanged.
@@ -105,13 +105,13 @@ binary-put-u16 order dst pos x = put-word dst pos (binary-u16 order x)
 -- | Write an unsigned 32-bit field into an existing buffer at the zero-based offset. Check all 4 destination bytes before mutation; failure leaves the buffer unchanged.
 binary-put-u32: ByteOrder -> Bytes -> Nat -> U32 -> Result BinaryError Unit
 binary-put-u32 order dst pos x =
-  if pos + 4 <= bytes-len dst then Ok (bytes-store-le32 dst pos (ordered32 order x))
+  if pos + 4 <= len dst then Ok (store-le32 dst pos (ordered32 order x))
   else Err UnexpectedBinaryEnd
 
 -- | Write an unsigned 64-bit field into an existing buffer at the zero-based offset. Check all 8 destination bytes before mutation; failure leaves the buffer unchanged.
 binary-put-u64: ByteOrder -> Bytes -> Nat -> U64 -> Result BinaryError Unit
 binary-put-u64 order dst pos x =
-  if pos + 8 <= bytes-len dst then Ok (bytes-store-le64 dst pos (ordered64 order x))
+  if pos + 8 <= len dst then Ok (store-le64 dst pos (ordered64 order x))
   else Err UnexpectedBinaryEnd
 
 -- | Emit seven payload bits per byte, setting continuation bits until the remaining payload is below 128.
@@ -122,7 +122,7 @@ uvarint-bytes x =
 
 -- | Encode a U64 in one to ten little-endian base-128 bytes, with the high bit marking continuation. The emitted representation is minimal.
 binary-uvarint: U64 -> Bytes
-binary-uvarint x = bytes-from-list (uvarint-bytes x)
+binary-uvarint x = from-list (uvarint-bytes x)
 
 -- | Zigzag-encode an I64, then encode it as an unsigned varint. Zero maps to 0, -1 to 1, and 1 to 2; both I64 extrema are supported.
 binary-varint: I64 -> Bytes
@@ -131,11 +131,11 @@ binary-varint x = binary-uvarint (bit-xor-u64 (wrapping-shl-u64 (wrapping-i64-to
 -- | Read at most ten scalar bytes; reject overflow before a wrapping shift could discard payload bits.
 read-uvarint: Bytes -> Nat -> Nat -> U32 -> U64 -> Result BinaryError (U64, Nat)
 read-uvarint b pos used shift acc =
-  if pos < bytes-len b then
-    let v = bytes-get b pos in
+  if pos < len b then
+    let v = get b pos in
     if used == 9 && v > 1 then Err BinaryVarintOverflow
     else
-      let w = wrapping-i64-to-u64 (nat-to-i64 (nat-rem v 128)) in
+      let w = wrapping-i64-to-u64 (to-i64 (rem v 128)) in
       let next = bit-or-u64 acc (wrapping-shl-u64 w shift) in
       if v < 128 then Ok (next, used + 1)
       else read-uvarint b (pos + 1) (used + 1) (wrapping-add-u32 shift 7) next
@@ -144,13 +144,13 @@ read-uvarint b pos used shift acc =
 -- | Read a terminated unsigned varint at the byte offset and return (value, bytes-consumed). Nonminimal encodings are accepted; incomplete input and 64-bit overflow are distinct errors.
 binary-read-uvarint: Bytes -> Nat -> Result BinaryError (U64, Nat)
 binary-read-uvarint b pos =
-  if pos + 8 <= bytes-len b then
-    let word = bytes-load-le64 b pos in
+  if pos + 8 <= len b then
+    let word = load-le64 b pos in
     let ends = bit-and-u64 (bit-not-u64 word) 0x8080808080808080 in
     if eq-u64 ends 0 then read-uvarint b pos 0 0 0
     else
-      let n = nat-div (u32-to-nat (trailing-zeros-u64 ends)) 8 + 1 in
-      let shift = wrapping-i64-to-u32 (nat-to-i64 (nat-rem (n * 7) 64)) in
+      let n = div (u32-to-nat (trailing-zeros-u64 ends)) 8 + 1 in
+      let shift = wrapping-i64-to-u32 (to-i64 (rem (n * 7) 64)) in
       let mask = wrapping-sub-u64 (wrapping-shl-u64 1 shift) 1 in
       Ok (bit-and-u64 (compress-varint8 word) mask, n)
   else read-uvarint b pos 0 0 0

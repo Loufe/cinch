@@ -1,13 +1,15 @@
 -- Structural shapes are compiled to ordinary constrained functions.
 -- No layout assumptions: the adapters project by label, and an open
 -- update rebuilds the caller's original record through its constructor.
-import cinch/ast
+import cinch/ast as ast
+import data/string as string
+import cinch/ast hiding (Expr)
 import cinch/ast/codec (source-identity-type)
 import cinch/document
 import cinch/ast/spelling (type-spelling)
 import text/lex/token (Span)
 import text/show (nat-to-string)
-import text/scan (string-starts-with, string-drop, string-join, string-split-on)
+import text/scan (string-starts-with, string-drop, join, string-split-on)
 import algebra/semigroup
 import data/list
 import data/ordering (Ordering, LT, EQ, GT)
@@ -15,15 +17,15 @@ import data/ordering (Ordering, LT, EQ, GT)
 export lower-shapes, expand-shapes, carrier-name, imported-views, public-views
 
 data Headers = {
-  shapes: List (String, List (String, TypeExpr)),
-  rows: List (String, TypeExpr),
+  shapes: List (String, List (String, ast/Expr)),
+  rows: List (String, ast/Expr),
 }
 
 data View = {
   site: Span,
   index: Nat,
   key: String,
-  fields: List (String, TypeExpr),
+  fields: List (String, ast/Expr),
   update: Bool,
 }
 
@@ -38,7 +40,7 @@ headers hs d = case d of
 -- Expand spreads in the lexical module. Cycle detection uses a path,
 -- so two independent declarations can both include the same group.
 #[diverges]
-flatten-fields: Headers -> List String -> List (String, TypeExpr) -> List (String, TypeExpr)
+flatten-fields: Headers -> List String -> List (String, ast/Expr) -> List (String, ast/Expr)
 flatten-fields hs path fields = case fields of
   [] -> []
   ("..", TName sp name) : rest ->
@@ -49,7 +51,7 @@ flatten-fields hs path fields = case fields of
   item : rest -> item : flatten-fields hs path rest
 
 #[diverges]
-expand-label: Headers -> List String -> TypeExpr -> List TypeExpr
+expand-label: Headers -> List String -> ast/Expr -> List ast/Expr
 expand-label hs path label = case label of
   TName sp text | string-starts-with ".." text ->
     let name = string-drop 2 text in
@@ -58,13 +60,13 @@ expand-label hs path label = case label of
       _ -> [TUnmodeled sp "unknown effect alias"]
   _ -> [label]
 
-expand-row: Headers -> TypeExpr -> TypeExpr
+expand-row: Headers -> ast/Expr -> ast/Expr
 expand-row hs row = case row of
   TRow sp args tail -> TRow sp (type-arg-spine sp (concat-map (expand-label hs []) (type-args-of args))) tail
   _ -> row
 
 #[diverges]
-effects: Headers -> TypeExpr -> TypeExpr
+effects: Headers -> ast/Expr -> ast/Expr
 effects hs ty = case ty of
   TFun sp a b -> case b of
     TApp at (TName _ name) (TArg _ result (TArgsEnd _)) -> case lookup name hs.rows of
@@ -85,10 +87,10 @@ effects hs ty = case ty of
 
 compare-label: String -> String -> Ordering
 compare-label a b =
-  let n = string-compare a b
+  let n = string/compare a b
   in if n < 0 then LT else if n > 0 then GT else EQ
 
-field-order: (String, TypeExpr) -> (String, TypeExpr) -> Ordering
+field-order: (String, ast/Expr) -> (String, ast/Expr) -> Ordering
 field-order a b = case (a,b) of ((x,_),(y,_)) -> compare-label x y
 
 literal-labels: Expr -> List String
@@ -97,9 +99,9 @@ literal-labels fields = case fields of
   _ -> []
 
 carrier-name: Expr -> String
-carrier-name fields = "Shape$" <> string-join "$" (sort-by compare-label (literal-labels fields))
+carrier-name fields = "Shape$" <> join "$" (sort-by compare-label (literal-labels fields))
 
-shape-of: Headers -> TypeExpr -> Option (List (String, TypeExpr), Option String)
+shape-of: Headers -> ast/Expr -> Option (List (String, ast/Expr), Option String)
 shape-of hs ty = case ty of
   TNamed _ "$shape" fields tail -> Some (sort-by field-order (type-bounds-of fields), tail)
   TName _ name -> case lookup name hs.shapes of
@@ -107,7 +109,7 @@ shape-of hs ty = case ty of
     Some fs -> Some (sort-by field-order (flatten-fields hs [name] fs), None)
   _ -> None
 
-apply-type: Span -> String -> List TypeExpr -> TypeExpr
+apply-type: Span -> String -> List ast/Expr -> ast/Expr
 apply-type sp name args = case args of
   [] -> TName sp name
   _ -> TApp sp (TName sp name) (type-arg-spine sp args)
@@ -115,24 +117,24 @@ apply-type sp name args = case args of
 row-name: Nat -> String
 row-name i = "source$" <> nat-to-string i
 
-view-bound: View -> (String, TypeExpr)
+view-bound: View -> (String, ast/Expr)
 view-bound v = ("", apply-type v.site ("View$" <> v.key) (TName v.site (row-name v.index) : map snd v.fields))
 
 #[diverges]
-domains: Headers -> Nat -> TypeExpr -> (TypeExpr, List View)
+domains: Headers -> Nat -> ast/Expr -> (ast/Expr, List View)
 domains hs i ty = case ty of
   TFun s a b -> domain hs i (TFun s) a b
   TFunEff s a row b -> domain hs i (\x -> TFunEff s x row) a b
   _ -> (ty, [])
 
 #[diverges]
-domain: Headers -> Nat -> (TypeExpr -> TypeExpr -> TypeExpr) -> TypeExpr -> TypeExpr -> (TypeExpr, List View)
+domain: Headers -> Nat -> (ast/Expr -> ast/Expr -> ast/Expr) -> ast/Expr -> ast/Expr -> (ast/Expr, List View)
 domain hs i build a b = case shape-of hs a of
   None -> case domains hs (i + 1) b of (body, vs) -> (build a body, vs)
   Some (fields, tail) ->
     let site = type-expr-span a
         row = TName site (row-name i)
-        key = string-join "$" (map fst fields)
+        key = join "$" (map fst fields)
     in case tail of
       None -> case domains hs (i + 1) b of
         (body, vs) -> (build row body, View site i key fields False : vs)
@@ -141,14 +143,14 @@ domain hs i build a b = case shape-of hs a of
           (build row row, [View site i key fields True])
         _ -> (TUnmodeled site "open shape must preserve its row", [])
 
-domain-error: TypeExpr -> Option (Span, String)
+domain-error: ast/Expr -> Option (Span, String)
 domain-error ty = case ty of
   TFun _ _ b -> domain-error b
   TFunEff _ _ _ b -> domain-error b
   TUnmodeled sp msg | msg == "open shape must preserve its row" -> Some (sp, msg)
   _ -> None
 
-lower-type: Headers -> TypeExpr -> (TypeExpr, List View)
+lower-type: Headers -> ast/Expr -> (ast/Expr, List View)
 lower-type hs ty =
   let (written, body) = case ty of TForall _ ps inner -> (forall-params-of ps, inner); _ -> ([], ty)
       sp = type-expr-span ty
@@ -196,7 +198,7 @@ updated-fields sp labels =
   let changes = foldr (\label rest -> ERecordInit sp [label] (Some (projection sp "updated" label)) rest) (EArgsEnd sp) labels
   in ERecordSpread sp (EVar sp "raw") changes
 
-data-type: Span -> String -> List TypeParam -> TypeExpr
+data-type: Span -> String -> List TypeParam -> ast/Expr
 data-type sp name ps = apply-type sp name (map (\p -> TName sp p.name) ps)
 
 adapter: String -> View -> Decl -> Option Decl
@@ -212,7 +214,7 @@ adapter owner v d = case d of
         writer = DFun sp ("change$" <> v.key) [([PVar sp "transform", PVar sp "raw"], update)]
         methods = if v.update then [reader,writer] else [reader]
         target = apply-type sp (prefix <> "View$" <> v.key) (data-type sp name ps : types)
-    in if list-length labels /= list-length types then None
+    in if length-nat labels /= length-nat types then None
        else Some (DInstance sp True ("View$" <> v.key <> "$" <> prefix <> name) ps target (decl-spine sp methods))
   _ -> None
 
@@ -237,14 +239,14 @@ add-view views v = case views of
   prev : rest -> if prev.key == v.key then View { ..prev, update = prev.update || v.update } : rest
                  else prev : add-view rest v
 
-validate-fields: Span -> List String -> List (String, TypeExpr) -> List Decl
+validate-fields: Span -> List String -> List (String, ast/Expr) -> List Decl
 validate-fields sp seen fields = case fields of
   [] -> []
   ("", TUnmodeled at msg) : _ -> [DUnmodeled at msg]
   (key, _) : rest -> if elem key seen then [DUnmodeled sp ("duplicate shape field " <> key)]
     else validate-fields sp (key : seen) rest
 
-validate-row: Headers -> Span -> TypeExpr -> List Decl
+validate-row: Headers -> Span -> ast/Expr -> List Decl
 validate-row hs sp row = case expand-row hs row of
   TRow _ labels [] -> filter-map (\x -> case x of TUnmodeled at msg -> Some (DUnmodeled at msg); _ -> None) (type-args-of labels)
   _ -> [DUnmodeled sp "effect alias must be closed"]
@@ -309,7 +311,7 @@ alias-contract ds hs d =
 -- An unsigned top-level prefix inherits the remainder of a local signature.
 -- Only drop plain, pure arrows. A quantified or constrained prefix needs
 -- its own signature so no type dependency can silently be discarded.
-partial-type: List (String, TypeExpr) -> Expr -> Option TypeExpr
+partial-type: List (String, ast/Expr) -> Expr -> Option ast/Expr
 partial-type signatures expr = case expr of
   EVar _ name -> lookup name signatures
   EApp _ fn _ -> case partial-type signatures fn of
@@ -317,7 +319,7 @@ partial-type signatures expr = case expr of
     _ -> None
   _ -> None
 
-partial-signature: Headers -> List (String, TypeExpr) -> Decl -> Option Decl
+partial-signature: Headers -> List (String, ast/Expr) -> Decl -> Option Decl
 partial-signature hs signatures d = case d of
   DFun sp name [([], rhs)] -> case (rhs, lookup name signatures) of
     (EApp _ _ _, None) -> case partial-type signatures rhs of
@@ -384,7 +386,7 @@ source-records modules d = case d of
 imported-view: Decl -> Option View
 imported-view d = case d of
   DClass sp name ps members | string-starts-with "View$" name ->
-    Some (view-header sp (string-drop 5 name, list-length (decls-of members) > 1))
+    Some (view-header sp (string-drop 5 name, length-nat (decls-of members) > 1))
   _ -> None
 
 view-header: Span -> (String, Bool) -> View
@@ -396,7 +398,7 @@ view-header sp pair = case pair of
 public-views: List Decl -> List (String, Bool)
 public-views ds = filter-map (\d -> case d of
   DClass _ name _ members | string-starts-with "View$" name && public-alias ds name ->
-    Some (string-drop 5 name, list-length (decls-of members) > 1)
+    Some (string-drop 5 name, length-nat (decls-of members) > 1)
   _ -> None) ds
 
 -- A caller may introduce a new record after its dependency was compiled.

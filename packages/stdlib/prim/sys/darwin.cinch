@@ -43,27 +43,27 @@ import algebra/arithmetic
 import data/bytes
 import data/machine
 import data/nat
-import data/result
-import data/string
+import data/result hiding (from)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 
-export SysError, SysNotFound, SysPermissionDenied, SysAlreadyExists
-export SysNotADirectory, SysIsADirectory, SysInvalidName, SysIoError
-export sys-error-of, sys-errno
-export sys-cpath, sys-open-read, sys-create, sys-read, sys-write
-export sys-close, sys-lseek, sys-seek-set, sys-seek-end, sys-o-rdonly
-export sys-rename, sys-mkdir, sys-unlink, sys-fsync, sys-fstat-into
-export sys-getpid
+export Error, NotFound, PermissionDenied, AlreadyExists
+export NotADirectory, IsADirectory, InvalidName, IoError
+export sys-error-of, errno
+export cpath, open-read, create, read, write
+export close, lseek, seek-set, seek-end, o-rdonly
+export rename, mkdir, unlink, fsync, fstat-into
+export getpid
 
 -- What the operating system said, named. The constructors are the
 -- shared vocabulary `Effect.Fs` presents; its mapping is one for one.
-data SysError
-  | SysNotFound: SysError
-  | SysPermissionDenied: SysError
-  | SysAlreadyExists: SysError
-  | SysNotADirectory: SysError
-  | SysIsADirectory: SysError
-  | SysInvalidName: SysError
-  | SysIoError: SysError
+data Error
+  | NotFound: Error
+  | PermissionDenied: Error
+  | AlreadyExists: Error
+  | NotADirectory: Error
+  | IsADirectory: Error
+  | InvalidName: Error
+  | IoError: Error
 
 -- The `libSystem` symbols. A pointer crosses as a word (the address
 -- `bytes-data` answers), and a descriptor, a count and a return value
@@ -93,16 +93,16 @@ prim load-i32: I64 -> I32
   }
 
 -- `O_RDONLY`: read only, fixed by the ABI.
-sys-o-rdonly: I64
-sys-o-rdonly = 0
+o-rdonly: I64
+o-rdonly = 0
 
 -- `SEEK_SET`: an offset from the start.
-sys-seek-set: I64
-sys-seek-set = 0
+seek-set: I64
+seek-set = 0
 
 -- `SEEK_END`: an offset from the end.
-sys-seek-end: I64
-sys-seek-end = 2
+seek-end: I64
+seek-end = 2
 
 -- The mode `creat` gives a fresh file: 0o666 (438). The process's umask
 -- narrows it, which is the rule every creating call follows.
@@ -113,35 +113,35 @@ sys-create-mode = 438
 -- `__error` answers. It has to be read immediately after the call that
 -- failed: nothing in this module calls another system function in
 -- between.
-sys-errno: [IO] I32
-sys-errno = load-i32 (c-errno-slot)
+errno: [IO] I32
+errno = load-i32 (c-errno-slot)
 
 -- The error number as the named vocabulary. The six numbers are fixed
 -- by POSIX and identical on Linux; anything else is `SysIoError`.
-sys-error-of: I32 -> SysError
+sys-error-of: I32 -> Error
 sys-error-of e = case e == 2 of
-  True -> SysNotFound
+  True -> NotFound
   False -> case e == 13 of
-    True -> SysPermissionDenied
+    True -> PermissionDenied
     False -> case e == 17 of
-      True -> SysAlreadyExists
+      True -> AlreadyExists
       False -> case e == 20 of
-        True -> SysNotADirectory
+        True -> NotADirectory
         False -> case e == 21 of
-          True -> SysIsADirectory
+          True -> IsADirectory
           False -> case e == 22 of
-            True -> SysInvalidName
-            False -> SysIoError
+            True -> InvalidName
+            False -> IoError
 
 -- `s` as a C string: a fresh buffer one byte longer than the text, the
 -- bytes copied in, the last byte zero. The buffer's address is what a
 -- call takes, and it stays valid while the handle is live.
-sys-cpath: String -> Bytes
-sys-cpath s =
-  let src = string-to-bytes s in
-  let out = bytes-new (bytes-len src + 1) in
-  let copied = bytes-copy-range out src 0 0 (bytes-len src) in
-  case bytes-set out (bytes-len src) 0 of
+cpath: String -> Bytes
+cpath s =
+  let src = to-bytes s in
+  let out = new (len src + 1) in
+  let copied = copy-range out src 0 0 (len src) in
+  case set out (len src) 0 of
     _ -> out
 
 -- `x`, holding a reference to `b` until `x` has been computed. A call
@@ -159,111 +159,111 @@ sys-held b x = case sys-keep-alive b of
   _ -> x
 
 -- Open `path` for reading: the descriptor.
-sys-open-read: String -> [IO] Result SysError I64
-sys-open-read path = do
-  let b = sys-cpath path
-  r <- sys-held b (c-open (bytes-data b) sys-o-rdonly)
+open-read: String -> [IO] Result Error I64
+open-read path = do
+  let b = cpath path
+  r <- sys-held b (c-open (bytes-data b) o-rdonly)
   case 0 <= r of
     True -> Ok r
-    False -> Err (sys-error-of (sys-errno))
+    False -> Err (sys-error-of (errno))
 
 -- Create or truncate `path` for writing: the descriptor. This is
 -- `creat`, the fixed argument form of the creating open.
-sys-create: String -> [IO] Result SysError I64
-sys-create path = do
-  let b = sys-cpath path
+create: String -> [IO] Result Error I64
+create path = do
+  let b = cpath path
   r <- sys-held b (c-creat (bytes-data b) sys-create-mode)
   case 0 <= r of
     True -> Ok r
-    False -> Err (sys-error-of (sys-errno))
+    False -> Err (sys-error-of (errno))
 
 -- Read up to `count` bytes of `fd` into `buf` at `at`: the count read,
 -- which is 0 at the end of the stream. The kernel writes the bytes; the
 -- address it writes to is the buffer's own.
-sys-read: I64 -> Bytes -> I64 -> I64 -> [IO] Result SysError I64
-sys-read fd buf at count = do
+read: I64 -> Bytes -> I64 -> I64 -> [IO] Result Error I64
+read fd buf at count = do
   let addr = wrapping-add-i64 (bytes-data buf) at
   r <- sys-held buf (c-read fd addr count)
   case 0 <= r of
     True -> Ok r
-    False -> Err (sys-error-of (sys-errno))
+    False -> Err (sys-error-of (errno))
 
 -- Write up to `count` bytes of `buf` from `at` to `fd`: the count
 -- written, which may be short (a caller that wants the whole buffer
 -- written loops).
-sys-write: I64 -> Bytes -> I64 -> I64 -> [IO] Result SysError I64
-sys-write fd buf at count = do
+write: I64 -> Bytes -> I64 -> I64 -> [IO] Result Error I64
+write fd buf at count = do
   let addr = wrapping-add-i64 (bytes-data buf) at
   r <- sys-held buf (c-write fd addr count)
   case 0 <= r of
     True -> Ok r
-    False -> Err (sys-error-of (sys-errno))
+    False -> Err (sys-error-of (errno))
 
 -- Close `fd`.
-sys-close: I64 -> [IO] Result SysError Unit
-sys-close fd = do
+close: I64 -> [IO] Result Error Unit
+close fd = do
   r <- c-close fd
   case 0 <= r of
     True -> Ok ()
-    False -> Err (sys-error-of (sys-errno))
+    False -> Err (sys-error-of (errno))
 
 -- Move `fd`'s offset: the new offset. `whence` is `sys-seek-set` or
 -- `sys-seek-end`.
-sys-lseek: I64 -> I64 -> I64 -> [IO] Result SysError I64
-sys-lseek fd off whence = do
+lseek: I64 -> I64 -> I64 -> [IO] Result Error I64
+lseek fd off whence = do
   r <- c-lseek fd off whence
   case 0 <= r of
     True -> Ok r
-    False -> Err (sys-error-of (sys-errno))
+    False -> Err (sys-error-of (errno))
 
 -- Rename `from` onto `dst`, atomically (POSIX `rename`: the target sees
 -- the whole old or the whole new content, never a partial).
-sys-rename: String -> String -> [IO] Result SysError Unit
-sys-rename from dst = do
-  let f = sys-cpath from
-  let t = sys-cpath dst
+rename: String -> String -> [IO] Result Error Unit
+rename from dst = do
+  let f = cpath from
+  let t = cpath dst
   r <- sys-held f (sys-held t (c-rename (bytes-data f) (bytes-data t)))
   case 0 <= r of
     True -> Ok ()
-    False -> Err (sys-error-of (sys-errno))
+    False -> Err (sys-error-of (errno))
 
 -- Create the directory `path`. One level only: a missing parent is the
 -- OS's own refusal, and `mkdir -p` is a caller's walk.
-sys-mkdir: String -> I64 -> [IO] Result SysError Unit
-sys-mkdir path mode = do
-  let b = sys-cpath path
+mkdir: String -> I64 -> [IO] Result Error Unit
+mkdir path mode = do
+  let b = cpath path
   r <- sys-held b (c-mkdir (bytes-data b) mode)
   case 0 <= r of
     True -> Ok ()
-    False -> Err (sys-error-of (sys-errno))
+    False -> Err (sys-error-of (errno))
 
 -- Remove the name `path`. This is `unlink`, so a directory answers the
 -- OS's refusal; removing one is the separate directory call.
-sys-unlink: String -> [IO] Result SysError Unit
-sys-unlink path = do
-  let b = sys-cpath path
+unlink: String -> [IO] Result Error Unit
+unlink path = do
+  let b = cpath path
   r <- sys-held b (c-unlink (bytes-data b))
   case 0 <= r of
     True -> Ok ()
-    False -> Err (sys-error-of (sys-errno))
+    False -> Err (sys-error-of (errno))
 
 -- Flush `fd` to the storage device.
-sys-fsync: I64 -> [IO] Result SysError Unit
-sys-fsync fd = do
+fsync: I64 -> [IO] Result Error Unit
+fsync fd = do
   r <- c-fsync fd
   case 0 <= r of
     True -> Ok ()
-    False -> Err (sys-error-of (sys-errno))
+    False -> Err (sys-error-of (errno))
 
 -- Fill `buf` with the raw `struct stat` of `fd`. The layout belongs to
 -- the caller that reads the fields out of it.
-sys-fstat-into: I64 -> Bytes -> [IO] Result SysError Unit
-sys-fstat-into fd buf = do
+fstat-into: I64 -> Bytes -> [IO] Result Error Unit
+fstat-into fd buf = do
   r <- sys-held buf (c-fstat fd (bytes-data buf))
   case 0 <= r of
     True -> Ok ()
-    False -> Err (sys-error-of (sys-errno))
+    False -> Err (sys-error-of (errno))
 
 -- This process's own id.
-sys-getpid: [IO] I64
-sys-getpid = c-getpid
+getpid: [IO] I64
+getpid = c-getpid

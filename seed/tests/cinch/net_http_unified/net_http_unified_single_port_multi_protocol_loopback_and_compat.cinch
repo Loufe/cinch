@@ -1,12 +1,13 @@
 
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/reactor/darwin
 import engine/sim
 import engine/sim/faults
@@ -29,7 +30,7 @@ import net/http/web-socket/frame
 import net/quic/conn
 import net/quic/types
 import prim/atomic
-import prim/sys/io/darwin
+import prim/sys/io/darwin hiding (is-err, errno)
 import text/http (HttpWireRequest, HttpWireResponse, http-response-text, req-path, resp-with-header)
 
 foreign import ccall "mkdir" c-mkdir: I64 -> U16 -> [IO] I32
@@ -39,47 +40,47 @@ foreign import ccall "usleep" c-usleep: U32 -> [IO] I32
 
 copy-str-dma: String -> I64 -> [MVar] U32
 copy-str-dma s dst = do
-  let b = string-to-bytes s
-  let n = bytes-len b
+  let b = to-bytes s
+  let n = bytes/len b
   _ <- copy-bytes-loop b 0 dst n
-  wrapping-i64-to-u32 (bytes-len-i64 b)
+  wrapping-i64-to-u32 (len-i64 b)
 
 copy-bytes-loop: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-loop b i dst n =
   if i >= n then ()
-  else if i < bytes-len b then do
-    _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 b i)
+  else if i < bytes/len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 b i)
     copy-bytes-loop b (i + 1) dst n
   else ()
 
 cstr-bytes: String -> Bytes
 cstr-bytes s =
-  let b = string-to-bytes s in
-  let n = bytes-len b in
-  let z = bytes-new (n + 1) in
-  let _c = if n <= bytes-len z && n <= bytes-len b then bytes-copy-range z b 0 0 n else () in
-  let _0 = if n < bytes-len z then bytes-set-u8 z n 0 else () in
+  let b = to-bytes s in
+  let n = bytes/len b in
+  let z = new (n + 1) in
+  let _c = if n <= bytes/len z && n <= bytes/len b then copy-range z b 0 0 n else () in
+  let _0 = if n < bytes/len z then set-u8 z n 0 else () in
   z
 
 write-temp-file: String -> String -> [IO, MVar] Bool
 write-temp-file path content = do
-  let pb = string-to-bytes path
+  let pb = to-bytes path
   open-res <- darwin-open-direct pb (wrapping-i64-to-i32 (bit-or-i64 (bit-or-i64 o-rdwr o-creat) o-trunc))
   case open-res of
     Err _ -> False
     Ok fd -> do
-      let cb = string-to-bytes content
-      let n = wrapping-i64-to-u32 (bytes-len-i64 cb)
-      wr <- sys-held cb (darwin-pwrite-dma fd (bytes-data cb) n 0)
+      let cb = to-bytes content
+      let n = wrapping-i64-to-u32 (len-i64 cb)
+      wr <- held cb (darwin-pwrite-dma fd (bytes-data cb) n 0)
       _ <- darwin-close-fd fd
       eq-i32 wr (wrapping-u32-to-i32 n)
 
 dma-contains-at: I64 -> U32 -> Bytes -> Nat -> Nat -> [MVar] Bool
 dma-contains-at hay pos needle i n =
   if i >= n then True
-  else if i < bytes-len needle then do
-    hb <- raw-load-u8 (wrapping-add-i64 hay (u32-to-i64 (wrapping-add-u32 pos (wrapping-i64-to-u32 (nat-to-i64 i)))))
-    if ne-u8 hb (bytes-get-u8 needle i) then False
+  else if i < bytes/len needle then do
+    hb <- raw-load-u8 (wrapping-add-i64 hay (u32-to-i64 (wrapping-add-u32 pos (wrapping-i64-to-u32 (to-i64 i)))))
+    if ne-u8 hb (get-u8 needle i) then False
       else dma-contains-at hay pos needle (i + 1) n
   else False
 
@@ -91,9 +92,9 @@ dma-contains-loop hay pos limit needle n =
 
 dma-contains-str: I64 -> U32 -> String -> [MVar] Bool
 dma-contains-str hay hlen s =
-  let nb = string-to-bytes s in
-  let n = bytes-len nb in
-  let n32 = wrapping-i64-to-u32 (bytes-len-i64 nb) in
+  let nb = to-bytes s in
+  let n = bytes/len nb in
+  let n32 = wrapping-i64-to-u32 (len-i64 nb) in
   if eq-u32 n32 0 then True
   else if lt-u32 hlen n32 then False
   else dma-contains-loop hay 0 (wrapping-sub-u32 hlen n32) nb n
@@ -107,9 +108,9 @@ dma-find-loop hay pos limit needle n =
 
 dma-find-str: I64 -> U32 -> String -> [MVar] U32
 dma-find-str hay hlen s =
-  let nb = string-to-bytes s in
-  let n = bytes-len nb in
-  let n32 = wrapping-i64-to-u32 (bytes-len-i64 nb) in
+  let nb = to-bytes s in
+  let n = bytes/len nb in
+  let n32 = wrapping-i64-to-u32 (len-i64 nb) in
   if eq-u32 n32 0 || lt-u32 hlen n32 then 4294967295
   else dma-find-loop hay 0 (wrapping-sub-u32 hlen n32) nb n
 
@@ -122,25 +123,25 @@ find-cr-dma base pos end =
 dma-to-str: I64 -> U32 -> [MVar] String
 dma-to-str addr len = do
   let n = u32-to-nat len
-  let b = bytes-new n
+  let b = new n
   _ <- copy-dma-to-bytes-loop addr b 0 n
-  case string-from-bytes b of
+  case from-bytes b of
     Some s -> s
     None -> ""
 
 copy-dma-to-bytes-loop: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 copy-dma-to-bytes-loop src dst i n =
   if i >= n then ()
-  else if i < bytes-len dst then do
-    v <- raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i))
-    let _ = bytes-set-u8 dst i v
+  else if i < bytes/len dst then do
+    v <- raw-load-u8 (wrapping-add-i64 src (to-i64 i))
+    let _ = set-u8 dst i v
     copy-dma-to-bytes-loop src dst (i + 1) n
   else ()
 
 -- Ergonomic Tier-2 Text.Http handler mounted via Net.Http.Compat!
 compat-legacy-handler: HttpWireRequest -> HttpWireResponse
 compat-legacy-handler req =
-  let body = string-concat "compat-ok:" (req-path req) in
+  let body = concat "compat-ok:" (req-path req) in
   resp-with-header (http-response-text 200 body) "X-Tier" "2"
 
 tcp-recv-until: HttpServer -> (HttpServer -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32)
@@ -209,11 +210,11 @@ send-h2-get cli-h2 sid path tx pos cap = do
   let hstart = wrapping-add-u32 pos h2-frame-header-len
   r1 <- hpack-encode-indexed tx hstart cap 2 -- `:method: GET`
   r2 <- hpack-encode-indexed tx r1.hw-next-pos cap 6 -- `:scheme: http`
-  let pb = string-to-bytes path
-  let plen = wrapping-i64-to-u32 (bytes-len-i64 pb)
+  let pb = to-bytes path
+  let plen = wrapping-i64-to-u32 (len-i64 pb)
   r3 <- hpack-encode-int-raw tx r2.hw-next-pos cap 4 0 4 -- literal without indexing, name idx 4 (`:path`)
   r4 <- hpack-encode-int-raw tx r3.hw-next-pos cap 7 0 (u32-to-u64 plen)
-  _ <- copy-bytes-loop pb 0 (wrapping-add-i64 tx (u32-to-i64 r4.hw-next-pos)) (bytes-len pb)
+  _ <- copy-bytes-loop pb 0 (wrapping-add-i64 tx (u32-to-i64 r4.hw-next-pos)) (bytes/len pb)
   let hend = wrapping-add-u32 r4.hw-next-pos plen
   let hlen = wrapping-sub-u32 hend hstart
   _ <- h2-frame-write-headroom-raw (wrapping-add-i64 tx (u32-to-i64 hstart)) h2-frame-headers (bit-or-u8 h2-flag-end-headers h2-flag-end-stream) sid hlen
@@ -293,7 +294,7 @@ test-sim-determinism router = do
       _ <- http-server-bind-inline-route sim-srv 1 200 "text/plain" "Hello, World!"
       w <- sim-world-new 42 faults-clean
       (cli-fd, srv-fd) <- sim-tcp-pair w 1 2
-      _ <- sim-tcp-send w cli-fd (string-to-bytes "GET /plaintext HTTP/1.1\r\nHost: sim\r\n\r\n")
+      _ <- sim-tcp-send w cli-fd (to-bytes "GET /plaintext HTTP/1.1\r\nHost: sim\r\n\r\n")
       _ <- sim-world-run-until-idle w
       _ <- http-server-sim-tick w sim-srv srv-fd (fd-invalid ())
       _ <- sim-world-run-until-idle w
@@ -301,8 +302,8 @@ test-sim-determinism router = do
       ok <- (case recv-res of
         Err _ -> False
         Ok resp-b -> do
-          let resp-s = (case string-from-bytes resp-b of Some s -> s; None -> "")
-          let len-ok = bytes-len resp-b > 80
+          let resp-s = (case from-bytes resp-b of Some s -> s; None -> "")
+          let len-ok = bytes/len resp-b > 80
           st <- http-server-stats sim-srv
           len-ok && eq-u64 st.stats-h1-requests 1 && eq-u64 st.stats-ticks 1 && (resp-s /= ""))
       _ <- http-server-destroy sim-srv
@@ -313,7 +314,7 @@ main = do
   let static-dir = "/tmp/cinch-unified-test-static"
   let static-file = "/tmp/cinch-unified-test-static/hello.txt"
   let dir-c = cstr-bytes static-dir
-  _ <- sys-held dir-c (c-mkdir (bytes-data dir-c) 493)
+  _ <- held dir-c (c-mkdir (bytes-data dir-c) 493)
   _ <- write-temp-file static-file "0123456789ABCDEF-cinch-static!"
   rtr-res <- build-router ()
   case rtr-res of
@@ -334,7 +335,7 @@ main = do
           _ <- http-server-bind-grpc-route srv 6
           _ <- http-server-bind-compat-route srv 7
           let compat-fn = compat-adapt-handler compat-legacy-handler
-          sc-opt <- static-cache-new (string-to-bytes static-dir) (string-to-bytes "index.html") 16 5000000000
+          sc-opt <- static-cache-new (to-bytes static-dir) (to-bytes "index.html") 16 5000000000
           case sc-opt of
             None -> do
               _ <- http-server-destroy srv
@@ -418,7 +419,7 @@ main = do
                           vend <- find-cr-dma rx-buf vstart got200
                           dma-to-str (wrapping-add-i64 rx-buf (u32-to-i64 vstart)) (saturating-sub-u32 vend vstart)
                         False -> "\"missing\"")
-                    let req304 = string-concat-all ["GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: ", etag-str, "\r\n\r\n"]
+                    let req304 = concat-all ["GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: ", etag-str, "\r\n\r\n"]
                     n304 <- copy-str-dma req304 tx-buf
                     _ <- tcp-send-all srv compat-fn cfd tx-buf 0 n304 40
                     got304 <- tcp-recv-until srv compat-fn cfd rx-buf 0 16384 "\r\n\r\n" 80
@@ -532,8 +533,8 @@ main = do
               _ <- http-server-destroy srv
               _ <- router-destroy router
               let fc = cstr-bytes static-file
-              _ <- sys-held fc (c-unlink (bytes-data fc))
-              _ <- sys-held dir-c (c-rmdir (bytes-data dir-c))
+              _ <- held fc (c-unlink (bytes-data fc))
+              _ <- held dir-c (c-rmdir (bytes-data dir-c))
               if not ok-detect then 20
                 else if not ok-h1 then 21
                 else if not ok-ws then 22

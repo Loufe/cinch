@@ -2,14 +2,15 @@
 -- filterable, paginated list widget with fuzzy search, match highlighting,
 -- item descriptions, title bar, and status bar.
 
+import data/string as string
 import algebra/arithmetic
 import data/bool
 import data/bytes
 import data/char
 import data/list
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list, map)
+import data/string hiding (Builder, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import relation/ord
 import text/builder
@@ -55,10 +56,10 @@ select-item-value it = it.si-value
 -- | Case-insensitive fuzzy subsequence match returning matched character indices.
 fuzzy-match-positions: String -> String -> Option (List Nat)
 fuzzy-match-positions query hay =
-  let qb = string-to-bytes query in
-  let hb = string-to-bytes hay in
-  let qlen = bytes-len qb in
-  let hlen = bytes-len hb in
+  let qb = to-bytes query in
+  let hb = to-bytes hay in
+  let qlen = len qb in
+  let hlen = len hb in
   if qlen == 0 then Some Nil
   else fuzzy-loop qb hb 0 0 0 qlen hlen Nil
 
@@ -72,7 +73,7 @@ fuzzy-loop qb hb qi hi hchar qlen hlen acc =
       None -> None
       Some (hc, hw) ->
         let hstep = if hw == 0 then 1 else hw in
-        if eq-char (to-lower-ascii qc) (to-lower-ascii hc) then
+        if eq (to-lower-ascii qc) (to-lower-ascii hc) then
           let qstep = if qw == 0 then 1 else qw in
           fuzzy-loop qb hb (qi + qstep) (hi + hstep) (hchar + 1) qlen hlen (Cons hchar acc)
         else
@@ -115,7 +116,7 @@ list-new title items = ListModel
   , lm-cursor = 0
   , lm-width = 48
   , lm-height = 14
-  , lm-show-title = string-byte-length title > 0
+  , lm-show-title = byte-length title > 0
   , lm-show-desc = True
   , lm-show-status = True
   , lm-show-pagination = True
@@ -134,7 +135,7 @@ list-title: String -> ListModel -> ListModel
 list-title t lm = ListModel
   { lm-title = t, lm-items = lm.lm-items, lm-cursor = lm.lm-cursor
   , lm-width = lm.lm-width, lm-height = lm.lm-height
-  , lm-show-title = string-byte-length t > 0, lm-show-desc = lm.lm-show-desc
+  , lm-show-title = byte-length t > 0, lm-show-desc = lm.lm-show-desc
   , lm-show-status = lm.lm-show-status, lm-show-pagination = lm.lm-show-pagination
   , lm-filter-state = lm.lm-filter-state, lm-filter-query = lm.lm-filter-query
   , lm-title-style = lm.lm-title-style, lm-normal-style = lm.lm-normal-style
@@ -174,7 +175,7 @@ list-items lm = lm.lm-items
 
 filter-items: String -> List SelectItem -> List SelectItem
 filter-items q items =
-  if string-byte-length q == 0 then items
+  if byte-length q == 0 then items
   else case items of
     Nil -> Nil
     Cons it rest ->
@@ -207,7 +208,7 @@ list-is-filtering lm = case lm.lm-filter-state of
 
 set-lm-cursor: Nat -> ListModel -> ListModel
 set-lm-cursor idx lm =
-  let n = list-length (list-visible-items lm) in
+  let n = length-nat (list-visible-items lm) in
   let c = if n == 0 then 0 else if idx >= n then saturating-sub n 1 else idx in
   ListModel
     { lm-title = lm.lm-title, lm-items = lm.lm-items, lm-cursor = c
@@ -251,14 +252,14 @@ list-update ev lm = case lm.lm-filter-state of
       EventKey ke -> case ke.ke-code of
         KeyEsc -> set-lm-filter FilterUnfiltered "" lm
         KeyEnter ->
-          if string-byte-length lm.lm-filter-query == 0 then set-lm-filter FilterUnfiltered "" lm
+          if byte-length lm.lm-filter-query == 0 then set-lm-filter FilterUnfiltered "" lm
           else set-lm-filter FilterApplied lm.lm-filter-query lm
         KeyBackspace ->
-          let qlen = string-length lm.lm-filter-query in
+          let qlen = string/length lm.lm-filter-query in
           if qlen == 0 then lm
-          else set-lm-filter FilterFiltering (string-slice lm.lm-filter-query 0 (saturating-sub qlen 1)) lm
-        KeySpace -> set-lm-filter FilterFiltering (string-concat lm.lm-filter-query " ") lm
-        KeyChar ch -> set-lm-filter FilterFiltering (string-concat lm.lm-filter-query (char-string ch)) lm
+          else set-lm-filter FilterFiltering (slice lm.lm-filter-query 0 (saturating-sub qlen 1)) lm
+        KeySpace -> set-lm-filter FilterFiltering (string/concat lm.lm-filter-query " ") lm
+        KeyChar ch -> set-lm-filter FilterFiltering (string/concat lm.lm-filter-query (char-string ch)) lm
         _ -> lm
       _ -> lm
   _ ->
@@ -270,14 +271,14 @@ list-update ev lm = case lm.lm-filter-state of
         KeyPageUp -> set-lm-cursor (saturating-sub lm.lm-cursor pp) lm
         KeyPageDown -> set-lm-cursor (lm.lm-cursor + pp) lm
         KeyHome -> set-lm-cursor 0 lm
-        KeyEnd -> set-lm-cursor (list-length (list-visible-items lm)) lm
+        KeyEnd -> set-lm-cursor (length-nat (list-visible-items lm)) lm
         KeyEsc -> set-lm-filter FilterUnfiltered "" lm
         KeyChar ch ->
-          if eq-char ch 'k' then set-lm-cursor (saturating-sub lm.lm-cursor 1) lm
-          else if eq-char ch 'j' then set-lm-cursor (lm.lm-cursor + 1) lm
-          else if eq-char ch 'g' then set-lm-cursor 0 lm
-          else if eq-char ch 'G' then set-lm-cursor (list-length (list-visible-items lm)) lm
-          else if eq-char ch '/' then set-lm-filter FilterFiltering "" lm
+          if eq ch 'k' then set-lm-cursor (saturating-sub lm.lm-cursor 1) lm
+          else if eq ch 'j' then set-lm-cursor (lm.lm-cursor + 1) lm
+          else if eq ch 'g' then set-lm-cursor 0 lm
+          else if eq ch 'G' then set-lm-cursor (length-nat (list-visible-items lm)) lm
+          else if eq ch '/' then set-lm-filter FilterFiltering "" lm
           else lm
         _ -> lm
       EventMouse me -> case me.me-button of
@@ -291,10 +292,10 @@ highlight-title s idxs base-st match-st =
   case idxs of
     Nil -> style-apply-inline base-st s
     _ ->
-      let bs = string-to-bytes s in
+      let bs = to-bytes s in
       let base-open = style-sgr-open-default base-st in
       let match-open = style-sgr-open-default match-st in
-      builder-run (hl-loop bs 0 0 (bytes-len bs) idxs base-open match-open 0 builder-new)
+      builder-run (hl-loop bs 0 0 (len bs) idxs base-open match-open 0 builder-new)
 
 -- state: 0 = none, 1 = base, 2 = match
 hl-loop: Bytes -> Nat -> Nat -> Nat -> List Nat -> String -> String -> Nat -> Builder -> Builder
@@ -315,7 +316,7 @@ hl-loop bs bi ci blen idxs base-open match-open cur-state acc =
             else
               let closed = if cur-state == 0 then acc else builder-add-string sgr-reset acc in
               let open-seq = if want-state == 2 then match-open else base-open in
-              if string-byte-length open-seq == 0 then closed else builder-add-string open-seq closed
+              if byte-length open-seq == 0 then closed else builder-add-string open-seq closed
       in
       hl-loop bs (bi + step) (ci + 1) blen next-idxs base-open match-open want-state (builder-add-string (char-string c) acc1)
 
@@ -324,16 +325,16 @@ render-select-item lm selected it =
   let gutter = if selected then style-apply-inline lm.lm-selected-style "│ " else "  " in
   let title-st = if selected then lm.lm-selected-style else lm.lm-normal-style in
   let matched =
-        if string-byte-length lm.lm-filter-query > 0 then
+        if byte-length lm.lm-filter-query > 0 then
           case fuzzy-match-positions lm.lm-filter-query it.si-title of
             Some ps -> ps
             None -> Nil
         else Nil
   in
-  let t-line = string-concat gutter (highlight-title it.si-title matched title-st lm.lm-match-style) in
-  if lm.lm-show-desc && string-byte-length it.si-desc > 0 then
+  let t-line = string/concat gutter (highlight-title it.si-title matched title-st lm.lm-match-style) in
+  if lm.lm-show-desc && byte-length it.si-desc > 0 then
     let d-st = if selected then lm.lm-selected-desc-style else lm.lm-desc-style in
-    let d-line = string-concat gutter (style-apply-inline d-st it.si-desc) in
+    let d-line = string/concat gutter (style-apply-inline d-st it.si-desc) in
     [t-line, d-line]
   else [t-line]
 
@@ -352,7 +353,7 @@ render-page-items lm idx xs = case xs of
 list-view: ListModel -> String
 list-view lm =
   let vis = list-visible-items lm in
-  let total = list-length vis in
+  let total = length-nat vis in
   let pp = items-per-page lm in
   let cur-page = case checked-div lm.lm-cursor pp of Some v -> v; None -> 0 in
   let pg = paginator-new
@@ -363,7 +364,7 @@ list-view lm =
   in
   let header-lines = case lm.lm-filter-state of
         FilterFiltering ->
-          [string-concat (style-apply-inline lm.lm-selected-style "Filter: ") (string-concat lm.lm-filter-query "█")]
+          [string/concat (style-apply-inline lm.lm-selected-style "Filter: ") (string/concat lm.lm-filter-query "█")]
         _ ->
           if lm.lm-show-title then [style-render lm.lm-title-style lm.lm-title]
           else Nil
@@ -371,10 +372,10 @@ list-view lm =
   let status-lines =
         if lm.lm-show-status then
           let suffix = case lm.lm-filter-state of
-                FilterApplied -> string-concat-all [" (filtered \"", lm.lm-filter-query, "\")"]
+                FilterApplied -> concat-all [" (filtered \"", lm.lm-filter-query, "\")"]
                 _ -> ""
           in
-          [style-apply-inline lm.lm-status-style (string-concat-all [nat-to-string total, " items", suffix])]
+          [style-apply-inline lm.lm-status-style (concat-all [nat-to-string total, " items", suffix])]
         else Nil
   in
   let body-lines =
@@ -388,7 +389,7 @@ list-view lm =
   in
   let pag-lines =
         if lm.lm-show-pagination && paginator-total-pages pg > 1 then
-          [string-concat "  " (paginator-view pg)]
+          [string/concat "  " (paginator-view pg)]
         else Nil
   in
   join-lines (append-ls header-lines (append-ls status-lines (append-ls body-lines pag-lines)))

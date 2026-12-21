@@ -7,15 +7,15 @@ import data/bytes
 import data/bool
 import data/machine
 import data/nat
-import data/option
-import data/result
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
 import effect/stream
 import data/bytes/utf8 as Utf8
 import effect/buffered/internal/scan as Scan
 import data/bytes/build
 import data/char
 import data/list
-import data/string
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 
 export BufferedReader, CountEvent (..), LineEvent (..), TextEvent (..)
 export buffered-read-string, buffered-write-to, buffered-reader-as-source
@@ -47,13 +47,13 @@ data BufferedReader
 
 -- | Byte buffer length as an unsigned 64-bit word.
 bytes-len-u64: Bytes -> U64
-bytes-len-u64 b = wrapping-i64-to-u64 (bytes-len-i64 b)
+bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
 
 -- | Allocate an independent byte buffer from a checked unsigned length.
 alloc-bytes-u64: U64 -> Bytes
 alloc-bytes-u64 n = case checked-u64-to-i64 n of
-  Some ni -> if 0 <= ni then bytes-new (nat-from-i64 ni) else bytes-new 0
-  None -> bytes-new 9223372036854775807
+  Some ni -> if 0 <= ni then new (from-i64 ni) else new 0
+  None -> new 9223372036854775807
 
 -- | Copy a checked half-open byte slice using unsigned machine offsets and counts.
 copy-range-u64: Bytes -> Bytes -> U64 -> U64 -> U64 -> Unit
@@ -62,11 +62,11 @@ copy-range-u64 dst src di si n =
     case (checked-u64-to-i64 di, checked-u64-to-i64 si, checked-u64-to-i64 n) of
       (Some di-i, Some si-i, Some n-i) ->
         if 0 <= di-i && 0 <= si-i && 0 < n-i then
-          let ndi = nat-from-i64 di-i in
-          let nsi = nat-from-i64 si-i in
-          let nn = nat-from-i64 n-i in
-          if ndi + nn <= bytes-len dst && nsi + nn <= bytes-len src then
-            bytes-copy-range dst src ndi nsi nn
+          let ndi = from-i64 di-i in
+          let nsi = from-i64 si-i in
+          let nn = from-i64 n-i in
+          if ndi + nn <= len dst && nsi + nn <= len src then
+            copy-range dst src ndi nsi nn
           else ()
         else ()
       _ -> ()
@@ -79,8 +79,8 @@ part source start size = case checked-add-u64 start size of
     let output = alloc-bytes-u64 size in
     let copied = copy-range-u64 output source 0 start size in
     output
-    else bytes-new 0
-  None -> bytes-new 0
+    else new 0
+  None -> new 0
 
 -- | Observe the actual last byte after a nonempty read, without admitting an invalid machine scalar.
 last-byte: Bytes -> U64 -> Option U8
@@ -89,7 +89,7 @@ last-byte source count =
     let at = wrapping-sub-u64 count 1 in
     case checked-u64-to-i64 at of
       Some at-i ->
-        if 0 <= at-i && at-i < bytes-len-i64 source then Some (bytes-get-u8-at source at-i)
+        if 0 <= at-i && at-i < len-i64 source then Some (get-u8-at source at-i)
         else None
       None -> None
   else None
@@ -203,8 +203,8 @@ consume reader wanted = case reader of
           let output = part owner start count in
           let next-history = if gt-u64 count 0 then History (last-byte output count) None else history in
           (ReadEvent count-i output None, BufferedInput (Window owner (wrapping-add-u64 start count) end) source error next-history)
-        None -> (ReadEvent 0 (bytes-new 0) (Some (BufferCustomError "invalid private read window")), reader)
-      else (ReadEvent 0 (bytes-new 0) (Some (BufferCustomError "invalid private read window")), reader)
+        None -> (ReadEvent 0 (new 0) (Some (BufferCustomError "invalid private read window")), reader)
+      else (ReadEvent 0 (new 0) (Some (BufferCustomError "invalid private read window")), reader)
 
 -- | Perform one direct large read or one small-buffer read; transient emptiness is observable here.
 read-empty: BufferedReader -> U64 -> [IO] (ReadEvent, BufferedReader)
@@ -215,7 +215,7 @@ read-empty reader wanted = case reader of
       case buffer-source-read source request of
         (event, next) -> case event of
           ReadEvent actual payload status -> case buffer-read-accepted request event of
-            Err failure -> (ReadEvent 0 (bytes-new 0) (Some failure), BufferedInput window next None history)
+            Err failure -> (ReadEvent 0 (new 0) (Some failure), BufferedInput window next None history)
             Ok count -> let supplied = bytes-len-u64 payload in
               if le-u64 count supplied then
                 if direct then
@@ -224,17 +224,17 @@ read-empty reader wanted = case reader of
                       let output = part payload 0 count in
                       let next-history = if gt-u64 count 0 then History (last-byte output count) None else history in
                       (ReadEvent count-i output status, BufferedInput window next None next-history)
-                    None -> (ReadEvent 0 (bytes-new 0) (Some (BufferInvalidReadCount request actual supplied)), BufferedInput window next None history)
+                    None -> (ReadEvent 0 (new 0) (Some (BufferInvalidReadCount request actual supplied)), BufferedInput window next None history)
                 else if le-u64 count capacity then
                   let output = alloc-bytes-u64 capacity in
                   if le-u64 count (bytes-len-u64 output) then
                     let copied = copy-range-u64 output payload 0 0 count in
                     let buffered = BufferedInput (Window output 0 count) next status history in
                     if gt-u64 count 0 then consume buffered wanted
-                    else case take-error buffered of (failure, advanced) -> (ReadEvent 0 (bytes-new 0) failure, advanced)
-                  else (ReadEvent 0 (bytes-new 0) (Some (BufferInvalidReadCount request actual supplied)), BufferedInput window next None history)
-                else (ReadEvent 0 (bytes-new 0) (Some (BufferInvalidReadCount request actual supplied)), BufferedInput window next None history)
-              else (ReadEvent 0 (bytes-new 0) (Some (BufferInvalidReadCount request actual supplied)), BufferedInput window next None history)
+                    else case take-error buffered of (failure, advanced) -> (ReadEvent 0 (new 0) failure, advanced)
+                  else (ReadEvent 0 (new 0) (Some (BufferInvalidReadCount request actual supplied)), BufferedInput window next None history)
+                else (ReadEvent 0 (new 0) (Some (BufferInvalidReadCount request actual supplied)), BufferedInput window next None history)
+              else (ReadEvent 0 (new 0) (Some (BufferInvalidReadCount request actual supplied)), BufferedInput window next None history)
 
 -- | Read up to a count with at most one underlying read, returning fresh bytes and any direct error.
 -- A zero request performs no source I/O. Buffered bytes precede a pending error; a
@@ -244,8 +244,8 @@ buffered-read reader wanted = let available = buffered-reader-buffered reader in
   if gt-u64 available 0 then consume reader wanted
   else case reader of
     BufferedInput window source error history -> case error of
-      Some failure -> case take-error reader of (status, next) -> (ReadEvent 0 (bytes-new 0) status, next)
-      None -> if eq-u64 wanted 0 then (ReadEvent 0 (bytes-new 0) None, reader) else read-empty reader wanted
+      Some failure -> case take-error reader of (status, next) -> (ReadEvent 0 (new 0) status, next)
+      None -> if eq-u64 wanted 0 then (ReadEvent 0 (new 0) None, reader) else read-empty reader wanted
 
 -- | Fill until a peek's requested count, capacity or pending error has been reached.
 #[diverges]
@@ -280,7 +280,7 @@ buffered-peek reader requested =
               (status, next) -> let failure = case status of Some found -> Some found; None -> Some (BufferFull cap wanted) in
                 (ReadEvent avail-i output failure, next)
           else (ReadEvent requested (part owner start wanted) None, filled)
-  else (ReadEvent 0 (bytes-new 0) (Some (BufferNegativeCount requested)), reader)
+  else (ReadEvent 0 (new 0) (Some (BufferNegativeCount requested)), reader)
 
 -- | Consume a discard request from buffered prefixes and bounded refills until progress or a failure ends it.
 #[diverges]
@@ -322,8 +322,8 @@ read-byte-from reader = if gt-u64 (buffered-reader-buffered reader) 0 then
       Window owner start end ->
         case checked-u64-to-i64 start of
           Some start-i ->
-            if 0 <= start-i && start-i < bytes-len-i64 owner && lt-u64 start end && le-u64 end (bytes-len-u64 owner) then
-              let value = bytes-get-u8-at owner start-i in
+            if 0 <= start-i && start-i < len-i64 owner && lt-u64 start end && le-u64 end (bytes-len-u64 owner) then
+              let value = get-u8-at owner start-i in
               let next = BufferedInput (Window owner (wrapping-add-u64 start 1) end) source error (History (Some value) None) in
               (Ok value, next)
             else (Err (BufferCustomError "invalid private byte window"), reader)
@@ -350,8 +350,8 @@ unread-byte-value reader value = case reader of
         let output = part owner 0 (bytes-len-u64 owner) in
         case checked-u64-to-i64 at of
           Some at-i ->
-            if 0 <= at-i && at-i < bytes-len-i64 output && le-u64 following (bytes-len-u64 output) then
-              let written = bytes-set-u8-at output at-i value in
+            if 0 <= at-i && at-i < len-i64 output && le-u64 following (bytes-len-u64 output) then
+              let written = set-u8-at output at-i value in
               (Ok (), BufferedInput (Window output at following) source error (History None None))
             else (Err BufferInvalidUnreadByte, reader)
           None -> (Err BufferInvalidUnreadByte, reader)
@@ -418,7 +418,7 @@ rune-fill reader = case reader of
               rune-fill next
             else case checked-u64-to-i64 start of
               Some start-i ->
-                if 0 <= start-i && start-i < bytes-len-i64 owner && lt-u8 (bytes-get-u8-at owner start-i) 128 then reader
+                if 0 <= start-i && start-i < len-i64 owner && lt-u8 (get-u8-at owner start-i) 128 then reader
                 else let prefix = part owner start available in
                   if not (Utf8/utf8-full-rune prefix) && lt-u64 available cap then do
                     next <- fill reader
@@ -439,9 +439,9 @@ buffered-read-rune reader = do
           case (checked-u64-to-i64 start, checked-u64-to-i64 end) of
             (Some start-i, Some end-i) ->
               if 0 <= start-i && 0 <= end-i then
-                let step = Utf8/utf8-decode-between owner (nat-from-i64 start-i) (nat-from-i64 end-i) (nat-from-i64 start-i) in
+                let step = Utf8/utf8-decode-between owner (from-i64 start-i) (from-i64 end-i) (from-i64 start-i) in
                 let width-nat = Utf8/utf8-step-width step in
-                case checked-nat-to-i64 width-nat of
+                case checked-to-i64 width-nat of
                   Some width-i ->
                     if 0 < width-i then
                       let width = wrapping-i64-to-u64 width-i in
@@ -513,7 +513,7 @@ collect-bytes reader delimiter pieces = case buffered-read-slice reader delimite
   (event, next) -> case event of
     ReadEvent actual payload status -> case status of
       Some (BufferFull capacity requested) -> collect-bytes next delimiter (Cons payload pieces)
-      other -> let output = bytes-concat (reverse (Cons payload pieces)) in (ReadEvent (bytes-len-i64 output) output other, next)
+      other -> let output = bytes-concat (reverse (Cons payload pieces)) in (ReadEvent (len-i64 output) output other, next)
 
 -- | Read through the next delimiter across arbitrarily many fixed windows, preserving a final partial result and error.
 buffered-read-bytes: BufferedReader -> U8 -> [IO] (ReadEvent, BufferedReader)
@@ -527,11 +527,11 @@ rewind-line-cr reader = case reader of
 
 -- | Strip a complete LF or CR/LF ending from a fresh fragment without altering saved unread-byte history.
 trim-line: Bytes -> Bytes
-trim-line payload = let size = bytes-len-i64 payload in
+trim-line payload = let size = len-i64 payload in
   if 0 < size then let last = wrapping-sub-i64 size 1 in
-    if 0 <= last && last < bytes-len-i64 payload && eq-u8 (bytes-get-u8-at payload last) 10 then
+    if 0 <= last && last < len-i64 payload && eq-u8 (get-u8-at payload last) 10 then
       if 1 < size then let previous = wrapping-sub-i64 size 2 in
-        if 0 <= previous && previous < bytes-len-i64 payload && eq-u8 (bytes-get-u8-at payload previous) 13 then
+        if 0 <= previous && previous < len-i64 payload && eq-u8 (get-u8-at payload previous) 13 then
           part payload 0 (wrapping-i64-to-u64 previous)
         else part payload 0 (wrapping-i64-to-u64 last)
       else part payload 0 (wrapping-i64-to-u64 last)
@@ -544,13 +544,13 @@ buffered-read-line: BufferedReader -> [IO] (LineEvent, BufferedReader)
 buffered-read-line reader = case buffered-read-slice reader 10 of
   (event, next) -> case event of
     ReadEvent actual payload status -> case status of
-      Some (BufferFull capacity requested) -> let size = bytes-len-i64 payload in
+      Some (BufferFull capacity requested) -> let size = len-i64 payload in
         if 0 < size then let last = wrapping-sub-i64 size 1 in
-          if 0 <= last && last < bytes-len-i64 payload && eq-u8 (bytes-get-u8-at payload last) 13 then
+          if 0 <= last && last < len-i64 payload && eq-u8 (get-u8-at payload last) 13 then
             (LineEvent (part payload 0 (wrapping-i64-to-u64 last)) True None, rewind-line-cr next)
           else (LineEvent payload True None, next)
         else (LineEvent payload True None, next)
-      other -> if 0 < bytes-len-i64 payload then (LineEvent (trim-line payload) False None, next) else (LineEvent payload False other, next)
+      other -> if 0 < len-i64 payload then (LineEvent (trim-line payload) False None, next) else (LineEvent payload False other, next)
 
 -- | A delimiter read retains raw bytes even when they cannot be represented as valid Unicode text.
 data TextEvent
@@ -561,7 +561,7 @@ data TextEvent
 buffered-read-string: BufferedReader -> U8 -> [IO] (TextEvent, BufferedReader)
 buffered-read-string reader delimiter = case buffered-read-bytes reader delimiter of
   (event, next) -> case event of
-    ReadEvent count payload status -> (TextEvent payload (string-from-bytes payload) status, next)
+    ReadEvent count payload status -> (TextEvent payload (from-bytes payload) status, next)
 
 -- | Wrap a transfer's supplied write function as an advancing sink without introducing external cursor state.
 #[diverges]

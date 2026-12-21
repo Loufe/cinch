@@ -8,16 +8,19 @@
 -- together with RFC 4514 string formatting, OID utilities, RFC 5280 time codecs
 -- and exact DER TLV boundary helpers.
 
+import data/string as string
+import data/bytes as bytes
+import data/nat as nat
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/bytes/build
 import data/int
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 import text/asn1
 import text/hex
 import text/show (nat-to-string)
@@ -57,8 +60,8 @@ data PkixError
 -- | Render a PKIX error as a human-readable diagnostic message.
 pkix-error-message: PkixError -> String
 pkix-error-message err = case err of
-  PkixAsn1Error e -> string-concat "pkix: " (asn1-error-message e)
-  PkixInvalidStructure msg -> string-concat "pkix: invalid structure: " msg
+  PkixAsn1Error e -> string/concat "pkix: " (asn1-error-message e)
+  PkixInvalidStructure msg -> string/concat "pkix: invalid structure: " msg
   PkixInvalidTime -> "pkix: invalid ASN.1 time"
   PkixInvalidOid -> "pkix: invalid object identifier"
 
@@ -68,17 +71,17 @@ pkix-error-message err = case err of
 
 -- | Read a byte at index i, or return 0 past the end.
 at: Bytes -> Nat -> Nat
-at buf i = if i < bytes-len buf then bytes-get buf i else 0
+at buf i = if i < bytes/len buf then get buf i else 0
 
 -- | Copy slice [start, stop) from a byte buffer.
 slice: Bytes -> Nat -> Nat -> Bytes
 slice buf start stop =
-  if start <= stop && stop <= bytes-len buf then
+  if start <= stop && stop <= bytes/len buf then
     let len = stop - start in
-    let out = bytes-new len in
-    let c = bytes-copy-range out buf 0 start len in
+    let out = new len in
+    let c = copy-range out buf 0 start len in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Saturating natural subtraction.
 sub-sat: Nat -> Nat -> Nat
@@ -86,11 +89,11 @@ sub-sat a b = if b <= a then a - b else 0
 
 -- | Compare two byte buffers for exact equality.
 bytes-eq: Bytes -> Bytes -> Bool
-bytes-eq a b = eq-i64 (bytes-compare a b) 0
+bytes-eq a b = eq-i64 (compare a b) 0
 
 -- | Single-byte buffer from a natural value modulo 256.
 one-byte: Nat -> Bytes
-one-byte n = bytes-from-u8s [wrapping-i64-to-u8 (nat-to-i64 (nat-rem n 256))]
+one-byte n = from-u8s [wrapping-i64-to-u8 (nat/to-i64 (nat/rem n 256))]
 
 -- | Tail-recursive list append.
 append-list: forall a. List a -> List a -> List a
@@ -152,7 +155,7 @@ oid-equal a b = case a of
 
 -- | Format an OID arc list in dotted-decimal notation (e.g. "2.5.4.3").
 oid-to-string: List Nat -> String
-oid-to-string arcs = string-join (oid-arc-strings arcs Nil) "."
+oid-to-string arcs = join (oid-arc-strings arcs Nil) "."
 
 -- | Convert OID arcs to decimal strings preserving order.
 oid-arc-strings: List Nat -> List String -> List String
@@ -163,8 +166,8 @@ oid-arc-strings arcs acc = case arcs of
 -- | Parse a dotted-decimal OID string (at least two valid arcs, first arc 0..2).
 oid-from-string: String -> Result PkixError (List Nat)
 oid-from-string text =
-  let buf = string-to-bytes text in
-  let n = bytes-len buf in
+  let buf = to-bytes text in
+  let n = bytes/len buf in
   if n == 0 then Err PkixInvalidOid
   else parse-oid-arcs buf 0 n Nil
 
@@ -211,11 +214,11 @@ scan-decimal-arc buf i n digits acc =
 -- | Locate the DER element starting at offset `start`: returns Some (start, content-start, end).
 der-element-bounds: Bytes -> Nat -> Option (Nat, Nat, Nat)
 der-element-bounds buf start =
-  let n = bytes-len buf in
+  let n = bytes/len buf in
   if start + 2 > n then None
   else
     let first = at buf start in
-    let low = nat-rem first 32 in
+    let low = nat/rem first 32 in
     case der-skip-tag buf start low of
       None -> None
       Some len-off ->
@@ -234,14 +237,14 @@ der-skip-tag buf start low =
 -- | Advance past base-128 high-tag continuation bytes.
 der-skip-high-tag: Bytes -> Nat -> Nat -> Option Nat
 der-skip-high-tag buf i count =
-  if i >= bytes-len buf || count > 8 then None
+  if i >= bytes/len buf || count > 8 then None
   else if at buf i >= 128 then der-skip-high-tag buf (i + 1) (count + 1)
   else Some (i + 1)
 
 -- | Read a definite DER length at offset `i`, returning (content-length, content-start).
 der-read-length: Bytes -> Nat -> Option (Nat, Nat)
 der-read-length buf i =
-  let n = bytes-len buf in
+  let n = bytes/len buf in
   if i >= n then None
   else
     let b = at buf i in
@@ -262,11 +265,11 @@ der-be-nat buf i end acc =
 -- Used to obtain exact wire TBS bytes for signature verification.
 der-first-child-bytes: Bytes -> Option Bytes
 der-first-child-bytes der =
-  if bytes-len der < 2 || at der 0 /= 48 then None
+  if bytes/len der < 2 || at der 0 /= 48 then None
   else case der-element-bounds der 0 of
     None -> None
     Some (_, content-start, outer-end) ->
-      if outer-end /= bytes-len der then None
+      if outer-end /= bytes/len der then None
       else case der-element-bounds der content-start of
         None -> None
         Some (cstart, _, cend) ->
@@ -275,7 +278,7 @@ der-first-child-bytes der =
 
 -- | Split a buffer of concatenated top-level DER elements into individual raw element slices.
 der-split-sequence: Bytes -> Option (List Bytes)
-der-split-sequence buf = der-split-loop buf 0 (bytes-len buf) Nil
+der-split-sequence buf = der-split-loop buf 0 (bytes/len buf) Nil
 
 -- | Tail-recursive loop collecting consecutive DER TLV slices across [i, n).
 #[diverges]
@@ -296,25 +299,25 @@ der-split-loop buf i n acc =
 pkix-decode-time: Asn1 -> Result PkixError I64
 pkix-decode-time val = case asn1-time-seconds val of
   None -> Err PkixInvalidTime
-  Some secs -> (case checked-int-to-i64 secs of
+  Some secs -> (case checked-to-i64 secs of
     Some i -> Ok i
     None -> Err PkixInvalidTime)
 
 -- | Encode Unix seconds (I64) as RFC 5280 Time: UTCTime for years 1950..2049, GeneralizedTime otherwise.
 pkix-encode-time: I64 -> Asn1
 pkix-encode-time secs =
-  let total = int-from-i64 secs in
-  let day-sec = int-mod-nat total 86400 in
-  let days = int-div (total - nat-to-int day-sec) 86400 in
-  let hour = nat-div day-sec 3600 in
-  let rem-min = nat-rem day-sec 3600 in
-  let minute = nat-div rem-min 60 in
-  let second = nat-rem rem-min 60 in
+  let total = from-i64 secs in
+  let day-sec = mod-nat total 86400 in
+  let days = div (total - to-int day-sec) 86400 in
+  let hour = nat/div day-sec 3600 in
+  let rem-min = nat/rem day-sec 3600 in
+  let minute = nat/div rem-min 60 in
+  let second = nat/rem rem-min 60 in
   case civil-from-days days of
     (year, month, day) ->
       let tail = bytes-concat [two-digits month, two-digits day, two-digits hour, two-digits minute, two-digits second, one-byte 90] in
       if year >= 1950 && year < 2050 then
-        let yy = nat-rem (nat-from-int-nonneg year) 100 in
+        let yy = nat/rem (nat-from-int-nonneg year) 100 in
         Asn1UtcTime (bytes-concat [two-digits yy, tail])
       else
         let yyyy = nat-from-int-nonneg year in
@@ -324,31 +327,31 @@ pkix-encode-time secs =
 civil-from-days: Int -> (Int, Nat, Nat)
 civil-from-days z0 =
   let z = z0 + 719468 in
-  let era = int-div (if z >= 0 then z else z - 146096) 146097 in
+  let era = div (if z >= 0 then z else z - 146096) 146097 in
   let doe = nat-from-int-nonneg (z - era * 146097) in
-  let yoe = nat-div (sub-sat (sub-sat doe (nat-div doe 1460) + nat-div doe 36524) (nat-div doe 146096)) 365 in
-  let y = nat-to-int yoe + era * 400 in
-  let doy = sub-sat doe (sub-sat (365 * yoe + nat-div yoe 4) (nat-div yoe 100)) in
-  let mp = nat-div (5 * doy + 2) 153 in
-  let d = sub-sat doy (nat-div (153 * mp + 2) 5) + 1 in
+  let yoe = nat/div (sub-sat (sub-sat doe (nat/div doe 1460) + nat/div doe 36524) (nat/div doe 146096)) 365 in
+  let y = to-int yoe + era * 400 in
+  let doy = sub-sat doe (sub-sat (365 * yoe + nat/div yoe 4) (nat/div yoe 100)) in
+  let mp = nat/div (5 * doy + 2) 153 in
+  let d = sub-sat doy (nat/div (153 * mp + 2) 5) + 1 in
   let m = if mp < 10 then mp + 3 else sub-sat mp 9 in
   let year = if m <= 2 then y + 1 else y in
   (year, m, d)
 
 -- | Convert a non-negative Int to Nat, clamping negative inputs to zero.
 nat-from-int-nonneg: Int -> Nat
-nat-from-int-nonneg x = if x >= 0 then nat-from-int x else 0
+nat-from-int-nonneg x = if x >= 0 then from-int x else 0
 
 -- | Format a number 0..99 as two ASCII decimal digits.
 two-digits: Nat -> Bytes
 two-digits n =
-  let d0 = nat-rem (nat-div n 10) 10 + 48 in
-  let d1 = nat-rem n 10 + 48 in
+  let d0 = nat/rem (nat/div n 10) 10 + 48 in
+  let d1 = nat/rem n 10 + 48 in
   bytes-concat [one-byte d0, one-byte d1]
 
 -- | Format a number 0..9999 as four ASCII decimal digits.
 four-digits: Nat -> Bytes
-four-digits n = bytes-concat [two-digits (nat-div n 100), two-digits (nat-rem n 100)]
+four-digits n = bytes-concat [two-digits (nat/div n 100), two-digits (nat/rem n 100)]
 
 -- ---------------------------------------------------------------------
 -- PkixAttr (AttributeTypeAndValue).
@@ -373,17 +376,17 @@ pkix-attr-value a = case a of PkixAttr _ val -> val
 
 -- | Construct a UTF8String `PkixAttr`.
 pkix-attr-utf8: List Nat -> String -> PkixAttr
-pkix-attr-utf8 oid text = PkixAttr oid (Asn1String tag-utf8-string (string-to-bytes text))
+pkix-attr-utf8 oid text = PkixAttr oid (Asn1String tag-utf8-string (to-bytes text))
 
 -- | Construct a PrintableString `PkixAttr`.
 pkix-attr-printable: List Nat -> String -> PkixAttr
-pkix-attr-printable oid text = PkixAttr oid (Asn1String tag-printable-string (string-to-bytes text))
+pkix-attr-printable oid text = PkixAttr oid (Asn1String tag-printable-string (to-bytes text))
 
 -- | Construct a string `PkixAttr` using PrintableString when all bytes are valid PrintableString characters, else UTF8String.
 pkix-attr-for-string: List Nat -> String -> PkixAttr
 pkix-attr-for-string oid text =
-  let bs = string-to-bytes text in
-  if is-printable-bytes bs 0 (bytes-len bs) then PkixAttr oid (Asn1String tag-printable-string bs)
+  let bs = to-bytes text in
+  if is-printable-bytes bs 0 (bytes/len bs) then PkixAttr oid (Asn1String tag-printable-string bs)
   else PkixAttr oid (Asn1String tag-utf8-string bs)
 
 -- | Return True iff every byte in buf[i..n) is a valid ASN.1 PrintableString character (RFC 5280).
@@ -412,17 +415,17 @@ asn1-value-to-string: Asn1 -> Option String
 asn1-value-to-string val = case val of
   Asn1String tag bs ->
     if tag == tag-bmp-string then decode-bmp-string bs
-    else string-from-bytes bs
-  Asn1UtcTime bs -> string-from-bytes bs
-  Asn1GeneralizedTime bs -> string-from-bytes bs
+    else from-bytes bs
+  Asn1UtcTime bs -> from-bytes bs
+  Asn1GeneralizedTime bs -> from-bytes bs
   other -> None
 
 -- | Decode a BMPString (big-endian UCS-2) into a UTF-8 String.
 decode-bmp-string: Bytes -> Option String
 decode-bmp-string bs =
-  let n = bytes-len bs in
-  if nat-rem n 2 /= 0 then None
-  else string-from-bytes (bytes-concat (bmp-to-utf8-chunks bs 0 n Nil))
+  let n = bytes/len bs in
+  if nat/rem n 2 /= 0 then None
+  else from-bytes (bytes-concat (bmp-to-utf8-chunks bs 0 n Nil))
 
 -- | Encode consecutive big-endian 16-bit BMP code units as UTF-8 chunks.
 bmp-to-utf8-chunks: Bytes -> Nat -> Nat -> List Bytes -> List Bytes
@@ -438,12 +441,12 @@ encode-bmp-cp: Nat -> Bytes
 encode-bmp-cp cp =
   if cp < 128 then one-byte cp
   else if cp < 2048 then
-    bytes-concat [one-byte (192 + nat-div cp 64), one-byte (128 + nat-rem cp 64)]
+    bytes-concat [one-byte (192 + nat/div cp 64), one-byte (128 + nat/rem cp 64)]
   else
     bytes-concat [
-      one-byte (224 + nat-div cp 4096),
-      one-byte (128 + nat-rem (nat-div cp 64) 64),
-      one-byte (128 + nat-rem cp 64)
+      one-byte (224 + nat/div cp 4096),
+      one-byte (128 + nat/rem (nat/div cp 64) 64),
+      one-byte (128 + nat/rem cp 64)
     ]
 
 -- | Encode a `PkixAttr` as an ASN.1 SEQUENCE { OBJECT IDENTIFIER, ANY }.
@@ -710,14 +713,14 @@ strings-to-attrs oid vals acc = case vals of
 
 -- | Format an RDNSequence per RFC 4514 (reversing the RDN sequence).
 rdn-sequence-to-string: List PkixRdn -> String
-rdn-sequence-to-string rdns = string-join (format-rdn-list (reverse rdns) Nil) ","
+rdn-sequence-to-string rdns = join (format-rdn-list (reverse rdns) Nil) ","
 
 -- | Format each RDN in a list.
 format-rdn-list: List PkixRdn -> List String -> List String
 format-rdn-list rdns acc = case rdns of
   Nil -> reverse acc
   Cons (PkixRdn attrs) rest ->
-    format-rdn-list rest (Cons (string-join (format-attr-list attrs Nil) "+") acc)
+    format-rdn-list rest (Cons (join (format-attr-list attrs Nil) "+") acc)
 
 -- | Format each attribute in an RDN.
 format-attr-list: List PkixAttr -> List String -> List String
@@ -731,18 +734,18 @@ format-pkix-attr a = case a of
   PkixAttr oid val -> (case short-attr-name oid of
     None ->
       let der-hex = hex-encode (asn1-encode val) in
-      string-concat-all [oid-to-string oid, "=#", der-hex]
+      concat-all [oid-to-string oid, "=#", der-hex]
     Some label -> (case asn1-value-to-string val of
-      Some text -> string-concat-all [label, "=", rfc4514-escape text]
-      None -> string-concat-all [label, "=#", hex-encode (asn1-encode val)]))
+      Some text -> concat-all [label, "=", rfc4514-escape text]
+      None -> concat-all [label, "=#", hex-encode (asn1-encode val)]))
 
 -- | Escape an RFC 4514 attribute value string.
 rfc4514-escape: String -> String
 rfc4514-escape text =
-  let bs = string-to-bytes text in
-  let n = bytes-len bs in
+  let bs = to-bytes text in
+  let n = bytes/len bs in
   let escaped = bytes-concat (escape-bytes-loop bs 0 n Nil) in
-  case string-from-bytes escaped of
+  case from-bytes escaped of
     Some s -> s
     None -> text
 
@@ -975,7 +978,7 @@ data PkixCrl
 pkix-crl-from-parts: Nat -> PkixAlgorithmIdentifier -> PkixName -> I64 -> Option I64 -> List PkixRevokedCertificate -> List PkixExtension -> Bytes -> PkixCrl
 pkix-crl-from-parts ver sig-alg issuer this-upd next-upd revoked exts sig =
   let tbs = marshal-tbs-crl ver sig-alg issuer this-upd next-upd revoked exts in
-  let sig-bits = Asn1BitString sig (bytes-len sig * 8) in
+  let sig-bits = Asn1BitString sig (bytes/len sig * 8) in
   let raw = asn1-encode (asn1-sequence [
     Asn1Raw class-universal 16 True (strip-der-header tbs),
     pkix-alg-to-asn1 sig-alg,
@@ -987,7 +990,7 @@ pkix-crl-from-parts ver sig-alg issuer this-upd next-upd revoked exts sig =
 strip-der-header: Bytes -> Bytes
 strip-der-header der = case der-element-bounds der 0 of
   Some (_, cstart, cend) -> slice der cstart cend
-  None -> bytes-new 0
+  None -> new 0
 
 -- | Return the CRL version (1 for v1, 2 for v2).
 crl-version: PkixCrl -> Nat
@@ -1036,7 +1039,7 @@ crl-raw c = case c of MkPkixCrl _ _ _ _ _ _ _ _ _ _ raw -> bytes-clone raw
 -- | Marshal the TBSCertList portion of a CRL to DER bytes.
 marshal-tbs-crl: Nat -> PkixAlgorithmIdentifier -> PkixName -> I64 -> Option I64 -> List PkixRevokedCertificate -> List PkixExtension -> Bytes
 marshal-tbs-crl ver sig-alg issuer this-upd next-upd revoked exts =
-  let f-ver = if ver >= 2 then [Asn1Integer (nat-to-int (sub-sat ver 1))] else Nil in
+  let f-ver = if ver >= 2 then [Asn1Integer (to-int (sub-sat ver 1))] else Nil in
   let f-base = [pkix-alg-to-asn1 sig-alg, pkix-name-to-asn1 issuer, pkix-encode-time this-upd] in
   let f-next = (case next-upd of None -> Nil; Some nu -> [pkix-encode-time nu]) in
   let f-revs = (case revoked of Nil -> Nil; Cons _ _ -> [asn1-sequence (encode-revoked-list revoked Nil)]) in
@@ -1054,7 +1057,7 @@ parse-crl der = case asn1-decode der of
   Ok val -> (case val of
     Asn1Sequence _ -> (case asn1-members val of
       Cons tbs-val (Cons alg-val (Cons (Asn1BitString sig-bytes sig-bits) Nil)) ->
-        if nat-rem sig-bits 8 /= 0 then Err (PkixInvalidStructure "CRL signature bit string has non-zero unused bits")
+        if nat/rem sig-bits 8 /= 0 then Err (PkixInvalidStructure "CRL signature bit string has non-zero unused bits")
         else (case der-first-child-bytes der of
           None -> Err (PkixInvalidStructure "failed to extract raw TBSCertList")
           Some raw-tbs -> (case pkix-alg-from-asn1 alg-val of

@@ -23,15 +23,16 @@
 --   and fault decision folds into `sim-world-trace-hash` for instant replay
 --   verification.
 
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
 import data/hash
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/nat
-import data/option
-import data/result
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
 import data/mutable/deque
 import data/mutable/hash-table
 import data/mutable/heap
@@ -82,23 +83,23 @@ foreign import ccall "memmove" c-memmove: I64 -> I64 -> I64 -> [IO] I64
 read-raw-buf: U64 -> U32 -> [IO] Bytes
 read-raw-buf addr len =
   let n = u32-to-nat len in
-  let out = bytes-new n in
+  let out = new n in
   if eq-u64 addr 0 || eq-u32 len 0 then out
   else do
     c-memmove (bytes-data out) (wrapping-u64-to-i64 addr) (u32-to-i64 len)
-    let _ = bytes-len out
+    let _ = bytes/len out
     out
 
 -- | Copy up to `max-len` bytes from `src` into a raw caller pointer `addr`.
 -- Returns the number of bytes copied.
 write-raw-buf: U64 -> U32 -> Bytes -> [IO] U32
 write-raw-buf addr max-len src =
-  let src-len = nat-to-u32 (bytes-len src) in
+  let src-len = nat-to-u32 (bytes/len src) in
   let copy-len = if lt-u32 src-len max-len then src-len else max-len in
   if eq-u64 addr 0 || eq-u32 copy-len 0 then copy-len
   else do
     c-memmove (wrapping-u64-to-i64 addr) (bytes-data src) (u32-to-i64 copy-len)
-    let _ = bytes-len src
+    let _ = bytes/len src
     copy-len
 
 -- =========================================================================
@@ -170,18 +171,18 @@ ht-size ht = u64-to-nat (hash-table-size ht)
 
 -- | Convert an unsigned 64-bit integer to `Nat` (clamping top bit).
 u64-to-nat: U64 -> Nat
-u64-to-nat w = nat-from-i64 (mask-i64 (wrapping-u64-to-i64 w) 9223372036854775807)
+u64-to-nat w = from-i64 (mask-i64 (wrapping-u64-to-i64 w) 9223372036854775807)
 
 -- | Convert a `Nat` to `U64` (saturating to low 63 bits).
 nat-to-u64: Nat -> U64
 nat-to-u64 n =
-  if n < 9223372036854775807 then wrapping-i64-to-u64 (nat-to-i64 n)
+  if n < 9223372036854775807 then wrapping-i64-to-u64 (to-i64 n)
   else 9223372036854775807
 
 -- | Convert a `Nat` to `U32` (clamping to `max-bound-u32`).
 nat-to-u32: Nat -> U32
 nat-to-u32 n =
-  if n < 4294967295 then wrapping-i64-to-u32 (nat-to-i64 n)
+  if n < 4294967295 then wrapping-i64-to-u32 (to-i64 n)
   else 4294967295
 
 -- | Convert a `U64` to `U32` (clamping to `max-bound-u32`).
@@ -205,16 +206,16 @@ neg-io-err err =
 -- | Allocate an independent deep copy of `src`.
 clone-bytes: Bytes -> Bytes
 clone-bytes src =
-  let n = bytes-len src in
-  let out = bytes-new n in
-  let _ = if n <= bytes-len out && n <= bytes-len src then bytes-copy-range out src 0 0 n else () in
+  let n = bytes/len src in
+  let out = new n in
+  let _ = if n <= bytes/len out && n <= bytes/len src then copy-range out src 0 0 n else () in
   out
 
 -- | Copy a sub-slice `[off, off + len)` out of `src`.
 slice-bytes: Bytes -> Nat -> Nat -> Bytes
 slice-bytes src off len =
-  let out = bytes-new len in
-  let _ = if len <= bytes-len out && off + len <= bytes-len src then bytes-copy-range out src 0 off len else () in
+  let out = new len in
+  let _ = if len <= bytes/len out && off + len <= bytes/len src then copy-range out src 0 off len else () in
   out
 
 -- | Fold a `U64` value into an incremental 64-bit trace digest.
@@ -226,7 +227,7 @@ mix-digest acc word =
 mix-bytes-digest: U64 -> Bytes -> U64
 mix-bytes-digest acc b =
   let h = nat-to-u64 (hash b) in
-  let n = nat-to-u64 (bytes-len b) in
+  let n = nat-to-u64 (bytes/len b) in
   mix-digest (mix-digest acc n) h
 
 -- =========================================================================
@@ -630,18 +631,18 @@ sim-tcp-pair w node-a node-b = do
 -- | Push all bytes of `payload` into a TCP receive ring buffer.
 tcp-push-bytes: forall r. Deque r U8 -> Bytes -> I64 -> I64 -> [Mut r] Unit
 tcp-push-bytes buf payload i n =
-  if 0 <= i && i < n && i < bytes-len-i64 payload then do
-    deque-push-back buf (bytes-get-u8-at payload i)
+  if 0 <= i && i < n && i < len-i64 payload then do
+    deque-push-back buf (get-u8-at payload i)
     tcp-push-bytes buf payload (wrapping-add-i64 i 1) n
   else ()
 
 -- | Pop `n` bytes from a TCP receive ring buffer into `out`.
 tcp-pop-bytes: forall r. Deque r U8 -> Bytes -> I64 -> I64 -> [Mut r] Unit
 tcp-pop-bytes buf out i n =
-  if 0 <= i && i < n && i < bytes-len-i64 out then
+  if 0 <= i && i < n && i < len-i64 out then
     case dq-pop-front buf of
       Some byte ->
-        let _ = bytes-set-u8-at out i byte in
+        let _ = set-u8-at out i byte in
         tcp-pop-bytes buf out (wrapping-add-i64 i 1) n
       None -> ()
   else ()
@@ -686,7 +687,7 @@ sim-tcp-send-body w fd-raw data-buf =
             record-trace w 203 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) deliver
             Err IoConnReset
           else
-            let total = nat-to-u32 (bytes-len data-buf) in
+            let total = nat-to-u32 (bytes/len data-buf) in
             if eq-u32 total 0 then Ok 0
             else do
               partial <- if gt-u32 total 1 then world-chance-ppm w cfg.tcp-partial-io-ppm else False
@@ -725,7 +726,7 @@ sim-tcp-recv-body w fd-raw max-len =
         if eq-u32 avail 0 then
             if var-read ep.tcp-rx-eof then Err IoEof
             else Err IoAgain
-          else if eq-u32 max-len 0 then Ok (bytes-new 0)
+          else if eq-u32 max-len 0 then Ok (new 0)
           else do
             let want = if lt-u32 max-len avail then max-len else avail
             cfg <- var-read w.sim-faults
@@ -733,7 +734,7 @@ sim-tcp-recv-body w fd-raw max-len =
             actual <- (if partial then wrapping-u64-to-u32 (world-rng-range w 1 (u32-to-u64 want)) else want)
             let
               n = u32-to-nat actual
-              out = bytes-new n
+              out = new n
             tcp-pop-bytes ep.tcp-rx-buf out 0 (u32-to-i64 actual)
             record-trace-bytes w 202 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) out
             Ok out
@@ -877,15 +878,15 @@ sim-udp-nat-rebind-body w fd-raw new-port =
 -- | Deterministic single-byte corruption of a freshly cloned datagram.
 corrupt-payload: forall r. SimWorld r -> Bytes -> [Mut r] Bytes
 corrupt-payload w buf =
-  let n = bytes-len buf in
+  let n = bytes/len buf in
   if n == 0 then buf
   else do
     idx-u64 <- world-rng-range w 0 (nat-to-u64 n)
     let idx = u64-to-nat idx-u64
     mask <- wrapping-u64-to-u8 (world-rng-range w 1 256)
-    let _ = (if idx < bytes-len buf then
-              let orig = bytes-get-u8 buf idx in
-              bytes-set-u8 buf idx (bit-xor-u8 orig mask)
+    let _ = (if idx < bytes/len buf then
+              let orig = get-u8 buf idx in
+              set-u8 buf idx (bit-xor-u8 orig mask)
             else ())
     buf
 
@@ -905,10 +906,10 @@ sim-udp-send w fd dst-addr payload =
         cfg <- var-read w.sim-faults
         let packed-pair = bit-or-u64 (wrapping-shl-u64 (u32-to-u64 (sim-udp-addr-pack src-addr)) 32) (u32-to-u64 (sim-udp-addr-pack dst-addr))
         if partition-is-blocked cfg.partition-mask src-addr.udp-node dst-addr.udp-node then do
-            record-trace w 304 packed-pair (nat-to-u64 (bytes-len payload))
+            record-trace w 304 packed-pair (nat-to-u64 (bytes/len payload))
             IoOk
           else if world-chance-ppm w cfg.udp-drop-ppm then do
-            record-trace w 301 packed-pair (nat-to-u64 (bytes-len payload))
+            record-trace w 301 packed-pair (nat-to-u64 (bytes/len payload))
             IoOk
           else do
             let copy0 = clone-bytes payload
@@ -1014,21 +1015,21 @@ disk-read-raw-sector disk sec-key =
     None ->
       case ht-get disk.disk-durable sec-key of
         Some b -> clone-bytes b
-        None -> bytes-new sz
+        None -> new sz
 
 -- | Flip a single deterministic bit in a sector buffer when `disk-bitflip-ppm` hits.
 maybe-bitflip-sector: forall r. SimWorld r -> Bytes -> [Mut r] Bytes
 maybe-bitflip-sector w buf = do
   cfg <- var-read w.sim-faults
-  let n = bytes-len buf
+  let n = bytes/len buf
   if n == 0 then buf
     else if world-chance-ppm w cfg.disk-bitflip-ppm then do
       byte-idx <- u64-to-nat (world-rng-range w 0 (nat-to-u64 n))
       bit-pos <- wrapping-u64-to-u32 (world-rng-range w 0 8)
       let
         mask = wrapping-shl-u8 1 bit-pos
-        _ = (if byte-idx < bytes-len buf then
-                  bytes-set-u8 buf byte-idx (bit-xor-u8 (bytes-get-u8 buf byte-idx) mask)
+        _ = (if byte-idx < bytes/len buf then
+                  set-u8 buf byte-idx (bit-xor-u8 (get-u8 buf byte-idx) mask)
                 else ())
       record-trace w 405 (nat-to-u64 byte-idx) (u8-to-u64 mask)
       buf
@@ -1046,10 +1047,10 @@ sim-disk-write-sector w fd sector-idx payload =
       else do
         let
           sz = u32-to-nat disk.disk-sec-size
-          sec-buf = bytes-new sz
-          copy-n = if bytes-len payload < sz then bytes-len payload else sz
-          _ = (if copy-n <= bytes-len sec-buf && copy-n <= bytes-len payload then
-                    bytes-copy-range sec-buf payload 0 0 copy-n
+          sec-buf = new sz
+          copy-n = if bytes/len payload < sz then bytes/len payload else sz
+          _ = (if copy-n <= bytes/len sec-buf && copy-n <= bytes/len payload then
+                    copy-range sec-buf payload 0 0 copy-n
                   else ())
         final-buf <- maybe-bitflip-sector w sec-buf
         let sec-key = u64-to-nat sector-idx
@@ -1092,7 +1093,7 @@ sim-disk-pwrite-body w fd-raw byte-off payload =
     Some disk ->
       if var-read disk.disk-closed then Err IoBadFd
       else
-        let total = wrapping-i64-to-u64 (bytes-len-i64 payload) in
+        let total = wrapping-i64-to-u64 (len-i64 payload) in
         let sec-sz-u64 = u32-to-u64 disk.disk-sec-size in
         let disk-bytes = saturating-mul-u64 disk.disk-sec-count sec-sz-u64 in
         if ge-u64 byte-off disk-bytes then Err IoOther
@@ -1126,8 +1127,8 @@ pwrite-loop w disk payload cur-off pos rem =
                 in-sec-nat = u64-to-nat in-sec-u64
                 pos-nat = u64-to-nat pos
                 step-nat = u64-to-nat step
-                _ = (if in-sec-nat + step-nat <= bytes-len cur-sec && pos-nat + step-nat <= bytes-len payload then
-                          bytes-copy-range cur-sec payload in-sec-nat pos-nat step-nat
+                _ = (if in-sec-nat + step-nat <= bytes/len cur-sec && pos-nat + step-nat <= bytes/len payload then
+                          copy-range cur-sec payload in-sec-nat pos-nat step-nat
                         else ())
               final-sec <- maybe-bitflip-sector w cur-sec
               already <- ht-has disk.disk-volatile sec-key
@@ -1153,14 +1154,14 @@ sim-disk-pread-body w fd-raw byte-off req-len =
       else
         let sec-sz-u64 = u32-to-u64 disk.disk-sec-size in
         let disk-bytes = saturating-mul-u64 disk.disk-sec-count sec-sz-u64 in
-        if ge-u64 byte-off disk-bytes then Ok (bytes-new 0)
+        if ge-u64 byte-off disk-bytes then Ok (new 0)
         else do
           let
             avail = saturating-sub-u64 disk-bytes byte-off
             req-u64 = u32-to-u64 req-len
             read-u64 = if lt-u64 avail req-u64 then avail else req-u64
             read-n = u64-to-nat read-u64
-            out = bytes-new read-n
+            out = new read-n
           pread-loop w disk out byte-off 0 read-u64
           record-trace-bytes w 402 byte-off out
           Ok out
@@ -1187,8 +1188,8 @@ pread-loop w disk out cur-off pos rem =
                 in-sec-nat = u64-to-nat in-sec-u64
                 pos-nat = u64-to-nat pos
                 step-nat = u64-to-nat step
-                _ = (if pos-nat + step-nat <= bytes-len out && in-sec-nat + step-nat <= bytes-len sec-buf then
-                          bytes-copy-range out sec-buf pos-nat in-sec-nat step-nat
+                _ = (if pos-nat + step-nat <= bytes/len out && in-sec-nat + step-nat <= bytes/len sec-buf then
+                          copy-range out sec-buf pos-nat in-sec-nat step-nat
                         else ())
                 next-rem = if le-u64 step rem then wrapping-sub-u64 rem step else 0
               pread-loop w disk out (saturating-add-u64 cur-off step) (wrapping-add-u64 pos step) next-rem
@@ -1228,12 +1229,12 @@ make-torn-sector sec-size new-sec old-sec =
   let sz = u32-to-nat sec-size in
   let half = u32-to-nat (wrapping-shr-u32 sec-size 1) in
   let tail = if half <= sz then sz - half else 0 in
-  let out = bytes-new sz in
-  let _ = (if half <= bytes-len out && half <= bytes-len new-sec then
-            bytes-copy-range out new-sec 0 0 half
+  let out = new sz in
+  let _ = (if half <= bytes/len out && half <= bytes/len new-sec then
+            copy-range out new-sec 0 0 half
           else ()) in
-  let _ = (if half + tail <= bytes-len out && half + tail <= bytes-len old-sec then
-            bytes-copy-range out old-sec half half tail
+  let _ = (if half + tail <= bytes/len out && half + tail <= bytes/len old-sec then
+            copy-range out old-sec half half tail
           else ()) in
   out
 
@@ -1252,7 +1253,7 @@ crash-volatile-loop w disk i n torn-acc =
               if world-chance-ppm w cfg.disk-torn-sector-ppm then do
                   old-sec <- (case ht-get disk.disk-durable sec-key of
                       Some b -> b
-                      None -> bytes-new (u32-to-nat disk.disk-sec-size))
+                      None -> new (u32-to-nat disk.disk-sec-size))
                   let torn = make-torn-sector disk.disk-sec-size new-sec old-sec
                   ht-put disk.disk-durable sec-key torn
                   record-trace-bytes w 406 (nat-to-u64 sec-key) torn
@@ -1423,7 +1424,7 @@ dispatch-event w ev = do
         Some ep ->
           if var-read ep.tcp-closed || var-read ep.tcp-reset then ()
           else do
-            tcp-push-bytes ep.tcp-rx-buf chunk 0 (bytes-len-i64 chunk)
+            tcp-push-bytes ep.tcp-rx-buf chunk 0 (len-i64 chunk)
             wake-tcp-recvs w dst-fd
     EvTcpEof dst-fd ->
       case ht-get w.sim-tcps (fd-to-nat dst-fd) of

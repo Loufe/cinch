@@ -1,11 +1,14 @@
 
+import data/bool as bool
+import data/list as list
+import data/string as string
 import cinch/report (Diagnostic)
 import cinch/ast (Expr)
 import cinch/proof-goals (ProofGoalSnapshot)
 import text/lex/token (Span)
 import cinch/document
-import data/nat (nat-to-int)
-import data/int (int-div, int-rem)
+import data/nat (to-int)
+import data/int (div, rem)
 import cinch/index
 import cinch/promote
 import cinch/structural
@@ -14,7 +17,7 @@ import text/show (Show, show, int-to-string)
 import relation/eq (Eq)
 import algebra/semigroup
 import algebra/monoid (Monoid)
-import data/list (any, elem, foldl, foldr, list-length)
+import data/list (any, elem, foldl, foldr, length-nat)
 import cinch/type/syntax (lookup-family, index-families, Cell, ErrorLog, IntrinsicOrigin, KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, PendingComparison, PendingFloat, PendingNumber, PlainError, QCons, QEnd, Quant, Quants, ReplaceBound, ReplaceMeta, Store, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, UsageZero, add-error, borrow-constructor-kind, carrier-tree, contains-id, escapes, find-cell, float-literal-format, integer-bounds, integer-carrier, kind-free-bound, kind-is-ground, later-kind, map-uquals, merge-ids, natural-carrier, number-decimal-valid, prepend-error, refinement-pi, remove-id, same-tag, sigma-pi, store-error-count, structural-arithmetic-valid, type-free-bound, type-text, value-kind, wide-carrier, without-type-pair)
 import cinch/type/pretty (apply-app-spine, empty-store, fresh-id, lookup-type-family, patterns-apart, reserve-type-ids, split-args-at, thunk-kind, unwrap-app-spine)
 import cinch/type/subst (store-errors, borrow-type-parts, carrier-equal, free-metas, instantiate-params, kind-equal, kind-metas, make-index-math, normalize, normalize-kind, normalized-free-metas, quant-metas, read-carrier-tree, refinement-view, same-shape, structural-actuals, structural-call-valid, structural-function-valid, structural-specialize, substitute, substitute-rigid-types, transform-kind, transform-type, transform-type-nonempty, try-family-rules, type-kind, typed-index-admissible, typed-index-carrier, unify, unify-kind, valid-type, validate-type-indices)
@@ -24,7 +27,7 @@ export Eq_Kind, MkQualifiedScheme, MkScheme, Monoid_ErrorLog, Requirement (..), 
 
 instance Eq_Kind: Eq Kind
   (==) a b = kind-equal a b
-  (/=) a b = not (kind-equal a b)
+  (/=) a b = bool/not (kind-equal a b)
 
 instance Show_Kind: Show Kind
   show k = kind-text k
@@ -90,7 +93,7 @@ kind-text k = case k of
   KRegion -> "Region"
   KEffect -> "Effect"
   KRow -> "Row"
-  KFun a b -> string-concat-all ["(", kind-text a, " -> ", kind-text b, ")"]
+  KFun a b -> concat-all ["(", kind-text a, " -> ", kind-text b, ")"]
   KValue carrier -> type-text carrier
 
 -- The kind arms of the three whole-type maps, written as direct recursion
@@ -108,32 +111,32 @@ map-kind-types f kind = case kind of
   KValue carrier -> KValue (f carrier)
   KFun a b -> KFun (map-kind-types f a) (map-kind-types f b)
   other -> kind
-uquals-of: List Requirement -> UQuals
+uquals-of: list/List Requirement -> UQuals
 uquals-of rs = case rs of [] -> UQEnd; (Requirement name ty) : rest -> UQCons name ty (uquals-of rest)
-uquals-list: UQuals -> List Requirement
+uquals-list: UQuals -> list/List Requirement
 uquals-list qs = case qs of UQEnd -> []; UQCons name ty rest -> (Requirement name ty) : (uquals-list rest)
 data Requirement = {
   name: String,
   ty: UType,
 }
-map-requirements: (UType -> UType) -> List Requirement -> List Requirement
+map-requirements: (UType -> UType) -> list/List Requirement -> list/List Requirement
 map-requirements f rs = case rs of [] -> []; (Requirement name ty) : rest -> (Requirement name (f ty)) : (map-requirements f rest)
 
 data Scheme
-  | MkScheme: List Quant -> UType -> Scheme
-  | MkQualifiedScheme: List Quant -> List Requirement -> UType -> Scheme
+  | MkScheme: list/List Quant -> UType -> Scheme
+  | MkQualifiedScheme: list/List Quant -> list/List Requirement -> UType -> Scheme
 
-scheme-params: Scheme -> List Quant
+scheme-params: Scheme -> list/List Quant
 scheme-params sc = case sc of MkScheme qs ty -> qs; MkQualifiedScheme qs rs ty -> qs
 scheme-body: Scheme -> UType
 scheme-body sc = case sc of MkScheme qs ty -> ty; MkQualifiedScheme qs rs ty -> ty
-scheme-requirements: Scheme -> List Requirement
+scheme-requirements: Scheme -> list/List Requirement
 scheme-requirements sc = case sc of MkScheme qs ty -> []; MkQualifiedScheme qs rs ty -> rs
-qualified: List Quant -> List Requirement -> UType -> Scheme
+qualified: list/List Quant -> list/List Requirement -> UType -> Scheme
 qualified qs rs ty = case rs of [] -> MkScheme qs ty; other -> MkQualifiedScheme qs rs ty
 map-scheme-types: (UType -> UType) -> Scheme -> Scheme
 map-scheme-types f sc = qualified (map-quant-kinds f (scheme-params sc)) (map-requirements f (scheme-requirements sc)) (f (scheme-body sc))
-map-quant-kinds: (UType -> UType) -> List Quant -> List Quant
+map-quant-kinds: (UType -> UType) -> list/List Quant -> list/List Quant
 map-quant-kinds f qs = case qs of [] -> []; (Quant id name kind only) : rest -> (Quant id name (map-kind-types f kind) only) : (map-quant-kinds f rest)
 mono: UType -> Scheme
 mono ty = MkScheme [] ty
@@ -159,13 +162,13 @@ instance Semigroup_ErrorLog: Semigroup ErrorLog
 
 instance Monoid_ErrorLog: Monoid ErrorLog
   mempty = ErrorLog 0 [] False "" [] [] []
-store-intrinsic-origins: Store -> List IntrinsicOrigin
+store-intrinsic-origins: Store -> list/List IntrinsicOrigin
 store-intrinsic-origins st = st.intrinsic-origins
 record-intrinsic-origin: Span -> String -> String -> UType -> Store -> Store
 record-intrinsic-origin sp runtime source ty st = case st of
   Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map ->
     Store label next level cells errors numbers in-law depth fams proms epoch (IntrinsicOrigin (store-current-decl st) sp runtime source ty None : origins) fam-map
-append-intrinsic-origins: List IntrinsicOrigin -> Store -> Store
+append-intrinsic-origins: list/List IntrinsicOrigin -> Store -> Store
 append-intrinsic-origins fresh st = case st of
   Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map ->
     Store label next level cells errors numbers in-law depth fams proms epoch (fresh <> origins) fam-map
@@ -174,16 +177,16 @@ record-closed-quote-origin sp key operand ty st = case st of
   Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map ->
     Store label next level cells errors numbers in-law depth fams proms epoch (IntrinsicOrigin (store-current-decl st) sp "#compiler.closedquote" key ty (Some operand) : origins) fam-map
 
-with-type-families: List TypeFamilyRuleSet -> Store -> Store
+with-type-families: list/List TypeFamilyRuleSet -> Store -> Store
 with-type-families fams st = case st of
   Store label next level cells errors numbers in-law depth old proms epoch origins fam-map -> Store label next level cells errors numbers in-law depth fams proms epoch origins (index-families fams)
-with-promoted: List PromotedFn -> Store -> Store
+with-promoted: list/List PromotedFn -> Store -> Store
 with-promoted proms st = case st of
   Store label next level cells errors numbers in-law depth fams old epoch origins fam-map -> Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map
 add-promoted-fn: PromotedFn -> Store -> Store
 add-promoted-fn fn st = case st of
   Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map -> Store label next level cells errors numbers in-law depth fams (fn : proms) epoch origins fam-map
-with-families-and-promoted: List TypeFamilyRuleSet -> List PromotedFn -> Store -> Store
+with-families-and-promoted: list/List TypeFamilyRuleSet -> list/List PromotedFn -> Store -> Store
 with-families-and-promoted fams proms st = case st of
   Store label next level cells errors numbers in-law depth old-f old-p epoch origins fam-map -> Store label next level cells errors numbers in-law depth fams proms epoch origins (index-families fams)
 with-let-depth: Nat -> Store -> Store
@@ -206,7 +209,7 @@ store-collect-goals st = case st of
 store-current-decl: Store -> String
 store-current-decl st = case st of
   Store _ _ _ _ (ErrorLog _ _ _ decl _ _ _) _ _ _ _ _ _ _ _ -> decl
-with-active-reprs: List (String, String) -> Store -> Store
+with-active-reprs: list/List (String, String) -> Store -> Store
 with-active-reprs reprs st = case st of
   Store label next level cells (ErrorLog count errors cg decl gs _ pws) numbers in-law depth fams proms epoch origins fam-map ->
     Store label next level cells (ErrorLog count errors cg decl gs reprs pws) numbers in-law depth fams proms epoch origins fam-map
@@ -215,16 +218,16 @@ record-proof-goal snap st = case st of
   Store label next level cells (ErrorLog count errors cg decl gs reprs pws) numbers in-law depth fams proms epoch origins fam-map ->
     if cg then Store label next level cells (ErrorLog count errors cg decl (snap : gs) reprs pws) numbers in-law depth fams proms epoch origins fam-map
     else st
-store-raw-goals: Store -> List ProofGoalSnapshot
+store-raw-goals: Store -> list/List ProofGoalSnapshot
 store-raw-goals st = case st of
   Store _ _ _ _ (ErrorLog _ _ _ _ gs _ _) _ _ _ _ _ _ _ _ -> gs
-store-proof-goals: Store -> List ProofGoalSnapshot
+store-proof-goals: Store -> list/List ProofGoalSnapshot
 store-proof-goals st = reverse (store-raw-goals st)
-store-with-goals: List ProofGoalSnapshot -> Store -> Store
+store-with-goals: list/List ProofGoalSnapshot -> Store -> Store
 store-with-goals gs st = case st of
   Store label next level cells (ErrorLog count errors cg decl _ reprs pws) numbers in-law depth fams proms epoch origins fam-map ->
     Store label next level cells (ErrorLog count errors cg decl gs reprs pws) numbers in-law depth fams proms epoch origins fam-map
-append-proof-goals: List ProofGoalSnapshot -> Store -> Store
+append-proof-goals: list/List ProofGoalSnapshot -> Store -> Store
 append-proof-goals more st = case st of
   Store label next level cells (ErrorLog count errors cg decl gs reprs pws) numbers in-law depth fams proms epoch origins fam-map ->
     if cg then Store label next level cells (ErrorLog count errors cg decl (reverse more <> gs) reprs pws) numbers in-law depth fams proms epoch origins fam-map
@@ -233,14 +236,14 @@ record-pattern-warning: Span -> String -> Store -> Store
 record-pattern-warning sp msg st = case st of
   Store label next level cells (ErrorLog count errors cg decl gs reprs pws) numbers in-law depth fams proms epoch origins fam-map ->
     Store label next level cells (ErrorLog count errors cg decl gs reprs ((decl, sp, msg) : pws)) numbers in-law depth fams proms epoch origins fam-map
-store-pattern-warnings: Store -> List (String, Span, String)
+store-pattern-warnings: Store -> list/List (String, Span, String)
 store-pattern-warnings st = case st of
   Store _ _ _ _ (ErrorLog _ _ _ _ _ _ pws) _ _ _ _ _ _ _ _ -> reverse pws
-store-with-pattern-warnings: List (String, Span, String) -> Store -> Store
+store-with-pattern-warnings: list/List (String, Span, String) -> Store -> Store
 store-with-pattern-warnings pws st = case st of
   Store label next level cells (ErrorLog count errors cg decl gs reprs _) numbers in-law depth fams proms epoch origins fam-map ->
     Store label next level cells (ErrorLog count errors cg decl gs reprs (reverse pws)) numbers in-law depth fams proms epoch origins fam-map
-append-pattern-warnings: List (String, Span, String) -> Store -> Store
+append-pattern-warnings: list/List (String, Span, String) -> Store -> Store
 append-pattern-warnings more st = case st of
   Store label next level cells (ErrorLog count errors cg decl gs reprs pws) numbers in-law depth fams proms epoch origins fam-map ->
     Store label next level cells (ErrorLog count errors cg decl gs reprs (reverse more <> pws)) numbers in-law depth fams proms epoch origins fam-map
@@ -248,13 +251,13 @@ store-clear-errors: Store -> Store
 store-clear-errors st = case st of
   Store label next level cells (ErrorLog _ _ cg decl gs reprs pws) numbers in-law depth fams proms epoch origins fam-map ->
     Store label next level cells (ErrorLog 0 [] cg decl gs reprs pws) numbers in-law depth fams proms epoch origins fam-map
-add-diagnostics: List Diagnostic -> Store -> Store
+add-diagnostics: list/List Diagnostic -> Store -> Store
 add-diagnostics diagnostics st = case diagnostics of
   [] -> st
   d : rest -> case st of
     Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map ->
       add-diagnostics rest (Store label next level cells (prepend-error (PlainError d) errors) numbers in-law depth fams proms epoch origins fam-map)
-refinement-formals: List Nat -> List Quant
+refinement-formals: list/List Nat -> list/List Quant
 refinement-formals ids = case ids of
   [] -> []
   id : rest -> (Quant id "#refinement-parameter" KType False) : (refinement-formals rest)
@@ -264,7 +267,7 @@ data TypeReduction
   | NoReduction: TypeReduction
   | ReduceWith: Store -> TypeReduction
 
-prepare-reduction: List TypeFamilyRuleSet -> List PromotedFn -> TypeReduction
+prepare-reduction: list/List TypeFamilyRuleSet -> list/List PromotedFn -> TypeReduction
 prepare-reduction fams proms = case (fams, proms) of
   ([], []) -> NoReduction
   other -> ReduceWith (with-families-and-promoted fams proms (empty-store "type-family"))
@@ -281,13 +284,13 @@ has-type-family reduction name = case reduction of
     Some _ -> True
     None -> False
 
-reduce-type-families: List TypeFamilyRuleSet -> UType -> UType
+reduce-type-families: list/List TypeFamilyRuleSet -> UType -> UType
 reduce-type-families fams ty = reduce-types fams [] ty
 
-reduce-types: List TypeFamilyRuleSet -> List PromotedFn -> UType -> UType
+reduce-types: list/List TypeFamilyRuleSet -> list/List PromotedFn -> UType -> UType
 reduce-types fams proms ty = reduce-prepared (prepare-reduction fams proms) ty
 
-reduce-nullary-family: List TypeFamilyRuleSet -> String -> Option UType
+reduce-nullary-family: list/List TypeFamilyRuleSet -> String -> Option UType
 reduce-nullary-family fams name = case fams of
   [] -> None
   other -> case lookup-type-family name fams of
@@ -295,20 +298,20 @@ reduce-nullary-family fams name = case fams of
       if arity == 0 then try-family-rules fams closed rules UEnd else None
     None -> None
 
-has-type-family-head: List TypeFamilyRuleSet -> UType -> Bool
+has-type-family-head: list/List TypeFamilyRuleSet -> UType -> Bool
 has-type-family-head fams ty = case ty of
   UCon name k -> case lookup-type-family name fams of Some _ -> True; None -> False
   UApp f x -> has-type-family-head fams f
   other -> False
 
-reduce-type-family-app: List TypeFamilyRuleSet -> UType -> Option UType
+reduce-type-family-app: list/List TypeFamilyRuleSet -> UType -> Option UType
 reduce-type-family-app fams ty = case fams of
   [] -> None
   other -> if has-type-family-head fams ty then
     (case unwrap-app-spine ty [] of
       (UCon name k, args) -> case lookup-type-family name fams of
         Some (TypeFamilyRuleSet id arity closed returns-idx rules) ->
-          if list-length args >= arity then
+          if length-nat args >= arity then
             case split-args-at arity args of
               (matched-args, excess) -> case try-family-rules fams closed rules matched-args of
                 Some reduced -> Some (apply-app-spine reduced excess)
@@ -318,33 +321,33 @@ reduce-type-family-app fams ty = case fams of
       other2 -> None)
     else None
 
-type-family-patterns-overlap: List TypeFamilyRuleSet -> List Nat -> UType -> List Nat -> UType -> Bool
-type-family-patterns-overlap fams pv1 lhs1 pv2 lhs2 = not (patterns-apart fams pv1 lhs1 pv2 lhs2)
+type-family-patterns-overlap: list/List TypeFamilyRuleSet -> list/List Nat -> UType -> list/List Nat -> UType -> Bool
+type-family-patterns-overlap fams pv1 lhs1 pv2 lhs2 = bool/not (patterns-apart fams pv1 lhs1 pv2 lhs2)
 
-types-apart: List TypeFamilyRuleSet -> UType -> UType -> Bool
+types-apart: list/List TypeFamilyRuleSet -> UType -> UType -> Bool
 types-apart fams a b = patterns-apart fams [] a [] b
 
-scheme-metas: Store -> Scheme -> List Nat
+scheme-metas: Store -> Scheme -> list/List Nat
 scheme-metas st sc = merge-ids (quant-metas st (scheme-params sc)) (merge-ids (free-metas st (scheme-body sc)) (requirement-metas st (scheme-requirements sc)))
-requirement-metas: Store -> List Requirement -> List Nat
+requirement-metas: Store -> list/List Requirement -> list/List Nat
 requirement-metas st rs = foldr (\r acc -> merge-ids (free-metas st ((r: Requirement).ty)) acc) [] rs
 
 -- Predicativity: whether a polytype occurs anywhere in a type. No
 -- metavariable solution may contain one.
-replace-metas: List (Nat, UType) -> UType -> UType
+replace-metas: list/List (Nat, UType) -> UType -> UType
 replace-metas pairs ty = transform-type ReplaceMeta pairs ty
 -- The rigid opening of a term annotation has only non-value parameters.
-substitute-bound: List (Nat, UType) -> UType -> UType
+substitute-bound: list/List (Nat, UType) -> UType -> UType
 substitute-bound pairs ty = substitute pairs ty
-substitute-requirements: List (Nat, UType) -> List Requirement -> List Requirement
+substitute-requirements: list/List (Nat, UType) -> list/List Requirement -> list/List Requirement
 substitute-requirements pairs rs = case pairs of
   [] -> rs
   other -> substitute-requirements-nonempty pairs rs
-substitute-requirements-nonempty: List (Nat, UType) -> List Requirement -> List Requirement
+substitute-requirements-nonempty: list/List (Nat, UType) -> list/List Requirement -> list/List Requirement
 substitute-requirements-nonempty pairs rs = case rs of
   [] -> []
   (Requirement name ty) : rest -> (Requirement name (transform-type-nonempty ReplaceBound pairs ty)) : (substitute-requirements-nonempty pairs rest)
-replace-meta-quant-kinds: List (Nat, UType) -> List Quant -> List Quant
+replace-meta-quant-kinds: list/List (Nat, UType) -> list/List Quant -> list/List Quant
 replace-meta-quant-kinds pairs qs = case qs of
   [] -> []
   (Quant id name kind only) : rest ->
@@ -354,21 +357,21 @@ instantiate: Scheme -> Store -> (UType, Store)
 instantiate sc st = case open-scheme False sc st of (ty, pairs, next-store) -> (ty, next-store)
 skolemize: Scheme -> Store -> (UType, Store)
 skolemize sc st = case open-scheme True sc st of (ty, pairs, next-store) -> (ty, next-store)
-open-scheme: Bool -> Scheme -> Store -> (UType, List (Nat, UType), Store)
+open-scheme: Bool -> Scheme -> Store -> (UType, list/List (Nat, UType), Store)
 open-scheme rigid sc st = case scheme-requirements sc of
   [] -> case open-qualified rigid sc st of (ty, requirements, pairs, next-store) -> (ty, pairs, next-store)
   other -> (UError, [], add-error (Span 0 0 1 1) "qualified scheme needs evidence-aware instantiation" st)
-open-qualified: Bool -> Scheme -> Store -> (UType, List Requirement, List (Nat, UType), Store)
+open-qualified: Bool -> Scheme -> Store -> (UType, list/List Requirement, list/List (Nat, UType), Store)
 open-qualified rigid sc st = case instantiate-params rigid (scheme-params sc) st of
   (pairs, next-store) -> (substitute pairs (scheme-body sc), substitute-requirements pairs (scheme-requirements sc), pairs, next-store)
 
-generalized: Bool -> Nat -> List Nat -> List Nat -> Nat -> Store -> (List Quant, List (Nat, UType))
+generalized: Bool -> Nat -> list/List Nat -> list/List Nat -> Nat -> Store -> (list/List Quant, list/List (Nat, UType))
 generalized current level blocked ids next st = case ids of
   [] -> ([], [])
   id : rest -> case find-cell id st of
     Some (Cell n lev k None) ->
-      if (lev > level || (current && lev == level)) && not (contains-id id blocked) then
-        let name = string-concat "a" (nat-to-string next) in
+      if (lev > level || (current && lev == level)) && bool/not (contains-id id blocked) then
+        let name = string/concat "a" (nat-to-string next) in
         case generalized current level blocked rest (next + 1) st of
           -- Retain the inference variable's unique identity. Restarting
           -- ids at zero would capture an outer generalized variable in
@@ -376,20 +379,20 @@ generalized current level blocked ids next st = case ids of
           (qs, pairs) -> ((Quant id name (normalize-kind st k) False) : qs, (id, UBound id name (normalize-kind st k)) : pairs)
       else generalized current level blocked rest next st
     other -> generalized current level blocked rest next st
-generalize: Nat -> List Nat -> UType -> Store -> Scheme
+generalize: Nat -> list/List Nat -> UType -> Store -> Scheme
 generalize level blocked ty st = case generalize-with level (\u -> blocked) ty st of (sc, pairs) -> sc
 -- `blocked` lists the metas the environment still mentions. Computing it
 -- walks every binding's scheme, so it is asked for only when some free
 -- meta of the type is young enough to generalize: the blocked list is
 -- consulted for no other meta.
-generalize-with: Nat -> (Unit -> List Nat) -> UType -> Store -> (Scheme, List (Nat, UType))
+generalize-with: Nat -> (Unit -> list/List Nat) -> UType -> Store -> (Scheme, list/List (Nat, UType))
 generalize-with level blocked ty st = generalize-at False level blocked ty st
 -- A strict application can bind its function before opening an
 -- argument's private witnesses. Retain independent instantiation
 -- variables at this level; environment and Pi-escaping metas stay fixed.
-generalize-application-with: (Unit -> List Nat) -> UType -> Store -> (Scheme, List (Nat, UType))
+generalize-application-with: (Unit -> list/List Nat) -> UType -> Store -> (Scheme, list/List (Nat, UType))
 generalize-application-with blocked ty st = generalize-at True (st.level) blocked ty st
-generalize-at: Bool -> Nat -> (Unit -> List Nat) -> UType -> Store -> (Scheme, List (Nat, UType))
+generalize-at: Bool -> Nat -> (Unit -> list/List Nat) -> UType -> Store -> (Scheme, list/List (Nat, UType))
 generalize-at current level blocked ty st =
   let resolved = normalize st ty in
   case ordered-metas (normalized-free-metas st resolved) st of
@@ -405,7 +408,7 @@ generalize-at current level blocked ty st =
           other -> let closed = close-pairs [] pairs in
             (MkScheme (replace-meta-quant-kinds closed qs) (replace-metas closed resolved), closed)
 -- Whether `generalized` would test any of `ids` against the blocked list.
-generalizable-any: Bool -> Nat -> List Nat -> Store -> Bool
+generalizable-any: Bool -> Nat -> list/List Nat -> Store -> Bool
 generalizable-any current level ids st = case ids of
   [] -> False
   id : rest -> (case find-cell id st of
@@ -415,7 +418,7 @@ generalizable-any current level ids st = case ids of
 -- itself contain type or value inference variables; no raw meta is
 -- smuggled into a supposedly generalized binder's annotation.
 #[decreases(fuel)]
-ordered-metas-b: Nat -> List Nat -> Store -> Option (List Nat)
+ordered-metas-b: Nat -> list/List Nat -> Store -> Option (list/List Nat)
 ordered-metas-b fuel pending st = if fuel == 0 then None else case pending of
   [] -> Some []
   other -> case ready-meta pending pending st of
@@ -424,22 +427,22 @@ ordered-metas-b fuel pending st = if fuel == 0 then None else case pending of
       Some rest -> Some (id : rest)
       None -> None
 
-ordered-metas: List Nat -> Store -> Option (List Nat)
-ordered-metas pending st = ordered-metas-b (list-length pending + 1) pending st
-ready-meta: List Nat -> List Nat -> Store -> Option Nat
+ordered-metas: list/List Nat -> Store -> Option (list/List Nat)
+ordered-metas pending st = ordered-metas-b (length-nat pending + 1) pending st
+ready-meta: list/List Nat -> list/List Nat -> Store -> Option Nat
 ready-meta candidates pending st = case candidates of
   [] -> None
   id : rest -> let dependencies = case find-cell id st of Some (Cell key level kind solution) -> kind-metas st kind; None -> [] in
     if any-pending dependencies pending then ready-meta rest pending st else Some id
-any-pending: List Nat -> List Nat -> Bool
+any-pending: list/List Nat -> list/List Nat -> Bool
 any-pending ids pending = any (\id -> contains-id id pending) ids
 -- Polytype binder helpers (design/rank-n-polymorphism.md section 8).
-close-pairs: List (Nat, UType) -> List (Nat, UType) -> List (Nat, UType)
+close-pairs: list/List (Nat, UType) -> list/List (Nat, UType) -> list/List (Nat, UType)
 close-pairs earlier pending = case pending of
   [] -> []
   (id, ty) : rest -> let closed = replace-metas earlier ty in
     (id, closed) : close-pairs ((id, closed) : earlier) rest
-abstract-metas: List (Nat, UType) -> UType -> UType
+abstract-metas: list/List (Nat, UType) -> UType -> UType
 abstract-metas pairs ty = replace-metas pairs ty
 scheme-arity: Scheme -> Nat
 scheme-arity sc = arrow-count (scheme-body sc)
@@ -502,12 +505,12 @@ kernel-marker-fields fields = case fields of
 -- Bare type variables and metas must obtain Boxed from a lexical given.
 boxed-app-head: UType -> Bool
 boxed-app-head ty = case ty of
-  UCon name k -> not (same-tag name "FixedArray")
+  UCon name k -> bool/not (same-tag name "FixedArray")
   UApp f x -> boxed-app-head f
   other -> False
 boxed-marker-carrier: UType -> Bool
 boxed-marker-carrier ty = case ty of
-  UCon name k -> not (same-tag name "FixedArray")
+  UCon name k -> bool/not (same-tag name "FixedArray")
   UApp f x -> boxed-app-head ty
   UTuple fields -> True
   USigma id name domain body -> True
@@ -577,45 +580,45 @@ number-literal-carrier carrier = integer-carrier carrier || wide-carrier carrier
 -- them (design/wide-scalars.md section 4).
 number-literal-error: UType -> String -> String -> String
 number-literal-error carrier value fallback = case float-literal-format carrier of
-  Some format -> string-concat "integer literal is not exactly representable in " (type-text carrier)
+  Some format -> string/concat "integer literal is not exactly representable in " (type-text carrier)
   None -> if natural-carrier carrier || (case integer-bounds carrier of Some bounds -> True; None -> False) then
-    string-concat-all ["integer literal ", value, " is out of range for ", type-text carrier]
+    concat-all ["integer literal ", value, " is out of range for ", type-text carrier]
     else fallback
 #[diverges]
 int-pow2: Int -> Int
 int-pow2 e = if e <= 0 then 1
-  else let h = int-pow2 (int-div e 2) in
-    if int-rem e 2 == 0 then h * h else h * h * 2
+  else let h = int-pow2 (div e 2) in
+    if rem e 2 == 0 then h * h else h * h * 2
 #[diverges]
 int-pow10: Int -> Int
 int-pow10 e = if e <= 0 then 1
-  else let h = int-pow10 (int-div e 2) in
-    if int-rem e 2 == 0 then h * h else h * h * 10
+  else let h = int-pow10 (div e 2) in
+    if rem e 2 == 0 then h * h else h * h * 10
 #[diverges]
 int-bit-length: Int -> Int
 int-bit-length n = if n <= 0 then 0
-  else if n >= 1073741824 then 30 + int-bit-length (int-div n 1073741824)
-  else 1 + int-bit-length (int-div n 2)
+  else if n >= 1073741824 then 30 + int-bit-length (div n 1073741824)
+  else 1 + int-bit-length (div n 2)
 #[diverges]
 int-dec-digits: Int -> Int
-int-dec-digits n = if n < 10 then 1 else 1 + int-dec-digits (int-div n 10)
-parse-dec-run: List Char -> Int -> Int -> Bool -> (Int, Int, Bool, List Char)
+int-dec-digits n = if n < 10 then 1 else 1 + int-dec-digits (div n 10)
+parse-dec-run: list/List Char -> Int -> Int -> Bool -> (Int, Int, Bool, list/List Char)
 parse-dec-run cs acc count seen = case cs of
-  c : rest -> let code = char-code c in
+  c : rest -> let code = code c in
     if code >= 48 && code <= 57 then
-      parse-dec-run rest (acc * 10 + nat-to-int (code - 48)) (count + 1) True
+      parse-dec-run rest (acc * 10 + to-int (code - 48)) (count + 1) True
     else if code == 95 then parse-dec-run rest acc count seen
     else (acc, count, seen, cs)
   [] -> (acc, count, seen, [])
-parse-exp-part: List Char -> Option Int
+parse-exp-part: list/List Char -> Option Int
 parse-exp-part cs = case cs of
   [] -> Some 0
-  c : rest -> let code = char-code c in
+  c : rest -> let code = code c in
     if code == 101 || code == 69 then
       (case rest of
         s : tail ->
-          let neg = char-code s == 45
-              digits = if neg || char-code s == 43 then tail else rest
+          let neg = code s == 45
+              digits = if neg || code s == 43 then tail else rest
           in (case parse-dec-run digits 0 0 False of
             (ev, cnt, seen, left) -> case left of
               [] -> if seen then Some (if neg then 0 - ev else ev) else None
@@ -626,17 +629,17 @@ parse-float-string: String -> Option (Bool, Int, Int)
 parse-float-string text = case unpack text of
   [] -> None
   s : rest ->
-    let neg = char-code s == 45
-        body = if neg || char-code s == 43 then rest else s : rest
+    let neg = code s == 45
+        body = if neg || code s == 43 then rest else s : rest
     in case parse-dec-run body 0 0 False of
       (int-val, int-cnt, int-seen, after-int) ->
         case (case after-int of
-          d : tail | char-code d == 46 ->
+          d : tail | code d == 46 ->
             (case parse-dec-run tail int-val 0 False of
               (fv, fcnt, fseen, more) -> (fv, fcnt, int-seen || fseen, more))
           other -> (int-val, 0, int-seen, after-int)) of
           (sig, frac-cnt, any-digit, after-frac) ->
-            if not any-digit then None
+            if bool/not any-digit then None
             else case parse-exp-part after-frac of
               None -> None
               Some exp-val -> Some (neg, sig, exp-val - frac-cnt)
@@ -667,10 +670,10 @@ float-string-bits carrier text = case float-literal-format carrier of
           let shift = if e >= emin then e - (precision - 1) else emin - (precision - 1) in
           let (snum, sden) = if shift >= 0 then (num, den * int-pow2 shift) else (num * int-pow2 (0 - shift), den) in
           if sden == 0 then None else
-          let q = int-div snum sden
-              r = int-rem snum sden
+          let q = div snum sden
+              r = rem snum sden
               twice-r = r * 2
-              rounded = if twice-r > sden || (twice-r == sden && int-rem q 2 == 1) then q + 1 else q
+              rounded = if twice-r > sden || (twice-r == sden && rem q 2 == 1) then q + 1 else q
               hidden = int-pow2 (precision - 1)
               top = hidden * 2
           in if e >= emin then
@@ -686,8 +689,8 @@ float-string-valid: UType -> String -> Bool
 float-string-valid carrier text = case float-string-bits carrier text of Some word -> True; None -> False
 float-string-error: UType -> String -> String
 float-string-error carrier text = case float-literal-format carrier of
-  Some format -> string-concat-all ["float literal ", text, " overflows ", type-text carrier]
-  None -> string-concat-all ["float literal ", text, " cannot have type ", type-text carrier, " (float literals have type F32 or F64)"]
+  Some format -> concat-all ["float literal ", text, " overflows ", type-text carrier]
+  None -> concat-all ["float literal ", text, " cannot have type ", type-text carrier, " (float literals have type F32 or F64)"]
 shared-pattern-carrier: UType -> UType
 shared-pattern-carrier subject = case borrow-type-parts subject of
   Some (False, region, carrier) -> carrier
@@ -705,7 +708,7 @@ borrowed-constructor-fields ref constructor = case constructor of
   other -> UApp ref constructor
 
 #[diverges]
-borrow-regions: UType -> List (Bool, UType)
+borrow-regions: UType -> list/List (Bool, UType)
 borrow-regions ty = case borrow-type-parts ty of
   Some (mutable, region, carrier) -> (mutable, region) : (borrow-regions carrier)
   None -> (case ty of
@@ -724,23 +727,23 @@ borrow-regions ty = case borrow-type-parts ty of
     UVia inner inst -> borrow-regions inner
     UArg first rest -> borrow-regions first <> borrow-regions rest
     other -> [])
-uquals-borrow-regions: UQuals -> List (Bool, UType)
+uquals-borrow-regions: UQuals -> list/List (Bool, UType)
 uquals-borrow-regions qs = case qs of
   UQEnd -> []
   UQCons name ty rest -> borrow-regions ty <> uquals-borrow-regions rest
-region-already-borrowed: Bool -> UType -> List (Bool, UType) -> Bool
+region-already-borrowed: Bool -> UType -> list/List (Bool, UType) -> Bool
 region-already-borrowed mutable region loans = any (\(exclusive, other) -> (mutable || exclusive) && same-shape region other) loans
-borrow-region-conflict: List (Bool, UType) -> List (Bool, UType) -> Bool
+borrow-region-conflict: list/List (Bool, UType) -> list/List (Bool, UType) -> Bool
 borrow-region-conflict loans active = any (\(mutable, region) -> region-already-borrowed mutable region active) loans
 structural-arithmetic-result: String -> UType -> UType -> UType -> Option UType
 structural-arithmetic-result operation carrier left right =
-  if not (structural-arithmetic-valid operation carrier && typed-index-admissible left && typed-index-admissible right) then None else
+  if bool/not (structural-arithmetic-valid operation carrier && typed-index-admissible left && typed-index-admissible right) then None else
     case (typed-index-carrier left, typed-index-carrier right) of
-      (Some first, Some second) -> if not (carrier-equal carrier first && carrier-equal carrier second) then None else
+      (Some first, Some second) -> if bool/not (carrier-equal carrier first && carrier-equal carrier second) then None else
         let result = make-index-math operation left right in
         if typed-index-admissible result then Some result else None
       other -> None
-without-type-pairs: List Nat -> List (Nat, UType) -> List (Nat, UType)
+without-type-pairs: list/List Nat -> list/List (Nat, UType) -> list/List (Nat, UType)
 without-type-pairs ids pairs = foldl (\acc id -> without-type-pair id acc) pairs ids
 open-sigma: Span -> UType -> UType -> Store -> (UType, Store)
 open-sigma sp sigma argument st = case normalize st sigma of
@@ -762,7 +765,7 @@ open-pi: Span -> UType -> UType -> Store -> (UType, UType, Store)
 open-pi sp function argument st =
   let checked = validate-type-indices sp argument (validate-type-indices sp function st) in
   if store-error-count checked > store-error-count st then (UError, UError, checked)
-  else if not (valid-type function && valid-type argument) then (UError, UError, add-error sp "invalid dependent application input" checked)
+  else if bool/not (valid-type function && valid-type argument) then (UError, UError, add-error sp "invalid dependent application input" checked)
   else if escapes (checked.level) (normalize checked function) || escapes (checked.level) (normalize checked argument) then
     (UError, UError, add-error sp "dependent application escapes its scope" checked)
   else open-pi-normalized sp (normalize checked function) (normalize checked argument) checked
@@ -773,7 +776,7 @@ open-pi-normalized sp function argument st = case arrow-shape function of
     let sorted = if valid-type argument then unify-kind sp (type-kind (normalize checked argument)) (value-kind domain) checked
           else add-error sp "invalid dependent argument index" checked in
     if store-error-count sorted > store-error-count st then (UError, UError, sorted)
-    else if not (valid-type (normalize sorted function)) then
+    else if bool/not (valid-type (normalize sorted function)) then
       (UError, UError, add-error sp "dependent domain inference captures a binder" sorted)
     else let pairs = [(id, normalize sorted argument)] in
       let opened-row = substitute pairs (normalize sorted row)
@@ -785,12 +788,12 @@ open-pi-normalized sp function argument st = case arrow-shape function of
 -- A Scheme quantifies outside its whole body. Hoisting a meta whose
 -- carrier mentions a Pi-local binder would leave that quantifier's
 -- annotation outside the binder's scope. Keep it as an unresolved hole.
-kind-pi-ids: Kind -> List Nat
+kind-pi-ids: Kind -> list/List Nat
 kind-pi-ids kind = case kind of
   KValue carrier -> type-pi-ids carrier
   KFun a b -> merge-ids (kind-pi-ids a) (kind-pi-ids b)
   other -> []
-type-pi-ids: UType -> List Nat
+type-pi-ids: UType -> list/List Nat
 type-pi-ids ty = case ty of
   UPropLit value -> []
   UCompare relation left right -> merge-ids (type-pi-ids left) (type-pi-ids right)
@@ -846,11 +849,11 @@ type-pi-ids ty = case ty of
   UVia inner inst -> type-pi-ids inner
   UArg a rest -> merge-ids (type-pi-ids a) (type-pi-ids rest)
   other -> []
-uquals-pi-ids: UQuals -> List Nat
+uquals-pi-ids: UQuals -> list/List Nat
 uquals-pi-ids qs = case qs of
   UQEnd -> []
   UQCons name ty rest -> merge-ids (type-pi-ids ty) (uquals-pi-ids rest)
-pi-escaping-metas: List Nat -> List Nat -> Store -> List Nat -> List Nat
+pi-escaping-metas: list/List Nat -> list/List Nat -> Store -> list/List Nat -> list/List Nat
 pi-escaping-metas binders ordered st escaped = case ordered of
   [] -> escaped
   id : rest -> case find-cell id st of
@@ -861,7 +864,7 @@ pi-escaping-metas binders ordered st escaped = case ordered of
 
 -- Source binders must be fresh for quantified locals too: scheme-bound
 -- identities need not have been allocated by this Store's meta supply.
-fresh-for-types: List UType -> Store -> (Nat, Store)
+fresh-for-types: list/List UType -> Store -> (Nat, Store)
 fresh-for-types types st = case types of
   [] -> fresh-id st
   ty : rest -> fresh-for-types rest (reserve-type-ids (normalize st ty) UEnd st)
@@ -883,7 +886,7 @@ without-index-levels-kind kind = case kind of
 -- on promoted constructors. All other cases still go through unification.
 plain-contract: Bool -> UType -> Bool
 plain-contract allow-promoted ty = case ty of
-  UCon name k -> kind-is-ground k && (allow-promoted || not (is-promoted-fn-name name))
+  UCon name k -> kind-is-ground k && (allow-promoted || bool/not (is-promoted-fn-name name))
   UBound _ _ k -> kind-is-ground k
   URigid _ _ _ k -> kind-is-ground k
   UMeta _ k -> kind-is-ground k
@@ -907,7 +910,7 @@ unify-without-index-levels a b = unify-without-index-levels-in [] [] a b
 
 -- Unification validates indices, then accepts identical shapes before
 -- unfolding families. Plain shapes need neither validation nor a rule index.
-unify-without-index-levels-in: List TypeFamilyRuleSet -> List PromotedFn -> UType -> UType -> Bool
+unify-without-index-levels-in: list/List TypeFamilyRuleSet -> list/List PromotedFn -> UType -> UType -> Bool
 unify-without-index-levels-in fams proms a b =
   let plain-a = plain-contract True a
       plain-b = plain-contract True b
@@ -1004,22 +1007,22 @@ pending-float sp ty raw st = case st of Store label next level cells errors numb
 -- Primitive equality may see a literal's still-unsolved carrier through
 -- a generic call or constructor. Check it after ordinary constraints and
 -- numeric defaulting; never invent an Eq dictionary or default a skolem.
-pending-comparison: Span -> UType -> List String -> Store -> Store
+pending-comparison: Span -> UType -> list/List String -> Store -> Store
 pending-comparison sp ty allowed st = case st of
   Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map -> Store label next level cells errors ((PendingComparison sp ty allowed) : numbers) in-law depth fams proms epoch origins fam-map
-number-meta-ids: List PendingNumber -> Store -> List Nat
+number-meta-ids: list/List PendingNumber -> Store -> list/List Nat
 number-meta-ids checks st = case checks of
   [] -> []
   (PendingNumber sp ty value digits) : rest -> merge-ids (free-metas st ty) (number-meta-ids rest st)
   (PendingFloat sp ty raw) : rest -> merge-ids (free-metas st ty) (number-meta-ids rest st)
   (PendingComparison sp ty allowed) : rest -> number-meta-ids rest st
-float-meta-ids: List PendingNumber -> Store -> List Nat
+float-meta-ids: list/List PendingNumber -> Store -> list/List Nat
 float-meta-ids checks st = case checks of
   [] -> []
   (PendingFloat sp ty raw) : rest -> merge-ids (free-metas st ty) (float-meta-ids rest st)
   (PendingNumber sp ty value digits) : rest -> float-meta-ids rest st
   (PendingComparison sp ty allowed) : rest -> float-meta-ids rest st
-default-number-checks: List Nat -> List Nat -> List PendingNumber -> Store -> Store
+default-number-checks: list/List Nat -> list/List Nat -> list/List PendingNumber -> Store -> Store
 default-number-checks wanted floats checks st = case checks of
   [] -> st
   (PendingComparison sp ty allowed) : rest -> default-number-checks wanted floats rest st
@@ -1036,7 +1039,7 @@ default-numbers-for wanted st = let checks = st.numbers in
 #[diverges]
 number-carrier: UType -> UType
 number-carrier ty = case refinement-view ty of URefine id name carrier predicate -> number-carrier carrier; other -> ty
-check-number-checks: List Nat -> List PendingNumber -> Store -> Store
+check-number-checks: list/List Nat -> list/List PendingNumber -> Store -> Store
 check-number-checks floats checks st = case checks of
   [] -> st
   (PendingComparison sp ty allowed) : rest ->
@@ -1066,18 +1069,18 @@ checked-structural-function: StructuralFunction UType -> StructuralFunction Json
 checked-structural-function function = map-structural-function carrier-tree function
 structural-value: UType -> Option (StructuralValue Json)
 structural-value term = case term of
-  UIndexTuple ty fields -> if not (typed-index-admissible term) then None else case structural-value-arguments fields of Some values -> Some (STupleValue (carrier-tree ty) (structural-values values)); None -> None
+  UIndexTuple ty fields -> if bool/not (typed-index-admissible term) then None else case structural-value-arguments fields of Some values -> Some (STupleValue (carrier-tree ty) (structural-values values)); None -> None
   UIndexList element UEnd -> Some (SNilValue (carrier-tree element))
   UIndexList element (UArg head tail) -> case (structural-value head, structural-value tail) of
     (Some first, Some rest) -> Some (SConsValue (carrier-tree element) first rest)
     other -> None
   other -> case typed-index-carrier term of Some ty -> if typed-index-admissible term then Some (SAtom (carrier-tree ty) (carrier-tree term)) else None; None -> None
-structural-value-arguments: UType -> Option (List (StructuralValue Json))
+structural-value-arguments: UType -> Option (list/List (StructuralValue Json))
 structural-value-arguments args = case args of
   UEnd -> Some []
   UArg first rest -> case (structural-value first, structural-value-arguments rest) of (Some value, Some more) -> Some (value : more); other -> None
   other -> None
-structural-type-spine: List Json -> Option UType
+structural-type-spine: list/List Json -> Option UType
 structural-type-spine types = case types of
   [] -> Some UEnd
   first : rest -> case (read-carrier-tree first, structural-type-spine rest) of (Some ty, Some more) -> Some (UArg ty more); other -> None
@@ -1085,7 +1088,7 @@ structural-type-spine types = case types of
 structural-find-dependency: String -> StructuralFunction Json -> Option (StructuralFunction Json)
 structural-find-dependency name function = if name == structural-identity function then Some function else structural-find-dependencies name (structural-dependencies function)
 #[diverges]
-structural-find-dependencies: String -> List (StructuralFunction Json) -> Option (StructuralFunction Json)
+structural-find-dependencies: String -> list/List (StructuralFunction Json) -> Option (StructuralFunction Json)
 structural-find-dependencies name functions = case functions of
   [] -> None
   first : rest -> case structural-find-dependency name first of Some found -> Some found; None -> structural-find-dependencies name rest
@@ -1115,16 +1118,16 @@ structural-result-arguments function values = case values of
 normalize-structural-call: Nat -> StructuralFunction Json -> UType -> UType -> UType
 normalize-structural-call fuel function actuals args =
   let stuck = UIndexStructural function actuals args in
-  if fuel == 0 || not (structural-call-valid function actuals args) then stuck else
+  if fuel == 0 || bool/not (structural-call-valid function actuals args) then stuck else
     case (structural-actuals actuals, structural-value-arguments args) of
       (Some types, Some values) -> case evaluate-structural structural-specialize (fuel - 1) function types values of
         Some value -> case structural-result-term function value of Some term -> term; None -> stuck
         None -> stuck
       other -> stuck
-structural-scheme-pairs: List Nat -> List Quant -> Option (List (Nat, UType))
+structural-scheme-pairs: list/List Nat -> list/List Quant -> Option (list/List (Nat, UType))
 structural-scheme-pairs ids quants = case (ids, quants) of
   ([], []) -> Some []
-  (id : rest, quant : more) -> if not (kind-equal (quant.kind) KType) then None else case structural-scheme-pairs rest more of
+  (id : rest, quant : more) -> if bool/not (kind-equal (quant.kind) KType) then None else case structural-scheme-pairs rest more of
     Some pairs -> Some ((id, UBound (quant.id) (quant.name) KType) : pairs)
     None -> None
   other -> None
@@ -1135,14 +1138,14 @@ structural-arrow ty = case ty of
   UPi id name domain (URow UEnd) result -> UFun domain (structural-arrow result)
   URequire predicates body -> structural-arrow body
   other -> ty
-structural-template-arrow: List Json -> Json -> Option UType
+structural-template-arrow: list/List Json -> Json -> Option UType
 structural-template-arrow domains result = case domains of
   [] -> read-carrier-tree result
   first : rest -> case (read-carrier-tree first, structural-template-arrow rest result) of
     (Some domain, Some codomain) -> Some (UFun domain codomain)
     other -> None
 structural-scheme-matches: Scheme -> StructuralFunction Json -> Bool
-structural-scheme-matches sc function = if not (structural-function-valid function) then False else case scheme-requirements sc of
+structural-scheme-matches sc function = if bool/not (structural-function-valid function) then False else case scheme-requirements sc of
   [] -> case (structural-scheme-pairs (structural-type-parameters function) (scheme-params sc),
               structural-template-arrow (structural-parameters function) (structural-result function)) of
     (Some pairs, Some template) -> same-shape (structural-arrow (scheme-body sc)) (substitute-rigid-types pairs template)

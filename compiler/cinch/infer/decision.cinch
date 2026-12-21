@@ -1,12 +1,15 @@
 -- | cinch/infer/decision: executable decision-predicate elaboration.
 
-import cinch/ast
+import data/list as list
+import data/string as string
+import data/bool as bool
+import cinch/ast hiding (Expr)
 import cinch/type/syntax (KFun, KType, Kind, Store, UApp, UCompare, UCon, UError, UMeta, UPropAnd, UPropAscii, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, URefine, UType, add-error)
 import cinch/type/pretty (fresh-id)
 import cinch/type (mono)
 import cinch/type/subst (ascii-carrier, float-carrier, fresh-meta, length-carrier, normalize, ordered-carrier, refinement-view, unify)
 import data/machine (wrapping-i64-to-u64)
-import data/nat (checked-nat-to-i64, saturating-sub)
+import data/nat (checked-to-i64, saturating-sub)
 import text/scan (string-drop, string-ends-with, string-starts-with, string-take)
 import cinch/promote
 import cinch/index
@@ -42,21 +45,21 @@ import cinch/infer/record (collection-list, decision-boolean, decision-call-name
 export DecisionHooks (..), check-try-bind, decision-unary, infer-decision-with, infer-decision-expected-with
 
 data DecisionHooks = {
-  hook-infer: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Expr -> Store -> (CoreTerm, Store),
-  hook-check: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Expr -> UType -> Store -> (CoreTerm, Store),
+  hook-infer: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> Store -> (CoreTerm, Store),
+  hook-check: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> UType -> Store -> (CoreTerm, Store),
 
 }
 #[diverges]
-decision-value: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> UType -> Expr -> Store -> (CoreTerm, Store)
+decision-value: DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> UType -> Expr -> Store -> (CoreTerm, Store)
 decision-value hooks classes kinds families env locals carrier syntax st = case syntax of
   ELitInt sp text -> checked-literal sp carrier text st
-  ENeg sp (ELitInt at text) -> checked-literal sp carrier (string-concat "-" text) st
+  ENeg sp (ELitInt at text) -> checked-literal sp carrier (string/concat "-" text) st
   ELitFloat sp text -> checked-float-literal sp carrier text st
   ENeg sp (ELitFloat at text) -> checked-float-literal sp carrier (negate-float-text text) st
-  ENeg sp input -> if not (same-type carrier (primitive-type "Int")) then term-error sp "decision negation needs mathematical Int semantics" st else
+  ENeg sp input -> if bool/not (same-type carrier (primitive-type "Int")) then term-error sp "decision negation needs mathematical Int semantics" st else
     (case decision-value hooks classes kinds families env locals carrier input st of (value, done) -> (CPrimitive sp carrier "negate" (CArgument sp value (CArgumentsEnd sp)), done))
   EBin sp operation first second -> (case decision-math-operator operation of
-    Some short -> if not (math-carrier carrier) then term-error sp "decision arithmetic needs checked mathematical semantics" st else
+    Some short -> if bool/not (math-carrier carrier) then term-error sp "decision arithmetic needs checked mathematical semantics" st else
       (case decision-value hooks classes kinds families env locals carrier first st of
         (left, sl) -> case decision-value hooks classes kinds families env locals carrier second sl of
           (right, sr) -> let body = CPrimitive sp carrier short (CArgument sp left (CArgument sp right (CArgumentsEnd sp))) in
@@ -76,7 +79,7 @@ decision-value hooks classes kinds families env locals carrier syntax st = case 
     (case (hooks.hook-infer) classes kinds families env locals input st of
       (value, checked) -> let actual = normalize checked (core-type value) in
         let base = predicate-base-carrier actual in
-        if not (length-carrier base) then term-error sp "length index operand needs Bytes or a list-shaped carrier" checked
+        if bool/not (length-carrier base) then term-error sp "length index operand needs Bytes or a list-shaped carrier" checked
         else let operand = (case refinement-view actual of URefine id binder domain predicate -> CForget sp domain value; other -> value) in
           (CPrimitive sp (primitive-type "Nat") "#kernel.length" (CArgument sp operand (CArgumentsEnd sp)), unify sp carrier (primitive-type "Nat") checked))
   EApp sp (EApp _ (EVar _ op) first) second | (case decision-math-operator op of Some _ -> True; None -> False) ->
@@ -85,12 +88,12 @@ decision-value hooks classes kinds families env locals carrier syntax st = case 
       None -> term-error sp "decision arithmetic needs checked mathematical semantics" st)
   EApp sp function input -> (case decision-call-name function of
     None -> term-error sp "decision calls need checked pure total body authority" st
-    Some name -> if not (decision-copy-out env function || byte-length-binding name kinds || string-length-binding name kinds || (case context-total-observation name kinds of Some binding -> True; None -> False)) then term-error sp "decision calls need checked pure total body authority" st else
+    Some name -> if bool/not (decision-copy-out env function || byte-length-binding name kinds || string-length-binding name kinds || (case context-total-observation name kinds of Some binding -> True; None -> False)) then term-error sp "decision calls need checked pure total body authority" st else
       (case (hooks.hook-infer) classes kinds families env locals syntax st of
         (value, checked) -> let projected = project-comparison sp value checked in (projected, unify sp carrier (core-type projected) checked)))
   other -> term-error (expr-span syntax) "decision operands need checked pure total reification" st
 #[diverges]
-decision-predicate: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Expr -> Store -> (UType, CoreTerm, Store)
+decision-predicate: DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> Store -> (UType, CoreTerm, Store)
 decision-predicate hooks classes kinds families env locals syntax st = case syntax of
   ECon sp name (EArgsEnd end) -> if name == "True" || name == "False" then (UPropLit (name == "True"), decision-boolean sp (name == "True"), st) else decision-failure sp "predicate needs an executable checked decision procedure" st
   ECon sp name (EArg at input (EArgsEnd end)) -> decision-unary hooks classes kinds families env locals sp name input st
@@ -123,7 +126,7 @@ decision-predicate hooks classes kinds families env locals syntax st = case synt
     None -> decision-failure sp "predicate operator has no checked decision semantics" st)
   other -> decision-failure (expr-span syntax) "predicate needs an executable checked decision procedure" st
 #[diverges]
-decision-unary: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> String -> Expr -> Store -> (UType, CoreTerm, Store)
+decision-unary: DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> String -> Expr -> Store -> (UType, CoreTerm, Store)
 decision-unary hooks classes kinds families env locals sp name input st =
   if name == "Not" then (case decision-predicate hooks classes kinds families env locals input st of
     (predicate, condition, done) -> (UPropNot predicate, CIf sp (primitive-type "Bool") condition (decision-boolean sp False) (decision-boolean sp True), done))
@@ -135,7 +138,7 @@ decision-unary hooks classes kinds families env locals sp name input st =
            let operand = case refinement-view (core-type actual) of
                  URefine id display base predicate -> CForget sp base actual
                  other -> actual in
-           if not (float-carrier (core-type operand)) then decision-failure sp "NonZero decides numeric values" checked
+           if bool/not (float-carrier (core-type operand)) then decision-failure sp "NonZero decides numeric values" checked
            else case reify-argument sp env operand checked of
              (index, done) -> (UPropNonZero index, CPrimitive sp (primitive-type "Bool") "#kernel.float-nonzero" (CArgument sp operand (CArgumentsEnd sp)), done))
      else
@@ -145,7 +148,7 @@ decision-unary hooks classes kinds families env locals sp name input st =
   else if name == "NotNull" then decision-not-null hooks classes kinds families env locals sp input st
   else if name == "Ascii" then (case (hooks.hook-infer) classes kinds families env locals input st of
     (value, checked) -> let operand = normalize-term-types checked value in
-      if not (ascii-carrier (core-type operand)) then decision-failure sp "Ascii decides String or List Char" checked
+      if bool/not (ascii-carrier (core-type operand)) then decision-failure sp "Ascii decides String or List Char" checked
       else case reify-argument sp env operand checked of
         (index, done) -> (UPropAscii index, CPrimitive sp (primitive-type "Bool") "#kernel.ascii" (CArgument sp operand (CArgumentsEnd sp)), done))
   else if name == "Ordered" then (case (hooks.hook-infer) classes kinds families env locals input st of
@@ -153,7 +156,7 @@ decision-unary hooks classes kinds families env locals sp name input st =
       let operand = case refinement-view (core-type actual) of
             URefine id display carrier predicate -> CForget sp carrier actual
             other -> actual in
-      if not (ordered-carrier (core-type operand)) then decision-failure sp "Ordered decides List Nat" checked
+      if bool/not (ordered-carrier (core-type operand)) then decision-failure sp "Ordered decides List Nat" checked
       else case reify-argument sp env operand checked of
         (index, done) -> (UPropOrdered index, CPrimitive sp (primitive-type "Bool") "#kernel.ordered" (CArgument sp operand (CArgumentsEnd sp)), done))
   else if name == "NotNaN" then (case (hooks.hook-infer) classes kinds families env locals input st of
@@ -161,7 +164,7 @@ decision-unary hooks classes kinds families env locals sp name input st =
       let operand = case refinement-view (core-type actual) of
             URefine id display carrier predicate -> CForget sp carrier actual
             other -> actual in
-      if not (float-carrier (core-type operand)) then decision-failure sp "NotNaN decides F32 or F64" checked
+      if bool/not (float-carrier (core-type operand)) then decision-failure sp "NotNaN decides F32 or F64" checked
       else case reify-argument sp env operand checked of
         (index, done) -> (UPropNotNaN index, CPrimitive sp (primitive-type "Bool") "#kernel.not-nan" (CArgument sp operand (CArgumentsEnd sp)), done))
   else if name == "Finite" then (case (hooks.hook-infer) classes kinds families env locals input st of
@@ -169,7 +172,7 @@ decision-unary hooks classes kinds families env locals sp name input st =
       let operand = case refinement-view (core-type actual) of
             URefine id display carrier predicate -> CForget sp carrier actual
             other -> actual in
-      if not (float-carrier (core-type operand)) then decision-failure sp "Finite decides F32 or F64" checked
+      if bool/not (float-carrier (core-type operand)) then decision-failure sp "Finite decides F32 or F64" checked
       else case reify-argument sp env operand checked of
         (index, done) -> (UPropFinite index, CPrimitive sp (primitive-type "Bool") "#kernel.finite" (CArgument sp operand (CArgumentsEnd sp)), done))
   else if name == "Positive" then (case (hooks.hook-infer) classes kinds families env locals input st of
@@ -177,7 +180,7 @@ decision-unary hooks classes kinds families env locals sp name input st =
       let operand = case refinement-view (core-type actual) of
             URefine id display carrier predicate -> CForget sp carrier actual
             other -> actual in
-      if not (float-carrier (core-type operand)) then decision-failure sp "Positive decides F32 or F64" checked
+      if bool/not (float-carrier (core-type operand)) then decision-failure sp "Positive decides F32 or F64" checked
       else case reify-argument sp env operand checked of
         (index, done) -> (UPropPositive index, CPrimitive sp (primitive-type "Bool") "#kernel.float-positive" (CArgument sp operand (CArgumentsEnd sp)), done))
   else if name == "NonNegative" then (case (hooks.hook-infer) classes kinds families env locals input st of
@@ -185,11 +188,11 @@ decision-unary hooks classes kinds families env locals sp name input st =
       let operand = case refinement-view (core-type actual) of
             URefine id display carrier predicate -> CForget sp carrier actual
             other -> actual in
-      if not (float-carrier (core-type operand)) then decision-failure sp "NonNegative decides F32 or F64" checked
+      if bool/not (float-carrier (core-type operand)) then decision-failure sp "NonNegative decides F32 or F64" checked
       else case reify-argument sp env operand checked of
         (index, done) -> (UPropNonNegative index, CPrimitive sp (primitive-type "Bool") "#kernel.float-nonneg" (CArgument sp operand (CArgumentsEnd sp)), done))
   else decision-failure sp "unknown executable predicate former" st
-decision-not-null: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Store -> (UType, CoreTerm, Store)
+decision-not-null: DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> Store -> (UType, CoreTerm, Store)
 decision-not-null hooks classes kinds families env locals sp input st = case fresh-meta KType st of
   (element, opened) -> let list = collection-list element in
     case (hooks.hook-check) classes kinds families env locals input list opened of
@@ -201,13 +204,13 @@ decision-not-null hooks classes kinds families env locals sp input st = case fre
               (nonempty-scope, nonempty, done) ->
                 let branches = CAlternative sp empty (decision-boolean sp False) (CAlternative sp nonempty (decision-boolean sp True) (CAlternativesEnd sp)) in
                 (UPropNotNull index, CCase sp (primitive-type "Bool") value branches, done)
-infer-decision-with: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Store -> (CoreTerm, Store)
+infer-decision-with: DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> Store -> (CoreTerm, Store)
 infer-decision-with hooks classes kinds families env locals sp syntax st = case decision-predicate hooks classes kinds families env locals syntax st of
   (predicate, condition, checked) -> let p = normalize checked predicate in let test = normalize-term-types checked condition in let ty = decision-type p in
     if scoped-decision-valid (proof-context env checked) (proof-facts env) ty p test then (CDecision sp ty p test, checked)
     else term-error sp "decision test does not establish its scoped predicate" checked
 
-infer-decision-expected-with: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> UType -> Store -> (CoreTerm, Store)
+infer-decision-expected-with: DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> UType -> Store -> (CoreTerm, Store)
 infer-decision-expected-with hooks classes kinds families env locals sp syntax expected st = case infer-decision-with hooks classes kinds families env locals sp syntax st of
   (term, checked) -> case term of
     CDecision at ty inferred condition -> (case normalize checked expected of
@@ -217,7 +220,7 @@ infer-decision-expected-with hooks classes kinds families env locals sp syntax e
     other -> (term, checked)
 
 try-take-u64: Nat -> U64
-try-take-u64 n = case checked-nat-to-i64 n of
+try-take-u64 n = case checked-to-i64 n of
   Some i -> if i >= 0 then wrapping-i64-to-u64 i else 0
   None -> 0
 
@@ -225,10 +228,10 @@ try-ctor-symbol: String -> String -> String -> String -> String
 try-ctor-symbol con canon-con canon-ctor short-ctor =
   if con == canon-con then canon-ctor
   else if string-ends-with ".Result" con || string-ends-with ".Option" con then
-    let prefix = string-take (try-take-u64 (saturating-sub (string-length con) 6)) con in
+    let prefix = string-take (try-take-u64 (saturating-sub (string/length con) 6)) con in
     prefix <> short-ctor
   else if string-ends-with "$2eResult" con || string-ends-with "$2eOption" con then
-    let prefix = string-take (try-take-u64 (saturating-sub (string-length con) 6)) con in
+    let prefix = string-take (try-take-u64 (saturating-sub (string/length con) 6)) con in
     prefix <> short-ctor
   else canon-ctor
 
@@ -244,7 +247,7 @@ classify-try-type ty = case ty of
     else None
   other -> None
 
-check-try-bind: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Span -> String -> Expr -> Expr -> UType -> Store -> (CoreTerm, Store)
+check-try-bind: DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Span -> String -> Expr -> Expr -> UType -> Store -> (CoreTerm, Store)
 check-try-bind hooks classes kinds families env locals sp location raw-name rhs rest expected st =
   run-state st (\cell -> try-bind cell hooks classes kinds families env locals sp location (string-drop 5 raw-name) rhs rest expected)
 
@@ -256,7 +259,7 @@ data TryBranch = { pattern: CorePattern, body: CoreTerm }
 -- has (or, while that is still unknown, the expected type has), with no
 -- sequencing closure. A `Result` failure re-raises its error; an `Option`
 -- failure is `None`.
-try-bind: forall (r: Region). Var r Store -> DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Span -> String -> Expr -> Expr -> UType -> [Mut r] CoreTerm
+try-bind: forall (r: Region). Var r Store -> DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Span -> String -> Expr -> Expr -> UType -> [Mut r] CoreTerm
 try-bind cell hooks classes kinds families env locals sp location binder rhs rest expected = do
   value <- state cell (hooks.hook-infer classes kinds families env locals rhs)
   rhs-ty <- gets cell (\s -> normalize s (core-type value))
@@ -296,7 +299,7 @@ try-carrier rhs-ty exp-ty = case classify-try-type rhs-ty of
     _ -> None
 
 -- Bind `pat` against the scrutinee type, then check `body` in its scope.
-try-branch: forall (r: Region). Var r Store -> DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Pat -> UType -> Expr -> UType -> [Mut r] TryBranch
+try-branch: forall (r: Region). Var r Store -> DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Pat -> UType -> Expr -> UType -> [Mut r] TryBranch
 try-branch cell hooks classes kinds families env locals pat scrutinee body expected = do
   bound <- state cell (\s -> case bind-pattern classes kinds families env locals pat scrutinee s of
     (scope, core, next) -> ((scope, core), next))

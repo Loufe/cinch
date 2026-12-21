@@ -25,10 +25,10 @@ import data/bytes-builder (
 )
 import data/list
 import data/machine
-import data/nat
-import data/option hiding (or-else)
+import data/nat hiding (rem)
+import data/option hiding (or-else, from-list, map)
 import data/result (Result, Ok, Err)
-import data/string
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/sql/backend (
   WireFormat, BinaryFormat, TextFormat, ByteView, byte-view-slice, byte-view-u8,
   byte-view-to-bytes, WireCell, null-cell, data-cell, WireRow
@@ -191,8 +191,8 @@ data PgBackendMsg
 -- | Total byte lookup helper.
 u8-at: Bytes -> I64 -> U8
 u8-at b idx =
-  let n = bytes-len-i64 b in
-  if 0 <= idx && idx < n then bytes-get-u8-at b idx else 0
+  let n = len-i64 b in
+  if 0 <= idx && idx < n then get-u8-at b idx else 0
 
 -- | Read big-endian `U16` at `b[off..off+2)`.
 be-u16: Bytes -> I64 -> U16
@@ -219,13 +219,13 @@ be-i32 b off = wrapping-u32-to-i32 (be-u32 b off)
 -- | Append a NUL-terminated UTF-8 C string to `bb`.
 push-cstr: BytesBuilder %1 -> String -> BytesBuilder
 push-cstr bb s =
-  let bb1 = bb-push-bytes bb (string-to-bytes s) in
+  let bb1 = bb-push-bytes bb (to-bytes s) in
   bb-push-u8 bb1 0
 
 -- | Compute byte length of a NUL-terminated UTF-8 string (`bytes-len + 1`).
 cstr-len-u32: String -> U32
 cstr-len-u32 s =
-  wrapping-i64-to-u32 (wrapping-add-i64 (bytes-len-i64 (string-to-bytes s)) 1)
+  wrapping-i64-to-u32 (wrapping-add-i64 (len-i64 (to-bytes s)) 1)
 
 -- | Encode 8-byte `SSLRequest` packet (`[0,0,0,8, 0x04,0xd2,0x16,0x2f]`).
 encode-ssl-request: BytesBuilder %1 -> BytesBuilder
@@ -271,7 +271,7 @@ encode-startup-v30 params bb = encode-startup-version pg-protocol-v30 params bb
 encode-cancel-request: I32 -> Bytes -> BytesBuilder %1 -> BytesBuilder
 encode-cancel-request pid secret-key bb =
   let
-    klen = wrapping-i64-to-u32 (bytes-len-i64 secret-key)
+    klen = wrapping-i64-to-u32 (len-i64 secret-key)
     total-len = wrapping-add-u32 12 klen
     bb1 = bb-push-u32-be bb total-len
     bb2 = bb-push-u32-be bb1 pg-cancel-request-code
@@ -282,7 +282,7 @@ encode-cancel-request pid secret-key bb =
 encode-sasl-initial: String -> Bytes -> BytesBuilder %1 -> BytesBuilder
 encode-sasl-initial mechanism client-first bb =
   let
-    plen = wrapping-i64-to-u32 (bytes-len-i64 client-first)
+    plen = wrapping-i64-to-u32 (len-i64 client-first)
     body-len = wrapping-add-u32 4 (wrapping-add-u32 (cstr-len-u32 mechanism) (wrapping-add-u32 4 plen))
     bb1 = bb-push-u8 bb 112
     bb2 = bb-push-u32-be bb1 body-len
@@ -294,7 +294,7 @@ encode-sasl-initial mechanism client-first bb =
 encode-sasl-response: Bytes -> BytesBuilder %1 -> BytesBuilder
 encode-sasl-response client-final bb =
   let
-    plen = wrapping-i64-to-u32 (bytes-len-i64 client-final)
+    plen = wrapping-i64-to-u32 (len-i64 client-final)
     bb1 = bb-push-u8 bb 112
     bb2 = bb-push-u32-be bb1 (wrapping-add-u32 4 plen)
   in bb-push-bytes bb2 client-final
@@ -358,7 +358,7 @@ bind-params-stats ps cnt bytes-sum = case ps of
     let
       cell-sz = case val-opt of
         None -> 4
-        Some b -> wrapping-add-u32 4 (wrapping-i64-to-u32 (bytes-len-i64 b))
+        Some b -> wrapping-add-u32 4 (wrapping-i64-to-u32 (len-i64 b))
     in bind-params-stats rest (wrapping-add-u32 cnt 1) (wrapping-add-u32 bytes-sum cell-sz)
 
 -- | Write parameter format codes (`0` = text, `1` = binary) into `bb`.
@@ -377,7 +377,7 @@ push-param-values bb ps = case ps of
     push-param-values (bb-push-u32-be bb 4294967295) rest
   Cons (_, Some b) rest ->
     let
-      blen = wrapping-i64-to-u32 (bytes-len-i64 b)
+      blen = wrapping-i64-to-u32 (len-i64 b)
       bb1 = bb-push-u32-be bb blen
       bb2 = bb-push-bytes bb1 b
     in push-param-values bb2 rest
@@ -467,7 +467,7 @@ encode-sync bb = bb-push-u32-be (bb-push-u8 bb 83) 4
 encode-copy-data: Bytes -> BytesBuilder %1 -> BytesBuilder
 encode-copy-data chunk bb =
   let
-    clen = wrapping-i64-to-u32 (bytes-len-i64 chunk)
+    clen = wrapping-i64-to-u32 (len-i64 chunk)
     bb1 = bb-push-u8 bb 100
     bb2 = bb-push-u32-be bb1 (wrapping-add-u32 4 clen)
   in bb-push-bytes bb2 chunk
@@ -488,7 +488,7 @@ encode-copy-fail reason bb =
 encode-copy-binary-header: BytesBuilder %1 -> BytesBuilder
 encode-copy-binary-header bb =
   let
-    sig = bytes-from-u8s [80, 71, 67, 79, 80, 89, 10, 255, 13, 10, 0]
+    sig = from-u8s [80, 71, 67, 79, 80, 89, 10, 255, 13, 10, 0]
     bb1 = bb-push-bytes bb sig
     bb2 = bb-push-u32-be bb1 0
   in bb-push-u32-be bb2 0
@@ -506,7 +506,7 @@ push-copy-fields bb xs = case xs of
   Cons None rest -> push-copy-fields (bb-push-u32-be bb 4294967295) rest
   Cons (Some b) rest ->
     let
-      blen = wrapping-i64-to-u32 (bytes-len-i64 b)
+      blen = wrapping-i64-to-u32 (len-i64 b)
       bb1 = bb-push-u32-be bb blen
       bb2 = bb-push-bytes bb1 b
     in push-copy-fields bb2 rest
@@ -542,7 +542,7 @@ read-cstr src pos limit =
     None -> Err "pg wire: missing NUL string terminator"
     Some nul-pos ->
       let raw = copy-range-new src pos nul-pos in
-      case string-from-bytes raw of
+      case from-bytes raw of
         Some s -> Ok (s, wrapping-add-i64 nul-pos 1)
         None -> Err "pg wire: invalid UTF-8 in C string"
 
@@ -560,7 +560,7 @@ read-cstr-list src pos limit rev-acc =
 -- | Parse decimal `I32` from ASCII digits (used for `ErrorResponse` `'P'` error position).
 parse-pos-i32-loop: Bytes -> I64 -> I32 -> Option I32
 parse-pos-i32-loop b idx acc =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if idx >= n then Some acc
   else
     let c = u8-at b idx in
@@ -587,7 +587,7 @@ decode-error-fields src pos limit cur =
             else if tag == 77 then PgServerError { ..cur, message = val }
             else if tag == 68 then PgServerError { ..cur, detail = Some val }
             else if tag == 72 then PgServerError { ..cur, hint = Some val }
-            else if tag == 80 then PgServerError { ..cur, position = parse-pos-i32-loop (string-to-bytes val) 0 0 }
+            else if tag == 80 then PgServerError { ..cur, position = parse-pos-i32-loop (to-bytes val) 0 0 }
             else if tag == 115 then PgServerError { ..cur, schema-name = Some val }
             else if tag == 116 then PgServerError { ..cur, table-name = Some val }
             else if tag == 99 then PgServerError { ..cur, column-name = Some val }
@@ -678,7 +678,7 @@ decode-neg-opts src pos limit rem rev-acc =
 #[diverges]
 decode-backend-frame: Bytes -> I64 -> Result String (Option (PgBackendMsg, I64))
 decode-backend-frame src offset =
-  let total = bytes-len-i64 src in
+  let total = len-i64 src in
   if wrapping-add-i64 offset 5 > total then Ok None
   else
     let
@@ -817,7 +817,7 @@ decode-frame-body tag src body-start frame-end =
     -- 'c' CopyDone
     Ok MsgCopyDone
   else
-    Err ("pg wire: unrecognized backend message tag byte " <> (case string-from-bytes (format-i64-dec-bytes (u8-to-i64 tag)) of { Some s -> s; None -> "?" }))
+    Err ("pg wire: unrecognized backend message tag byte " <> (case from-bytes (format-i64-dec-bytes (u8-to-i64 tag)) of { Some s -> s; None -> "?" }))
 
 -- | Look up `idx`-th element in a list (`0`-based).
 nth-item: forall a. List a -> U64 -> Option a
@@ -869,15 +869,15 @@ parse-trailing-u64-rev b idx mult acc saw-digit =
 #[diverges]
 parse-command-tag-rows: String -> U64
 parse-command-tag-rows tag =
-  let b = string-to-bytes tag in
-  parse-trailing-u64-rev b (wrapping-sub-i64 (bytes-len-i64 b) 1) 1 0 False
+  let b = to-bytes tag in
+  parse-trailing-u64-rev b (wrapping-sub-i64 (len-i64 b) 1) 1 0 False
 
 -- | Decode a binary `COPY ... TO STDOUT` payload buffer (`19`-byte `PGCOPY` header + tuples + `0xFFFF` trailer)
 -- into zero-copy `List (Option ByteView)` rows!
 #[diverges]
 decode-copy-binary-rows: Bytes -> Result String (List (List (Option ByteView)))
 decode-copy-binary-rows buf =
-  let n = bytes-len-i64 buf in
+  let n = len-i64 buf in
   if n < 21 then Err "pg wire: binary COPY stream shorter than PGCOPY header + trailer"
   else if u8-at buf 0 /= 80 || u8-at buf 1 /= 71 || u8-at buf 2 /= 67 || u8-at buf 3 /= 79
        || u8-at buf 4 /= 80 || u8-at buf 5 /= 89 || u8-at buf 6 /= 10 || u8-at buf 7 /= 255

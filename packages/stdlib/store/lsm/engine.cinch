@@ -17,19 +17,20 @@
 -- MemTable or `S3FifoPool` execute with zero heap allocations (`allocs == 0`)
 -- and zero atomic RC ops (`atomic_rc == 0`).
 
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
 import data/machine
-import data/nat
-import data/option
-import data/result
+import data/nat hiding (rem)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
 import data/mutable/hash-table
 import engine/reactor/darwin
 import engine/sim
 import engine/types
 import prim/atomic
-import prim/sys/io/darwin
+import prim/sys/io/darwin hiding (is-err, errno)
 import store/lsm/bloom
 import store/lsm/buffer-pool
 import store/lsm/compaction
@@ -161,15 +162,15 @@ cmp-bytes-dma a a-len b b-len =
 -- | Convert `Nat` to clamped `U32`.
 nat-to-u32-clamped: Nat -> U32
 nat-to-u32-clamped n =
-  if n < 4294967295 then wrapping-i64-to-u32 (nat-to-i64 n)
+  if n < 4294967295 then wrapping-i64-to-u32 (to-i64 n)
   else 4294967295
 
 -- | Copy `len` raw DMA bytes into a fresh `Bytes` buffer.
 dma-to-bytes-loop: Bytes -> I64 -> Nat -> Nat -> [MVar] Unit
 dma-to-bytes-loop dst src pos rem =
   if rem == 0 then ()
-  else if pos < bytes-len dst then do
-    bytes-set-u8 dst pos (raw-load-u8 src)
+  else if pos < bytes/len dst then do
+    set-u8 dst pos (raw-load-u8 src)
     dma-to-bytes-loop dst (wrapping-add-i64 src 1) (pos + 1) (rem - 1)
   else ()
 
@@ -178,7 +179,7 @@ dma-to-bytes: I64 -> U32 -> [MVar] Bytes
 dma-to-bytes src len = do
   let
     n = u32-to-nat len
-    out = bytes-new n
+    out = new n
   dma-to-bytes-loop out src 0 n
   out
 
@@ -278,33 +279,33 @@ dec-digits-u32 n =
 write-dec-u32: Bytes -> Nat -> U32 -> Unit
 write-dec-u32 buf pos n =
   let d = wrapping-add-u8 48 (wrapping-u32-to-u8 (rem-u32 n 10)) in
-  let _ = if pos < bytes-len buf then bytes-set-u8 buf pos d else () in
+  let _ = if pos < bytes/len buf then set-u8 buf pos d else () in
   if lt-u32 n 10 || pos == 0 then ()
   else write-dec-u32 buf (pos - 1) (div-u32 n 10)
 
 -- | Format `<dir-prefix>/sst_<file-id>.sst` as a `Bytes` path.
 format-sst-path: Bytes -> U32 -> Bytes
 format-sst-path dir-prefix file-id =
-  let dlen = bytes-len dir-prefix in
+  let dlen = bytes/len dir-prefix in
   let digs = dec-digits-u32 file-id in
   -- "/sst_" (5) + digits + ".sst" (4)
   let total = dlen + 5 + digs + 4 in
-  let out = bytes-new total in
-  let _c0 = if dlen <= bytes-len out && dlen <= bytes-len dir-prefix then bytes-copy-range out dir-prefix 0 0 dlen else () in
-  let _s0 = (if dlen + 4 < bytes-len out then
-      let _a = bytes-set-u8 out dlen 47 in
-      let _b = bytes-set-u8 out (dlen + 1) 115 in
-      let _c = bytes-set-u8 out (dlen + 2) 115 in
-      let _d = bytes-set-u8 out (dlen + 3) 116 in
-      bytes-set-u8 out (dlen + 4) 95
+  let out = new total in
+  let _c0 = if dlen <= bytes/len out && dlen <= bytes/len dir-prefix then copy-range out dir-prefix 0 0 dlen else () in
+  let _s0 = (if dlen + 4 < bytes/len out then
+      let _a = set-u8 out dlen 47 in
+      let _b = set-u8 out (dlen + 1) 115 in
+      let _c = set-u8 out (dlen + 2) 115 in
+      let _d = set-u8 out (dlen + 3) 116 in
+      set-u8 out (dlen + 4) 95
     else ()) in
   let _dig = write-dec-u32 out (dlen + 5 + digs - 1) file-id in
   let ext = dlen + 5 + digs in
-  let _e0 = (if ext + 3 < bytes-len out then
-      let _a = bytes-set-u8 out ext 46 in
-      let _b = bytes-set-u8 out (ext + 1) 115 in
-      let _c = bytes-set-u8 out (ext + 2) 115 in
-      bytes-set-u8 out (ext + 3) 116
+  let _e0 = (if ext + 3 < bytes/len out then
+      let _a = set-u8 out ext 46 in
+      let _b = set-u8 out (ext + 1) 115 in
+      let _c = set-u8 out (ext + 2) 115 in
+      set-u8 out (ext + 3) 116
     else ()) in
   out
 
@@ -790,12 +791,12 @@ lsm-put-raw ops eng key-addr key-len val-addr val-len =
 lsm-put: forall (r: Region). LsmStorageOps r -> LsmEngine -> Bytes -> Bytes -> [IO, MVar, Mut r] U32
 lsm-put ops eng key val = do
   let
-    klen = nat-to-u32-clamped (bytes-len key)
-    vlen = nat-to-u32-clamped (bytes-len val)
+    klen = nat-to-u32-clamped (bytes/len key)
+    vlen = nat-to-u32-clamped (bytes/len val)
   rc <- lsm-put-raw ops eng (bytes-data key) klen (bytes-data val) vlen
   let
-    _k0 = bytes-len key
-    _k1 = bytes-len val
+    _k0 = bytes/len key
+    _k1 = bytes/len val
   rc
 
 -- | Durable `DELETE`: appends + `fsync`s tombstone record into WAL first,
@@ -807,9 +808,9 @@ lsm-delete-raw ops eng key-addr key-len =
 -- | Durable `DELETE` convenience wrapper over `Bytes` keys.
 lsm-delete: forall (r: Region). LsmStorageOps r -> LsmEngine -> Bytes -> [IO, MVar, Mut r] U32
 lsm-delete ops eng key = do
-  let klen = nat-to-u32-clamped (bytes-len key)
+  let klen = nat-to-u32-clamped (bytes/len key)
   rc <- lsm-delete-raw ops eng (bytes-data key) klen
-  let _k0 = bytes-len key
+  let _k0 = bytes/len key
   rc
 
 -- | Stage an UNCOMMITTED `PUT` record into the WAL and flush it into volatile
@@ -996,10 +997,10 @@ lsm-get-raw ops eng key-addr key-len out-val-addr out-val-cap = do
 lsm-get: forall (r: Region). LsmStorageOps r -> LsmEngine -> Bytes -> [IO, MVar, Mut r] Result U32 (Option Bytes)
 lsm-get ops eng key = do
   let
-    klen = nat-to-u32-clamped (bytes-len key)
+    klen = nat-to-u32-clamped (bytes/len key)
     out-buf = wrapping-add-i64 eng.lsm-state-addr 8192
   res <- lsm-get-raw ops eng (bytes-data key) klen out-buf 4096
-  let _k = bytes-len key
+  let _k = bytes/len key
   if eq-u32 res.lg-status lsm-status-found then
       id-res (Ok (Some (dma-to-bytes out-buf res.lg-val-len)))
     else if eq-u32 res.lg-status lsm-status-not-found then

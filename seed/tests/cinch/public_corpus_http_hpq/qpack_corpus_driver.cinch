@@ -1,53 +1,54 @@
 
+import data/list as list
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/process
 import engine/types
 import net/http/types
 import net/http/qpack/static-table
 import net/http/qpack/codec
 import prim/atomic
-import prim/sys
+import prim/sys hiding (IoError)
 
 read-loop: forall r. I64 -> Bytes -> I64 -> I64 -> [IO r] Bool
 read-loop fd buf pos total =
   if pos >= total then True
   else
-    case sys-read fd buf pos (wrapping-sub-i64 total pos) of
+    case read fd buf pos (wrapping-sub-i64 total pos) of
       Err _ -> False
       Ok 0 -> False
       Ok n -> read-loop fd buf (wrapping-add-i64 pos n) total
 
 read-file-bytes: forall r. String -> [IO r] Option Bytes
 read-file-bytes path =
-  case sys-open-read path of
+  case open-read path of
     Err _ -> None
     Ok fd ->
-      case sys-lseek fd 0 sys-seek-end of
-        Err _ -> case sys-close fd of _ -> None
+      case lseek fd 0 seek-end of
+        Err _ -> case close fd of _ -> None
         Ok sz ->
-          if sz < 0 then case sys-close fd of _ -> None
+          if sz < 0 then case close fd of _ -> None
           else
-            let buf = bytes-new (nat-from-i64 sz) in
-            case sys-lseek fd 0 sys-seek-set of
-              Err _ -> case sys-close fd of _ -> None
+            let buf = new (from-i64 sz) in
+            case lseek fd 0 seek-set of
+              Err _ -> case close fd of _ -> None
               Ok _ -> do
                 ok <- read-loop fd buf 0 sz
-                case sys-close fd of
+                case close fd of
                   _ -> if ok then Some buf else None
 
 write-loop: forall r. I64 -> Bytes -> I64 -> I64 -> [IO r] Bool
 write-loop fd buf pos total =
   if pos >= total then True
   else
-    case sys-write fd buf pos (wrapping-sub-i64 total pos) of
+    case write fd buf pos (wrapping-sub-i64 total pos) of
       Err _ -> False
       Ok 0 -> False
       Ok n -> write-loop fd buf (wrapping-add-i64 pos n) total
@@ -55,14 +56,14 @@ write-loop fd buf pos total =
 write-file-dma: forall r. String -> I64 -> U32 -> [IO r, MVar] Bool
 write-file-dma path src len = do
   let n = u32-to-nat len
-  let b = bytes-new n
+  let b = new n
   _ <- copy-dma (bytes-data b) src len
-  let _keep = bytes-len-i64 b
-  case sys-create path of
+  let _keep = len-i64 b
+  case create path of
     Err _ -> False
     Ok fd -> do
-      ok <- write-loop fd b 0 (nat-to-i64 n)
-      case sys-close fd of _ -> ok
+      ok <- write-loop fd b 0 (to-i64 n)
+      case close fd of _ -> ok
 
 copy-dma: I64 -> I64 -> U32 -> [MVar] Unit
 copy-dma dst src rem =
@@ -330,7 +331,7 @@ main = case process-args () of
     Err _ -> 1
     Ok args ->
       case args of
-        Cons in-path (Cons out-path _) ->
+        list/Cons in-path (list/Cons out-path _) ->
           case read-file-bytes in-path of
             None -> 2
             Some in-bytes -> do
@@ -344,7 +345,7 @@ main = case process-args () of
                   ecount <- load-u32-le in-ptr 8
                   out1 <- run-files in-ptr 12 0 fcount (wrapping-u64-to-i64 scratch-u64) (wrapping-u64-to-i64 out-u64) 0
                   out2 <- run-errors in-ptr err-off 0 ecount (wrapping-u64-to-i64 scratch-u64) (wrapping-u64-to-i64 out-u64) out1
-                  let _keep = bytes-len-i64 in-bytes
+                  let _keep = len-i64 in-bytes
                   ok <- write-file-dma out-path (wrapping-u64-to-i64 out-u64) out2
                   _f1 <- engine-dma-free scratch-u64 262144
                   _f2 <- engine-dma-free out-u64 8388608

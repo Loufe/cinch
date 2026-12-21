@@ -1,22 +1,25 @@
 
+import data/char as char
+import data/string as string
+import cinch/ast as ast
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
-import cinch/ast
+import cinch/ast hiding (Expr)
 import cinch/parse/witness (witness-source)
 import cinch/document (JStr)
 import cinch/report
-import text/lex (span-start, span-line, span-col, TVar, TWord, TPunct, TAttr, TInnerAttr, TEOF, LToken, lt-token, LexedTokens, LexedFail, lex-error-message, lex-source, lex-source-slice)
+import text/lex (span-start, line, span-col, TVar, TWord, TPunct, TAttr, TInnerAttr, TEOF, LToken, lt-token, LexedTokens, LexedFail, lex-error-message, lex-source, lex-source-slice)
 import text/lex/token (Span)
 import text/parse (ParseErrorBundle, ParseOutcome, Parsed, Failed, Bundle, EFail)
 import text/scan (string-index-of, string-take, string-drop, string-strip, string-split-on, string-starts-with, string-ends-with)
 import data/array
 import data/bool
 import data/bytes
-import data/char
+import data/char hiding (code)
 import data/list hiding (foldr)
 import data/machine (bit-and-u64, bit-or-u64, checked-u64-to-i64, eq-u64, wrapping-add-u64)
 import data/nat
 import data/option (Option, None, Some)
-import data/string
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, finish, slice)
 import text/show (nat-to-string, char-string)
 import algebra/semigroup
 import data/hash-map (HashMap, hash-map-empty)
@@ -77,7 +80,7 @@ parse-range-pair text headers width count left right =
 #[diverges]
 parse-ranges: String -> HashMap String Module -> Nat -> Nat -> List (List LToken) -> Option (List Module)
 parse-ranges text headers width count ranges =
-  if count <= width || count <= 1 then parse-range-chunk (string-to-bytes text) headers [] ranges []
+  if count <= width || count <= 1 then parse-range-chunk (to-bytes text) headers [] ranges []
   else case split-at (count / 2) ranges of
     (left, right) -> parse-range-pair text headers width count left right
 
@@ -89,7 +92,7 @@ parse-module-ranges tuning src table interfaces fix =
   case split-top-level-module-ranges-soa table of
     Some (first : second : rest) ->
       let slices = first : second : rest
-          count = 2 + list-length rest
+          count = 2 + length-nat rest
           width = tuning-chunk-size tuning count
       in case parse-range-chunk src hash-map-empty fix (map (\slice -> header-tokens slice [module-eof slice]) slices) [] of
         None -> None
@@ -97,7 +100,7 @@ parse-module-ranges tuning src table interfaces fix =
           let indexed = index-module-names (flatten-modules-submodules (reverse headers)) interfaces
               ranges = map module-tokens slices in
           if count <= width then parse-range-chunk src indexed [] ranges []
-          else case string-from-bytes src of
+          else case from-bytes src of
             Some text -> parse-ranges text indexed width count ranges
             None -> None
     _ -> None
@@ -128,21 +131,21 @@ source-run src start end = slice-src src (Span (nat-to-u64-clamped start) (nat-t
 #[diverges]
 normalize-runs: Bytes -> Nat -> Nat -> List String -> Bytes
 normalize-runs src start i acc =
-  let end = bytes-len src in
+  let end = len src in
   if i >= end then case acc of
     [] -> src
-    _ -> string-to-bytes (string-concat-all (reverse (source-run src start end : acc)))
+    _ -> to-bytes (concat-all (reverse (source-run src start end : acc)))
   else
-    let c = bytes-get src i in
+    let c = get src i in
     if c == 34 || c == 39 then
-      normalize-runs src start (scan-quoted src (i + 1) end (bytes-get-u8 src i)) acc
-    else if (c == 45 || c == 123) && i + 1 < end && bytes-get src (i + 1) == 45 then
+      normalize-runs src start (scan-quoted src (i + 1) end (get-u8 src i)) acc
+    else if (c == 45 || c == 123) && i + 1 < end && get src (i + 1) == 45 then
       let next = if c == 45 then skip-line-comment src (i + 2) end else skip-block-comment src (i + 2) end 1 in
       normalize-runs src start next acc
     else if c < 128 then normalize-runs src start (i + 1) acc
     else case utf8-at src i of
       None -> src
-      Some (ch, width) -> case unicode-math-alias (char-code ch) of
+      Some (ch, width) -> case unicode-math-alias (char/code ch) of
         None -> normalize-runs src start (i + width) acc
         Some ascii -> normalize-runs src (i + width) (i + width) (ascii : source-run src start i : acc)
 
@@ -151,11 +154,11 @@ normalize-runs src start i acc =
 #[decreases(bytes-len src - pos)]
 ascii-source: Bytes -> Nat -> Bool
 ascii-source src pos =
-  if pos + 32 <= bytes-len src then
-    let a = bit-or-u64 (bytes-load-le64 src pos) (bytes-load-le64 src (pos + 8))
-        b = bit-or-u64 (bytes-load-le64 src (pos + 16)) (bytes-load-le64 src (pos + 24))
+  if pos + 32 <= len src then
+    let a = bit-or-u64 (load-le64 src pos) (load-le64 src (pos + 8))
+        b = bit-or-u64 (load-le64 src (pos + 16)) (load-le64 src (pos + 24))
     in eq-u64 (bit-and-u64 (bit-or-u64 a b) 0x8080808080808080) 0 && ascii-source src (pos + 32)
-  else if pos < bytes-len src then bytes-get-u8 src pos < 128 && ascii-source src (pos + 1)
+  else if pos < len src then get-u8 src pos < 128 && ascii-source src (pos + 1)
   else True
 
 normalize-unicode-source: Bytes -> Bytes
@@ -165,7 +168,7 @@ default-module-name: String -> String
 default-module-name name =
   if name == "" || string-starts-with "<" name || string-starts-with "/" name then "Main"
   else
-    let n = string-length name in
+    let n = string/length name in
     if n > 6 && string-drop (nat-to-u64-clamped (n - 6)) name == ".cinch" then
       string-take (nat-to-u64-clamped (n - 6)) name
     else name
@@ -214,13 +217,13 @@ flatten-modules-submodules = foldr (\m acc -> flatten-module-submodules True m <
 strip-prefix-if: String -> String -> String
 strip-prefix-if pref s =
   if string-starts-with pref s then
-    string-drop (nat-to-u64-clamped (string-length pref)) s
+    string-drop (nat-to-u64-clamped (string/length pref)) s
   else s
 
 strip-suffix-if: String -> String -> String
 strip-suffix-if suf s =
-  let sn = string-length s
-      tn = string-length suf
+  let sn = string/length s
+      tn = string/length suf
   in if sn >= tn && string-ends-with suf s then
     string-take (nat-to-u64-clamped (sn - tn)) s
   else s
@@ -272,17 +275,17 @@ source-section-module-name entry-base raw =
     else base
 
 source-header: Bytes
-source-header = string-to-bytes "-- source: "
+source-header = to-bytes "-- source: "
 
 has-source-header-at: Bytes -> Nat -> Bool
 has-source-header-at bs pos =
-  if pos <= 9223372036854775807 then bytes-match-range bs (nat-to-i64 pos) source-header 0 (bytes-len-i64 source-header)
+  if pos <= 9223372036854775807 then match-range bs (to-i64 pos) source-header 0 (len-i64 source-header)
   else False
 
 #[decreases(bytes-len bs - pos)]
 scan-source-sections: String -> Bytes -> Nat -> Nat -> Option (String, Nat, Nat) -> List (String, Nat, Nat, Nat) -> List (String, Nat, Nat, Nat)
 scan-source-sections entry-base bs pos line cur acc =
-  let n = bytes-len bs in
+  let n = len bs in
   if pos >= n then
     let done = case cur of
           None -> acc
@@ -302,7 +305,7 @@ scan-source-sections entry-base bs pos line cur acc =
         let acc1 = case cur of
               None -> acc
               Some (mname, start-b, start-l) -> (mname, start-b, pos, start-l) : acc in
-        let raw = slice-src bs (Span (nat-to-u64-clamped (pos + bytes-len source-header)) (nat-to-u64-clamped eol) 1 1)
+        let raw = slice-src bs (Span (nat-to-u64-clamped (pos + len source-header)) (nat-to-u64-clamped eol) 1 1)
             mname = source-section-module-name entry-base raw
         in scan-source-sections entry-base bs next-pos next-line (Some (mname, next-pos, next-line)) acc1
       else
@@ -310,7 +313,7 @@ scan-source-sections entry-base bs pos line cur acc =
 
 split-source-sections: String -> Bytes -> List (String, Nat, Nat, Nat)
 split-source-sections entry-name src =
-  if bytes-find-substring-from src 0 source-header < 0 then []
+  if find-substring-from src 0 source-header < 0 then []
   else scan-source-sections (path-basename entry-name) src 0 1 None []
 
 lex-and-header-sections:
@@ -329,7 +332,7 @@ lex-and-header-sections prog-name src lex-src sections tok-acc hdr-acc = case se
       LexedTokens toks ->
         let table = token-table-from-list toks
             fix = ("$bootstrap-header", Fix "header" 0) : scan-fixities-table table
-            hs = case parse-modules 0 (bytes-len src + 1) mname (header-tokens (tslice-all table) []) src hash-map-empty fix [] of
+            hs = case parse-modules 0 (len src + 1) mname (header-tokens (tslice-all table) []) src hash-map-empty fix [] of
               POk headers _ -> headers
               PBad -> [] in
         lex-and-header-sections prog-name src lex-src rest ((mname, start-l, toks) : tok-acc) (foldl (\acc m -> m : acc) hdr-acc hs)
@@ -343,7 +346,7 @@ parse-body-sections:
 parse-body-sections src indexed section-toks acc = case section-toks of
   [] -> flatten-modules-submodules (reverse acc)
   (mname, start-l, toks) : rest ->
-    let ms = case parse-modules 0 (bytes-len src + 1) mname toks src indexed [] [] of
+    let ms = case parse-modules 0 (len src + 1) mname toks src indexed [] [] of
           POk parsed _ -> parsed
           PBad -> []
         -- Keep diagnostic spans in bundle coordinates. Trace lines are
@@ -378,10 +381,10 @@ parse-program-with-index-tuned tuning name raw-src interfaces =
               Parsed (Program (program-span-of flat) flat) (module-fix-errors flat)
         in case parse-module-ranges tuning src table interfaces fix of
           Some ms -> finish ms
-          None -> case parse-modules 0 (bytes-len src + 1) default-name (header-tokens (tslice-all table) []) src hash-map-empty fix [] of
+          None -> case parse-modules 0 (len src + 1) default-name (header-tokens (tslice-all table) []) src hash-map-empty fix [] of
             POk headers rest ->
               let indexed = index-module-names (flatten-modules-submodules (reverse headers)) interfaces in
-              case parse-modules 0 (bytes-len src + 1) default-name toks src indexed [] [] of
+              case parse-modules 0 (len src + 1) default-name toks src indexed [] [] of
                 POk ms tail -> finish ms
                 PBad -> Parsed (Program (Span 0 0 1 1) []) []
             PBad -> Parsed (Program (Span 0 0 1 1) []) []
@@ -400,7 +403,7 @@ skip-separators toks = case toks of
 
 after-start: LToken -> Nat
 after-start t = case checked-u64-to-i64 (span-start (sp-of t)) of
-  Some n -> if n >= 0 then nat-from-i64 n + 1 else 0
+  Some n -> if n >= 0 then from-i64 n + 1 else 0
   None -> 0
 
 #[decreases(end - pos)]
@@ -448,8 +451,8 @@ parse-module-attrs default-name toks src headers fix profiles =
       TPunct "{" ->
         let start = sp-of t in
         case parse-module-block default-name toks src headers fix of
-          POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> nat-to-u64-clamped (bytes-len src) in
-            let sp = Span (span-start start) finish (span-line start) (span-col start) in
+          POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> nat-to-u64-clamped (len src) in
+            let sp = Span (span-start start) finish (line start) (span-col start) in
             POk (Module sp default-name (decl-spine sp ((attach-module-hotpatch-name default-name (reverse profiles)) <> ds))) rest4
           PBad -> PBad
       TEOF ->
@@ -467,8 +470,8 @@ parse-module-rest start profiles toks src headers fix =
       w : rest3 ->
         let body-toks = if is-word-t (lt-token w) "where" then rest3 else rest1 in
         case parse-module-block name body-toks src headers fix of
-          POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> nat-to-u64-clamped (bytes-len src) in
-            let sp = Span (span-start start) finish (span-line start) (span-col start) in
+          POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> nat-to-u64-clamped (len src) in
+            let sp = Span (span-start start) finish (line start) (span-col start) in
             POk (Module sp name (decl-spine sp ((attach-module-hotpatch-name name profiles) <> ds))) rest4
           PBad -> PBad
       [] -> PBad
@@ -481,7 +484,7 @@ with-witness-decls name toks tail ds =
   let (region, _) = take-region is-boundary-tok toks in
   let source = witness-source ds region in
   if source == "" then POk (expand-module-deriving name ds) tail
-  else let bytes = string-to-bytes source in
+  else let bytes = to-bytes source in
     case lex-source bytes of
       LexedTokens generated -> case parse-block generated bytes [] of
         POk helpers _ -> POk (expand-module-deriving name (ds <> helpers)) tail
@@ -547,13 +550,13 @@ header-runs table i end lo inside attached acc =
            else header-runs table next end lo True False acc
 
 -- `a.b.c` from segments collected in reverse order, flattened once.
-parse-tree-record-fields: List LToken -> Ps (List (String, TypeExpr))
-parse-tree-record-fields tokens = parse-fields-with-evidence True tokens (string-to-bytes "")
+parse-tree-record-fields: List LToken -> Ps (List (String, ast/Expr))
+parse-tree-record-fields tokens = parse-fields-with-evidence True tokens (to-bytes "")
 
 parse-tree-value-fields: List LToken -> List (String, Fix) -> Ps Expr
 parse-tree-value-fields tokens fix = case tokens of
   open : fields | is-punct-t (lt-token open) "{" ->
-    parse-record-expr-fields (sp-of open) (\site values -> values) fields (string-to-bytes "") fix []
+    parse-record-expr-fields (sp-of open) (\site values -> values) fields (to-bytes "") fix []
   other -> PBad
 
 parse-tree-term: List LToken -> Bytes -> List (String, Fix) -> Ps Expr
@@ -575,11 +578,11 @@ split-json-attr-items cs in-str esc cur = case cs of
   ch : rest ->
     if in-str then
       if esc then split-json-attr-items rest True False (ch : cur)
-      else if char-code ch == 92 then split-json-attr-items rest True True (ch : cur)
-      else if char-code ch == 34 then split-json-attr-items rest False False (ch : cur)
+      else if char/code ch == 92 then split-json-attr-items rest True True (ch : cur)
+      else if char/code ch == 34 then split-json-attr-items rest False False (ch : cur)
       else split-json-attr-items rest True False (ch : cur)
-    else if char-code ch == 34 then split-json-attr-items rest True False (ch : cur)
-    else if char-code ch == 44 then
+    else if char/code ch == 34 then split-json-attr-items rest True False (ch : cur)
+    else if char/code ch == 44 then
       let s = string-strip (pack (reverse cur))
           more = split-json-attr-items rest False False []
       in if s == "" then more else s : more
@@ -677,36 +680,36 @@ parse-json-attr-raws raws opts = case raws of
 
 derive-char-lower: Char -> Char
 derive-char-lower c =
-  let code = char-code c in
+  let code = char/code c in
   if code >= 65 && code <= 90 then
-    case char-from-code (code + 32) of
+    case from-code (code + 32) of
       Some lc -> lc
       None -> c
   else c
 
 derive-char-upper: Char -> Char
 derive-char-upper c =
-  let code = char-code c in
+  let code = char/code c in
   if code >= 97 && code <= 122 then
-    case char-from-code (code - 32) of
+    case from-code (code - 32) of
       Some uc -> uc
       None -> c
   else c
 
 derive-is-upper: Char -> Bool
-derive-is-upper c = let code = char-code c in code >= 65 && code <= 90
+derive-is-upper c = let code = char/code c in code >= 65 && code <= 90
 
 derive-is-lower: Char -> Bool
-derive-is-lower c = let code = char-code c in code >= 97 && code <= 122
+derive-is-lower c = let code = char/code c in code >= 97 && code <= 122
 
 derive-is-digit: Char -> Bool
-derive-is-digit c = let code = char-code c in code >= 48 && code <= 57
+derive-is-digit c = let code = char/code c in code >= 48 && code <= 57
 
 derive-sep-case-chars: Char -> Bool -> Bool -> List Char -> List Char
 derive-sep-case-chars sep prev-ld prev-up cs = case cs of
   [] -> []
   c : rest ->
-    let code = char-code c in
+    let code = char/code c in
     if code == 45 || code == 95 then
       sep : (derive-sep-case-chars sep False False rest)
     else if derive-is-upper c then
@@ -722,7 +725,7 @@ derive-camel-case-chars: Bool -> Bool -> List Char -> List Char
 derive-camel-case-chars first cap-next cs = case cs of
   [] -> []
   c : rest ->
-    let code = char-code c in
+    let code = char/code c in
     if code == 45 || code == 95 then
       derive-camel-case-chars first (not first) rest
     else if first then
@@ -742,7 +745,7 @@ derive-apply-casing casing s =
 derive-transform-field: JsonDeriveOptions -> String -> String
 derive-transform-field opts raw =
   let p = opts.jd-drop-prefix
-      stripped = if p /= "" && string-starts-with p raw then string-drop (nat-to-u64-clamped (string-length p)) raw else raw
+      stripped = if p /= "" && string-starts-with p raw then string-drop (nat-to-u64-clamped (string/length p)) raw else raw
   in derive-apply-casing (opts.jd-field-label) stripped
 
 derive-transform-ctor: JsonDeriveOptions -> String -> String
@@ -756,11 +759,11 @@ derive-show-alias: String
 derive-show-alias = "__CinchShow"
 
 derive-sanitize-ident: String -> String
-derive-sanitize-ident raw = string-concat-all (map derive-sanitize-char (unpack raw))
+derive-sanitize-ident raw = concat-all (map derive-sanitize-char (unpack raw))
 
 derive-sanitize-char: Char -> String
 derive-sanitize-char ch =
-  let c = char-code ch in
+  let c = char/code ch in
   if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 then char-string ch
   else if c == 45 then "_d_"
   else if c == 39 then "_p_"
@@ -779,7 +782,7 @@ derive-last-str xs fallback = case xs of
   [x] -> x
   _ : rest -> derive-last-str rest fallback
 
-derive-ty-app: Span -> TypeExpr -> List TypeExpr -> TypeExpr
+derive-ty-app: Span -> ast/Expr -> List ast/Expr -> ast/Expr
 derive-ty-app sp head args = case args of
   [] -> head
   _ -> TApp sp head (type-arg-spine sp args)
@@ -808,12 +811,12 @@ derive-tparams sp ps = case ps of
   [] -> []
   p : rest -> (TypeParam sp p None False) : (derive-tparams sp rest)
 
-derive-tvar-args: Span -> List String -> List TypeExpr
+derive-tvar-args: Span -> List String -> List ast/Expr
 derive-tvar-args sp ps = case ps of
   [] -> []
   p : rest -> (TName sp p) : (derive-tvar-args sp rest)
 
-derive-simple-inst: Span -> String -> List String -> List (String, TypeExpr) -> TypeExpr -> List Decl -> Decl
+derive-simple-inst: Span -> String -> List String -> List (String, ast/Expr) -> ast/Expr -> List Decl -> Decl
 derive-simple-inst sp inst-name params bounds tgt members =
   let tps = derive-tparams sp params in
   let cls = (case bounds of
@@ -821,13 +824,13 @@ derive-simple-inst sp inst-name params bounds tgt members =
     _ -> TUsing sp (type-bound-spine sp bounds) tgt) in
   DInstance sp True inst-name tps cls (decl-spine sp members)
 
-derive-is-option-type: TypeExpr -> Bool
+derive-is-option-type: ast/Expr -> Bool
 derive-is-option-type ty = case ty of
   TApp _ (TName _ h) _ -> derive-last-segment h == "Option"
   _ -> False
 
 #[decreases(fuel)]
-derive-format-type-args: Nat -> List TypeExpr -> String
+derive-format-type-args: Nat -> List ast/Expr -> String
 derive-format-type-args fuel xs =
   if fuel == 0 then "_"
   else case xs of
@@ -844,7 +847,7 @@ derive-format-type-args fuel xs =
       wrapped <> " " <> derive-format-type-args (fuel - 1) rest
 
 #[decreases(fuel)]
-derive-format-tuple-args: Nat -> List TypeExpr -> String
+derive-format-tuple-args: Nat -> List ast/Expr -> String
 derive-format-tuple-args fuel xs =
   if fuel == 0 then "_"
   else case xs of
@@ -852,11 +855,11 @@ derive-format-tuple-args fuel xs =
     [a] -> derive-format-type-text-f (fuel - 1) a
     a : rest -> derive-format-type-text-f (fuel - 1) a <> ", " <> derive-format-tuple-args (fuel - 1) rest
 
-derive-format-type-text: TypeExpr -> String
+derive-format-type-text: ast/Expr -> String
 derive-format-type-text ty = derive-format-type-text-f 1024 ty
 
 #[decreases(fuel)]
-derive-format-type-text-f: Nat -> TypeExpr -> String
+derive-format-type-text-f: Nat -> ast/Expr -> String
 derive-format-type-text-f fuel ty =
   if fuel == 0 then "_"
   else case ty of
@@ -871,14 +874,14 @@ derive-format-type-text-f fuel ty =
     _ -> "_"
 
 #[decreases(fuel)]
-derive-collect-free-tvars: Nat -> TypeExpr -> List String -> List String
+derive-collect-free-tvars: Nat -> ast/Expr -> List String -> List String
 derive-collect-free-tvars fuel ty bound =
   if fuel == 0 then []
   else case ty of
     TName _ n ->
-      case string-char-at n 0 of
+      case char-at n 0 of
         Some ch ->
-          let c = char-code ch in
+          let c = char/code ch in
           if c >= 97 && c <= 122 && not (elem n bound) then [n] else []
         None -> []
     TApp _ h args ->
@@ -906,7 +909,7 @@ derive-forall-names: List TypeParam -> List String
 derive-forall-names ps = map (\(TypeParam _ n _ _) -> n) ps
 
 #[decreases(fuel)]
-derive-collect-free-bounds: Nat -> List (String, TypeExpr) -> List String -> List String
+derive-collect-free-bounds: Nat -> List (String, ast/Expr) -> List String -> List String
 derive-collect-free-bounds fuel bs bound =
   if fuel == 0 then []
   else case bs of
@@ -914,7 +917,7 @@ derive-collect-free-bounds fuel bs bound =
     (_, t) : rest -> derive-collect-free-tvars (fuel - 1) t bound <> derive-collect-free-bounds (fuel - 1) rest bound
 
 #[decreases(fuel)]
-derive-collect-free-list: Nat -> List TypeExpr -> List String -> List String
+derive-collect-free-list: Nat -> List ast/Expr -> List String -> List String
 derive-collect-free-list fuel tys bound =
   if fuel == 0 then []
   else case tys of
@@ -922,7 +925,7 @@ derive-collect-free-list fuel tys bound =
     t : rest -> derive-collect-free-tvars (fuel - 1) t bound <> derive-collect-free-list (fuel - 1) rest bound
 
 data DeriveField
-  | MkDeriveField: Option String -> TypeExpr -> String -> Bool -> DeriveField
+  | MkDeriveField: Option String -> ast/Expr -> String -> Bool -> DeriveField
 
 data DeriveCtor
   | MkDeriveCtor: String -> Bool -> List DeriveField -> DeriveCtor
@@ -964,20 +967,20 @@ derive-validate-params tname ps = case ps of
       Err e -> Err e
       Ok more -> Ok (pname : more)
 
-derive-check-ctor-ret: String -> List String -> TypeExpr -> Bool
+derive-check-ctor-ret: String -> List String -> ast/Expr -> Bool
 derive-check-ctor-ret tname params ret = case ret of
   TName _ h -> derive-last-segment h == tname && (case params of [] -> True; _ -> False)
   TApp _ (TName _ h) args ->
     derive-last-segment h == tname && derive-match-param-args params (type-args-of args)
   _ -> False
 
-derive-match-param-args: List String -> List TypeExpr -> Bool
+derive-match-param-args: List String -> List ast/Expr -> Bool
 derive-match-param-args ps args = case (ps, args) of
   ([], []) -> True
   (p : pr, (TName _ v) : ar) -> p == v && derive-match-param-args pr ar
   _ -> False
 
-derive-decompose-ctor: String -> List String -> String -> TypeExpr -> List DeriveField -> Result String (List DeriveField)
+derive-decompose-ctor: String -> List String -> String -> ast/Expr -> List DeriveField -> Result String (List DeriveField)
 derive-decompose-ctor tname params cname ty acc = case ty of
   TFun _ arg res ->
     let df = MkDeriveField None arg (derive-format-type-text arg) (derive-is-option-type arg) in
@@ -996,7 +999,7 @@ derive-decompose-ctor tname params cname ty acc = case ty of
     if derive-check-ctor-ret tname params ret then Ok (derive-rev-fields acc [])
     else Err ("cannot derive for GADT constructor `" <> cname <> "` whose return type differs from `" <> tname <> "`")
 
-derive-collect-data-ctors: String -> List String -> List (String, TypeExpr) -> Result String (List DeriveCtor)
+derive-collect-data-ctors: String -> List String -> List (String, ast/Expr) -> Result String (List DeriveCtor)
 derive-collect-data-ctors tname params ctors = case ctors of
   [] -> Ok []
   (cname, cty) : rest ->
@@ -1006,7 +1009,7 @@ derive-collect-data-ctors tname params ctors = case ctors of
         Err e -> Err e
         Ok more -> Ok ((MkDeriveCtor cname False fields) : more)
 
-derive-collect-record-fields: String -> List (String, TypeExpr) -> Result String (List DeriveField)
+derive-collect-record-fields: String -> List (String, ast/Expr) -> Result String (List DeriveField)
 derive-collect-record-fields rname fs = case fs of
   [] -> Ok []
   (fname, fty) : rest -> case fty of
@@ -1060,12 +1063,12 @@ derive-shape-used-params shape = case shape of
   MkDeriveShape _ params _ _ ctors _ ->
     derive-filter-used-params params (derive-used-params-ctors ctors)
 
-derive-applied-type: DeriveShape -> TypeExpr
+derive-applied-type: DeriveShape -> ast/Expr
 derive-applied-type shape = case shape of
   MkDeriveShape name params _ _ _ sp ->
     derive-ty-app sp (TName sp name) (derive-tvar-args sp params)
 
-derive-param-bounds: Span -> String -> List String -> Nat -> List (String, TypeExpr)
+derive-param-bounds: Span -> String -> List String -> Nat -> List (String, ast/Expr)
 derive-param-bounds sp cls ps idx = case ps of
   [] -> []
   p : rest ->
@@ -1723,7 +1726,7 @@ indent-stage-lines ls = case ls of
 parse-stage-declarations: String -> String -> List (String, Fix) -> Result String (List Decl)
 parse-stage-declarations mod-name source fix =
   let wrapped = "module " <> mod-name <> "\n" <> indent-stage-lines (string-split-on "\n" source)
-      bytes = string-to-bytes wrapped
+      bytes = to-bytes wrapped
   in case lex-source bytes of
     LexedFail _ kind -> Err ("Syntax.parseDeclarations lex error: " <> lex-error-message kind)
     LexedTokens toks -> case parse-module mod-name toks bytes hash-map-empty fix of
@@ -1732,10 +1735,10 @@ parse-stage-declarations mod-name source fix =
 
 parse-generated-declarations: String -> String -> List (String, Fix) -> Result String (List Decl)
 parse-generated-declarations mod-name source fix =
-  let bytes = string-to-bytes source in
+  let bytes = to-bytes source in
   case lex-source bytes of
     LexedFail sp kind -> Err ("generated declaration lex error: " <> lex-error-message kind)
-    LexedTokens toks -> case parse-modules 0 (bytes-len bytes + 1) mod-name toks bytes hash-map-empty fix [] of
+    LexedTokens toks -> case parse-modules 0 (len bytes + 1) mod-name toks bytes hash-map-empty fix [] of
       POk ms _ -> Ok (collapse-module-decls (flatten-modules-submodules ms))
       PBad -> Err ("generated declaration parse error in module " <> mod-name <> ":\n" <> source)
 

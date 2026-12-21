@@ -8,8 +8,8 @@ import text/base64/encoding
 import data/bytes
 import data/machine (eq-u64, max-bound-u64, u32-to-nat, wrapping-add-u64, wrapping-i64-to-u64, wrapping-shr-u64, wrapping-u64-to-u32)
 import data/nat
-import data/option
-import data/result
+import data/option hiding (from-list)
+import data/result hiding (from, map)
 
 export Base64Writer, base64-writer, base64-write, base64-finish, base64-writer-sink
 export base64-reader
@@ -39,7 +39,7 @@ base64-write writer input = case writer of
   ActiveWriter state sink -> case base64-encoder-feed state input of
     (out, next) -> case stream-write-all sink out of
       (Err error, advanced) -> (Err error, FailedWriter error advanced)
-      (Ok count, advanced) -> (Ok (bytes-len input), ActiveWriter next advanced)
+      (Ok count, advanced) -> (Ok (len input), ActiveWriter next advanced)
 
 -- | Emit the final short quantum and return the underlying sink on either outcome.
 -- This does not flush or close the borrowed sink; later unencoded writes remain possible.
@@ -52,33 +52,33 @@ base64-finish writer = case writer of
 
 -- | Copy a checked pending output interval so returned chunks cannot mutate retained surplus.
 part: Bytes -> Nat -> Nat -> Bytes
-part input at n = if at + n <= bytes-len input then
-  let out = bytes-new n in let copied = bytes-copy-range out input 0 at n in out
-  else bytes-new 0
+part input at n = if at + n <= len input then
+  let out = new n in let copied = copy-range out input 0 at n in out
+  else new 0
 
 -- | Convert a Nat to U64, clamping above max-bound-u64.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None ->
     let trimmed = saturating-sub n 9223372036854775808 in
-    case checked-nat-to-i64 trimmed of
+    case checked-to-i64 trimmed of
       Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
       None -> max-bound-u64
 
 -- | Convert U64 to Nat exactly.
 u64-to-nat-exact: U64 -> Nat
 u64-to-nat-exact w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    add (mul hi 4294967296) lo
 
 -- | Preserve a terminal error without advancing the underlying source on subsequent positive reads.
 #[diverges]
 failed-reader: StreamError -> ByteReader
-failed-reader error = stream-reader (\n -> if eq-u64 n 0 then (Ok (bytes-new 0), failed-reader error) else (Err error, failed-reader error))
+failed-reader error = stream-reader (\n -> if eq-u64 n 0 then (Ok (new 0), failed-reader error) else (Err error, failed-reader error))
 
 -- | Convert a precise codec error into the stream protocol's encoding error vocabulary.
 stream-error: Base64InputError -> StreamError
@@ -87,7 +87,7 @@ stream-error error = StreamEncodingError "base64" (nat-to-u64-clamped (base64-in
 -- | Decode bounded source chunks through EOF, preserving complete output before a later failure.
 -- CR/LF are ignored, strictness follows the selected encoding, and zero reads are inert.
 base64-reader: Base64Encoding -> ByteReader -> ByteReader
-base64-reader encoding source = decoding-reader source (base64-decoder encoding) (bytes-new 0) 0 None
+base64-reader encoding source = decoding-reader source (base64-decoder encoding) (new 0) 0 None
 
 -- | Carry the advanced source, partial quantum, decoded surplus and delayed failure in one handle.
 decoding-reader: ByteReader -> Base64Decoder -> Bytes -> Nat -> Option StreamError -> ByteReader
@@ -97,16 +97,16 @@ decoding-reader source state pending cursor failure = stream-reader (\n -> read-
 #[diverges]
 read-decoded: ByteReader -> Base64Decoder -> Bytes -> Nat -> Option StreamError -> Nat -> [IO] (Result StreamError Bytes, ByteReader)
 read-decoded source state pending cursor failure n =
-  if n == 0 then (Ok (bytes-new 0), decoding-reader source state pending cursor failure)
-  else if cursor < bytes-len pending then
-    let remaining = bytes-len pending - cursor in let take = if n < remaining then n else remaining in
+  if n == 0 then (Ok (new 0), decoding-reader source state pending cursor failure)
+  else if cursor < len pending then
+    let remaining = len pending - cursor in let take = if n < remaining then n else remaining in
     (Ok (part pending cursor take), decoding-reader source state pending (cursor + take) failure)
   else case failure of
     Some error -> (Err error, failed-reader error)
     None -> case stream-read source 4096 of
       (Err error, advanced) -> (Err error, failed-reader error)
       (Ok input, advanced) ->
-        if bytes-len input == 0 then case base64-decoder-finish state of
+        if len input == 0 then case base64-decoder-finish state of
           (tail, None) -> stream-read (reader-from-bytes tail) (nat-to-u64-clamped n)
           (tail, Some error) -> read-decoded advanced state tail 0 (Some (stream-error error)) n
         else case base64-decoder-feed state input of

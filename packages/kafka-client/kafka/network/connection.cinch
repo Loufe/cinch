@@ -2,18 +2,20 @@
 -- SASL authentication (PLAIN / SCRAM-SHA-256 / SCRAM-SHA-512 / OAUTHBEARER /
 -- AWS_MSK_IAM), and correlated request/response RPCs.
 
+import data/list as list
+import data/string as string
 import crypto/tls
 import data/bool
-import data/bytes
+import data/bytes hiding (get-u8)
 import data/core
 import data/ip-addr
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/mutable/var
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/clock
 import effect/resolv
 import effect/random
@@ -106,27 +108,27 @@ conn-check-deadline deadline honor-cancel =
   else if ge-i64 (conn-monotonic-ns) deadline then Err (mk-kafka-error TimeoutError "Kafka request deadline expired")
   else Ok ()
 
-resolved-addresses: I32 -> List (IpAddr, U64) -> List BrokerAddress
+resolved-addresses: I32 -> list/List (IpAddr, U64) -> list/List BrokerAddress
 resolved-addresses port answers = case answers of
-  Nil -> Nil
-  Cons (ip, _) rest -> Cons (BrokerAddress { host = ip-to-string ip, port = port }) (resolved-addresses port rest)
+  list/Nil -> list/Nil
+  list/Cons (ip, _) rest -> list/Cons (BrokerAddress { host = ip-to-string ip, port = port }) (resolved-addresses port rest)
 
 -- | Foreground-only resolution. Prepared connectors never call this function.
-conn-resolve-address: forall (r: Region). BrokerAddress -> [IO, Cancel r] Result KafkaError (List BrokerAddress)
+conn-resolve-address: forall (r: Region). BrokerAddress -> [IO, Cancel r] Result KafkaError (list/List BrokerAddress)
 conn-resolve-address addr =
   let port = i32-to-i64 addr.port in
   if pollCancel () then Err (mk-kafka-error CancelledError "Kafka address resolution cancelled")
-  else if eq-i64 (string-compare addr.host "") 0 || le-i32 addr.port 0 || gt-i32 addr.port 65535 then Err (mk-kafka-error ConnectError "invalid Kafka broker host or port")
+  else if eq-i64 (string/compare addr.host "") 0 || le-i32 addr.port 0 || gt-i32 addr.port 65535 then Err (mk-kafka-error ConnectError "invalid Kafka broker host or port")
   else if 0 <= port then case ip-parse addr.host of
     Some ip -> Ok [BrokerAddress { host = ip-to-string ip, port = addr.port }]
     None -> case resolve addr.host (wrapping-i64-to-u64 port) of
       Err _ ->
         if pollCancel () then Err (mk-kafka-error CancelledError "Kafka address resolution cancelled")
-        else Err (mk-kafka-error ConnectError (string-concat "unable to resolve Kafka broker " addr.host))
+        else Err (mk-kafka-error ConnectError (string/concat "unable to resolve Kafka broker " addr.host))
       Ok answers ->
         if pollCancel () then Err (mk-kafka-error CancelledError "Kafka address resolution cancelled")
         else case answers of
-          Nil -> Err (mk-kafka-error ConnectError "Kafka broker resolution returned no addresses")
+          list/Nil -> Err (mk-kafka-error ConnectError "Kafka broker resolution returned no addresses")
           _ -> Ok (resolved-addresses addr.port answers)
   else Err (mk-kafka-error ConnectError "invalid Kafka broker port")
 
@@ -251,7 +253,7 @@ send-sasl-auth-step conn deadline honor-cancel auth-bytes =
               if ne-i16 resp.error-code 0 then
                 Err (kafka-error-from-code resp.error-code "SaslAuthenticate")
               else
-                Ok (kafka-bytes-or (bytes-new 0) resp.auth-bytes)
+                Ok (kafka-bytes-or (new 0) resp.auth-bytes)
 
 -- | Execute SASL handshake and authentication according to `ConnectionConfig.sasl`.
 conn-authenticate-sasl: forall (r: Region). BrokerConnection r -> [IO, Mut r, Cancel r] Result KafkaError Unit
@@ -352,17 +354,17 @@ conn-connect-until addr cfg deadline honor-cancel =
         Err e -> Err e
         Ok numeric -> conn-connect-prepared addr numeric cfg deadline True
 
-conn-connect-prepared: forall (r: Region). BrokerAddress -> List BrokerAddress -> ConnectionConfig -> I64 -> Bool -> [IO, Mut r, Cancel r] Result KafkaError (BrokerConnection r)
+conn-connect-prepared: forall (r: Region). BrokerAddress -> list/List BrokerAddress -> ConnectionConfig -> I64 -> Bool -> [IO, Mut r, Cancel r] Result KafkaError (BrokerConnection r)
 conn-connect-prepared addr numeric cfg deadline honor-cancel =
   connect-endpoints addr numeric cfg deadline honor-cancel (mk-kafka-error ConnectError "no prepared Kafka endpoints")
 
-connect-endpoints: forall (r: Region). BrokerAddress -> List BrokerAddress -> ConnectionConfig -> I64 -> Bool -> KafkaError -> [IO, Mut r, Cancel r] Result KafkaError (BrokerConnection r)
+connect-endpoints: forall (r: Region). BrokerAddress -> list/List BrokerAddress -> ConnectionConfig -> I64 -> Bool -> KafkaError -> [IO, Mut r, Cancel r] Result KafkaError (BrokerConnection r)
 connect-endpoints addr numeric cfg deadline honor-cancel last-error =
   case conn-check-deadline deadline honor-cancel of
     Err e -> Err e
     Ok _ -> case numeric of
-      Nil -> Err last-error
-      Cons endpoint rest -> do
+      list/Nil -> Err last-error
+      list/Cons endpoint rest -> do
         result <- case transport-connect-numeric addr endpoint cfg.tls deadline honor-cancel of
           Err e -> Err e
           Ok tr -> from-transport-until addr cfg tr deadline honor-cancel

@@ -2,6 +2,7 @@
 -- resolution (`[[select]]`), validation, canonical identity hashing, and
 -- `cinch pkg info` formatting matching `seed/src/pkg.rs`.
 
+import data/char as char
 import algebra/semigroup ((<>))
 import cinch/document (Json, JArr, JArrEnd, JBool, JNum, JObj, JObjEnd, JStr, ordered-json-bytes)
 import cinch/interface (sha256-hex)
@@ -9,13 +10,13 @@ import cinch/pkg/licenses (format-manifest-license-lines)
 import cinch/soa/index (nat-to-u64-clamped)
 import cinch/target (TargetProfile, host-profile)
 import data/bool (not)
-import data/char (char-code, is-ascii-digit, is-ascii-lower)
-import data/list (List, any, elem, filter, indexed, list-length, map, reverse, sort-by)
-import data/nat (nat-to-int, saturating-sub)
+import data/char (code, is-ascii-digit, is-ascii-lower)
+import data/list (List, any, elem, filter, indexed, length-nat, map, reverse, sort-by)
+import data/nat (to-int, saturating-sub)
 import data/option (Option, None, Some)
 import data/ordering (Ordering, LT, EQ, GT)
 import data/path (path-from-string, path-join, path-to-string)
-import data/string (pack, string-compare, string-from-bytes, string-join, string-length, string-to-bytes, unpack)
+import data/string (pack, compare, from-bytes, join, length, to-bytes, unpack)
 import effect/fs (fs-read)
 import text/scan (string-contains, string-drop, string-ends-with, string-lines, string-split-on, string-starts-with, string-strip, string-take)
 import text/show (nat-to-string)
@@ -178,7 +179,7 @@ parse-nat-chars: List Char -> Nat -> Option Nat
 parse-nat-chars cs acc = case cs of
   [] -> Some acc
   c : rest ->
-    let code = char-code c in
+    let code = char/code c in
     if code >= 48 && code <= 57 then
       parse-nat-chars rest (acc * 10 + saturating-sub code 48)
     else None
@@ -201,7 +202,7 @@ parse-ver-nums orig parts acc = case parts of
 
 semver-valid: String -> Bool
 semver-valid ver = case parse-semver-key ver of
-  Ok nums -> list-length nums >= 2
+  Ok nums -> length-nat nums >= 2
   Err _ -> False
 
 #[diverges]
@@ -335,7 +336,7 @@ parse-str-array raw =
   let t = string-strip raw
       inner =
         if string-starts-with "[" t && string-ends-with "]" t then
-          let len = string-length t in
+          let len = length t in
           if len >= 2 then string-drop 1 (string-take (nat-to-u64-clamped (saturating-sub len 1)) t) else ""
         else t
   in filter (\s -> s /= "") (map unquote (string-split-on "," inner))
@@ -343,7 +344,7 @@ parse-str-array raw =
 strip-cinch-ext: String -> String
 strip-cinch-ext p =
   if string-ends-with ".cinch" p then
-    string-take (nat-to-u64-clamped (saturating-sub (string-length p) 6)) p
+    string-take (nat-to-u64-clamped (saturating-sub (length p) 6)) p
   else p
 
 parse-inline-table: String -> List (String, String)
@@ -351,7 +352,7 @@ parse-inline-table raw =
   let t = string-strip raw
       inner =
         if string-starts-with "{" t && string-ends-with "}" t then
-          let len = string-length t in
+          let len = length t in
           if len >= 2 then string-drop 1 (string-take (nat-to-u64-clamped (saturating-sub len 1)) t) else ""
         else t
   in collect-kvs (string-split-on "," inner) []
@@ -405,7 +406,7 @@ parse-single-line-modules raw =
   let t = string-strip raw
       inner =
         if string-starts-with "[" t && string-ends-with "]" t then
-          let len = string-length t in
+          let len = length t in
           if len >= 2 then string-drop 1 (string-take (nat-to-u64-clamped (saturating-sub len 1)) t) else ""
         else t
   in if string-contains "{" inner then
@@ -416,7 +417,7 @@ parse-single-line-modules raw =
 parse-module-list-line: String -> Option PackageModule
 parse-module-list-line line =
   let t = string-strip (strip-comment line)
-      clean = if string-ends-with "," t then string-take (nat-to-u64-clamped (saturating-sub (string-length t) 1)) t else t
+      clean = if string-ends-with "," t then string-take (nat-to-u64-clamped (saturating-sub (length t) 1)) t else t
       clean1 = string-strip clean
   in if string-starts-with "{" clean1 then parse-module-inline clean1
      else if string-starts-with "\"" clean1 then
@@ -450,7 +451,7 @@ parse-manifest-lines lines section in-mods cur cur-sel = case lines of
       let flushed = finalize-sel cur cur-sel in
       parse-manifest-lines rest "select" False flushed (Some (SelectEntry empty-cond [] empty-link))
     else if string-starts-with "[" line && string-ends-with "]" line then
-      let sec = string-strip (string-drop 1 (string-take (nat-to-u64-clamped (saturating-sub (string-length line) 1)) line)) in
+      let sec = string-strip (string-drop 1 (string-take (nat-to-u64-clamped (saturating-sub (length line) 1)) line)) in
       parse-manifest-lines rest sec False cur cur-sel
     else if in-mods then
       if line == "]" || string-starts-with "]" line then
@@ -586,15 +587,15 @@ cond-matches c f =
 
 format-cond-keys: SelectCond -> String
 format-cond-keys c =
-  let p1 = case c.sc-os of [] -> []; xs -> ["os=" <> string-join xs "|"]
-      p2 = case c.sc-arch of [] -> []; xs -> ["arch=" <> string-join xs "|"]
-      p3 = case c.sc-libc of [] -> []; xs -> ["libc=" <> string-join xs "|"]
+  let p1 = case c.sc-os of [] -> []; xs -> ["os=" <> join xs "|"]
+      p2 = case c.sc-arch of [] -> []; xs -> ["arch=" <> join xs "|"]
+      p3 = case c.sc-libc of [] -> []; xs -> ["libc=" <> join xs "|"]
       p4 = case c.sc-os-version of None -> []; Some v -> ["os_version " <> v]
-      p5 = case c.sc-target of [] -> []; xs -> ["target=" <> string-join xs "|"]
+      p5 = case c.sc-target of [] -> []; xs -> ["target=" <> join xs "|"]
       all-p = p1 <> p2 <> p3 <> p4 <> p5
   in case all-p of
     [] -> "always"
-    xs -> string-join xs ", "
+    xs -> join xs ", "
 
 -- -------------------------------------------------- identity & info
 
@@ -622,7 +623,7 @@ manifest-to-json m =
           (JObj "modules" (manifest-modules-json m.pkg-modules) JObjEnd))))
 
 nat-to-i64-safe: Nat -> Int
-nat-to-i64-safe n = nat-to-int n
+nat-to-i64-safe n = to-int n
 
 pkg-module-names: PackageManifest -> List String
 pkg-module-names m = map (\pm -> (pm: PackageModule).pm-name) m.pkg-modules
@@ -633,20 +634,20 @@ pkg-source-paths m = map (\pm -> (pm: PackageModule).pm-path) m.pkg-modules
 cmp-file-pair: (String, Bytes) -> (String, Bytes) -> Ordering
 cmp-file-pair a b = case (a, b) of
   ((pa, _), (pb, _)) ->
-    let c = string-compare pa pb in
+    let c = compare pa pb in
     if c < 0 then LT
     else if c > 0 then GT
     else EQ
 
 compute-package-identity: PackageManifest -> List (String, Bytes) -> String
 compute-package-identity m files =
-  let canon = case string-from-bytes (ordered-json-bytes (manifest-to-json m)) of
+  let canon = case from-bytes (ordered-json-bytes (manifest-to-json m)) of
         Some s -> s
         None -> m.pkg-name <> "@" <> m.pkg-version
       sorted = sort-by cmp-file-pair files
       rows = map (\pair -> case pair of (p, bs) -> p <> "\t" <> sha256-hex bs) sorted
-      payload = "package\n" <> canon <> "\n" <> string-join rows "\n"
-  in "sha256:" <> sha256-hex (string-to-bytes payload)
+      payload = "package\n" <> canon <> "\n" <> join rows "\n"
+  in "sha256:" <> sha256-hex (to-bytes payload)
 
 format-module-line: PackageModule -> String
 format-module-line m =
@@ -662,7 +663,7 @@ format-select-lines facts idx entries = case entries of
         state = if applies then "applies" else "does not apply"
         raw-note = case se.se-link.pl-raw-ldflags of [] -> ""; _ -> ", raw link words"
         line = "  " <> nat-to-string idx <> ": " <> format-cond-keys se.se-when
-               <> " (" <> state <> ", " <> nat-to-string (list-length se.se-modules)
+               <> " (" <> state <> ", " <> nat-to-string (length-nat se.se-modules)
                <> " module(s))" <> raw-note
         (more-lines, more-mods, more-link) = format-select-lines facts (idx + 1) rest
         added-mods = if applies then se.se-modules else []
@@ -687,14 +688,14 @@ format-pkg-info m facts =
             <> "schema: " <> nat-to-string m.pkg-schema <> "\n"
             <> "prelude: " <> m.pkg-prelude <> "\n"
             <> format-manifest-license-lines m.pkg-raw-toml
-      mod-sec = "modules:\n" <> string-join (map format-module-line all-mods) "\n" <> "\n"
+      mod-sec = "modules:\n" <> join (map format-module-line all-mods) "\n" <> "\n"
       sel-sec = case sel-lines of
         [] -> "select: no conditions\n"
-        xs -> "select:\n" <> string-join xs "\n" <> "\n"
+        xs -> "select:\n" <> join xs "\n" <> "\n"
       link-sec = case all-libs of
         [] -> "link: nothing\n"
-        xs -> "link: " <> string-join (map (\l -> "-l" <> l) xs) " " <> "\n"
+        xs -> "link: " <> join (map (\l -> "-l" <> l) xs) " " <> "\n"
       raw-sec = case all-raw of
         [] -> ""
-        xs -> "raw link words: " <> string-join xs " " <> " (the consuming project must consent)\n"
+        xs -> "raw link words: " <> join xs " " <> " (the consuming project must consent)\n"
   in hdr <> mod-sec <> sel-sec <> link-sec <> raw-sec

@@ -17,15 +17,18 @@
 -- written value substituted into the formula's own reading.
 
 
+import data/list as list
+import data/string as string
+import data/bool as bool
 import cinch/nominal (GlobalSymbol)
-import text/lex (span-line, span-col)
+import text/lex (line, span-col)
 import text/lex/token (Span)
 import text/show (int-to-string, nat-to-string)
-import data/nat (nat-to-int)
-import data/string (unpack, string-char-at, string-concat-all, string-length, string-slice, string-from-u64)
+import data/nat (to-int)
+import data/string (unpack, char-at, concat-all, length, slice, from-u64)
 import text/scan (string-starts-with)
-import data/char (digit-value, eq-char)
-import data/list (any, concat-map, elem, find, is-empty, list-length)
+import data/char (digit-value, eq)
+import data/list (any, concat-map, elem, find, is-empty, length-nat)
 import algebra/semigroup
 import cinch/type/syntax (UType, UApp, index-of-type, type-text)
 import cinch/type/subst (borrow-type-parts)
@@ -54,7 +57,7 @@ data Parameter = {
 }
 -- `line:col`, the position a reader navigates to.
 position: Span -> String
-position sp = string-concat-all [string-from-u64 (span-line sp), ":", string-from-u64 (span-col sp)]
+position sp = concat-all [from-u64 (line sp), ":", from-u64 (span-col sp)]
 
 -- ------------------------------------------------------------- parameters
 
@@ -62,10 +65,10 @@ position sp = string-concat-all [string-from-u64 (span-line sp), ":", string-fro
 -- of its first clause, at the identity the checked Core gave them. A
 -- pattern that destructures binds the names it binds, which is exactly what
 -- a formula over `copyOut m` may mention.
-temporal-parameters: List CorePattern -> List Parameter
+temporal-parameters: list/List CorePattern -> list/List Parameter
 temporal-parameters patterns = concat-map pattern-parameters patterns
 
-pattern-parameters: CorePattern -> List Parameter
+pattern-parameters: CorePattern -> list/List Parameter
 pattern-parameters pattern = case pattern of
   CPVar s ty id name -> [Parameter name id ty]
   CPErasedValue s ty id name -> [Parameter name id ty]
@@ -93,21 +96,21 @@ data TemporalStep
 
 -- The steps of one checked body, given the definition's own identity (a
 -- recursive call to it is the inductive discharge).
-temporal-steps: String -> CoreTerm -> List TemporalStep
+temporal-steps: String -> CoreTerm -> list/List TemporalStep
 temporal-steps owner body = step-term owner body
 
 -- The steps of a whole definition: every clause's body, in written order.
-temporal-definition-steps: String -> List CoreClause -> List TemporalStep
+temporal-definition-steps: String -> list/List CoreClause -> list/List TemporalStep
 temporal-definition-steps owner clauses = concat-map (\c -> case c of CoreClause sp patterns body -> step-term owner body) clauses
 
 -- A definition's first clause's parameters (the scope its formulas read).
-temporal-definition-parameters: List CoreClause -> List Parameter
+temporal-definition-parameters: list/List CoreClause -> list/List Parameter
 temporal-definition-parameters clauses = case clauses of
   [] -> []
   (CoreClause sp patterns body) : rest -> temporal-parameters patterns
 
 -- Whether the definition calls itself: a recurrence claim needs a cycle.
-temporal-recursive: String -> List CoreClause -> Bool
+temporal-recursive: String -> list/List CoreClause -> Bool
 temporal-recursive owner clauses = any (\c -> case c of CoreClause sp patterns body -> calls-name owner body) clauses
 
 #[diverges]
@@ -121,11 +124,11 @@ calls-name owner term = case callee-name term of
 -- claim's bound comes from. The shape is read from the patterns: a
 -- constructor pattern at the call's argument position whose own variable
 -- is passed where the whole parameter was is a descent.
-temporal-descent: String -> List CoreClause -> Bool
+temporal-descent: String -> list/List CoreClause -> Bool
 temporal-descent owner clauses = any (\c -> case c of CoreClause sp patterns body -> descends-in owner patterns body) clauses
 
 #[diverges]
-descends-in: String -> List CorePattern -> CoreTerm -> Bool
+descends-in: String -> list/List CorePattern -> CoreTerm -> Bool
 descends-in owner patterns term = case term of
   CApply sp ty f x -> self-descent owner patterns f x || descends-in owner patterns f || descends-in owner patterns x
   CApplyEff sp ty row f x -> self-descent owner patterns f x || descends-in owner patterns f || descends-in owner patterns x
@@ -134,12 +137,12 @@ descends-in owner patterns term = case term of
 -- A self-call whose argument is a variable the clause bound under a
 -- constructor pattern of the same position: that argument is smaller than
 -- the parameter it replaces.
-self-descent: String -> List CorePattern -> CoreTerm -> CoreTerm -> Bool
+self-descent: String -> list/List CorePattern -> CoreTerm -> CoreTerm -> Bool
 self-descent owner patterns f x = case callee-name f of
   Some callee -> if callee == owner then sub-pattern-argument patterns x else False
   None -> False
 
-sub-pattern-argument: List CorePattern -> CoreTerm -> Bool
+sub-pattern-argument: list/List CorePattern -> CoreTerm -> Bool
 sub-pattern-argument patterns argument = case (patterns, argument) of
   ([], other) -> False
   (first : rest, CArgument sp value more) -> sub-pattern-of first value || sub-pattern-argument rest more
@@ -162,7 +165,7 @@ pattern-binds pattern id = case pattern of
   other -> False
 
 #[diverges]
-step-term: String -> CoreTerm -> List TemporalStep
+step-term: String -> CoreTerm -> list/List TemporalStep
 step-term owner term = case term of
   CPrimitive sp ty op args ->
     if op == "ref-set" then (TemporalWrite sp (place-identity args) (first-reading args)) : (step-terms owner (term-children term))
@@ -177,7 +180,7 @@ step-term owner term = case term of
 -- keeps this walker total: a term it does not name still contributes the
 -- steps its children perform.
 #[diverges]
-step-terms: String -> List CoreTerm -> List TemporalStep
+step-terms: String -> list/List CoreTerm -> list/List TemporalStep
 step-terms owner terms = concat-map (step-term owner) terms
 
 -- The local identity of the written place: the parameter the borrow
@@ -207,7 +210,7 @@ first-reading args = case args of
 -- one of the caller's own places passed unchanged is the inductive
 -- discharge; anything else is a step with no decidable post-state.
 #[diverges]
-call-step: String -> Span -> CoreTerm -> CoreTerm -> List TemporalStep
+call-step: String -> Span -> CoreTerm -> CoreTerm -> list/List TemporalStep
 call-step owner sp f x = case callee-name f of
   Some callee -> if callee == owner then
     (if borrow-passthrough (application-arguments f x) then [TemporalDischarge sp]
@@ -292,21 +295,21 @@ unary-negation value = case value of
 literal-reading: String -> Option Arithmetic
 literal-reading text = case unpack text of
   [] -> None
-  first : rest -> if eq-char first '-' then signed-digits rest 0 else unsigned-digits text 0 0
+  first : rest -> if eq first '-' then signed-digits rest 0 else unsigned-digits text 0 0
 
 #[diverges]
 unsigned-digits: String -> Nat -> Int -> Option Arithmetic
-unsigned-digits text index acc = case string-char-at text index of
+unsigned-digits text index acc = case char-at text index of
   None -> if index == 0 then None else Some (AInteger acc)
   Some c -> case digit-value c of
-    Some d -> unsigned-digits text (index + 1) (acc * 10 + nat-to-int d)
+    Some d -> unsigned-digits text (index + 1) (acc * 10 + to-int d)
     None -> None
 
-signed-digits: List Char -> Int -> Option Arithmetic
+signed-digits: list/List Char -> Int -> Option Arithmetic
 signed-digits chars acc = case chars of
   [] -> None
   c : rest -> case digit-value c of
-    Some d -> signed-digits rest (acc * 10 - nat-to-int d)
+    Some d -> signed-digits rest (acc * 10 - to-int d)
     None -> None
 
 -- --------------------------------------------------------------- readings
@@ -314,7 +317,7 @@ signed-digits chars acc = case chars of
 -- The mutable and read-only regions a formula's reading names: the
 -- footprint of evidence invalidation over mutable state (core
 -- specification section 5).
-temporal-reads: CoreTerm -> (List UType, List UType)
+temporal-reads: CoreTerm -> (list/List UType, list/List UType)
 temporal-reads term = case term of
   CPrimitive sp ty op (CArgument at place (CArgumentsEnd end)) ->
     if op == "copy-out" then borrow-read place else ([], [])
@@ -324,7 +327,7 @@ temporal-reads term = case term of
   CApplyEff sp ty row f x -> union-reads (temporal-reads f) (temporal-reads x)
   other -> ([], [])
 
-borrow-read: CoreTerm -> (List UType, List UType)
+borrow-read: CoreTerm -> (list/List UType, list/List UType)
 borrow-read term = case term of
   CLocal sp ty id name actuals -> case borrow-type-parts ty of
     Some (True, region, carrier) -> ([region], [])
@@ -332,7 +335,7 @@ borrow-read term = case term of
     None -> ([], [])
   other -> ([], [])
 
-union-reads: (List UType, List UType) -> (List UType, List UType) -> (List UType, List UType)
+union-reads: (list/List UType, list/List UType) -> (list/List UType, list/List UType) -> (list/List UType, list/List UType)
 union-reads first second = case (first, second) of
   ((a, b), (c, d)) -> (a <> c, b <> d)
 
@@ -441,39 +444,39 @@ comparison-text c = case c of
 
 -- A proposition rendered the way the refusal messages spell it, with the
 -- parameters' source names restored from the definition's table.
-temporal-proposition-text: List Parameter -> Proposition -> String
+temporal-proposition-text: list/List Parameter -> Proposition -> String
 temporal-proposition-text params p = case p of
   PTruth -> "True"
   PFalsehood -> "False"
-  PCompare relation left right -> string-concat-all [arithmetic-text params left, " ", comparison-text relation, " ", arithmetic-text params right]
-  PBoth a b -> string-concat-all ["(", temporal-proposition-text params a, " && ", temporal-proposition-text params b, ")"]
-  PEither a b -> string-concat-all ["(", temporal-proposition-text params a, " || ", temporal-proposition-text params b, ")"]
-  PNegate a -> string-concat-all ["!", temporal-proposition-text params a]
+  PCompare relation left right -> concat-all [arithmetic-text params left, " ", comparison-text relation, " ", arithmetic-text params right]
+  PBoth a b -> concat-all ["(", temporal-proposition-text params a, " && ", temporal-proposition-text params b, ")"]
+  PEither a b -> concat-all ["(", temporal-proposition-text params a, " || ", temporal-proposition-text params b, ")"]
+  PNegate a -> concat-all ["!", temporal-proposition-text params a]
 
-arithmetic-text: List Parameter -> Arithmetic -> String
+arithmetic-text: list/List Parameter -> Arithmetic -> String
 arithmetic-text params a = case a of
   AInteger n -> int-to-string n
   AVariable name -> evidence-name params name
-  APlus x y -> string-concat-all ["(", arithmetic-text params x, " + ", arithmetic-text params y, ")"]
-  AMinus x y -> string-concat-all ["(", arithmetic-text params x, " - ", arithmetic-text params y, ")"]
-  ATimes x y -> string-concat-all ["(", arithmetic-text params x, " * ", arithmetic-text params y, ")"]
-  ACall name args -> string-concat-all [name, "(", arithmetic-text params args, ")"]
+  APlus x y -> concat-all ["(", arithmetic-text params x, " + ", arithmetic-text params y, ")"]
+  AMinus x y -> concat-all ["(", arithmetic-text params x, " - ", arithmetic-text params y, ")"]
+  ATimes x y -> concat-all ["(", arithmetic-text params x, " * ", arithmetic-text params y, ")"]
+  ACall name args -> concat-all [name, "(", arithmetic-text params args, ")"]
   AArgument first rest -> arithmetic-text params first
   AArgumentsEnd -> ""
 
 -- A reading's variable name back to its source spelling: the evidence
 -- vocabulary names a parameter `#value:<id>` and a borrow read
 -- `#borrow-read:<id>`, and the definition's table holds the name.
-evidence-name: List Parameter -> String -> String
+evidence-name: list/List Parameter -> String -> String
 evidence-name params name =
   if string-starts-with "#value:" name then named-by params (after-prefix 7 name) name
-  else if string-starts-with "#borrow-read:" name then string-concat-all ["copyOut ", named-by params (after-prefix 13 name) name]
+  else if string-starts-with "#borrow-read:" name then concat-all ["copyOut ", named-by params (after-prefix 13 name) name]
   else name
 
 after-prefix: Nat -> String -> String
-after-prefix width text = string-slice text width (string-length text)
+after-prefix width text = slice text width (length text)
 
-named-by: List Parameter -> String -> String -> String
+named-by: list/List Parameter -> String -> String -> String
 named-by params digits fallback = case find (\p -> nat-to-string ((p: Parameter).id) == digits) params of
   Some p -> p.name
   None -> fallback
@@ -501,7 +504,7 @@ substitute-arithmetic id value a = case a of
 -- The variable name a borrow read of parameter `id` carries (the
 -- convention the evidence machinery uses, spelled once here).
 borrow-read-name: Nat -> String
-borrow-read-name id = string-concat "#borrow-read:" (nat-to-string id)
+borrow-read-name id = string/concat "#borrow-read:" (nat-to-string id)
 
 -- ------------------------------------------------------------- the verdict
 
@@ -529,20 +532,20 @@ verdict-message v = case v of
 -- restored, or discharged by the definition's own recursion); a step that
 -- falsifies P is rejected naming the step; a step the checker cannot decide
 -- is refused, never trusted.
-verify-safety: String -> String -> List Parameter -> Proposition -> List TemporalStep -> List Proposition -> TemporalVerdict
+verify-safety: String -> String -> list/List Parameter -> Proposition -> list/List TemporalStep -> list/List Proposition -> TemporalVerdict
 verify-safety claim-name display params prop steps assumed =
-  if not (reads-borrowed prop params) then
-    TemporalRefused (string-concat-all
+  if bool/not (reads-borrowed prop params) then
+    TemporalRefused (concat-all
       ["temporal safety: the formula `always (", temporal-proposition-text params prop, ")` of the contract `", claim-name, "` reads no borrowed state of `", display, "`: an `always` claim is over the state transitions of core specification section 10 (name a `Mut` or `Ref` parameter)"])
-  else if not (established prop assumed) then
-    TemporalRefused (string-concat-all
+  else if bool/not (established prop assumed) then
+    TemporalRefused (concat-all
       ["temporal safety: the contract `", claim-name, "` on `", display, "` has no establishment for `always (", temporal-proposition-text params prop, ")`: state the entry condition `assume = (", temporal-proposition-text params prop, ")` (core specification section 10: an inductive invariant checks its initial state)"])
   else safety-steps claim-name display params prop steps
 
 -- Whether the formula reads a borrowed state: one of its operands is a
 -- borrow read of a parameter. A formula over immutable data names no
 -- transition, so an `always` claim about it is refused by name.
-reads-borrowed: Proposition -> List Parameter -> Bool
+reads-borrowed: Proposition -> list/List Parameter -> Bool
 reads-borrowed prop params = mentions-borrow-read prop
 
 mentions-borrow-read: Proposition -> Bool
@@ -563,19 +566,19 @@ arithmetic-borrow-read a = case a of
   AArgument first rest -> arithmetic-borrow-read first || arithmetic-borrow-read rest
   other -> False
 
-established: Proposition -> List Proposition -> Bool
+established: Proposition -> list/List Proposition -> Bool
 established prop assumed = any (\a -> proposition-equal a prop) assumed
 
-safety-steps: String -> String -> List Parameter -> Proposition -> List TemporalStep -> TemporalVerdict
-safety-steps claim-name display params prop steps = safety-steps-with claim-name display (string-concat-all ["always (", temporal-proposition-text params prop, ")"]) params prop steps
+safety-steps: String -> String -> list/List Parameter -> Proposition -> list/List TemporalStep -> TemporalVerdict
+safety-steps claim-name display params prop steps = safety-steps-with claim-name display (concat-all ["always (", temporal-proposition-text params prop, ")"]) params prop steps
 
-safety-steps-with: String -> String -> String -> List Parameter -> Proposition -> List TemporalStep -> TemporalVerdict
+safety-steps-with: String -> String -> String -> list/List Parameter -> Proposition -> list/List TemporalStep -> TemporalVerdict
 safety-steps-with claim-name display formula params prop steps = case steps of
-  [] -> TemporalVerified (string-concat-all
+  [] -> TemporalVerified (concat-all
     ["verified (the invariant reads only read-only borrow state: no transition of the definition can falsify it)"])
   first : rest -> case first of
     TemporalWrite sp written value -> case step-region-id written params of
-      None -> TemporalRefused (string-concat-all
+      None -> TemporalRefused (concat-all
         ["temporal safety: refused: the step at ", position sp, " writes state the invariant reads, but the written location names no parameter of the contract, so the obligation cannot be established (core specification section 10)"])
       Some subject -> case value of
         None -> refused-undecidable sp params prop
@@ -583,24 +586,24 @@ safety-steps-with claim-name display formula params prop steps = case steps of
           TemporalVerified result -> safety-steps-with claim-name display formula params prop rest
           TemporalRefused message -> TemporalRefused message
     TemporalDischarge sp -> safety-steps-with claim-name display formula params prop rest
-    TemporalCall sp callee -> TemporalRefused (string-concat-all
+    TemporalCall sp callee -> TemporalRefused (concat-all
       ["temporal safety: refused: the step at ", position sp, " (callee ", callee, ") is a call that may write the invariant's state and no contract discharges it (the checker discharges a step only from the definition's own recursion), and an obligation that cannot be established is refused, never trusted (core specification section 10)"])
-    TemporalOpaque sp -> TemporalRefused (string-concat-all
+    TemporalOpaque sp -> TemporalRefused (concat-all
       ["temporal safety: refused: the step at ", position sp, " is an opaque write (an FFI / `RawPtr` write or `eval`) whose post-state is unknown, and an obligation that cannot be established is refused, never trusted (core specification section 10)"])
 
-refused-undecidable: Span -> List Parameter -> Proposition -> TemporalVerdict
-refused-undecidable sp params prop = TemporalRefused (string-concat-all
+refused-undecidable: Span -> list/List Parameter -> Proposition -> TemporalVerdict
+refused-undecidable sp params prop = TemporalRefused (concat-all
   ["temporal safety: refused: the step at ", position sp, " leaves the state `", temporal-proposition-text params prop, "`, which the checker cannot decide, and an obligation that cannot be established is refused, never trusted (core specification section 10)"])
 
 -- The parameter a written region is the borrow of (borrow exclusivity gives
 -- at most one).
-step-region: UType -> List Parameter -> Option Parameter
+step-region: UType -> list/List Parameter -> Option Parameter
 step-region region params = find (\p -> case mutable-borrow ((p: Parameter).ty) of Some (borrowed, carrier) -> same-type borrowed region; None -> False) params
 
 -- The parameter a written region belongs to, by the region's own identity:
 -- the same identity the formula's `copyOut` read names, so a step and a
 -- formula compare without unifying their carriers.
-step-region-id: Option Nat -> List Parameter -> Option Parameter
+step-region-id: Option Nat -> list/List Parameter -> Option Parameter
 step-region-id written params = case written of
   Some id -> find (\p -> (p: Parameter).id == id) params
   None -> None
@@ -612,14 +615,14 @@ same-type a b = unify-without-index-levels a b
 -- parameter's borrow read must still satisfy the formula. A closed
 -- proposition decides; a step that leaves the formula unchanged restores
 -- it; anything else is refused.
-decide-step: String -> String -> String -> Span -> Parameter -> Arithmetic -> Proposition -> List Parameter -> TemporalVerdict
+decide-step: String -> String -> String -> Span -> Parameter -> Arithmetic -> Proposition -> list/List Parameter -> TemporalVerdict
 decide-step claim-name display formula sp subject written prop params =
   let post = temporal-substitute (subject.id) written prop in
   if proposition-equal post prop then TemporalVerified "restored"
   else if proved post then TemporalVerified "decided"
-  else if disproved post then TemporalRefused (string-concat-all
+  else if disproved post then TemporalRefused (concat-all
     ["temporal safety: the contract `", claim-name, "` on `", display, "` is falsified by the step at ", position sp, ": the write leaves the state `", temporal-proposition-text params post, "` false, so `", formula, "` fails at this transition (core specification section 10)"])
-  else TemporalRefused (string-concat-all
+  else TemporalRefused (concat-all
     ["temporal safety: refused: the step at ", position sp, " leaves the state `", temporal-proposition-text params post, "`, which the checker cannot decide, and an obligation that cannot be established is refused, never trusted (core specification section 10)"])
 
 proved: Proposition -> Bool
@@ -631,26 +634,26 @@ proved p = case prove [] p of Some evidence -> True; None -> False
 -- specification section 10: the dual of evidence invalidation). A fact
 -- survives exactly when no write touches its footprint (core specification
 -- section 5); a touching write kills it naming the step.
-verify-stability: String -> String -> List Parameter -> Proposition -> List TemporalStep -> TemporalVerdict
+verify-stability: String -> String -> list/List Parameter -> Proposition -> list/List TemporalStep -> TemporalVerdict
 verify-stability claim-name display params prop steps =
-  if not (reads-borrowed prop params) then
-    TemporalRefused (string-concat-all
+  if bool/not (reads-borrowed prop params) then
+    TemporalRefused (concat-all
       ["temporal stability: the formula `stable (", temporal-proposition-text params prop, ")` of the contract `", claim-name, "` reads no borrowed state of `", display, "`: a stability claim is over a borrowed state's footprint (core specification section 10)"])
   else stability-steps claim-name display params prop steps
 
-stability-steps: String -> String -> List Parameter -> Proposition -> List TemporalStep -> TemporalVerdict
+stability-steps: String -> String -> list/List Parameter -> Proposition -> list/List TemporalStep -> TemporalVerdict
 stability-steps claim-name display params prop steps = case steps of
-  [] -> TemporalVerified (string-concat-all
+  [] -> TemporalVerified (concat-all
     ["verified (no write touches the fact's footprint: the definition performs no transition of the state it reads)"])
   first : rest -> case first of
     TemporalWrite sp written value -> case step-region-id written params of
-      None -> TemporalRefused (string-concat-all
+      None -> TemporalRefused (concat-all
         ["temporal stability: refused: the step at ", position sp, " writes state the fact reads, but the written location names no parameter of the contract (core specification section 10)"])
-      Some subject -> TemporalRefused (string-concat-all
+      Some subject -> TemporalRefused (concat-all
         ["temporal stability: the contract `", claim-name, "` on `", display, "` dies at the step at ", position sp, ": the write touches the footprint of `stable (", temporal-proposition-text params prop, ")`, so the fact would be invalidated there (evidence invalidation over mutable state; core specification sections 5 and 10)"])
-    TemporalCall sp callee -> TemporalRefused (string-concat-all
+    TemporalCall sp callee -> TemporalRefused (concat-all
       ["temporal stability: the contract `", claim-name, "` on `", display, "` dies at the step at ", position sp, ": the call touches the footprint of `stable (", temporal-proposition-text params prop, ")`, so the fact would be invalidated there (evidence invalidation over mutable state; core specification sections 5 and 10)"])
-    TemporalOpaque sp -> TemporalRefused (string-concat-all
+    TemporalOpaque sp -> TemporalRefused (concat-all
       ["temporal stability: the contract `", claim-name, "` on `", display, "` dies at the step at ", position sp, ": an opaque write touches the footprint of `stable (", temporal-proposition-text params prop, ")`, so the fact would be invalidated there (evidence invalidation over mutable state; core specification sections 5 and 10)"])
     TemporalDischarge sp -> stability-steps claim-name display params prop rest
 
@@ -661,22 +664,22 @@ stability-steps claim-name display params prop steps = case steps of
 -- which the totality machinery established for this definition before the
 -- contract is verified, so `has-descent` is that answer. The witness is a
 -- step re-establishing P on every cycle.
-verify-recurrence: String -> String -> List Parameter -> Proposition -> List TemporalStep -> Bool -> Bool -> TemporalVerdict
+verify-recurrence: String -> String -> list/List Parameter -> Proposition -> list/List TemporalStep -> Bool -> Bool -> TemporalVerdict
 verify-recurrence claim-name display params prop steps recursive has-descent =
-  if not recursive then
-    TemporalRefused (string-concat-all
+  if bool/not recursive then
+    TemporalRefused (concat-all
       ["temporal recurrence: the contract `", claim-name, "` on `", display, "` has no cycle: the definition does not recurse (core specification section 10: a recurrence claim is over the cycles of a recursion)"])
-  else if not has-descent then
-    TemporalRefused (string-concat-all
+  else if bool/not has-descent then
+    TemporalRefused (concat-all
       ["temporal recurrence: refused: the recursion of `", display, "` has no structural depth bound (no argument decreases structurally), and a recurrence claim's bound comes from structural recursion (core specification sections 8 and 10): refused, never trusted"])
-  else if not (establishes params prop steps) then
-    TemporalRefused (string-concat-all
+  else if bool/not (establishes params prop steps) then
+    TemporalRefused (concat-all
       ["temporal recurrence: the contract `", claim-name, "` on `", display, "` is not witnessed: no step of the cycle re-establishes `recur (", temporal-proposition-text params prop, ")` (core specification section 10: a state recurs at every cycle)"])
   else TemporalVerified "verified (the state recurs at every cycle of the structural recursion)"
 
 -- Whether some step re-establishes the claim's state: a write whose
 -- post-state still satisfies the formula.
-establishes: List Parameter -> Proposition -> List TemporalStep -> Bool
+establishes: list/List Parameter -> Proposition -> list/List TemporalStep -> Bool
 establishes params prop steps = any (\step -> case step of
   TemporalWrite sp written value -> (case (value, step-region-id written params) of
     (Some amount, Some subject) -> proved (temporal-substitute (subject.id) amount prop)
@@ -693,31 +696,31 @@ establishes params prop steps = any (\step -> case step of
 string-contains-at: String -> String -> Nat -> Nat -> Bool
 string-contains-at haystack needle idx limit =
   if idx > limit then False
-  else if string-starts-with needle (string-slice haystack idx (string-length haystack)) then True
+  else if string-starts-with needle (slice haystack idx (length haystack)) then True
   else string-contains-at haystack needle (idx + 1) limit
 
 string-contains: String -> String -> Bool
 string-contains haystack needle =
-  let hlen = string-length haystack
-      nlen = string-length needle
+  let hlen = length haystack
+      nlen = length needle
   in if nlen == 0 then True
   else if nlen > hlen then False
   else string-contains-at haystack needle 0 (hlen - nlen)
 
-name-concurrency-sites: String -> List String
+name-concurrency-sites: String -> list/List String
 name-concurrency-sites name =
-  let mvar = if string-contains name "mvar" || string-contains name "MVar" || string-contains name "channel-" || string-contains name "sender-" || string-contains name "receiver-" || string-contains name "select-" || string-contains name "Channel" then ["mvar"] else Nil
-      stm = if string-contains name "tvar" || string-contains name "TVar" || string-contains name "atomically" || string-contains name "Stm" || string-contains name "STM" then ["stm"] else Nil
+  let mvar = if string-contains name "mvar" || string-contains name "MVar" || string-contains name "channel-" || string-contains name "sender-" || string-contains name "receiver-" || string-contains name "select-" || string-contains name "Channel" then ["mvar"] else list/Nil
+      stm = if string-contains name "tvar" || string-contains name "TVar" || string-contains name "atomically" || string-contains name "Stm" || string-contains name "STM" then ["stm"] else list/Nil
   in mvar <> stm
 
-row-concurrency-sites: UType -> List String
+row-concurrency-sites: UType -> list/List String
 row-concurrency-sites row =
   let text = type-text row
-      mvar = if string-contains text "MVar" || string-contains text "Channel" then ["mvar"] else Nil
-      stm = if string-contains text "STM" then ["stm"] else Nil
+      mvar = if string-contains text "MVar" || string-contains text "Channel" then ["mvar"] else list/Nil
+      stm = if string-contains text "STM" then ["stm"] else list/Nil
   in mvar <> stm
 
-temporal-scope-sites: CoreTerm -> List String
+temporal-scope-sites: CoreTerm -> list/List String
 temporal-scope-sites term = case term of
   CUse sp ty (GlobalSymbol name) role actuals -> name-concurrency-sites name
   CScope sp ty region evidence callback -> "scope" : (temporal-scope-sites callback)
@@ -754,7 +757,7 @@ temporal-scope-sites term = case term of
   CWith sp ty given value body -> temporal-scope-sites value <> temporal-scope-sites body
   other -> []
 
-scope-alternatives: CoreTerm -> List String
+scope-alternatives: CoreTerm -> list/List String
 scope-alternatives alternatives = case alternatives of
   CAlternativesEnd sp -> []
   CAlternative sp pattern body rest -> temporal-scope-sites body <> scope-alternatives rest
@@ -765,37 +768,37 @@ scope-alternatives alternatives = case alternatives of
 -- and fair MVar handoff (`fair_handoff`); an unbounded eventual claim is
 -- refused by name, and optimistic `Effect.Stm` requires an explicit fairness
 -- assumption.
-verify-liveness: String -> String -> String -> String -> List String -> List String -> TemporalVerdict
+verify-liveness: String -> String -> String -> String -> list/List String -> list/List String -> TemporalVerdict
 verify-liveness claim-name display claim formula assumptions sites =
   if claim == "unbounded" then
-    TemporalRefused (string-concat-all
+    TemporalRefused (concat-all
       ["temporal liveness: refused: the contract `", claim-name, "` on `", display, "` claims `", formula, "`, an unbounded eventual claim: it needs a well-founded progress argument and stated fairness assumptions, which this checker does not derive (core specification section 10): refused, never trusted. The finite structured-concurrency obligations `eventually = (joined)` and `eventually = (cleanup)` verify within their scope"])
   else if claim == "fair_handoff" then
     (if elem "stm" sites then
       (if has-any assumptions then
         TemporalVerified "verified under explicit fairness assumption: Effect.Stm is optimistic/unfair by default, so progress relies on the stated assumption"
       else
-        TemporalRefused (string-concat-all
+        TemporalRefused (concat-all
           ["temporal liveness: the contract `", claim-name, "` on `", display, "` uses `Effect.Stm`, which does not guarantee fairness under contention (optimistic retries can starve); either switch to fair `MVar` or state an explicit fairness assumption (`assume = \"...\"`)"]))
     else if elem "mvar" sites then
       TemporalVerified "verified from the fair MVar runtime guarantee: FIFO mutex acquisition and FIFO taker/putter handoff queues prevent contention starvation without extra fairness assumptions"
     else
-      TemporalRefused (string-concat-all
+      TemporalRefused (concat-all
         ["temporal liveness: the contract `", claim-name, "` on `", display, "` claims `fair_handoff` but finds neither an `MVar` nor an `STM` operation in the body"]))
-  else if not (has-any assumptions) then
-    TemporalRefused (string-concat-all
+  else if bool/not (has-any assumptions) then
+    TemporalRefused (concat-all
       ["temporal liveness: the contract `", claim-name, "` on `", display, "` states no assumption: a liveness claim relies on the runtime's scheduling and cancellation policies and must state them (concurrency specification section 10; core specification section 10: temporal contracts state their assumptions when relied upon)"])
-  else if not (elem "scope" sites) || not (elem "spawn" sites) then
-    TemporalRefused (string-concat-all
+  else if bool/not (elem "scope" sites) || bool/not (elem "spawn" sites) then
+    TemporalRefused (concat-all
       ["temporal liveness: the contract `", claim-name, "` on `", display, "` has no subject: the bounded claim `", formula, "` needs a structured `withScope` spawn/join in the definition (concurrency specification section 2)"])
-  else if claim == "joined" && not (elem "join" sites) then
-    TemporalRefused (string-concat-all
+  else if claim == "joined" && bool/not (elem "join" sites) then
+    TemporalRefused (concat-all
       ["temporal liveness: the contract `", claim-name, "` on `", display, "` finds no join: the claim `", formula, "` needs a `joinAllOrCancel` in the definition's structured scope (concurrency specification section 2)"])
   else if claim == "joined" then
     TemporalVerified "verified from the P12 structured-scope guarantee: every spawned handle is joined before the scope exits, so the join completes within the scope's bound (concurrency specification section 2)"
   else
     TemporalVerified "verified from the P12 structured-scope guarantee: the scope's exit runs its spawned tasks' cleanup through the join/cancel discipline (concurrency specification section 2)"
 
-has-any: List String -> Bool
-has-any values = not (is-empty values)
+has-any: list/List String -> Bool
+has-any values = bool/not (is-empty values)
 

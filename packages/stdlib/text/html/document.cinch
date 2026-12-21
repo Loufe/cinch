@@ -1,14 +1,15 @@
 -- | Native HTML5 document and fragment parsing and serialization.
 -- The parser fuses Wireform's byte tokenizer and insertion-mode dispatcher.
 
+import data/string as string
 import algebra/semigroup
-import data/bytes
+import data/bytes hiding (len, new)
 import data/bytes-builder
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list, map, from)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, finish)
 import data/wide
 import text/html/tokenizer
 import text/scan (string-starts-with)
@@ -95,7 +96,7 @@ freeze children tail = case children of
   ChildNode node rest -> freeze rest (link node tail)
   ChildElement name attrs kids rest -> freeze rest (HtmlElement name attrs kids tail)
   TextRun latest parts rest ->
-    let text = case parts of Nil -> latest; _ -> string-concat-all (reverse (Cons latest parts)) in
+    let text = case parts of Nil -> latest; _ -> concat-all (reverse (Cons latest parts)) in
     freeze rest (HtmlText text tail)
 
 -- | Append a reversed list of children, such as a table’s fostered siblings.
@@ -134,7 +135,7 @@ text-mode name ns =
     if name == "foreignobject" || name == "desc" || name == "title" then HtmlData else HtmlForeign
   else if ns == "math" then
     if member name ["mi", "mo", "mn", "ms", "mtext"] then HtmlData else HtmlForeign
-  else case string-byte-length name of
+  else case byte-length name of
     3 -> if name == "xmp" then HtmlRawText name else HtmlData
     5 -> if name == "title" then HtmlRcdata name
          else if name == "style" then HtmlRawText name else HtmlData
@@ -260,7 +261,7 @@ defer-formatting tree entries = case entries of
 
 -- | The elements that isolate their active formatting from surrounding content.
 formatting-boundary: String -> Bool
-formatting-boundary name = case string-byte-length name of
+formatting-boundary name = case byte-length name of
   2 -> name == "td" || name == "th"
   6 -> name == "applet" || name == "object"
   7 -> name == "caption" || name == "marquee"
@@ -328,7 +329,7 @@ qualified-name name ns =
   if name == "form\u{0}" then "form"
   else if name == "a\u{0}" then "a"
   else if ns == "" then name
-  else string-concat-all [ns, " ", if ns == "svg" then svg-name name else name]
+  else concat-all [ns, " ", if ns == "svg" then svg-name name else name]
 
 -- | Construct a detached element including foreign name adjustments.
 element: String -> List (String, String) -> String -> HtmlNode -> HtmlNode
@@ -506,7 +507,7 @@ close-in-scope tree name barriers = case tree of
 
 -- | Void tags recognized by the Wireform serializer.
 void-tag: String -> Bool
-void-tag name = case string-byte-length name of
+void-tag name = case byte-length name of
   2 -> name == "br" || name == "hr"
   3 -> name == "col" || name == "img" || name == "wbr"
   4 -> name == "area" || name == "base" || name == "link" || name == "meta"
@@ -1166,7 +1167,7 @@ frameset-children children = case children of
 -- | Check a completed element and its children before accepting a frameset.
 frameset-element: String -> List (String, String) -> HtmlNode -> Bool
 frameset-element name attrs kids =
-  let ns = if string-byte-length name >= 4 && member (string-slice name 0 4) ["svg ", "math"] then "foreign" else "" in
+  let ns = if byte-length name >= 4 && member (slice name 0 4) ["svg ", "math"] then "foreign" else "" in
   frameset-name name attrs ns && (if ns == "" then frameset-node kids else frameset-foreign-children kids)
 
 -- | The foreign text flag already accounts for character data in these children.
@@ -1262,7 +1263,7 @@ body-end tree tag = case tree of
 close-current-element: Tree -> List Frame -> String -> Tree
 close-current-element tree stack tag =
   if not (real-top stack) then tree
-  else if string-byte-length tag == 4 then
+  else if byte-length tag == 4 then
     case tag of
       "body" -> if top-namespace stack == "" then with-mode tree AfterBody else close-top tree
       "html" -> if top-namespace stack == "" then tree else close-top tree
@@ -1343,13 +1344,13 @@ end-in-scope stack tag = case stack of
 -- | Advance over the whitespace prefix of a byte span.
 leading-space: Bytes -> I64 -> I64 -> I64
 leading-space b i end =
-  if 0 <= i && i < end && i < bytes-len-i64 b && html-space (bytes-get-u8-at b i)
+  if 0 <= i && i < end && i < len-i64 b && html-space (get-u8-at b i)
   then leading-space b (wrapping-add-i64 i 1) end else i
 
 -- | Advance to the next whitespace byte in a frameset text interval.
 leading-nonspace: Bytes -> I64 -> I64 -> I64
 leading-nonspace b i end =
-  if 0 <= i && i < end && i < bytes-len-i64 b && not (html-space (bytes-get-u8-at b i))
+  if 0 <= i && i < end && i < len-i64 b && not (html-space (get-u8-at b i))
   then leading-nonspace b (wrapping-add-i64 i 1) end else i
 
 -- | Preserve every whitespace run while ignoring other frameset text.
@@ -1365,8 +1366,8 @@ frameset-text b i end tree =
 -- | Classify a synthesized character token for the insertion dispatcher.
 text-space: String -> Bool
 text-space text =
-  let raw = string-to-bytes text in
-  leading-space raw 0 (bytes-len-i64 raw) == bytes-len-i64 raw
+  let raw = to-bytes text in
+  leading-space raw 0 (len-i64 raw) == len-i64 raw
 
 -- | A NUL replacement is allowed in an implicit foreign body. Ordinary non-whitespace is not.
 foreign-text-disallows-frameset: Tree -> Bool
@@ -1437,7 +1438,7 @@ source-characters: Bytes -> I64 -> I64 -> Tree -> Tree
 source-characters b start end tree = case tree of
   Building mode stack _ _ flags ->
     let skip = ne-u8 (bit-and-u8 flags 1) 0 in
-    let from = if skip && 0 <= start && start < bytes-len-i64 b && eq-u8 (bytes-get-u8-at b start) 10
+    let from = if skip && 0 <= start && start < len-i64 b && eq-u8 (get-u8-at b start) 10
                then wrapping-add-i64 start 1 else start in
     let prepared = if skip then with-leading-lf tree False else tree in
     if from >= end then prepared
@@ -1758,25 +1759,25 @@ html-parse-fragment tag namespace source =
 -- | Collect character data from a node and its descendants.
 html-text-content: HtmlNode -> String
 html-text-content node =
-  sb-finish (collect-text node (sb-new ()))
+  string/finish (collect-text node (string/new ()))
 
 -- | Append only this node's character data.
-collect-text: HtmlNode -> StringBuilder %1 -> StringBuilder
+collect-text: HtmlNode -> Builder %1 -> Builder
 collect-text node builder = case node of
   HtmlElement _ _ children _ -> collect-children children builder
-  HtmlText text _ -> sb-push-str builder text
+  HtmlText text _ -> push-str builder text
   _ -> builder
 
 -- | Collect a child spine in document order.
 #[diverges]
-collect-children: HtmlNode -> StringBuilder %1 -> StringBuilder
+collect-children: HtmlNode -> Builder %1 -> Builder
 collect-children node builder = case node of
   HtmlNodesEnd -> builder
   _ -> collect-children (html-next node) (collect-text node builder)
 
 -- | Emit a string using the byte builder.
 append-string: BytesBuilder %1 -> String -> BytesBuilder
-append-string builder value = bb-push-bytes builder (string-to-bytes value)
+append-string builder value = bb-push-bytes builder (to-bytes value)
 
 -- | Append the contextual replacement directly as little-endian bytes.
 write-entity: BytesBuilder %1 -> U8 -> BytesBuilder
@@ -1789,8 +1790,8 @@ write-entity builder c =
 -- | Search for the first escapable byte in a checked source interval.
 escape-tail: Bytes -> I64 -> Bool -> I64
 escape-tail b i attribute =
-  if 0 <= i && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if 0 <= i && i < len-i64 b then
+    let c = get-u8-at b i in
     if eq-u8 c 60 || eq-u8 c 62 || eq-u8 c 38 || (attribute && eq-u8 c 34)
     then i else escape-tail b (wrapping-add-i64 i 1) attribute
   else i
@@ -1798,12 +1799,12 @@ escape-tail b i attribute =
 -- | The serializer's SIMD scan for characters requiring entity escaping.
 escape-scan: Bytes -> I64 -> Bool -> I64
 escape-scan b i attribute =
-  let len = bytes-len-i64 b in
+  let len = len-i64 b in
   if 16 <= len && 0 <= i && i <= wrapping-sub-i64 len 16 then
-    let n = nat-from-i64 len in
-    let at = nat-from-i64 i in
+    let n = from-i64 len in
+    let at = from-i64 i in
     if 16 <= n && at <= n - 16 then
-      let v = bytes-load-u128 b at in
+      let v = load-u128 b at in
       let lt = simd-u8x16-cmpeq v (simd-u8x16-splat 60) in
       let gt = simd-u8x16-cmpeq v (simd-u8x16-splat 62) in
       let amp = simd-u8x16-cmpeq v (simd-u8x16-splat 38) in
@@ -1819,18 +1820,18 @@ escape-scan b i attribute =
 write-escaped: Bytes -> I64 -> Bool -> BytesBuilder %1 -> BytesBuilder
 write-escaped b i attribute builder =
   let stop = escape-scan b i attribute in
-  let len = bytes-len-i64 b in
+  let len = len-i64 b in
   if 0 <= stop && stop < len then
     let clean = bb-push-bytes-slice builder b i (wrapping-sub-i64 stop i) in
-    write-escaped b (wrapping-add-i64 stop 1) attribute (write-entity clean (bytes-get-u8-at b stop))
+    write-escaped b (wrapping-add-i64 stop 1) attribute (write-entity clean (get-u8-at b stop))
   else if i == 0 then bb-push-bytes builder b
   else bb-push-bytes-slice builder b i (wrapping-sub-i64 len i)
 
 -- | Escape text for a double-quoted HTML attribute.
 html-escape-attribute-bytes: String -> Bytes
 html-escape-attribute-bytes value =
-  let raw = string-to-bytes value in
-  bb-finish (write-escaped raw 0 True (bb-with-capacity (bytes-len-i64 raw)))
+  let raw = to-bytes value in
+  bb-finish (write-escaped raw 0 True (bb-with-capacity (len-i64 raw)))
 
 -- | Boolean attributes serialize without an empty quoted value.
 boolean-attribute: String -> Bool
@@ -1847,14 +1848,14 @@ write-attributes attrs builder = case attrs of
     if value == "" && boolean-attribute name then write-attributes rest named
     else
       -- Emit '=' and the opening double quote in one little-endian write.
-      let quoted = write-escaped (string-to-bytes value) 0 True (bb-push-u16-le named 8765) in
+      let quoted = write-escaped (to-bytes value) 0 True (bb-push-u16-le named 8765) in
       write-attributes rest (bb-push-u8 quoted 34)
 
 -- | Emit one node and its children with Wireform's HTML serializer rules.
 write-node: HtmlNode -> BytesBuilder %1 -> BytesBuilder
 write-node node builder = case node of
   HtmlNodesEnd -> builder
-  HtmlText text _ -> write-escaped (string-to-bytes text) 0 False builder
+  HtmlText text _ -> write-escaped (to-bytes text) 0 False builder
   HtmlComment text _ -> append-string (append-string (append-string builder "<!--") text) "-->"
   HtmlDoctypeNode name _ _ _ -> bb-push-u8 (append-string (append-string builder "<!DOCTYPE ") name) 62
   HtmlElement name attrs children _ -> write-element name attrs children builder
@@ -1862,7 +1863,7 @@ write-node node builder = case node of
 -- | Encode a general element name and apply the void-element rules.
 write-element: String -> List (String, String) -> HtmlNode -> BytesBuilder %1 -> BytesBuilder
 write-element name attrs children builder =
-  let raw = string-to-bytes name in
+  let raw = to-bytes name in
   let open = bb-push-u8 (write-attributes attrs (bb-push-bytes (bb-push-u8 builder 60) raw)) 62 in
   if void-tag name then open
   else
@@ -1876,7 +1877,7 @@ write-children: HtmlNode -> BytesBuilder %1 -> BytesBuilder
 write-children nodes builder = case nodes of
   HtmlNodesEnd -> builder
   HtmlElement name attrs children rest -> write-children rest (write-element name attrs children builder)
-  HtmlText value rest -> write-children rest (write-escaped (string-to-bytes value) 0 False builder)
+  HtmlText value rest -> write-children rest (write-escaped (to-bytes value) 0 False builder)
   _ -> write-children (html-next nodes) (write-node nodes builder)
 
 -- | Serialize one node and its descendants to UTF-8 HTML bytes.

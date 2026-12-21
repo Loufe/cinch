@@ -4,13 +4,14 @@
 -- timestamp rendering, logfmt (`slog-format-text`), JSON Lines (`slog-format-json`),
 -- and classic `log.Logger` flag formatting (`log-format-line`).
 
+import data/string as string
 import data/bool
-import data/bytes
-import data/char
+import data/bytes hiding (len)
+import data/char hiding (code)
 import data/list
 import data/machine
-import data/option
-import data/string
+import data/option hiding (from-list, map)
+import data/string hiding (Builder, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
 import relation/eq
 import text/builder
 
@@ -80,8 +81,8 @@ slog-level-string l =
 format-level-offset: String -> I64 -> String
 format-level-offset base diff =
   if eq-i64 diff 0 then base
-  else if gt-i64 diff 0 then string-concat base (string-concat "+" (string-from-i64 diff))
-  else string-concat base (string-from-i64 diff)
+  else if gt-i64 diff 0 then string/concat base (string/concat "+" (from-i64 diff))
+  else string/concat base (from-i64 diff)
 
 -- | Parse a case-insensitive level string such as `"info"`, `"WARN+2"`, or `"DEBUG-1"`.
 slog-level-parse: String -> Option SlogLevel
@@ -114,13 +115,13 @@ split-offset-chars: List Char -> List Char -> (String, Option I64)
 split-offset-chars cs acc = case cs of
   Nil -> (pack (reverse acc), None)
   Cons c rest ->
-    if eq-char c '+' then
+    if eq c '+' then
       case parse-u64-chars rest 0 False of
         Some n -> case checked-u64-to-i64 n of
           Some v -> (pack (reverse acc), Some v)
           None -> ("", None)
         None -> ("", None)
-    else if eq-char c '-' then
+    else if eq c '-' then
       case parse-u64-chars rest 0 False of
         Some n ->
           if le-u64 n 9223372036854775808 then (pack (reverse acc), Some (wrapping-u64-to-i64 (wrapping-sub-u64 0 n)))
@@ -133,7 +134,7 @@ parse-u64-chars: List Char -> U64 -> Bool -> Option U64
 parse-u64-chars cs acc seen = case cs of
   Nil -> if seen then Some acc else None
   Cons c rest ->
-    let code = char-to-u32 c in
+    let code = to-u32 c in
     if ge-u32 code 48 && le-u32 code 57 then
       case checked-mul-u64 acc 10 of
         None -> None
@@ -334,10 +335,10 @@ slog-format-rfc3339-ns unix-ns =
   let ss = rem-u64 sod 60 in
   case civil-from-days days of
     (y, mo, d) ->
-      let date-part = string-concat (pad4-i64 y) (string-concat "-" (string-concat (pad2 mo) (string-concat "-" (pad2 d)))) in
-      let time-part = string-concat (pad2 hh) (string-concat ":" (string-concat (pad2 mm) (string-concat ":" (pad2 ss)))) in
-      let frac-part = if eq-u64 frac 0 then "" else string-concat "." (trim-trailing-zeros (pad9 frac)) in
-      string-concat date-part (string-concat "T" (string-concat time-part (string-concat frac-part "Z")))
+      let date-part = string/concat (pad4-i64 y) (string/concat "-" (string/concat (pad2 mo) (string/concat "-" (pad2 d)))) in
+      let time-part = string/concat (pad2 hh) (string/concat ":" (string/concat (pad2 mm) (string/concat ":" (pad2 ss)))) in
+      let frac-part = if eq-u64 frac 0 then "" else string/concat "." (trim-trailing-zeros (pad9 frac)) in
+      string/concat date-part (string/concat "T" (string/concat time-part (string/concat frac-part "Z")))
 
 -- | Floor division and non-negative remainder for signed integers (`d /= 0`).
 floor-div-rem-i64: (d /= 0) => I64 -> (d: U64) -> (I64, U64)
@@ -370,37 +371,37 @@ civil-from-days z0 =
 
 -- | Zero-pad an unsigned integer to 2 digits.
 pad2: U64 -> String
-pad2 n = if lt-u64 n 10 then string-concat "0" (string-from-u64 n) else string-from-u64 n
+pad2 n = if lt-u64 n 10 then string/concat "0" (from-u64 n) else from-u64 n
 
 -- | Zero-pad a year to 4 digits.
 pad4-i64: I64 -> String
 pad4-i64 y =
-  if lt-i64 y 0 then string-concat "-" (pad4-u64 (wrapping-sub-u64 0 (wrapping-i64-to-u64 y)))
+  if lt-i64 y 0 then string/concat "-" (pad4-u64 (wrapping-sub-u64 0 (wrapping-i64-to-u64 y)))
   else pad4-u64 (wrapping-i64-to-u64 y)
 
 -- | Zero-pad an unsigned integer to 4 digits.
 pad4-u64: U64 -> String
 pad4-u64 n =
-  if lt-u64 n 10 then string-concat "000" (string-from-u64 n)
-  else if lt-u64 n 100 then string-concat "00" (string-from-u64 n)
-  else if lt-u64 n 1000 then string-concat "0" (string-from-u64 n)
-  else string-from-u64 n
+  if lt-u64 n 10 then string/concat "000" (from-u64 n)
+  else if lt-u64 n 100 then string/concat "00" (from-u64 n)
+  else if lt-u64 n 1000 then string/concat "0" (from-u64 n)
+  else from-u64 n
 
 -- | Zero-pad an unsigned integer to 6 digits (microseconds).
 pad6: U64 -> String
-pad6 n = pad-left (string-from-u64 n) 6
+pad6 n = pad-left (from-u64 n) 6
 
 -- | Zero-pad an unsigned integer to 9 digits (nanoseconds).
 pad9: U64 -> String
-pad9 n = pad-left (string-from-u64 n) 9
+pad9 n = pad-left (from-u64 n) 9
 
 -- | Left-pad a decimal string with `'0'` to at least `width` characters.
 #[diverges]
 pad-left: String -> U64 -> String
 pad-left s width =
-  let len = wrapping-i64-to-u64 (bytes-len-i64 (string-to-bytes s)) in
+  let len = wrapping-i64-to-u64 (len-i64 (to-bytes s)) in
   if ge-u64 len width then s
-  else pad-left (string-concat "0" s) width
+  else pad-left (string/concat "0" s) width
 
 -- | Strip trailing `'0'` characters from a fractional digit string.
 trim-trailing-zeros: String -> String
@@ -410,19 +411,19 @@ trim-trailing-zeros s = pack (reverse (drop-zeros (reverse (unpack s))))
 drop-zeros: List Char -> List Char
 drop-zeros cs = case cs of
   Nil -> Nil
-  Cons c rest -> if eq-char c '0' then drop-zeros rest else Cons c rest
+  Cons c rest -> if eq c '0' then drop-zeros rest else Cons c rest
 
 -- | Format a duration in nanoseconds (human-readable duration units).
 slog-format-duration-ns: I64 -> String
 slog-format-duration-ns ns =
   if eq-i64 ns 0 then "0s"
-  else if lt-i64 ns 0 then string-concat "-" (format-pos-duration (wrapping-sub-u64 0 (wrapping-i64-to-u64 ns)))
+  else if lt-i64 ns 0 then string/concat "-" (format-pos-duration (wrapping-sub-u64 0 (wrapping-i64-to-u64 ns)))
   else format-pos-duration (wrapping-i64-to-u64 ns)
 
 -- | Format a positive duration in nanoseconds.
 format-pos-duration: U64 -> String
 format-pos-duration ns =
-  if lt-u64 ns 1000 then string-concat (string-from-u64 ns) "ns"
+  if lt-u64 ns 1000 then string/concat (from-u64 ns) "ns"
   else if lt-u64 ns 1000000 then format-scaled ns 1000 3 "µs"
   else if lt-u64 ns 1000000000 then format-scaled ns 1000000 6 "ms"
   else if lt-u64 ns 60000000000 then format-scaled ns 1000000000 9 "s"
@@ -432,10 +433,10 @@ format-pos-duration ns =
     let h = div-u64 total-sec 3600 in
     let m = rem-u64 (div-u64 total-sec 60) 60 in
     let s = rem-u64 total-sec 60 in
-    let h-str = if gt-u64 h 0 then string-concat (string-from-u64 h) "h" else "" in
-    let m-str = string-concat (string-from-u64 m) "m" in
-    let s-str = if eq-u64 rem-ns 0 then string-concat (string-from-u64 s) "s" else string-concat (string-from-u64 s) (string-concat "." (string-concat (trim-trailing-zeros (pad9 rem-ns)) "s")) in
-    string-concat h-str (string-concat m-str s-str)
+    let h-str = if gt-u64 h 0 then string/concat (from-u64 h) "h" else "" in
+    let m-str = string/concat (from-u64 m) "m" in
+    let s-str = if eq-u64 rem-ns 0 then string/concat (from-u64 s) "s" else string/concat (from-u64 s) (string/concat "." (string/concat (trim-trailing-zeros (pad9 rem-ns)) "s")) in
+    string/concat h-str (string/concat m-str s-str)
 
 -- | Format `ns / unit` with optional fractional digits and suffix.
 format-scaled: U64 -> U64 -> U64 -> String -> String
@@ -445,12 +446,12 @@ format-scaled ns unit digits unit-str =
     Yes _ ->
       let whole = div-u64 ns unit in
       let frac = rem-u64 ns unit in
-      if eq-u64 frac 0 then string-concat (string-from-u64 whole) unit-str
-      else string-concat (string-from-u64 whole) (string-concat "." (string-concat (trim-trailing-zeros (pad-left (string-from-u64 frac) digits)) unit-str))
+      if eq-u64 frac 0 then string/concat (from-u64 whole) unit-str
+      else string/concat (from-u64 whole) (string/concat "." (string/concat (trim-trailing-zeros (pad-left (from-u64 frac) digits)) unit-str))
 
 -- | Render an `F64` as decimal text via `Data.Machine.f64-to-decimal`.
 f64-to-string: F64 -> String
-f64-to-string v = case string-from-bytes (f64-to-decimal v) of
+f64-to-string v = case from-bytes (f64-to-decimal v) of
   Some s -> s
   None -> "0"
 
@@ -461,8 +462,8 @@ f64-to-string v = case string-from-bytes (f64-to-decimal v) of
 -- | Whether a logfmt value or key requires double-quoting.
 needs-quoting: String -> Bool
 needs-quoting s =
-  let bs = string-to-bytes s in
-  let n = bytes-len-i64 bs in
+  let bs = to-bytes s in
+  let n = len-i64 bs in
   if eq-i64 n 0 then True
   else needs-quoting-loop bs 0 n
 
@@ -470,8 +471,8 @@ needs-quoting s =
 needs-quoting-loop: Bytes -> I64 -> I64 -> Bool
 needs-quoting-loop bs i n =
   if ge-i64 i n then False
-  else if 0 <= i && i < bytes-len-i64 bs then
-    let b = bytes-get-u8-at bs i in
+  else if 0 <= i && i < len-i64 bs then
+    let b = get-u8-at bs i in
     if le-u8 b 32 || eq-u8 b 34 || eq-u8 b 61 || eq-u8 b 127 then True
     else needs-quoting-loop bs (wrapping-add-i64 i 1) n
   else False
@@ -479,9 +480,9 @@ needs-quoting-loop bs i n =
 -- | Escape a string in JSON/logfmt double-quoted syntax.
 quote-string: String -> String
 quote-string s =
-  let bs = string-to-bytes s in
+  let bs = to-bytes s in
   let b = builder-add-string "\"" builder-new in
-  let b2 = escape-bytes b bs 0 (bytes-len-i64 bs) in
+  let b2 = escape-bytes b bs 0 (len-i64 bs) in
   let b3 = builder-add-string "\"" b2 in
   builder-run b3
 
@@ -494,20 +495,20 @@ escape-byte b c =
   else if eq-u8 c 13 then builder-add-string "\\r" b
   else if eq-u8 c 9 then builder-add-string "\\t" b
   else if lt-u8 c 32 then builder-add-string (unicode-escape-u4 c) b
-  else builder-add-bytes (bytes-from-u8s [c]) b
+  else builder-add-bytes (from-u8s [c]) b
 
 -- | Append escaped bytes to a `Builder`.
 escape-bytes: Builder -> Bytes -> I64 -> I64 -> Builder
 escape-bytes b src i n =
   if ge-i64 i n then b
-  else if 0 <= i && i < bytes-len-i64 src then
-    escape-bytes (escape-byte b (bytes-get-u8-at src i)) src (wrapping-add-i64 i 1) n
+  else if 0 <= i && i < len-i64 src then
+    escape-bytes (escape-byte b (get-u8-at src i)) src (wrapping-add-i64 i 1) n
   else b
 
 -- | Render a control byte `< 32` as `\u00XX`.
 unicode-escape-u4: U8 -> String
 unicode-escape-u4 c =
-  string-concat "\\u00" (string-concat (hex-digit (div-u8 c 16)) (hex-digit (rem-u8 c 16)))
+  string/concat "\\u00" (string/concat (hex-digit (div-u8 c 16)) (hex-digit (rem-u8 c 16)))
 
 -- | Lowercase hex digit for `0..15`.
 hex-digit: U8 -> String
@@ -570,8 +571,8 @@ append-text-attr opts groups b has-prev raw =
 format-text-value: SlogValue -> String
 format-text-value v = case v of
   SlogString s -> logfmt-token s
-  SlogInt64 n -> string-from-i64 n
-  SlogUint64 n -> string-from-u64 n
+  SlogInt64 n -> from-i64 n
+  SlogUint64 n -> from-u64 n
   SlogFloat64 f -> f64-to-string f
   SlogBool flag -> if flag then "true" else "false"
   SlogDuration ns -> logfmt-token (slog-format-duration-ns ns)
@@ -588,7 +589,7 @@ append-str xs s = case xs of
 join-group-key: List String -> String -> String
 join-group-key groups k = case groups of
   Nil -> k
-  Cons g rest -> string-concat g (string-concat "." (join-group-key rest k))
+  Cons g rest -> string/concat g (string/concat "." (join-group-key rest k))
 
 -- ---------------------------------------------------------------------
 -- JSONHandler formatting.
@@ -644,11 +645,11 @@ append-json-attr opts groups b has-prev raw =
 format-json-value: SlogValue -> String
 format-json-value v = case v of
   SlogString s -> quote-string s
-  SlogInt64 n -> string-from-i64 n
-  SlogUint64 n -> string-from-u64 n
+  SlogInt64 n -> from-i64 n
+  SlogUint64 n -> from-u64 n
   SlogFloat64 f -> f64-to-string f
   SlogBool flag -> if flag then "true" else "false"
-  SlogDuration ns -> string-from-i64 ns
+  SlogDuration ns -> from-i64 ns
   SlogTime ns -> quote-string (slog-format-rfc3339-ns ns)
   SlogGroup _ -> "{}"
 
@@ -687,7 +688,7 @@ has-flag flags bit = not (eq-u32 (bit-and-u32 flags bit) 0)
 -- | Format `YYYY/MM/DD ` for a day offset since Unix epoch.
 log-date-prefix: I64 -> String
 log-date-prefix days = case civil-from-days days of
-  (y, mo, d) -> string-concat (pad4-i64 y) (string-concat "/" (string-concat (pad2 mo) (string-concat "/" (string-concat (pad2 d) " "))))
+  (y, mo, d) -> string/concat (pad4-i64 y) (string/concat "/" (string/concat (pad2 mo) (string/concat "/" (string/concat (pad2 d) " "))))
 
 -- | Format `HH:MM:SS[.uuuuuu] ` for a second-of-day and nanosecond fraction.
 log-time-prefix: U64 -> U64 -> Bool -> String
@@ -695,9 +696,9 @@ log-time-prefix sod frac want-micro =
   let hh = div-u64 sod 3600 in
   let mm = rem-u64 (div-u64 sod 60) 60 in
   let ss = rem-u64 sod 60 in
-  let hms = string-concat (pad2 hh) (string-concat ":" (string-concat (pad2 mm) (string-concat ":" (pad2 ss)))) in
-  let with-us = if want-micro then string-concat hms (string-concat "." (pad6 (div-u64 frac 1000))) else hms in
-  string-concat with-us " "
+  let hms = string/concat (pad2 hh) (string/concat ":" (string/concat (pad2 mm) (string/concat ":" (pad2 ss)))) in
+  let with-us = if want-micro then string/concat hms (string/concat "." (pad6 (div-u64 frac 1000))) else hms in
+  string/concat with-us " "
 
 -- | Format a classic line-logger entry with prefix, bit flags, UTC nanosecond timestamp, and message.
 log-format-line: String -> U32 -> I64 -> String -> String
@@ -720,10 +721,10 @@ log-format-line prefix flags unix-ns msg =
 -- | Whether a string already ends with a newline (`\n`).
 ends-with-nl: String -> Bool
 ends-with-nl s =
-  let bs = string-to-bytes s in
-  let n = bytes-len-i64 bs in
+  let bs = to-bytes s in
+  let n = len-i64 bs in
   if 0 < n then
     let idx = wrapping-sub-i64 n 1 in
-    if 0 <= idx && idx < n then eq-u8 (bytes-get-u8-at bs idx) 10
+    if 0 <= idx && idx < n then eq-u8 (get-u8-at bs idx) 10
     else False
   else False

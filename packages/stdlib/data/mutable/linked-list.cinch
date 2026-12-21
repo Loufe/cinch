@@ -3,10 +3,12 @@
 -- changes take the owning list explicitly and reject foreign or stale handles.
 -- Links are machine-word arena indices, so the structure creates no ownership
 -- cycles and an element handle never retains the list or its other elements.
-import data/bytes (bytes-new, bytes-len-i64, bytes-data)
+import data/list as list
+import data/bool as bool
+import data/bytes (new, len-i64, bytes-data)
 import data/machine
 import data/option
-import data/result
+import data/result hiding (from, map)
 
 export LinkedList, ListElement, LinkedListError
 export ForeignListElement, RemovedListElement, ListCapacityExceeded
@@ -47,7 +49,7 @@ data ListNode a
 -- | An opaque root owning live nodes, reusable holes and independent identity counters.
 data LinkedList (r: Region) a
   -- | Count/head/tail/used words, owner/generation tokens, storage, free indices and next serial.
-  | ListState: Array U64 -> Array Bytes -> Array (Array (ListNode a)) -> Array (List U64) -> Array U64 -> LinkedList r a
+  | ListState: Array U64 -> Array Bytes -> Array (Array (ListNode a)) -> Array (list/List U64) -> Array U64 -> LinkedList r a
 
 -- | A stable element identity with independently mutable value storage.
 data ListElement (r: Region) a
@@ -74,8 +76,8 @@ predecessor value = wrapping-sub-u64 value 1
 same-token: Bytes -> Bytes -> Bool
 same-token first second =
   let equal = eq-i64 (bytes-data first) (bytes-data second) in
-  let first-length = bytes-len-i64 first in
-  let second-length = bytes-len-i64 second in
+  let first-length = len-i64 first in
+  let second-length = len-i64 second in
   eq-i64 first-length 1 && eq-i64 second-length 1 && equal
 
 -- | Read one root header field from its initialized metadata array.
@@ -124,8 +126,8 @@ element-at list index = case list of
 membership-error: forall r a. LinkedList r a -> ListElement r a -> Option LinkedListError
 membership-error list element = case (list, element) of
   (ListState metadata tokens storage free serial, Member owner generation node index) ->
-    if not (same-token (slots-read tokens 0) owner) then Some ForeignListElement
-    else if not (same-token (slots-read tokens 1) generation) then Some RemovedListElement
+    if bool/not (same-token (slots-read tokens 0) owner) then Some ForeignListElement
+    else if bool/not (same-token (slots-read tokens 1) generation) then Some RemovedListElement
     else if eq-u64 (node-word node 2) 0 then Some RemovedListElement else None
 
 -- | Build an empty root with a validated physical capacity and fresh identity tokens.
@@ -137,12 +139,12 @@ fresh-list capacity =
   let last = slots-write metadata 2 no-slot in
   let used = slots-write metadata 3 (0: U64) in
   let tokens = (slots-new 2: Array Bytes) in
-  let owner = slots-write tokens 0 (bytes-new 1) in
-  let generation = slots-write tokens 1 (bytes-new 1) in
+  let owner = slots-write tokens 0 (new 1) in
+  let generation = slots-write tokens 1 (new 1) in
   let storage = slots-new 1 in
   let installed = slots-write storage 0 (slots-new capacity) in
-  let free = (slots-new 1: Array (List U64)) in
-  let empty = slots-write free 0 Nil in
+  let free = (slots-new 1: Array (list/List U64)) in
+  let empty = slots-write free 0 list/Nil in
   let serial = (slots-new 1: Array U64) in
   let initial = slots-write serial 0 (0: U64) in
   ListState metadata tokens storage free serial
@@ -202,9 +204,9 @@ list-reserve list additional =
 list-clear: forall r a. LinkedList r a -> [Mut r] Unit
 list-clear list = case list of
   ListState metadata tokens storage free serial ->
-    let generation = slots-write tokens 1 (bytes-new 1) in
+    let generation = slots-write tokens 1 (new 1) in
     let emptied = slots-write storage 0 (slots-new 0) in
-    let forgotten = slots-write free 0 Nil in
+    let forgotten = slots-write free 0 list/Nil in
     let count = slots-write metadata 0 (0: U64) in
     let first = slots-write metadata 1 no-slot in
     let last = slots-write metadata 2 no-slot in
@@ -274,8 +276,8 @@ allocate-node: forall r a. LinkedList r a -> a -> Result LinkedListError (U64, L
 allocate-node list value = case list of
   ListState metadata tokens storage free serial ->
     case slots-read free 0 of
-      Cons index rest -> let popped = slots-write free 0 rest in Ok (index, allocate-at list index value)
-      Nil -> let used = slots-read metadata 3 in
+      list/Cons index rest -> let popped = slots-write free 0 rest in Ok (index, allocate-at list index value)
+      list/Nil -> let used = slots-read metadata 3 in
         if eq-u64 used maximum-slots then Err ListCapacityExceeded else
           let reserved = reserve-words list (successor used) in
           let node = allocate-at list used value in
@@ -337,7 +339,7 @@ list-remove list element = case membership-error list element of
       let prev = set-node-word node 0 no-slot in
       let next = set-node-word node 1 no-slot in
       let removed = slots-take (slots-read storage 0) index in
-      let recycled = slots-write free 0 (Cons index (slots-read free 0)) in
+      let recycled = slots-write free 0 (list/Cons index (slots-read free 0)) in
       let counted = slots-write metadata 0 (predecessor (slots-read metadata 0)) in Ok (node-value node)
 
 -- | Move a checked member to the front without changing its identity or value.
@@ -418,26 +420,26 @@ list-prepend-list: forall r s a. LinkedList r a -> LinkedList s a -> [Mut r, Mut
 list-prepend-list destination source = copy-list destination source True
 
 -- | Insert an immutable source sequence from left to right without reversing its order.
-fill-list: forall r a. LinkedList r a -> List a -> [Mut r] Result LinkedListError (LinkedList r a)
+fill-list: forall r a. LinkedList r a -> list/List a -> [Mut r] Result LinkedListError (LinkedList r a)
 fill-list list values = case values of
-  Nil -> Ok list
-  Cons first rest -> case list-push-back list first of Err error -> Err error; Ok element -> fill-list list rest
+  list/Nil -> Ok list
+  list/Cons first rest -> case list-push-back list first of Err error -> Err error; Ok element -> fill-list list rest
 
 -- | Build a list from immutable values, sharing their ordinary value owners.
-list-from-list: forall r a. List a -> [Mut r] Result LinkedListError (LinkedList r a)
+list-from-list: forall r a. list/List a -> [Mut r] Result LinkedListError (LinkedList r a)
 list-from-list values = fill-list (fresh-list 0) values
 
 -- | Reverse private accumulated values without depending on a precompiled element-representation variant.
-reverse-values: forall a. List a -> List a -> List a
-reverse-values values reversed = case values of Nil -> reversed; Cons first rest -> reverse-values rest (Cons first reversed)
+reverse-values: forall a. list/List a -> list/List a -> list/List a
+reverse-values values reversed = case values of list/Nil -> reversed; list/Cons first rest -> reverse-values rest (list/Cons first reversed)
 
 -- | Traverse the current links without callbacks or ownership of any exposed element handle.
 #[diverges]
-collect-values: forall r a. LinkedList r a -> U64 -> List a -> List a
-collect-values list index reversed = if eq-u64 index no-slot then reverse-values reversed Nil else
+collect-values: forall r a. LinkedList r a -> U64 -> list/List a -> list/List a
+collect-values list index reversed = if eq-u64 index no-slot then reverse-values reversed list/Nil else
   let node = node-at list index in
-  collect-values list (node-word node 1) (Cons (node-value node) reversed)
+  collect-values list (node-word node 1) (list/Cons (node-value node) reversed)
 
 -- | Copy the current value sequence into an immutable list.
-list-to-list: forall r a. LinkedList r a -> [Mut r] List a
-list-to-list list = collect-values list (header list 1) Nil
+list-to-list: forall r a. LinkedList r a -> [Mut r] list/List a
+list-to-list list = collect-values list (header list 1) list/Nil

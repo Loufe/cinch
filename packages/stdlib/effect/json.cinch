@@ -7,9 +7,9 @@ import data/bytes
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import effect/stream
 import text/json/value
 
@@ -39,13 +39,13 @@ data JsonStreamDecoder
 
 -- | Create a streaming JSON decoder with default 4096-byte read chunks.
 json-stream-decoder: ByteReader -> JsonStreamDecoder
-json-stream-decoder reader = JsonStreamDecoder reader (bytes-new 0) 0 0 4096 False
+json-stream-decoder reader = JsonStreamDecoder reader (new 0) 0 0 4096 False
 
 -- | Create a streaming JSON decoder with an explicit positive chunk size.
 json-stream-decoder-chunk-size: ByteReader -> Nat -> JsonStreamDecoder
 json-stream-decoder-chunk-size reader chunk =
   let sz = if chunk == 0 then (4096: Nat) else chunk in
-  JsonStreamDecoder reader (bytes-new 0) 0 0 sz False
+  JsonStreamDecoder reader (new 0) 0 0 sz False
 
 -- | Total byte offset consumed from the underlying stream so far.
 json-stream-offset: JsonStreamDecoder -> Nat
@@ -54,21 +54,21 @@ json-stream-offset dec = case dec of JsonStreamDecoder _ _ _ off _ _ -> off
 -- | Slice a byte buffer `[start, stop)`.
 slice-bytes: Bytes -> Nat -> Nat -> Bytes
 slice-bytes b start stop =
-  if start < stop && stop <= bytes-len b then
+  if start < stop && stop <= len b then
     let n = stop - start in
-    let out = bytes-new n in
-    let done = bytes-copy-range out b 0 start n in
+    let out = new n in
+    let done = copy-range out b 0 start n in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Concatenate two byte buffers.
 concat2: Bytes -> Bytes -> Bytes
 concat2 a b =
-  let la = bytes-len a in
-  let lb = bytes-len b in
-  let out = bytes-new (la + lb) in
-  let c1 = if la > 0 then bytes-copy-range out a 0 0 la else () in
-  let c2 = if lb > 0 then bytes-copy-range out b la 0 lb else () in
+  let la = len a in
+  let lb = len b in
+  let out = new (la + lb) in
+  let c1 = if la > 0 then copy-range out a 0 0 la else () in
+  let c2 = if lb > 0 then copy-range out b la 0 lb else () in
   out
 
 -- | Whether a byte is RFC 8259 JSON whitespace (` `, `\t`, `\r`, `\n`).
@@ -78,16 +78,16 @@ is-json-ws b = b == 32 || b == 9 || b == 10 || b == 13
 -- | Advance past leading JSON whitespace in `buf` starting at `pos`.
 skip-ws: Bytes -> Nat -> Nat
 skip-ws buf pos =
-  if pos < bytes-len buf && is-json-ws (bytes-get buf pos) then skip-ws buf (pos + 1)
+  if pos < len buf && is-json-ws (get buf pos) then skip-ws buf (pos + 1)
   else pos
 
 -- | Convert a Nat to U64, clamping above max-bound-u64.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None ->
     let trimmed = saturating-sub n 9223372036854775808 in
-    case checked-nat-to-i64 trimmed of
+    case checked-to-i64 trimmed of
       Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
       None -> max-bound-u64
 
@@ -99,8 +99,8 @@ refill-decoder dec = case dec of
     else case stream-read reader (nat-to-u64-clamped chunk) of
       (Err se, next-r) -> (Err (JsonStreamIo se), JsonStreamDecoder next-r buf pos off chunk eof)
       (Ok more, next-r) ->
-        let tail = slice-bytes buf pos (bytes-len buf) in
-        if bytes-len more == 0 then (Ok False, JsonStreamDecoder next-r tail 0 off chunk True)
+        let tail = slice-bytes buf pos (len buf) in
+        if len more == 0 then (Ok False, JsonStreamDecoder next-r tail 0 off chunk True)
         else (Ok True, JsonStreamDecoder next-r (concat2 tail more) 0 off chunk False)
 
 -- | Saturating natural subtraction (`0` when `a < b`).
@@ -115,7 +115,7 @@ json-stream-more dec = case dec of
     let p = skip-ws buf pos in
     let delta = sat-sub p pos in
     let dec1 = JsonStreamDecoder reader buf p (off + delta) chunk eof in
-    if p < bytes-len buf then (Ok True, dec1)
+    if p < len buf then (Ok True, dec1)
     else if eof then (Ok False, dec1)
     else case refill-decoder dec1 of
       (Err e, dec2) -> (Err e, dec2)
@@ -139,9 +139,9 @@ is-delim b = is-json-ws b || b == 44 || b == 58 || b == 91 || b == 93 || b == 12
 -- | Find the exclusive end offset of one top-level JSON value starting at `start` (`start < len`).
 find-value-end: Bytes -> Nat -> Bool -> ValueBoundary
 find-value-end buf start eof =
-  if start >= bytes-len buf then BoundaryNeedMore
+  if start >= len buf then BoundaryNeedMore
   else
-    let b = bytes-get buf start in
+    let b = get buf start in
     if b == 123 || b == 91 then scan-container buf (start + 1) 1 False False
     else if b == 34 then scan-string-val buf (start + 1) False
     else scan-primitive buf (start + 1) eof
@@ -149,9 +149,9 @@ find-value-end buf start eof =
 -- | Scan a JSON object `{...}` or array `[...]` tracking nesting depth and string escapes.
 scan-container: Bytes -> Nat -> Nat -> Bool -> Bool -> ValueBoundary
 scan-container buf i depth in-str esc =
-  if i >= bytes-len buf then BoundaryNeedMore
+  if i >= len buf then BoundaryNeedMore
   else
-    let b = bytes-get buf i in
+    let b = get buf i in
     if in-str then
       if esc then scan-container buf (i + 1) depth True False
       else if b == 92 then scan-container buf (i + 1) depth True True
@@ -167,9 +167,9 @@ scan-container buf i depth in-str esc =
 -- | Scan a top-level JSON string literal.
 scan-string-val: Bytes -> Nat -> Bool -> ValueBoundary
 scan-string-val buf i esc =
-  if i >= bytes-len buf then BoundaryNeedMore
+  if i >= len buf then BoundaryNeedMore
   else
-    let b = bytes-get buf i in
+    let b = get buf i in
     if esc then scan-string-val buf (i + 1) False
     else if b == 92 then scan-string-val buf (i + 1) True
     else if b == 34 then BoundaryComplete (i + 1)
@@ -178,9 +178,9 @@ scan-string-val buf i esc =
 -- | Scan a top-level JSON primitive (`true`, `false`, `null`, or number) until a delimiter or EOF.
 scan-primitive: Bytes -> Nat -> Bool -> ValueBoundary
 scan-primitive buf i eof =
-  if i >= bytes-len buf then
+  if i >= len buf then
     if eof then BoundaryComplete i else BoundaryNeedMore
-  else if is-delim (bytes-get buf i) then BoundaryComplete i
+  else if is-delim (get buf i) then BoundaryComplete i
   else scan-primitive buf (i + 1) eof
 
 -- | Read the raw bytes of the next top-level JSON value from the stream (`None` at clean EOF).
@@ -190,7 +190,7 @@ json-stream-next-bytes dec = case dec of
   JsonStreamDecoder reader buf pos off chunk eof ->
     let p = skip-ws buf pos in
     let dec1 = JsonStreamDecoder reader buf p (off + sat-sub p pos) chunk eof in
-    if p >= bytes-len buf then
+    if p >= len buf then
       if eof then (Ok None, dec1)
       else case refill-decoder dec1 of
         (Err e, dec2) -> (Err e, dec2)
@@ -204,14 +204,14 @@ json-stream-next-bytes dec = case dec of
         (Ok (Some raw), dec2)
       BoundaryNeedMore ->
         if eof then
-          let raw = slice-bytes buf p (bytes-len buf) in
-          let dec2 = JsonStreamDecoder reader (bytes-new 0) 0 (off + sat-sub (bytes-len buf) pos) chunk True in
+          let raw = slice-bytes buf p (len buf) in
+          let dec2 = JsonStreamDecoder reader (new 0) 0 (off + sat-sub (len buf) pos) chunk True in
           (Ok (Some raw), dec2)
         else case refill-decoder dec1 of
           (Err e, dec2) -> (Err e, dec2)
           (Ok _, dec2) -> json-stream-next-bytes dec2
       BoundaryInvalid at ->
-        let raw = slice-bytes buf p (bytes-len buf) in
+        let raw = slice-bytes buf p (len buf) in
         case json-document raw of
           Err je -> (Err (JsonStreamSyntax je), dec1)
           Ok _ -> (Ok (Some raw), dec1)
@@ -259,7 +259,7 @@ json-stream-encode-bytes enc raw = case enc of
       Err je -> (Err (JsonStreamSyntax je), enc)
       Ok body ->
         let payload = if esc then json-html-escape body else body in
-        let line = concat2 payload (bytes-from-u8s [10]) in
+        let line = concat2 payload (from-u8s [10]) in
         case stream-write-all w line of
           (Err se, next-w) -> (Err (JsonStreamIo se), JsonStreamEncoder next-w ind esc)
           (Ok _, next-w) -> (Ok (), JsonStreamEncoder next-w ind esc)

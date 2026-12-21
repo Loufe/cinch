@@ -4,12 +4,12 @@
 -- construct their contiguous byte layouts strictly through `%1`-linear ownership.
 import data/array
 import data/bool
-import data/bytes
+import data/bytes hiding (compare)
 import data/compare
 import data/list
 import data/machine
 import data/nat
-import data/option
+import data/option hiding (from-list, map)
 import data/ordering
 import data/search
 import data/wide (wrapping-u128-to-i64, wrapping-shr-u128)
@@ -94,19 +94,19 @@ array-compare left right = array-compare-by compare left right
 -- with the key, allowing a different key type. Duplicate keys return the first index.
 array-binary-search-by: forall (e: Row) a b. (a -> b -> [..e] Ordering) -> Array a -> b -> [..e] (Nat, Bool)
 array-binary-search-by order items key =
-  let sz-u64 = case checked-nat-to-i64 (array-length items) of
+  let sz-u64 = case checked-to-i64 (array-length items) of
         Some s -> wrapping-i64-to-u64 s
         None -> 0
   in
   case search-find sz-u64 (\i -> case checked-u64-to-i64 i of
     Some idx -> if 0 <= idx then
-      case array-get items (nat-from-i64 idx) of
+      case array-get items (from-i64 idx) of
         Some item -> case order item key of LT -> GT; EQ -> EQ; GT -> LT
         None -> LT
       else LT
     None -> LT) of
     (idx, found) -> case checked-u64-to-i64 idx of
-      Some i64 -> (if 0 <= i64 then nat-from-i64 i64 else 0, found)
+      Some i64 -> (if 0 <= i64 then from-i64 i64 else 0, found)
       None -> (0, found)
 
 -- | Find the first equivalent value or its insertion position using Compare.
@@ -141,11 +141,11 @@ array-is-sorted items = array-is-sorted-by compare items
 -- | Private raw 64-bit signed store returning its buffer.
 put-i64-raw: Bytes -> I64 -> I64 -> Bytes
 put-i64-raw b byte-pos val =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 8 <= n && 0 <= byte-pos then
-    let nn = nat-from-i64 n in
-    if 8 <= nn && nat-from-i64 byte-pos <= nn - 8 then
-      let w = bytes-store-le64-at b byte-pos (wrapping-i64-to-u64 val) in b
+    let nn = from-i64 n in
+    if 8 <= nn && from-i64 byte-pos <= nn - 8 then
+      let w = store-le64-at b byte-pos (wrapping-i64-to-u64 val) in b
     else b
   else b
 
@@ -156,22 +156,22 @@ put-i64-lin b byte-pos val = put-i64-raw b byte-pos val
 -- | Private raw read of one signed 64-bit integer from a checked byte offset.
 get-i64-at: Bytes -> I64 -> I64
 get-i64-at b byte-pos =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 8 <= n && 0 <= byte-pos then
-    let nn = nat-from-i64 n in
-    if 8 <= nn && nat-from-i64 byte-pos <= nn - 8 then
-      wrapping-u64-to-i64 (bytes-load-le64-at b byte-pos)
+    let nn = from-i64 n in
+    if 8 <= nn && from-i64 byte-pos <= nn - 8 then
+      wrapping-u64-to-i64 (load-le64-at b byte-pos)
     else 0
   else 0
 
 -- | Private raw read of two adjacent signed 64-bit integers as a 128-bit load.
 get-u128-at: Bytes -> I64 -> U128
 get-u128-at b byte-pos =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 16 <= n && 0 <= byte-pos then
-    let nn = nat-from-i64 n in
-    if 16 <= nn && nat-from-i64 byte-pos <= nn - 16 then
-      bytes-load-u128-at b byte-pos
+    let nn = from-i64 n in
+    if 16 <= nn && from-i64 byte-pos <= nn - 16 then
+      load-u128-at b byte-pos
     else 0
   else 0
 
@@ -198,24 +198,24 @@ data EytzingerIndex a
 
 -- | Convert a non-negative I64 to Nat, clamping negatives to 0.
 i64-to-nat: I64 -> Nat
-i64-to-nat x = if 0 <= x then nat-from-i64 x else 0
+i64-to-nat x = if 0 <= x then from-i64 x else 0
 
 -- | Convert a Nat fitting in I64, clamping overflow to 0.
 nat-to-i64-safe: Nat -> I64
-nat-to-i64-safe n = if n <= 9223372036854775807 then nat-to-i64 n else 0
+nat-to-i64-safe n = if n <= 9223372036854775807 then to-i64 n else 0
 
 -- | Build an Eytzinger BFS search index from a sorted array in O(n) time and O(log n) stack.
 array-eytzinger-from-sorted: forall a. Array a -> EytzingerIndex a
 array-eytzinger-from-sorted sorted =
   let n-nat = array-length sorted in
-  if n-nat == 0 then EytzIndex (array-from-list Nil) (bytes-new 0) 0
+  if n-nat == 0 then EytzIndex (array-from-list Nil) (new 0) 0
   else
     let n = nat-to-i64-safe n-nat in
-    let map0 = bytes-new ((n-nat + 1) * 8) in
+    let map0 = new ((n-nat + 1) * 8) in
     case eytz-fill-map 1 n 0 map0 of
       (done, orig-map) ->
         case array-get sorted 0 of
-          None -> EytzIndex (array-from-list Nil) (bytes-new 0) 0
+          None -> EytzIndex (array-from-list Nil) (new 0) 0
           Some dummy ->
             let elems = array-from-list (eytz-build-list sorted orig-map n dummy Nil) in
             EytzIndex elems orig-map n
@@ -304,12 +304,12 @@ ceil-div16 x = wrapping-shr-i64 (wrapping-add-i64 x 15) 4
 stree-i64-from-sorted: Array I64 -> STreeI64
 stree-i64-from-sorted sorted =
   let n-nat = array-length sorted in
-  if n-nat == 0 then STree (bytes-new 0) 0 0 0 0 0 0 0 0 0 0
+  if n-nat == 0 then STree (new 0) 0 0 0 0 0 0 0 0 0 0
   else
     let n = nat-to-i64-safe n-nat in
     let b0 = ceil-div16 n in
     if le-i64 b0 1 then
-      let buf0 = bytes-new 128 in
+      let buf0 = new 128 in
       let buf1 = fill-leaf-lin sorted n 0 16 0 buf0 in
       STree buf1 n 1 1 0 0 0 0 0 0 0
     else
@@ -317,7 +317,7 @@ stree-i64-from-sorted sorted =
       if le-i64 b1 1 then
         let o1 = 128 in
         let total = wrapping-add-i64 o1 (wrapping-shl-i64 b0 7) in
-        let buf0 = bytes-new (i64-to-nat total) in
+        let buf0 = new (i64-to-nat total) in
         let buf1 = fill-leaf-lin sorted n 0 (wrapping-shl-i64 b0 4) o1 buf0 in
         let buf2 = fill-internal-lin o1 b0 0 16 0 buf1 in
         STree buf2 n 2 b0 o1 0 0 0 0 0 0
@@ -327,7 +327,7 @@ stree-i64-from-sorted sorted =
           let o1 = 128 in
           let o2 = wrapping-add-i64 o1 (wrapping-shl-i64 b1 7) in
           let total = wrapping-add-i64 o2 (wrapping-shl-i64 b0 7) in
-          let buf0 = bytes-new (i64-to-nat total) in
+          let buf0 = new (i64-to-nat total) in
           let buf1 = fill-leaf-lin sorted n 0 (wrapping-shl-i64 b0 4) o2 buf0 in
           let buf2 = fill-internal-lin o2 b0 o1 (wrapping-shl-i64 b1 4) 0 buf1 in
           let buf3 = fill-internal-lin o1 b1 0 16 0 buf2 in
@@ -339,7 +339,7 @@ stree-i64-from-sorted sorted =
             let o2 = wrapping-add-i64 o1 (wrapping-shl-i64 b2 7) in
             let o3 = wrapping-add-i64 o2 (wrapping-shl-i64 b1 7) in
             let total = wrapping-add-i64 o3 (wrapping-shl-i64 b0 7) in
-            let buf0 = bytes-new (i64-to-nat total) in
+            let buf0 = new (i64-to-nat total) in
             let buf1 = fill-leaf-lin sorted n 0 (wrapping-shl-i64 b0 4) o3 buf0 in
             let buf2 = fill-internal-lin o3 b0 o2 (wrapping-shl-i64 b1 4) 0 buf1 in
             let buf3 = fill-internal-lin o2 b1 o1 (wrapping-shl-i64 b2 4) 0 buf2 in
@@ -353,7 +353,7 @@ stree-i64-from-sorted sorted =
               let o3 = wrapping-add-i64 o2 (wrapping-shl-i64 b2 7) in
               let o4 = wrapping-add-i64 o3 (wrapping-shl-i64 b1 7) in
               let total = wrapping-add-i64 o4 (wrapping-shl-i64 b0 7) in
-              let buf0 = bytes-new (i64-to-nat total) in
+              let buf0 = new (i64-to-nat total) in
               let buf1 = fill-leaf-lin sorted n 0 (wrapping-shl-i64 b0 4) o4 buf0 in
               let buf2 = fill-internal-lin o4 b0 o3 (wrapping-shl-i64 b1 4) 0 buf1 in
               let buf3 = fill-internal-lin o3 b1 o2 (wrapping-shl-i64 b2 4) 0 buf2 in
@@ -369,7 +369,7 @@ stree-i64-from-sorted sorted =
                 let o4 = wrapping-add-i64 o3 (wrapping-shl-i64 b2 7) in
                 let o5 = wrapping-add-i64 o4 (wrapping-shl-i64 b1 7) in
                 let total = wrapping-add-i64 o5 (wrapping-shl-i64 b0 7) in
-                let buf0 = bytes-new (i64-to-nat total) in
+                let buf0 = new (i64-to-nat total) in
                 let buf1 = fill-leaf-lin sorted n 0 (wrapping-shl-i64 b0 4) o5 buf0 in
                 let buf2 = fill-internal-lin o5 b0 o4 (wrapping-shl-i64 b1 4) 0 buf1 in
                 let buf3 = fill-internal-lin o4 b1 o3 (wrapping-shl-i64 b2 4) 0 buf2 in
@@ -386,7 +386,7 @@ stree-i64-from-sorted sorted =
                 let o5 = wrapping-add-i64 o4 (wrapping-shl-i64 b2 7) in
                 let o6 = wrapping-add-i64 o5 (wrapping-shl-i64 b1 7) in
                 let total = wrapping-add-i64 o6 (wrapping-shl-i64 b0 7) in
-                let buf0 = bytes-new (i64-to-nat total) in
+                let buf0 = new (i64-to-nat total) in
                 let buf1 = fill-leaf-lin sorted n 0 (wrapping-shl-i64 b0 4) o6 buf0 in
                 let buf2 = fill-internal-lin o6 b0 o5 (wrapping-shl-i64 b1 4) 0 buf1 in
                 let buf3 = fill-internal-lin o5 b1 o4 (wrapping-shl-i64 b2 4) 0 buf2 in

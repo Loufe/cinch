@@ -1,6 +1,8 @@
 -- | cinch/repl/check: probe checking, stage expansion, scheme rendering,
 -- spanned error formatting, and pure evaluation for the self-hosted REPL.
 
+import text/lex/token as token
+import data/bool as bool
 import algebra/semigroup ((<>))
 import cinch/ast (Decl, DFun, EApp, EArg, EBin, EBinding, EBindingsEnd, ECon, ELet, ELetScope, ELitStr, ELocalEnd, ELocalGroup, ELocalStrict, EQuote, EVar, Expr, Module, PVar, Program, decl-spine, module-decls)
 import cinch/check (check-and-retain)
@@ -25,8 +27,8 @@ import data/hash-map (hash-map-empty)
 import data/list (List, map, nth, reverse)
 import data/nat (saturating-sub)
 import data/option (Option, None, Some)
-import data/string (string-join, string-length, string-to-bytes)
-import text/lex/token (Span, span-col, span-line)
+import data/string (join, length, to-bytes)
+import text/lex/token (Span, span-col, line)
 import text/parse (Parsed)
 import text/scan (string-contains, string-lines, string-strip)
 import text/show (nat-to-string)
@@ -56,10 +58,10 @@ render-repl-scheme sc =
       body = display-type-text (scheme-body sc)
       pfx = case params of
         [] -> ""
-        ps -> "forall " <> string-join (map (\q -> q.name) ps) " " <> ". "
+        ps -> "forall " <> join (map (\q -> q.name) ps) " " <> ". "
       rfx = case reqs of
         [] -> ""
-        rs -> "using (" <> string-join (map (\r -> let rq = (r: Requirement) in rq.name <> ": " <> display-type-text rq.ty) rs) ", " <> ") => "
+        rs -> "using (" <> join (map (\r -> let rq = (r: Requirement) in rq.name <> ": " <> display-type-text rq.ty) rs) ", " <> ") => "
   in pfx <> rfx <> body
 
 extract-elab-bindings: List CheckedBinding -> List (String, String) -> List (String, String)
@@ -68,7 +70,7 @@ extract-elab-bindings bs acc = case bs of
   b : rest ->
     let name = checked-name b
         role = checked-role b
-    in if string-length name == 0 || role == "body-context" || role == "builtin-syntax" || role == "proof"
+    in if length name == 0 || role == "body-context" || role == "builtin-syntax" || role == "proof"
           || role == "checked-bodies" || role == "registration-lookup" || role == "bv-context" || role == "simp-lemma"
        then extract-elab-bindings rest acc
        else
@@ -121,7 +123,7 @@ count-list xs = case xs of
 
 render-session-diag: Diagnostic -> List String -> List Nat -> String
 render-session-diag diag entries skips =
-  let dline = u64-to-nat-clamped (span-line diag.span)
+  let dline = u64-to-nat-clamped (token/line diag.span)
       dcol = u64-to-nat-clamped (span-col diag.span)
       (entry, within, _) = walk-entry-span dline 2 0 entries skips
       col = saturating-sub dcol 2
@@ -161,7 +163,7 @@ find-probe-in-mods fn-name mods = case mods of
 first-diag-err: List Diagnostic -> Option (Diagnostic, Nat, Nat)
 first-diag-err ds = case ds of
   [] -> None
-  d : _ -> Some (d, u64-to-nat-clamped (span-line d.span), u64-to-nat-clamped (span-col d.span))
+  d : _ -> Some (d, u64-to-nat-clamped (token/line d.span), u64-to-nat-clamped (span-col d.span))
 
 quote-inner-text: Expr -> Option String
 quote-inner-text e = case e of
@@ -172,7 +174,7 @@ quote-inner-text e = case e of
 parse-quoted-expr: ReplEnv -> String -> Option Expr
 parse-quoted-expr env text =
   let src = "module repl-q\n  q = " <> text <> "\n" in
-  case parse-program-with-index "<quote>" (string-to-bytes src) env.re-fix-headers of
+  case parse-program-with-index "<quote>" (to-bytes src) env.re-fix-headers of
     Parsed p [] -> find-probe-in-mods "q" p.modules
     _ -> None
 
@@ -223,7 +225,7 @@ rewrite-probe-decls env ds = case ds of
 
 rewrite-probe-quotes: ReplEnv -> String -> Program -> Program
 rewrite-probe-quotes env raw-hint prog =
-  if not (string-contains "quote-value" raw-hint) then prog
+  if bool/not (string-contains "quote-value" raw-hint) then prog
   else
     let mods = map (\m ->
           let md = (m: Module) in
@@ -244,7 +246,7 @@ maybe-expand env raw-hint prog0 =
   in case after-meta of
     Err errs -> Err errs
     Ok meta-prog ->
-      if not (needs-stage-expansion raw-hint) || string-contains "quote-value" raw-hint then Ok meta-prog
+      if bool/not (needs-stage-expansion raw-hint) || string-contains "quote-value" raw-hint then Ok meta-prog
       else
         let ifaces = env.re-ifaces
             resolve-fn = \input -> resolve-program-with input ifaces
@@ -311,7 +313,7 @@ check-and-eval-probe env raw-expr do-eval prog =
                       Ok (ProbeResult sc-text val-ty None (Some "effectful expression"))
                     None ->
                       let sc-text = render-repl-scheme sc in
-                      if not do-eval then
+                      if bool/not do-eval then
                         Ok (ProbeResult sc-text raw-ty None None)
                       else case find-probe-expr "repl-probe" "__cinch_repl_probe__" expanded of
                         None -> Ok (ProbeResult sc-text raw-ty None (Some "probe body missing"))

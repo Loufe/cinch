@@ -5,8 +5,9 @@
 -- (with hygienic `DGeneratedGroup` scoping for cross-module emission), and
 -- `compiler/Diagnostic` reporting.
 
+import cinch/ast as ast
 import algebra/semigroup ((<>))
-import cinch/ast (DData, DExtend, DFun, DGeneratedGroup, DImport, DInstance, DMeta, Decl, EAlt, EAltsEnd, EAnn, EApp, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECase, ECon, EDo, EDoLet, EFamilyCon, EIf, ELam, ELet, ELetRec, ELetScope, EList, ELocalGroup, ELocalMemo, ELocalStrict, ENeg, EProject, EQuote, ERecord, ERecordField, ERecordInit, ERecordSpread, ESplice, ETuple, ETypeApp, EVar, Expr, FactCell, FactRow, MetaFact, MetaFnEq, MetaFnSig, MetaLattice, MetaLint, MetaRule, Module, Pat, Program, TApp, TForall, TFun, TFunEff, TName, TUsageArrow, TUsing, TypeExpr, TypeParam, decl-spine, decls-of, module-decls)
+import cinch/ast (DData, DExtend, DFun, DGeneratedGroup, DImport, DInstance, DMeta, Decl, EAlt, EAltsEnd, EAnn, EApp, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECase, ECon, EDo, EDoLet, EFamilyCon, EIf, ELam, ELet, ELetRec, ELetScope, EList, ELocalGroup, ELocalMemo, ELocalStrict, ENeg, EProject, EQuote, ERecord, ERecordField, ERecordInit, ERecordSpread, ESplice, ETuple, ETypeApp, EVar, Expr, FactCell, FactRow, MetaFact, MetaFnEq, MetaFnSig, MetaLattice, MetaLint, MetaRule, Module, Pat, Program, TApp, TForall, TFun, TFunEff, TName, TUsageArrow, TUsing, Expr, TypeParam, decl-spine, decls-of, module-decls)
 import cinch/meta/eval (MetaEvalState, MetaFnEnv, build-fn-env, eval-meta-expr, eval-quote-payload, eval-rule-body)
 import cinch/meta/tables (builtin-compiler-row-decls, collect-class-mods, collect-snapshot-paths, head-ctor-symbol, is-derive-req-stub, populate-reflection-tables, populate-snapshots, render-table-record-decls, sig-symbol-of-head)
 import cinch/meta/types (MetaSiteCtx, MetaTableStore, MetaVal, MVDeclAst, MVExprAst, MVInstanceDeclAst, MVInt, MVList, MVTypeExpr, MVModulePath, MVNat, MVSpan, MVString, MVSymbol, MVTypeDeclAst, MVValueDeclAst, empty-table-store, has-meta-work, meta-val-eq, table-insert-row, table-replace-rows, table-rows, table-total-rows)
@@ -24,9 +25,9 @@ import data/list (List, Nil, Cons, map, reverse, any, find, filter-map, elem, lo
 import data/nat
 import data/option (Option, None, Some)
 import data/result (Result, Err, Ok)
-import data/string (pack, string-from-bytes, string-to-bytes, unpack)
+import data/string (pack, from-bytes, to-bytes, unpack)
 import text/lex/token (Span)
-import text/scan (string-contains, string-drop, string-index-of, string-join, string-split-on, string-starts-with, string-strip)
+import text/scan (string-contains, string-drop, string-index-of, join, string-split-on, string-starts-with, string-strip)
 
 export collect-snapshot-paths, has-meta-work, run-meta-program, run-meta-inspection, run-resolution-lints
 
@@ -93,7 +94,7 @@ run-meta-program prog loaded-snaps =
 -- Parsed module headers cross parMap. Bytes is mutable, so retain the
 -- validated JSON and manifest text as immutable Strings.
 freeze-input: (String, Bytes) -> Option (String, String)
-freeze-input (path, raw) = case string-from-bytes raw of
+freeze-input (path, raw) = case from-bytes raw of
   Some txt -> Some (path, txt)
   None -> None
 
@@ -142,7 +143,7 @@ run-resolution-lints prog defs =
     [] -> []
     (_, _, _, frozen) : _ ->
       let env = build-fn-env prog
-          snaps = foldl (\acc (path, txt) -> hash-map-insert path (string-to-bytes txt) acc) hash-map-empty frozen
+          snaps = foldl (\acc (path, txt) -> hash-map-insert path (to-bytes txt) acc) hash-map-empty frozen
           (reflected, errors) = populate-snapshots prog snaps (populate-reflection-tables prog empty-table-store)
           facts = insert-fact-decls env prog reflected
           rules = run-rules-fixpoint 8 env (prog.modules) facts
@@ -281,7 +282,7 @@ check-table-cap owned grants tbl needed rows seen errs = case rows of
 check-manifest-capabilities: HashMap String Bytes -> MetaTableStore -> List Diagnostic
 check-manifest-capabilities loaded-snaps store = case hash-map-lookup "__cinch_package_toml__" loaded-snaps of
   None -> []
-  Some raw -> case string-from-bytes raw of
+  Some raw -> case from-bytes raw of
     None -> []
     Some txt ->
       let (owned, grants) = parse-manifest-toml txt in
@@ -295,7 +296,7 @@ check-manifest-capabilities loaded-snaps store = case hash-map-lookup "__cinch_p
           let (_, e5) = check-table-cap owned grants "compiler/OpenVariant" "open_variants" (table-rows "compiler/OpenVariant" store) s4 e4 in
           reverse e5
 
-type-expr-returns-code: TypeExpr -> Bool
+type-expr-returns-code: ast/Expr -> Bool
 type-expr-returns-code ty = case ty of
   TApp _ (TName _ name) _ -> name == "Code"
   TFun _ _ ret -> type-expr-returns-code ret
@@ -549,11 +550,11 @@ variant-fields: List MetaVal -> Option String
 variant-fields fields = case fields of
   [] -> Some ""
   MVTypeExpr ty : rest -> case variant-fields rest of
-    Some tail -> Some (" (" <> string-join "/" (string-split-on "." ty) <> ")" <> tail)
+    Some tail -> Some (" (" <> join "/" (string-split-on "." ty) <> ")" <> tail)
     None -> None
   _ -> None
 
-variant-shape: String -> List MetaVal -> TypeExpr -> Bool
+variant-shape: String -> List MetaVal -> ast/Expr -> Bool
 variant-shape target fields ty = case (fields, ty) of
   ([], TName _ name) -> name == target
   (_ : rest, TFun _ _ result) -> variant-shape target rest result

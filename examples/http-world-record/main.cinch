@@ -12,14 +12,15 @@
 -- Static files, WebSockets, HTTP/2, gRPC, and HTTP/3 (QUIC + H3 Datagram),
 -- prints summary telemetry, tears down cleanly (0 leaks), and exits 0.
 
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/reactor/darwin
 import engine/types
 import net/http/grpc
@@ -36,7 +37,7 @@ import net/http/web-socket/frame
 import net/quic/conn
 import net/quic/types
 import prim/atomic
-import prim/sys/io/darwin
+import prim/sys/io/darwin hiding (is-err, errno)
 
 foreign import ccall "mkdir" c-mkdir: I64 -> U16 -> [IO] I32
 foreign import ccall "unlink" c-unlink: I64 -> [IO] I32
@@ -46,47 +47,47 @@ foreign import ccall "puts" c-puts: I64 -> [IO] I32
 
 print-line: String -> [IO, MVar] Unit
 print-line s = do
-  let b = string-to-bytes s
-  let n = bytes-len b
-  let z = bytes-new (n + 1)
-  let _c = if n <= bytes-len z && n <= bytes-len b then bytes-copy-range z b 0 0 n else ()
-  let _0 = if n < bytes-len z then bytes-set-u8 z n 0 else ()
-  _ <- sys-held z (c-puts (bytes-data z))
+  let b = to-bytes s
+  let n = bytes/len b
+  let z = new (n + 1)
+  let _c = if n <= bytes/len z && n <= bytes/len b then copy-range z b 0 0 n else ()
+  let _0 = if n < bytes/len z then set-u8 z n 0 else ()
+  _ <- held z (c-puts (bytes-data z))
   ()
 
 copy-str-dma: String -> I64 -> [MVar] U32
 copy-str-dma s dst = do
-  let b = string-to-bytes s
-  let n = bytes-len b
+  let b = to-bytes s
+  let n = bytes/len b
   copy-bytes-loop b 0 dst n
-  wrapping-i64-to-u32 (bytes-len-i64 b)
+  wrapping-i64-to-u32 (len-i64 b)
 
 copy-bytes-loop: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-loop b i dst n =
   if i >= n then ()
-  else if i < bytes-len b then do
-    raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 b i)
+  else if i < bytes/len b then do
+    raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 b i)
     copy-bytes-loop b (i + 1) dst n
   else ()
 
 cstr-bytes: String -> Bytes
 cstr-bytes s =
-  let b = string-to-bytes s in
-  let n = bytes-len b in
-  let z = bytes-new (n + 1) in
-  let _c = if n <= bytes-len z && n <= bytes-len b then bytes-copy-range z b 0 0 n else () in
-  let _0 = if n < bytes-len z then bytes-set-u8 z n 0 else () in
+  let b = to-bytes s in
+  let n = bytes/len b in
+  let z = new (n + 1) in
+  let _c = if n <= bytes/len z && n <= bytes/len b then copy-range z b 0 0 n else () in
+  let _0 = if n < bytes/len z then set-u8 z n 0 else () in
   z
 
 write-temp-file: String -> String -> [IO, MVar] Bool
 write-temp-file path content =
-  let pb = string-to-bytes path in
+  let pb = to-bytes path in
   case darwin-open-direct pb (wrapping-i64-to-i32 (bit-or-i64 (bit-or-i64 o-rdwr o-creat) o-trunc)) of
     Err _ -> False
     Ok fd -> do
-      let cb = string-to-bytes content
-      let n = wrapping-i64-to-u32 (bytes-len-i64 cb)
-      wr <- sys-held cb (darwin-pwrite-dma fd (bytes-data cb) n 0)
+      let cb = to-bytes content
+      let n = wrapping-i64-to-u32 (len-i64 cb)
+      wr <- held cb (darwin-pwrite-dma fd (bytes-data cb) n 0)
       _ <- darwin-close-fd fd
       eq-i32 wr (wrapping-u32-to-i32 n)
 
@@ -94,9 +95,9 @@ write-temp-file path content =
 dma-contains-at: I64 -> U32 -> Bytes -> Nat -> Nat -> [MVar] Bool
 dma-contains-at hay pos needle i n =
   if i >= n then True
-  else if i < bytes-len needle then do
-    hb <- raw-load-u8 (wrapping-add-i64 hay (u32-to-i64 (wrapping-add-u32 pos (wrapping-i64-to-u32 (nat-to-i64 i)))))
-    if ne-u8 hb (bytes-get-u8 needle i) then False
+  else if i < bytes/len needle then do
+    hb <- raw-load-u8 (wrapping-add-i64 hay (u32-to-i64 (wrapping-add-u32 pos (wrapping-i64-to-u32 (to-i64 i)))))
+    if ne-u8 hb (get-u8 needle i) then False
       else dma-contains-at hay pos needle (i + 1) n
   else False
 
@@ -108,9 +109,9 @@ dma-contains-loop hay pos limit needle n =
 
 dma-contains-str: I64 -> U32 -> String -> [MVar] Bool
 dma-contains-str hay hlen s =
-  let nb = string-to-bytes s in
-  let n = bytes-len nb in
-  let n32 = wrapping-i64-to-u32 (bytes-len-i64 nb) in
+  let nb = to-bytes s in
+  let n = bytes/len nb in
+  let n32 = wrapping-i64-to-u32 (len-i64 nb) in
   if eq-u32 n32 0 then True
   else if lt-u32 hlen n32 then False
   else dma-contains-loop hay 0 (wrapping-sub-u32 hlen n32) nb n
@@ -208,7 +209,7 @@ run-self-test = do
   let static-dir = "/tmp/cinch-http-world-record-static"
   let static-file = "/tmp/cinch-http-world-record-static/hello.txt"
   let dir-c = cstr-bytes static-dir
-  _ <- sys-held dir-c (c-mkdir (bytes-data dir-c) 493)
+  _ <- held dir-c (c-mkdir (bytes-data dir-c) 493)
   _ <- write-temp-file static-file "Hello from Cinch Static sendfile!"
   case build-world-record-router of
     Err _ -> 10
@@ -225,7 +226,7 @@ run-self-test = do
           _ <- http-server-bind-static-route srv 4
           _ <- http-server-bind-ws-route srv 5 0
           _ <- http-server-bind-grpc-route srv 6
-          case static-cache-new (string-to-bytes static-dir) (string-to-bytes "index.html") 16 5000000000 of
+          case static-cache-new (to-bytes static-dir) (to-bytes "index.html") 16 5000000000 of
             None -> do
               http-server-destroy srv
               router-destroy router
@@ -343,8 +344,8 @@ run-self-test = do
               http-server-destroy srv
               router-destroy router
               let fc = cstr-bytes static-file
-              _ <- sys-held fc (c-unlink (bytes-data fc))
-              _ <- sys-held dir-c (c-rmdir (bytes-data dir-c))
+              _ <- held fc (c-unlink (bytes-data fc))
+              _ <- held dir-c (c-rmdir (bytes-data dir-c))
               let all-ok = (ok-h1 && ok-static && ok-ws && ok-h2-grpc && ok-h3
                 && gt-u64 st.stats-h1-requests 0
                 && gt-u64 st.stats-h3-requests 0

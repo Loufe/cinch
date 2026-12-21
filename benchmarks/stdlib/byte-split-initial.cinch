@@ -9,7 +9,7 @@ import data/bool
 import data/list
 import data/machine
 import data/nat
-import data/option
+import data/option hiding (from-list, map)
 import data/producer
 
 export ByteSplitMode, SplitBefore, SplitAfter, ByteSplitFactory, ByteSplitState, ByteSplitCursor
@@ -67,7 +67,7 @@ byte-view-split-pattern-factory mode limit input separator = Factory input (Fixe
 -- | Create an LF-line recipe that includes terminators and omits a trailing empty fragment.
 -- CR bytes are preserved; an unterminated final line is returned intact.
 byte-view-lines-factory: ByteView -> ByteSplitFactory
-byte-view-lines-factory input = let newline = bytes-from-u8s [10] in
+byte-view-lines-factory input = let newline = from-u8s [10] in
   let separator = bytes-compile-pattern newline in Factory input (FixedSeparator separator) None SplitAfter True
 
 -- | Count fixed separator bytes without reading their mutable contents.
@@ -200,17 +200,17 @@ bytes-lines input = byte-view-lines (bytes-view input)
 
 -- | Store a private progress value bounded by the largest possible fragment count.
 store-count: Bytes -> Nat -> Nat -> Unit
-store-count buffer at count = if at + 8 <= bytes-len buffer then
+store-count buffer at count = if at + 8 <= len buffer then
   if count <= 9223372036854775807 then
-    let machine = nat-to-i64 count in let word = wrapping-i64-to-u64 machine in bytes-write-le64 buffer at word
+    let machine = to-i64 count in let word = wrapping-i64-to-u64 machine in bytes-write-le64 buffer at word
   else if count == 9223372036854775808 then bytes-write-le64 buffer at 9223372036854775808 else ()
   else ()
 
 -- | Read private progress, including the single length-plus-one count above the signed offset range.
 read-count: Bytes -> Nat -> Nat
-read-count buffer at = if at + 8 <= bytes-len buffer then
+read-count buffer at = if at + 8 <= len buffer then
   let word = bytes-read-le64 buffer at in let machine = wrapping-u64-to-i64 word in
-  if 0 <= machine then nat-from-i64 machine else 9223372036854775808
+  if 0 <= machine then from-i64 machine else 9223372036854775808
   else 0
 
 -- | Save explicit immutable progress into a separately named cursor's checked private bytes.
@@ -218,25 +218,25 @@ save-state: Bytes -> ByteSplitState -> Unit
 save-state progress state = case state of
   SplitState factory position emitted finished ->
     let a = store-count progress 0 position in let b = store-count progress 8 emitted in
-    if 16 < bytes-len progress then bytes-set progress 16 (if finished then 1 else 0) else ()
+    if 16 < len progress then set progress 16 (if finished then 1 else 0) else ()
 
 -- | Begin a fresh stateful pull cursor without changing Producer replay semantics.
 -- Copied cursor handles share progress; raw separator and input contents remain live.
 byte-split-cursor: ByteSplitFactory -> ByteSplitCursor
-byte-split-cursor factory = let progress = bytes-new 24 in Cursor factory progress
+byte-split-cursor factory = let progress = new 24 in Cursor factory progress
 
 -- | Pull the next mutable alias, returning None after exhaustion or explicit closure on every later call.
 byte-split-next: ByteSplitCursor -> Option ByteView
 byte-split-next cursor = case cursor of
-  Cursor factory progress -> if 16 < bytes-len progress then
-    let closed = bytes-get progress 16 in if closed /= 0 then None else
+  Cursor factory progress -> if 16 < len progress then
+    let closed = get progress 16 in if closed /= 0 then None else
       let position = read-count progress 0 in let emitted = read-count progress 8 in
       case split-step (SplitState factory position emitted False) of
-        Done -> let stopped = bytes-set progress 16 1 in None
+        Done -> let stopped = set progress 16 1 in None
         Skip next -> let saved = save-state progress next in byte-split-next cursor
         Yield value next -> let saved = save-state progress next in Some value
     else None
 
 -- | Close a separately named pull cursor; later pulls return None without reading or searching input.
 byte-split-close: ByteSplitCursor -> Unit
-byte-split-close cursor = case cursor of Cursor factory progress -> if 16 < bytes-len progress then bytes-set progress 16 1 else ()
+byte-split-close cursor = case cursor of Cursor factory progress -> if 16 < len progress then set progress 16 1 else ()

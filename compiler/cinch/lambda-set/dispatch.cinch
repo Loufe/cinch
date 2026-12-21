@@ -1,4 +1,6 @@
 -- Unswitch a closed binary choice at a recursive worker's entry.
+import data/list as list
+import data/string as string
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (CIf, CLocal, CPVar, CPWild, CQualifiedUse, CUnit, CUse, CorePattern, CoreTerm, core-type, runtime-term-children)
 import cinch/lambda-set/analysis (LssCtx, LssDefInfo, LssLam, LssLamKnown, LssState, LssVal, lss-build-closure-cond, lss-targets-valid)
@@ -8,7 +10,7 @@ import cinch/partial-eval/domain (pe-rebuild-spine, pe-spine)
 import cinch/partial-eval/spec (pe-in-string-set)
 import cinch/type/syntax (KType, UCon)
 import data/hash-map (HashMap, hash-map-lookup)
-import data/list (list-length, reverse)
+import data/list (length-nat, reverse)
 
 export split-dispatch
 
@@ -19,7 +21,7 @@ data Candidate = {
   binder: Nat,
 }
 
-same: Nat -> Nat -> List CoreTerm -> Bool
+same: Nat -> Nat -> list/List CoreTerm -> Bool
 same pos id args = case args of
   [] -> False
   a : rest -> if pos == 0 then (case a of
@@ -33,7 +35,7 @@ same pos id args = case args of
 scan: Candidate -> CoreTerm -> (Bool, Bool) -> Option (Bool, Bool)
 scan c t state = case pe-spine t [] of
   (CUse _ _ (GlobalSymbol name) "value" [], args) | name == c.self ->
-    if list-length args == c.arity && same (c.position) (c.binder) args then
+    if length-nat args == c.arity && same (c.position) (c.binder) args then
       (case state of (_, used) -> walk c args (True, used))
     else None
   (CQualifiedUse _ _ (GlobalSymbol name) _ _ _, _) | name == c.self -> None
@@ -42,14 +44,14 @@ scan c t state = case pe-spine t [] of
   _ -> walk c (runtime-term-children t) state
 
 #[diverges]
-walk: Candidate -> List CoreTerm -> (Bool, Bool) -> Option (Bool, Bool)
+walk: Candidate -> list/List CoreTerm -> (Bool, Bool) -> Option (Bool, Bool)
 walk c terms state = case terms of
   [] -> Some state
   t : rest -> case scan c t state of
     None -> None
     Some next -> walk c rest next
 
-variables: List CorePattern -> Option (List CoreTerm)
+variables: list/List CorePattern -> Option (list/List CoreTerm)
 variables pats = case pats of
   [] -> Some []
   -- A specialized argument can leave an ignored Unit in the ABI. Its
@@ -63,7 +65,7 @@ variables pats = case pats of
   _ -> None
 
 #[diverges]
-guard: LssCtx -> LssDefInfo -> CoreTerm -> Nat -> List CoreTerm -> List LssVal -> Option CoreTerm
+guard: LssCtx -> LssDefInfo -> CoreTerm -> Nat -> list/List CoreTerm -> list/List LssVal -> Option CoreTerm
 guard ctx info body pos args vals = case (args, vals) of
   (a : rest, v : more) -> case (a, v.lams) of
     (CLocal sp _ id _ [], LssLamKnown [x, y]) | x.fn-name /= y.fn-name && lss-targets-valid ctx [x,y] 1 2 True ->
@@ -75,7 +77,7 @@ guard ctx info body pos args vals = case (args, vals) of
     _ -> guard ctx info body (pos + 1) rest more
   _ -> None
 
-copy: CoreDefinition -> String -> List CoreClause -> CoreDefinition
+copy: CoreDefinition -> String -> list/List CoreClause -> CoreDefinition
 copy d name clauses = CoreDefinition (d.s) name (d.scheme) (d.openings) (d.givens) (d.private-types) clauses
 
 clone: CoreDefinition -> String -> Nat -> Nat -> (CoreDefinition, Nat)
@@ -87,12 +89,12 @@ clone d name arity nid =
 #[diverges]
 split: LssCtx -> LssState -> CoreDefinition -> Nat -> Option (CoreDefinition, CoreDefinition, CoreDefinition, Nat)
 split ctx st d nid = case (hash-map-lookup (d.name) (ctx.defs-info), hash-map-lookup (d.name) (st.fn-params), d.clauses) of
-  (Some info, Some vals, [CoreClause sp pats body]) | info.is-mono-plain && list-length pats == info.arity ->
+  (Some info, Some vals, [CoreClause sp pats body]) | info.is-mono-plain && length-nat pats == info.arity ->
     case variables pats of
       Some args -> case guard ctx info body 0 args vals of
         Some cond | lss-clauses-size (d.clauses) 0 96 <= 96 ->
-          let left = string-concat (d.name) "$dispatch0"
-              right = string-concat (d.name) "$dispatch1"
+          let left = string/concat (d.name) "$dispatch0"
+              right = string/concat (d.name) "$dispatch1"
               call = \name -> pe-rebuild-spine sp (CUse sp (info.def-ty) (GlobalSymbol name) "value" []) args
           in case (hash-map-lookup left (ctx.defs-info), hash-map-lookup right (ctx.defs-info), call left, call right) of
             (None, None, Some yes, Some no) ->
@@ -106,7 +108,7 @@ split ctx st d nid = case (hash-map-lookup (d.name) (ctx.defs-info), hash-map-lo
   _ -> None
 
 #[diverges]
-collect: LssCtx -> LssState -> HashMap String Bool -> Nat -> Nat -> List CoreDefinition -> List CoreDefinition -> (List CoreDefinition, Nat)
+collect: LssCtx -> LssState -> HashMap String Bool -> Nat -> Nat -> list/List CoreDefinition -> list/List CoreDefinition -> (list/List CoreDefinition, Nat)
 collect ctx st opaque-set nid count defs acc = case defs of
   [] -> (reverse acc, count)
   d : rest ->
@@ -116,5 +118,5 @@ collect ctx st opaque-set nid count defs acc = case defs of
       Some (entry, a, b, next) -> collect ctx st opaque-set next (count + 1) rest (b : a : entry : acc)
 
 #[diverges]
-split-dispatch: LssCtx -> LssState -> HashMap String Bool -> Nat -> List CoreDefinition -> (List CoreDefinition, Nat)
+split-dispatch: LssCtx -> LssState -> HashMap String Bool -> Nat -> list/List CoreDefinition -> (list/List CoreDefinition, Nat)
 split-dispatch ctx st opaque-set nid defs = collect ctx st opaque-set nid 0 defs []

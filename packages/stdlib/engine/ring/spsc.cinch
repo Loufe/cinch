@@ -309,14 +309,14 @@ copy-msg-envelope-raw dst-addr src-addr = do
 init-spsc-header-at: I64 -> U64 -> [MVar] Unit
 init-spsc-header-at base cap = do
   let mask = wrapping-sub-u64 cap 1
-  _ <- atomic-store-relaxed-i64 (wrapping-add-i64 base spsc-off-head) 0
+  _ <- store-relaxed-i64 (wrapping-add-i64 base spsc-off-head) 0
   _ <- raw-store-i64 (wrapping-add-i64 base spsc-off-cached-tail) 0
-  _ <- atomic-store-relaxed-i64 (wrapping-add-i64 base spsc-off-tail) 0
+  _ <- store-relaxed-i64 (wrapping-add-i64 base spsc-off-tail) 0
   _ <- raw-store-i64 (wrapping-add-i64 base spsc-off-cached-head) 0
   _ <- raw-store-u64 (wrapping-add-i64 base spsc-off-mask) mask
   _ <- raw-store-u64 (wrapping-add-i64 base spsc-off-cap) cap
   _ <- raw-store-u64 (wrapping-add-i64 base spsc-off-stride) 64
-  atomic-fence-release
+  fence-release
 
 -- | Allocate a new DMA-backed power-of-two SPSC ring holding `cap` 64-byte
 -- `MsgEnvelope` slots. Returns `None` if `cap` is not a power of two `>= 2`
@@ -367,13 +367,13 @@ spsc-try-push ring msg = do
   let base = ring.chan-head-addr
   let head-addr = wrapping-add-i64 base spsc-off-head
   let ctail-addr = wrapping-add-i64 base spsc-off-cached-tail
-  head <- atomic-load-relaxed-i64 head-addr
+  head <- load-relaxed-i64 head-addr
   ctail <- raw-load-i64 ctail-addr
   let used0 = wrapping-sub-i64 head ctail
   used <- case lt-i64 used0 ring.chan-cap of
     True -> used0
     False -> do
-      fresh-tail <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-tail)
+      fresh-tail <- load-acquire-i64 (wrapping-add-i64 base spsc-off-tail)
       _ <- raw-store-i64 ctail-addr fresh-tail
       wrapping-sub-i64 head fresh-tail
   case ge-i64 used ring.chan-cap of
@@ -381,7 +381,7 @@ spsc-try-push ring msg = do
     False -> do
       let slot = slot-addr-of base ring.chan-mask head
       _ <- store-msg-envelope slot msg
-      _ <- atomic-store-release-i64 head-addr (wrapping-add-i64 head 1)
+      _ <- store-release-i64 head-addr (wrapping-add-i64 head 1)
       eq-u32 0 0
 
 -- | Lock-free consumer single-item pop into caller-provided raw 64-byte
@@ -391,12 +391,12 @@ spsc-try-pop-into ring dst-addr = do
   let base = ring.chan-head-addr
   let tail-addr = wrapping-add-i64 base spsc-off-tail
   let chead-addr = wrapping-add-i64 base spsc-off-cached-head
-  tail <- atomic-load-relaxed-i64 tail-addr
+  tail <- load-relaxed-i64 tail-addr
   chead <- raw-load-i64 chead-addr
   avail <- case lt-i64 tail chead of
     True -> chead
     False -> do
-      fresh-head <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
+      fresh-head <- load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
       _ <- raw-store-i64 chead-addr fresh-head
       fresh-head
   case ge-i64 tail avail of
@@ -404,7 +404,7 @@ spsc-try-pop-into ring dst-addr = do
     False -> do
       let slot = slot-addr-of base ring.chan-mask tail
       _ <- copy-msg-envelope-raw dst-addr slot
-      _ <- atomic-store-release-i64 tail-addr (wrapping-add-i64 tail 1)
+      _ <- store-release-i64 tail-addr (wrapping-add-i64 tail 1)
       eq-u32 0 0
 
 -- | Lock-free consumer single-item pop returning an unboxed `PopEnvelope`
@@ -414,12 +414,12 @@ spsc-try-pop-unboxed ring = do
   let base = ring.chan-head-addr
   let tail-addr = wrapping-add-i64 base spsc-off-tail
   let chead-addr = wrapping-add-i64 base spsc-off-cached-head
-  tail <- atomic-load-relaxed-i64 tail-addr
+  tail <- load-relaxed-i64 tail-addr
   chead <- raw-load-i64 chead-addr
   avail <- case lt-i64 tail chead of
     True -> chead
     False -> do
-      fresh-head <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
+      fresh-head <- load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
       _ <- raw-store-i64 chead-addr fresh-head
       fresh-head
   case ge-i64 tail avail of
@@ -434,7 +434,7 @@ spsc-try-pop-unboxed ring = do
       w3 <- raw-load-u64 (wrapping-add-i64 slot 40)
       w4 <- raw-load-u64 (wrapping-add-i64 slot 48)
       w5 <- raw-load-u64 (wrapping-add-i64 slot 56)
-      _ <- atomic-store-release-i64 tail-addr (wrapping-add-i64 tail 1)
+      _ <- store-release-i64 tail-addr (wrapping-add-i64 tail 1)
       PopEnvelope 1 (wrapping-u64-to-u32 hdr) (wrapping-u64-to-u16 (wrapping-shr-u64 hdr 32)) (wrapping-u64-to-u16 (wrapping-shr-u64 hdr 48)) seq w0 w1 w2 w3 w4 w5
 
 -- | Lock-free consumer single-item pop returning `Option MsgEnvelope`.
@@ -465,14 +465,14 @@ spsc-try-push-batch ring src-addr count =
       let base = ring.chan-head-addr
       let head-addr = wrapping-add-i64 base spsc-off-head
       let ctail-addr = wrapping-add-i64 base spsc-off-cached-tail
-      head <- atomic-load-relaxed-i64 head-addr
+      head <- load-relaxed-i64 head-addr
       ctail <- raw-load-i64 ctail-addr
       let req = wrapping-u64-to-i64 count
       let free0 = wrapping-sub-i64 ring.chan-cap (wrapping-sub-i64 head ctail)
       avail <- case ge-i64 free0 req of
         True -> free0
         False -> do
-          fresh-tail <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-tail)
+          fresh-tail <- load-acquire-i64 (wrapping-add-i64 base spsc-off-tail)
           _ <- raw-store-i64 ctail-addr fresh-tail
           wrapping-sub-i64 ring.chan-cap (wrapping-sub-i64 head fresh-tail)
       case le-i64 avail 0 of
@@ -480,7 +480,7 @@ spsc-try-push-batch ring src-addr count =
         False -> do
           let n = if lt-i64 req avail then req else avail
           _ <- copy-push-batch-loop base ring.chan-mask head src-addr 0 n
-          _ <- atomic-store-release-i64 head-addr (wrapping-add-i64 head n)
+          _ <- store-release-i64 head-addr (wrapping-add-i64 head n)
           wrapping-i64-to-u64 n
 
 copy-pop-batch-loop: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [MVar] Unit
@@ -506,14 +506,14 @@ spsc-try-pop-batch ring dst-addr max-count =
       let base = ring.chan-head-addr
       let tail-addr = wrapping-add-i64 base spsc-off-tail
       let chead-addr = wrapping-add-i64 base spsc-off-cached-head
-      tail <- atomic-load-relaxed-i64 tail-addr
+      tail <- load-relaxed-i64 tail-addr
       chead <- raw-load-i64 chead-addr
       let req = wrapping-u64-to-i64 max-count
       let avail0 = wrapping-sub-i64 chead tail
       avail <- case ge-i64 avail0 req of
         True -> avail0
         False -> do
-          fresh-head <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
+          fresh-head <- load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
           _ <- raw-store-i64 chead-addr fresh-head
           wrapping-sub-i64 fresh-head tail
       case le-i64 avail 0 of
@@ -521,15 +521,15 @@ spsc-try-pop-batch ring dst-addr max-count =
         False -> do
           let n = if lt-i64 req avail then req else avail
           _ <- copy-pop-batch-loop base ring.chan-mask tail dst-addr 0 n
-          _ <- atomic-store-release-i64 tail-addr (wrapping-add-i64 tail n)
+          _ <- store-release-i64 tail-addr (wrapping-add-i64 tail n)
           wrapping-i64-to-u64 n
 
 -- | Current approximate number of unread items in the ring.
 spsc-len: SpscRing -> [MVar] U64
 spsc-len ring = do
   let base = ring.chan-head-addr
-  head <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
-  tail <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-tail)
+  head <- load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
+  tail <- load-acquire-i64 (wrapping-add-i64 base spsc-off-tail)
   let diff = wrapping-sub-i64 head tail
   if lt-i64 diff 0 then 0 else wrapping-i64-to-u64 diff
 
@@ -636,13 +636,13 @@ core-mesh-send mesh src dst msg =
       let mask = wrapping-sub-i64 mesh.mesh-cap 1
       let head-addr = wrapping-add-i64 base spsc-off-head
       let ctail-addr = wrapping-add-i64 base spsc-off-cached-tail
-      head <- atomic-load-relaxed-i64 head-addr
+      head <- load-relaxed-i64 head-addr
       ctail <- raw-load-i64 ctail-addr
       let used0 = wrapping-sub-i64 head ctail
       used <- case lt-i64 used0 mesh.mesh-cap of
         True -> used0
         False -> do
-          fresh-tail <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-tail)
+          fresh-tail <- load-acquire-i64 (wrapping-add-i64 base spsc-off-tail)
           _ <- raw-store-i64 ctail-addr fresh-tail
           wrapping-sub-i64 head fresh-tail
       case ge-i64 used mesh.mesh-cap of
@@ -650,7 +650,7 @@ core-mesh-send mesh src dst msg =
         False -> do
           let slot = slot-addr-of base mask head
           _ <- store-msg-envelope slot msg
-          _ <- atomic-store-release-i64 head-addr (wrapping-add-i64 head 1)
+          _ <- store-release-i64 head-addr (wrapping-add-i64 head 1)
           eq-u32 0 0
 
 -- | Non-blocking receive on core `dst` from core `src` (unboxed, zero heap allocation).
@@ -666,12 +666,12 @@ core-mesh-recv-unboxed mesh src dst =
       let mask = wrapping-sub-i64 mesh.mesh-cap 1
       let tail-addr = wrapping-add-i64 base spsc-off-tail
       let chead-addr = wrapping-add-i64 base spsc-off-cached-head
-      tail <- atomic-load-relaxed-i64 tail-addr
+      tail <- load-relaxed-i64 tail-addr
       chead <- raw-load-i64 chead-addr
       avail <- case lt-i64 tail chead of
         True -> chead
         False -> do
-          fresh-head <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
+          fresh-head <- load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
           _ <- raw-store-i64 chead-addr fresh-head
           fresh-head
       case ge-i64 tail avail of
@@ -686,7 +686,7 @@ core-mesh-recv-unboxed mesh src dst =
           w3 <- raw-load-u64 (wrapping-add-i64 slot 40)
           w4 <- raw-load-u64 (wrapping-add-i64 slot 48)
           w5 <- raw-load-u64 (wrapping-add-i64 slot 56)
-          _ <- atomic-store-release-i64 tail-addr (wrapping-add-i64 tail 1)
+          _ <- store-release-i64 tail-addr (wrapping-add-i64 tail 1)
           PopEnvelope 1 (wrapping-u64-to-u32 hdr) (wrapping-u64-to-u16 (wrapping-shr-u64 hdr 32)) (wrapping-u64-to-u16 (wrapping-shr-u64 hdr 48)) seq w0 w1 w2 w3 w4 w5
 
 -- | Non-blocking receive on core `dst` from core `src`.

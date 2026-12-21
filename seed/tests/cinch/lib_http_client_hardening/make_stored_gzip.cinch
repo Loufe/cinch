@@ -6,9 +6,9 @@ import data/bytes
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/concurrent
 import effect/http
 import effect/http/server
@@ -18,37 +18,37 @@ import text/http
 import text/show (nat-to-string)
 
 body-eq: HttpResponse -> String -> Bool
-body-eq r want = case string-from-bytes (http-body r) of
+body-eq r want = case from-bytes (http-body r) of
   Some s -> s == want
   None -> False
 
 parse-addr-port: String -> Nat
 parse-addr-port s =
-  let b = string-to-bytes s in
-  parse-port-after-colon b (bytes-len b) 0
+  let b = to-bytes s in
+  parse-port-after-colon b (len b) 0
 
 parse-port-after-colon: Bytes -> Nat -> Nat -> Nat
 parse-port-after-colon b n i =
-  if i >= n || i >= bytes-len b then 0
-  else if bytes-get b i == 58 then parse-dec-from b (i + 1) n 0
+  if i >= n || i >= len b then 0
+  else if get b i == 58 then parse-dec-from b (i + 1) n 0
   else parse-port-after-colon b n (i + 1)
 
 parse-dec-from: Bytes -> Nat -> Nat -> Nat -> Nat
 parse-dec-from b i n acc =
-  if i >= n || i >= bytes-len b then acc
+  if i >= n || i >= len b then acc
   else
-    let c = bytes-get b i in
+    let c = get b i in
     if c >= 48 && c <= 57 then parse-dec-from b (i + 1) n (acc * 10 + (if 48 <= c then c - 48 else 0))
     else acc
 
 server-tls-cfg: Unit -> Option TlsConfig
-server-tls-cfg _ = case tls-load-x509-key-pair (string-to-bytes __CHAIN_PEM__) (string-to-bytes __KEY_PEM__) of
+server-tls-cfg _ = case tls-load-x509-key-pair (to-bytes __CHAIN_PEM__) (to-bytes __KEY_PEM__) of
   Err _ -> None
   Ok cert -> Some (tls-config-with-certificate cert tls-config-default)
 
 client-tls-cfg: Unit -> TlsConfig
 client-tls-cfg _ =
-  let pool = case cert-pool-append-pem cert-pool-new (string-to-bytes __ROOT_PEM__) of (p, _) -> p in
+  let pool = case cert-pool-append-pem cert-pool-new (to-bytes __ROOT_PEM__) of (p, _) -> p in
   tls-config-with-now 1700003600
     (tls-config-with-roots pool
       (tls-config-with-server-name "ecdsa.test" tls-config-default))
@@ -69,7 +69,7 @@ run-tls-downgrade-check listener port = withScope (\sc -> do
     let cli-base = http-options-with-ssrf (ssrf-policy-allow-loopback ())
           (http-options-with-retry (retry-policy-none ()) http-options-default) in
     let tls-opts = http-options-with-tls (client-tls-cfg ()) cli-base in
-    let url = string-concat-all ["https://127.0.0.1:", nat-to-string port, "/secure"] in
+    let url = concat-all ["https://127.0.0.1:", nat-to-string port, "/secure"] in
     case http-get-with tls-opts url of
       Err HttpRedirectDowngrade -> Ok 1
       _ -> Err 2)
@@ -84,7 +84,7 @@ main = let base-opts = (
   -- 1. 301 POST -> GET, body dropped, cross-origin Authorization/Cookie/Proxy-Authorization stripped, X-Keep kept
   let c1 = (case http-send-url base-opts "POST" "http://127.0.0.1:__PREDIR__/r301"
         [("Authorization", "Bearer secret"), ("Cookie", "sid=xyz"), ("Proxy-Authorization", "Basic abc"), ("X-Keep", "yes")]
-        (Some (string-to-bytes "secret-body")) of
+        (Some (to-bytes "secret-body")) of
       Ok r ->
         if http-status r == 200
           && body-eq r "line=GET /from301 HTTP/1.1|auth=false|cookie=false|pauth=false|keep=true|body="
@@ -93,7 +93,7 @@ main = let base-opts = (
 
   -- 2. 303 PUT -> GET, body dropped
   let c2 = (case http-send-url base-opts "PUT" "http://127.0.0.1:__PREDIR__/r303"
-        [("X-Keep", "yes")] (Some (string-to-bytes "put-data")) of
+        [("X-Keep", "yes")] (Some (to-bytes "put-data")) of
       Ok r ->
         if http-status r == 200
           && body-eq r "line=GET /from303 HTTP/1.1|auth=false|cookie=false|pauth=false|keep=true|body="
@@ -102,7 +102,7 @@ main = let base-opts = (
 
   -- 3. 307 POST preserves method and body (still strips cross-origin Authorization)
   let c3 = (case http-send-url base-opts "POST" "http://127.0.0.1:__PREDIR__/r307"
-        [("Authorization", "Bearer tok"), ("X-Keep", "yes")] (Some (string-to-bytes "keep-me")) of
+        [("Authorization", "Bearer tok"), ("X-Keep", "yes")] (Some (to-bytes "keep-me")) of
       Ok r ->
         if http-status r == 200
           && body-eq r "line=POST /from307 HTTP/1.1|auth=false|cookie=false|pauth=false|keep=true|body=keep-me"
@@ -111,7 +111,7 @@ main = let base-opts = (
 
   -- 4. 308 POST preserves method and body
   let c4 = (case http-send-url base-opts "POST" "http://127.0.0.1:__PREDIR__/r308"
-        [("X-Keep", "yes")] (Some (string-to-bytes "keep-308")) of
+        [("X-Keep", "yes")] (Some (to-bytes "keep-308")) of
       Ok r ->
         if http-status r == 200
           && body-eq r "line=POST /from308 HTTP/1.1|auth=false|cookie=false|pauth=false|keep=true|body=keep-308"
@@ -142,7 +142,7 @@ main = let base-opts = (
   let c8 = (case http-get-with retry-opts "http://127.0.0.1:__PRGET__/flaky" of
       Ok r -> if http-status r == 200 && body-eq r "recovered" then 0 else 128
       Err _ -> 128) in
-  let c9 = (case http-post retry-opts "http://127.0.0.1:__PRPOST__/submit" "text/plain" (string-to-bytes "once") of
+  let c9 = (case http-post retry-opts "http://127.0.0.1:__PRPOST__/submit" "text/plain" (to-bytes "once") of
       Ok r -> if http-status r == 503 then 0 else 1
       Err _ -> 1) in
 

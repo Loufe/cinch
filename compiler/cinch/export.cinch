@@ -1,10 +1,15 @@
 
+import data/list as list
+import data/string as string
+import data/bool as bool
+import cinch/ast as ast
+import data/bytes as bytes
 import cinch/core/scheme (scheme-equivalent)
 import cinch/soa/index (nat-to-u64-clamped)
 import cinch/builtin (array-plan, mvar-plan, scalar-intrinsic)
 import algebra/semigroup
 import cinch/elaboration (CheckedProgram)
-import cinch/ast (is-safety-fact-hint, Module, Decl, TypeExpr, TypeParam, Expr, EVar, module-decls, DFun, DClass, DInstance, DForeign, DRecord, DTypeFamily, DInlineHint, DUpgrade, DHotpatch, MkUpgradeSyntax, MkHotpatchSpec, DMutateAttr, MkMutateAttrSpec, MutatePluginKind, TName)
+import cinch/ast (is-safety-fact-hint, Module, Decl, Expr, TypeParam, Expr, EVar, module-decls, DFun, DClass, DInstance, DForeign, DRecord, DTypeFamily, DInlineHint, DUpgrade, DHotpatch, MkUpgradeSyntax, MkHotpatchSpec, DMutateAttr, MkMutateAttrSpec, MutatePluginKind, TName)
 import cinch/elaboration (Elaboration, elaboration-bindings, elaboration-core, elaboration-data, elaboration-effects, elaboration-classes, elaboration-instances, elaboration-declarations, elaboration-law-observations, elaboration-rewrite-assumptions, elaboration-proof-todos, elaboration-repr-assumptions, TemporalRow, elaboration-type-families, elaboration-data-families, elaboration-promoted-ctors, elaboration-data-param-kinds, elaboration-promoted-fns, PromotedDataKind, PDKType, PDKNat, PDKString, PDKList, PDKTuple, PDKData, PDKArg, PDKEnd, PromotedCtorInfo, DataFamilyInfo, CheckedBinding, checked-name, checked-scheme, checked-role, checked-foreign-plan, checked-c-export, checked-intrinsic-symbol, scalar-promise-matches, portable-default-export-table, portable-default-export-lookup)
 import cinch/elaboration (elaboration-divergence, elaboration-unrepresented-contract)
 import cinch/logical (specification-names)
@@ -26,13 +31,13 @@ import cinch/interface (fnv-source-hash, iface-schema-version, iface-hash-docume
 import cinch/runtime-abi (runtime-abi-int)
 import cinch/document
 import cinch/mutation-wire (native-declaration-document, native-sort-declarations, native-group-declarations)
-import data/nat (nat-from-int, nat-to-int)
+import data/nat (from-int, to-int)
 import text/lex (bytes-slice)
 import text/lex/token (Span)
 import text/scan (string-starts-with)
 import data/array
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-is-empty)
-import data/list (sort-by, any, all, foldr, foldl, filter-map, find, find-map, elem, concat-map, reverse, lookup, zip, partition, fold-m, map)
+import data/list (sort-by, any, all, foldr, foldl, filter-map, find, find-map, elem, concat-map, reverse, lookup, zip, partition, foldl-monadic, map)
 import data/ordering (Ordering, LT, EQ, GT)
 import cinch/usage (UsageShape)
 import cinch/export/index (ExportIndex, abstract-type-row, append, binding-index, constructor-present)
@@ -45,7 +50,7 @@ export build-manifest, build-profile-manifest, checked-primitive-rows, checked-p
 export checked-temporal-rows, export-interfaces, export-interfaces-aliased, export-interfaces-aliased-hashed
 export export-object-interfaces, interface-hash
 
-export-index: Bool -> Bool -> Elaboration -> List LoadedInterface -> ExportIndex
+export-index: Bool -> Bool -> Elaboration -> list/List LoadedInterface -> ExportIndex
 export-index require-worker alias-display typed interfaces =
   ExportIndex require-worker alias-display
     (binding-index (elaboration-bindings typed))
@@ -62,9 +67,9 @@ export-index require-worker alias-display typed interfaces =
 -- | Whether a definition may diverge is a fact of the checked bodies: the
 -- marker on it, or a call that reaches a marked one. It joins the safety
 -- facts of the interface so an importer sees it without the bodies.
-divergence-hints: Elaboration -> HashMap String (List String)
+divergence-hints: Elaboration -> HashMap String (list/List String)
 divergence-hints typed = foldl (\acc (name, stated) -> hash-map-insert name [stated] acc) hash-map-empty (elaboration-divergence typed)
-guarded-instance-name: String -> List Decl -> Bool
+guarded-instance-name: String -> list/List Decl -> Bool
 guarded-instance-name name ds = any (\d -> case d of DInstance sp flag symbol params head members -> symbol == name; other -> False) ds
 indexed-data: String -> ExportIndex -> Option CoreData
 indexed-data name index = hash-map-lookup name (index.datas)
@@ -83,11 +88,11 @@ effect-type-row name eff surface = case core-effect-identity eff of
 
 -- Constructors and erased equation methods have their own checked
 -- tables. Neither needs an ordinary value row.
-exports: Elaboration -> ExportIndex -> List LoadedInterface -> Json -> Json -> Result String (Json, Json)
+exports: Elaboration -> ExportIndex -> list/List LoadedInterface -> Json -> Json -> Result String (Json, Json)
 exports typed index interfaces surface rows =
   let share-usage = loaded-share-usage interfaces hash-map-empty in
   exports-with-share typed index interfaces share-usage surface rows
-exports-with-share: Elaboration -> ExportIndex -> List LoadedInterface -> HashMap String UsageShape -> Json -> Json -> Result String (Json, Json)
+exports-with-share: Elaboration -> ExportIndex -> list/List LoadedInterface -> HashMap String UsageShape -> Json -> Json -> Result String (Json, Json)
 exports-with-share typed index interfaces share-usage surface rows = let references = index.references in case rows of
   JArr row rest -> let name = text (field "name" row) in let symbol = text (field "symbol" row) in
     case exports-with-share typed index interfaces share-usage surface rest of
@@ -116,7 +121,7 @@ exports-with-share typed index interfaces share-usage surface rows = let referen
                       else if is-imported-symbol symbol then (case imported-value-row interfaces name symbol of
                         Ok actual -> Ok (insert-row "name" actual values, types)
                         Err error -> Err error)
-                      else Err (string-concat "export has no retained checked declaration: " name)
+                      else Err (string/concat "export has no retained checked declaration: " name)
                   -- Methods and instance factories have their own contract tables.
                   Some binding -> let role = checked-role binding in
                     if role == "method" || role == "instance" || role == "implicit-instance" then Ok (values, types)
@@ -127,15 +132,15 @@ exports-with-share typed index interfaces share-usage surface rows = let referen
   other -> Err "module has no retained public export table"
 symbols: Json -> Json
 symbols values = case values of
-  JArr row rest -> JArr (JStr (string-concat-all [text (field "name" row), "=", text (field "symbol" row)])) (symbols rest)
+  JArr row rest -> JArr (JStr (concat-all [text (field "name" row), "=", text (field "symbol" row)])) (symbols rest)
   other -> JArrEnd
-json-strings-list: Json -> List String
+json-strings-list: Json -> list/List String
 json-strings-list rows = case rows of
   JArr (JStr name) rest -> name : json-strings-list rest
   other -> []
 compare-string-order: String -> String -> Ordering
-compare-string-order a b = let order = string-compare a b in if order < 0 then LT else if order > 0 then GT else EQ
-dedup-sorted-strings: List String -> Option String -> Json
+compare-string-order a b = let order = string/compare a b in if order < 0 then LT else if order > 0 then GT else EQ
+dedup-sorted-strings: list/List String -> Option String -> Json
 dedup-sorted-strings items prev = case items of
   [] -> JArrEnd
   first : rest -> case prev of
@@ -151,13 +156,13 @@ public-fixities: Json -> Json -> Json
 public-fixities surface rows = case rows of
   JArr row rest -> if public-spelling (text (field "op" row)) surface then JArr row (public-fixities surface rest) else public-fixities surface rest
   other -> JArrEnd
-lookup-hash: String -> List (String, String) -> List LoadedInterface -> Result String String
+lookup-hash: String -> list/List (String, String) -> list/List LoadedInterface -> Result String String
 lookup-hash name produced interfaces = case lookup name produced of
   Some hash -> Ok hash
   None -> case find (\iface -> (iface: LoadedInterface).name == name) interfaces of
     Some iface -> Ok ((iface: LoadedInterface).hash)
-    None -> Err (string-concat "no checked dependency interface identity: " name)
-imports: Json -> List (String, String) -> List LoadedInterface -> Result String Json
+    None -> Err (string/concat "no checked dependency interface identity: " name)
+imports: Json -> list/List (String, String) -> list/List LoadedInterface -> Result String Json
 imports names produced interfaces = case names of
   JArr (JStr name) rest -> case (lookup-hash name produced interfaces, imports rest produced interfaces) of
     (Ok hash, Ok more) -> Ok (insert-row "module" (JObj "module" (JStr name) (JObj "iface_hash" (JStr hash) JObjEnd)) more)
@@ -165,23 +170,23 @@ imports names produced interfaces = case names of
     (other, Err error) -> Err error
   JArrEnd -> Ok JArrEnd
   other -> Err "module has no retained dependency list"
-nominal-owners: Json -> List String
+nominal-owners: Json -> list/List String
 nominal-owners rows = case rows of
   JArr row rest -> (nominal-owner (text (field "identity" row))) : (nominal-owners rest)
   other -> []
-resolved-owners: Json -> List String
+resolved-owners: Json -> list/List String
 resolved-owners rows = case rows of
   JArr row rest -> nominal-owners (field "nominals" (field "resolved" row)) <> resolved-owners rest
   other -> []
-constructor-owners: Json -> List String
+constructor-owners: Json -> list/List String
 constructor-owners types = case types of
   JArr row rest -> resolved-owners (field "ctors" row) <> constructor-owners rest
   other -> []
-signature-owners: Json -> List String
+signature-owners: Json -> list/List String
 signature-owners signatures = case signatures of
   JArr row rest -> (nominal-owner (text (field "identity" row))) : (resolved-owners (field "methods" row) <> signature-owners rest)
   other -> []
-add-import-owners: String -> List String -> Json -> Json
+add-import-owners: String -> list/List String -> Json -> Json
 add-import-owners home owners names = foldl (\acc owner -> if home == owner || has-symbol owner acc then acc else JArr (JStr owner) acc) names owners
 -- The interface itself may retain a defining nominal reached through an
 -- imported signature. Record the direct checked dependency even when the
@@ -189,7 +194,7 @@ add-import-owners home owners names = foldl (\acc owner -> if home == owner || h
 checked-imports: String -> Json -> Json -> Json -> Json -> Json -> Json
 checked-imports home names values types signatures instances = add-import-owners home
   (resolved-owners values <> constructor-owners types <> signature-owners signatures <> resolved-owners instances) names
-source-primitives: Json -> List Json -> Json
+source-primitives: Json -> list/List Json -> Json
 source-primitives context rows = strings (filter-map (\row -> if text (field "category" row) == "intrinsic" && has-symbol (text (field "binding" row)) (field "declarations" context) then Some (text (field "identity" row)) else None) rows)
 intrinsic-empty-result: Json
 intrinsic-empty-result = JObj "type" (JStr "") (JObj "class" (JStr "unit") (JObj "role" (JStr "value")
@@ -198,13 +203,13 @@ intrinsic-empty-result = JObj "type" (JStr "") (JObj "class" (JStr "unit") (JObj
 -- | Serialize a checked canonical intrinsic descriptor without accepting an executable body.
 intrinsic-foreign-row: String -> Json -> Json
 intrinsic-foreign-row local row = JObj "symbol" (JStr local) (JObj "abi" (JStr "ccall") (JObj "external" (field "identity" row) (JObj "type" (field "scheme" row) (JObj "effects" (JStr "") (JObj "notes" (JStr "") (JObj "kind" (JStr "intrinsic") (JObj "params" (JArrEnd) (JObj "result" (intrinsic-empty-result) (JObj "deallocator" (JStr "") (JObjEnd))))))))))
-source-intrinsic-foreign: Json -> List Json -> Json
+source-intrinsic-foreign: Json -> list/List Json -> Json
 source-intrinsic-foreign context rows = foldr (\row more ->
-    if not (text (field "category" row) == "intrinsic" && has-symbol (text (field "binding" row)) (field "declarations" context)
+    if bool/not (text (field "category" row) == "intrinsic" && has-symbol (text (field "binding" row)) (field "declarations" context)
       && ((case array-plan (text (field "identity" row)) of Some plan -> True; None -> False)
         || (case mvar-plan (text (field "identity" row)) of Some plan -> True; None -> False))) then more else
     (case export-global (text (field "binding" row)) of
-      Ok identity -> (case foreign-drop-prefix (unpack (string-concat (text (field "module" context)) ".")) (unpack identity) of
+      Ok identity -> (case foreign-drop-prefix (unpack (string/concat (text (field "module" context)) ".")) (unpack identity) of
         Some local -> insert-row "symbol" (intrinsic-foreign-row (pack local) row) more
         None -> more)
       Err error -> more)) JArrEnd rows
@@ -224,16 +229,16 @@ source-scalar-foreign owner binding = case checked-intrinsic-symbol binding of
     None -> Ok None
     Some operation -> case export-global (checked-name binding) of
       Err error -> Err error
-      Ok identity -> case foreign-drop-prefix (unpack (string-concat owner ".")) (unpack identity) of
+      Ok identity -> case foreign-drop-prefix (unpack (string/concat owner ".")) (unpack identity) of
         None -> Ok None
-        Some local -> if not (scalar-promise-matches (Span 0 0 1 1) operation (checked-scheme binding)) then
+        Some local -> if bool/not (scalar-promise-matches (Span 0 0 1 1) operation (checked-scheme binding)) then
           Err "scalar intrinsic export disagrees with its checked canonical nominal scheme"
           else (case export-scheme (checked-scheme binding) of
             Err error -> Err error
             Ok scheme -> Ok (Some (intrinsic-foreign-row (pack local)
               (JObj "identity" (JStr symbol) (JObj "scheme" (JStr scheme) JObjEnd)))))
 -- | Retain checked C and scalar intrinsic descriptors under their actual defining module.
-source-foreign-rows: String -> List CheckedBinding -> Json -> Result String Json
+source-foreign-rows: String -> list/List CheckedBinding -> Json -> Result String Json
 source-foreign-rows owner bindings rows = case bindings of
   [] -> Ok rows
   binding : rest -> case checked-c-export binding of
@@ -246,10 +251,10 @@ source-foreign-rows owner bindings rows = case bindings of
       Some plan | (case foreign-primitive-assumptions plan of Some checked -> True; None -> False) ->
         source-foreign-rows owner rest rows
       Some plan -> source-foreign-row owner rest rows (checked-name binding) plan False)
-source-foreign-row: String -> List CheckedBinding -> Json -> String -> ForeignPlan -> Bool -> Result String Json
+source-foreign-row: String -> list/List CheckedBinding -> Json -> String -> ForeignPlan -> Bool -> Result String Json
 source-foreign-row owner rest rows name plan exporting = case export-global name of
   Err error -> Err error
-  Ok identity -> case foreign-drop-prefix (unpack (string-concat owner ".")) (unpack identity) of
+  Ok identity -> case foreign-drop-prefix (unpack (string/concat owner ".")) (unpack identity) of
     None -> source-foreign-rows owner rest rows
     Some local -> (case foreign-document (pack local) plan of
       Err error -> Err error
@@ -259,14 +264,14 @@ foreign-assumptions: Json -> Json
 foreign-assumptions rows = case rows of
   JArr row rest -> if text (field "kind" row) == "import" then insert-string (text (field "external" row)) (foreign-assumptions rest) else foreign-assumptions rest
   other -> JArrEnd
-rewrite-assumptions: Json -> List (String, String) -> Json
+rewrite-assumptions: Json -> list/List (String, String) -> Json
 rewrite-assumptions context rows = strings (filter-map (\(name, identity) -> if has-symbol name (field "declarations" context) then Some identity else None) rows)
-proof-todo-assumptions: Json -> List (String, String) -> Json -> Json
+proof-todo-assumptions: Json -> list/List (String, String) -> Json -> Json
 proof-todo-assumptions context rows acc = foldr (\(mod-name, entry) more ->
     if mod-name == text (field "module" context) then insert-string entry more else more) acc rows
-primitive-trust-rows: List String -> Json -> Json
+primitive-trust-rows: list/List String -> Json -> Json
 primitive-trust-rows trust rows = foldl (\acc identity -> insert-string identity acc) rows trust
-source-primitive-assumptions: Json -> List CheckedBinding -> Json -> Json -> (Json, Json)
+source-primitive-assumptions: Json -> list/List CheckedBinding -> Json -> Json -> (Json, Json)
 source-primitive-assumptions context bindings primitives trust = case bindings of
   [] -> (primitives, trust)
   binding : rest -> case checked-foreign-plan binding of
@@ -287,12 +292,12 @@ interface-assumptions context typed rows = case source-primitive-assumptions con
   (proof-todo-assumptions context (elaboration-repr-assumptions typed) (proof-todo-assumptions context (elaboration-proof-todos typed) (rewrite-assumptions context (elaboration-rewrite-assumptions typed)))) of
     (primitives, trust) -> assumptions primitives rows trust
 law-order: Json -> String
-law-order row = string-concat-all [text (field "instance" row), "\n", text (field "class" row), "\n", text (field "law" row)]
+law-order row = concat-all [text (field "instance" row), "\n", text (field "class" row), "\n", text (field "law" row)]
 insert-law: Json -> Json -> Json
 insert-law row rows = case rows of
-  JArr first rest -> if string-compare (law-order row) (law-order first) < 0 then JArr row rows else JArr first (insert-law row rest)
+  JArr first rest -> if string/compare (law-order row) (law-order first) < 0 then JArr row rows else JArr first (insert-law row rest)
   other -> JArr row JArrEnd
-law-observations: Json -> List (String, String, String, String) -> Result String Json
+law-observations: Json -> list/List (String, String, String, String) -> Result String Json
 law-observations context observations = case observations of
   [] -> Ok JArrEnd
   (subject, owner, law-name, status) : rest -> case law-observations context rest of
@@ -304,13 +309,13 @@ law-observations context observations = case observations of
         (Err error, other) -> Err error
         (other, Err error) -> Err error)
       else Ok rows
-promoted-ctor-present: String -> List PromotedCtorInfo -> Bool
+promoted-ctor-present: String -> list/List PromotedCtorInfo -> Bool
 promoted-ctor-present symbol infos =
   let canon = case export-global symbol of Ok id -> "ctor:" <> id; Err _ -> "ctor:" <> symbol in
   promoted-ctor-has canon infos
-promoted-ctor-has: String -> List PromotedCtorInfo -> Bool
+promoted-ctor-has: String -> list/List PromotedCtorInfo -> Bool
 promoted-ctor-has wanted infos = any (\info -> wanted == info.ctor-symbol) infos
-export-pdk-kind: Option TypeExpr -> Kind
+export-pdk-kind: Option ast/Expr -> Kind
 export-pdk-kind mk = case mk of
   Some (TName _ name) ->
     case name of
@@ -322,11 +327,11 @@ export-pdk-kind mk = case mk of
     "Effect" -> KEffect
     _ -> KType
   other -> KType
-export-params-kind: List TypeParam -> Kind -> Kind
+export-params-kind: list/List TypeParam -> Kind -> Kind
 export-params-kind ps ret = case ps of
   [] -> ret
   p : rest -> KFun (export-pdk-kind (p.kind)) (export-params-kind rest ret)
-decl-type-family-kind: String -> Nat -> List Decl -> Kind
+decl-type-family-kind: String -> Nat -> list/List Decl -> Kind
 decl-type-family-kind wanted arity ds = case ds of
   [] -> fallback-arity-kind arity
   (DTypeFamily _ name ps rkind _ _) : rest ->
@@ -335,11 +340,11 @@ decl-type-family-kind wanted arity ds = case ds of
   _ : rest -> decl-type-family-kind wanted arity rest
 fallback-arity-kind: Nat -> Kind
 fallback-arity-kind n = if n == 0 then KType else KFun KType (fallback-arity-kind (n - 1))
-nat-list-json: List Nat -> Json
-nat-list-json xs = case xs of [] -> JArrEnd; n : rest -> JArr (JNum (nat-to-int n)) (nat-list-json rest)
-type-list-json: List UType -> Json
+nat-list-json: list/List Nat -> Json
+nat-list-json xs = case xs of [] -> JArrEnd; n : rest -> JArr (JNum (to-int n)) (nat-list-json rest)
+type-list-json: list/List UType -> Json
 type-list-json xs = case xs of [] -> JArrEnd; t : rest -> JArr (carrier-tree t) (type-list-json rest)
-type-family-rules-json: List TypeFamilyRule -> Json
+type-family-rules-json: list/List TypeFamilyRule -> Json
 type-family-rules-json rules = case rules of
   [] -> JArrEnd
   r : rest ->
@@ -347,15 +352,15 @@ type-family-rules-json rules = case rules of
       (JObj "lhs" (carrier-tree (r.lhs))
         (JObj "rhs" (carrier-tree (r.rhs)) JObjEnd)))
       (type-family-rules-json rest)
-export-type-families-json: Json -> List Decl -> List TypeFamilyRuleSet -> Json
+export-type-families-json: Json -> list/List Decl -> list/List TypeFamilyRuleSet -> Json
 export-type-families-json context decls fams = foldr (\fs more ->
     let raw-name = fs.identity in
-    if has-symbol raw-name (field "declarations" context) || not (is-imported-symbol raw-name) then
+    if has-symbol raw-name (field "declarations" context) || bool/not (is-imported-symbol raw-name) then
       (case export-global raw-name of
         Ok identity ->
           let k = decl-type-family-kind raw-name (fs.arity) decls in
           JArr (JObj "identity" (JStr identity)
-            (JObj "arity" (JNum (nat-to-int (fs.arity)))
+            (JObj "arity" (JNum (to-int (fs.arity)))
               (JObj "closed" (JBool (fs.closed))
                 (JObj "kind" (kind-tree k)
                   (JObj "rules" (type-family-rules-json (fs.rules)) JObjEnd))))) more
@@ -363,18 +368,18 @@ export-type-families-json context decls fams = foldr (\fs more ->
     else more) JArrEnd fams
 is-imported-symbol: String -> Bool
 is-imported-symbol s = case unpack s of
-  a : b : _ -> char-code a == 105 && char-code b == 46
+  a : b : _ -> code a == 105 && code b == 46
   other -> False
-data-patterns-json: List (List UType) -> Json
+data-patterns-json: list/List (list/List UType) -> Json
 data-patterns-json pats = case pats of [] -> JArrEnd; p : rest -> JArr (type-list-json p) (data-patterns-json rest)
-export-data-families-json: Json -> List DataFamilyInfo -> Json
+export-data-families-json: Json -> list/List DataFamilyInfo -> Json
 export-data-families-json context dfs = foldr (\df more ->
     let raw-name = df.family-name in
-    if has-symbol raw-name (field "declarations" context) || not (is-imported-symbol raw-name) then
+    if has-symbol raw-name (field "declarations" context) || bool/not (is-imported-symbol raw-name) then
       (case export-global raw-name of
         Ok identity ->
           JArr (JObj "identity" (JStr identity)
-            (JObj "arity" (JNum (nat-to-int (list-length (df.family-params))))
+            (JObj "arity" (JNum (to-int (length-nat (df.family-params))))
               (JObj "patterns" (data-patterns-json (df.family-patterns)) JObjEnd))) more
         Err _ -> more)
     else more) JArrEnd dfs
@@ -392,33 +397,33 @@ pdk-json pdk = case pdk of
   PDKTuple elems -> JObj "tuple" (pdk-spine-json elems) JObjEnd
   PDKData name args -> JObj "data" (JObj "name" (JStr name) (JObj "args" (pdk-spine-json args) JObjEnd)) JObjEnd
   other -> JNull
-opt-pdk-list-json: List (Option PromotedDataKind) -> Json
+opt-pdk-list-json: list/List (Option PromotedDataKind) -> Json
 opt-pdk-list-json xs = case xs of
   [] -> JArrEnd
   None : rest -> JArr JNull (opt-pdk-list-json rest)
   (Some k) : rest -> JArr (pdk-json k) (opt-pdk-list-json rest)
-export-promoted-ctors-json: String -> List PromotedCtorInfo -> Json
+export-promoted-ctors-json: String -> list/List PromotedCtorInfo -> Json
 export-promoted-ctors-json mod-name infos = foldr (\info more ->
     if nominal-owner (info.ctor-parent) == mod-name then
       JArr (JObj "symbol" (JStr (info.ctor-symbol))
         (JObj "parent" (JStr (info.ctor-parent))
           (JObj "fields" (pdk-spine-json (info.ctor-fields)) JObjEnd))) more
     else more) JArrEnd infos
-export-data-param-kinds-json: Json -> List (String, List (Option PromotedDataKind)) -> Json
+export-data-param-kinds-json: Json -> list/List (String, list/List (Option PromotedDataKind)) -> Json
 export-data-param-kinds-json context entries = foldr (\(raw-name, pdks) more ->
-    if has-symbol raw-name (field "declarations" context) || not (is-imported-symbol raw-name) then
+    if has-symbol raw-name (field "declarations" context) || bool/not (is-imported-symbol raw-name) then
       (case export-global raw-name of
         Ok identity ->
           JArr (JObj "identity" (JStr identity)
             (JObj "param_kinds" (opt-pdk-list-json pdks) JObjEnd)) more
         Err _ -> more)
     else more) JArrEnd entries
-export-promoted-fns-json: String -> List PromotedFn -> Json
+export-promoted-fns-json: String -> list/List PromotedFn -> Json
 export-promoted-fns-json mod-name fns = foldr (\f more ->
     if nominal-owner (f.fn-identity) == mod-name then
       JArr (promoted-fn-json f) more
     else more) JArrEnd fns
-source-prim-proof-rows: Json -> List CheckedBinding -> Json -> Json
+source-prim-proof-rows: Json -> list/List CheckedBinding -> Json -> Json
 source-prim-proof-rows context bindings rows = foldl (\acc binding -> case checked-foreign-plan binding of
     Some plan -> (case foreign-primitive-proof plan of
       Some claim | has-symbol (checked-name binding) (field "declarations" context) ->
@@ -428,7 +433,7 @@ source-prim-proof-rows context bindings rows = foldl (\acc binding -> case check
 
 attach-optional-field: String -> Json -> Json -> Json
 attach-optional-field key val obj = case val of JArrEnd -> obj; other -> JObj key val obj
-document: Elaboration -> HashMap String DataLayout -> HashMap String (List String) -> Json -> String -> Json -> Json -> Json -> Json -> Json -> Json -> Json -> Json -> Json
+document: Elaboration -> HashMap String DataLayout -> HashMap String (list/List String) -> Json -> String -> Json -> Json -> Json -> Json -> Json -> Json -> Json -> Json -> Json
 document typed layout-index hints context source-hash dependencies values types signatures instances checked-assumptions foreign-rows laws =
   let mod-name = text (field "module" context) in
   let tf-rows = export-type-families-json context (elaboration-declarations typed) (elaboration-type-families typed) in
@@ -454,7 +459,7 @@ document typed layout-index hints context source-hash dependencies values types 
       hotpatch-rows = module-hotpatch-rows mod-name (elaboration-declarations typed)
   in attach-optional-field "hotpatch" hotpatch-rows
     (attach-optional-field "prim_proofs" pp-rows
-      (JObj "schema" (JNum (nat-to-int iface-schema-version)) (JObj "runtime_abi" (JNum runtime-abi-int)
+      (JObj "schema" (JNum (to-int iface-schema-version)) (JObj "runtime_abi" (JNum runtime-abi-int)
         (JObj "language" (JStr "draft-0.2+amendments") (JObj "compiler" (JStr "cinch-self-hosted")
           (JObj "module" (field "module" context) (JObj "source_hash" (JStr source-hash)
             (JObj "imports" dependencies (JObj "params" JArrEnd
@@ -464,42 +469,42 @@ document typed layout-index hints context source-hash dependencies values types 
                   (JObj "assumptions" checked-assumptions (JObj "assertions" assertion-rows
                     (JObj "contracts" contract-rows (JObj "must_use" JArrEnd (JObj "laws" laws
                       (JObj "upgrades" upgrade-rows (JObj "units" JArrEnd JObjEnd))))))))))))))))))
-collect-safety-hints-for: String -> List Decl -> List String -> List String
+collect-safety-hints-for: String -> list/List Decl -> list/List String -> list/List String
 collect-safety-hints-for wanted decls acc = case decls of
   [] -> acc
   (DInlineHint sp name (Ok h)) : rest ->
     if name == wanted && is-safety-fact-hint h then collect-safety-hints-for wanted rest (h : acc)
     else collect-safety-hints-for wanted rest acc
   other : rest -> collect-safety-hints-for wanted rest acc
-indexed-safety-hints: String -> HashMap String (List String) -> List String -> List String
+indexed-safety-hints: String -> HashMap String (list/List String) -> list/List String -> list/List String
 indexed-safety-hints wanted hints acc = case hash-map-lookup wanted hints of
   Some hs -> reverse hs <> acc
   None -> acc
-module-assertion-rows-indexed: String -> Json -> HashMap String (List String) -> Json
+module-assertion-rows-indexed: String -> Json -> HashMap String (list/List String) -> Json
 module-assertion-rows-indexed mod-name values hints =
   if hash-map-is-empty hints then JArrEnd else case values of
     JArr row rest ->
       let local = text (field "name" row)
           more = module-assertion-rows-indexed mod-name rest hints
-          qwanted = string-concat-all [mod-name, ".", local]
-          mwanted = string-concat-all ["m.", mod-name, ".", local]
+          qwanted = concat-all [mod-name, ".", local]
+          mwanted = concat-all ["m.", mod-name, ".", local]
           facts = indexed-safety-hints local hints (indexed-safety-hints qwanted hints (indexed-safety-hints mwanted hints []))
       in case facts of
         [] -> more
         _ -> insert-row "name" (JObj "facts" (sorted-strings (strings facts)) (JObj "name" (JStr local) JObjEnd)) more
     other -> JArrEnd
-module-assertion-rows: String -> Json -> List Decl -> Json
+module-assertion-rows: String -> Json -> list/List Decl -> Json
 module-assertion-rows mod-name values decls =
   module-assertion-rows-indexed mod-name values (identity-safety-hint-index decls hash-map-empty)
 temporal-display-identity: String -> String
 temporal-display-identity raw = case export-global raw of
   Ok identity -> identity
   Err _ -> raw
-module-contract-facts: String -> List TemporalRow -> Json
+module-contract-facts: String -> list/List TemporalRow -> Json
 module-contract-facts mod-name rows = foldr (\row more ->
     let def-id = temporal-display-identity row.row-definition in
     if (nominal-owner def-id) == mod-name then
-      let short = (case foreign-drop-prefix (unpack (string-concat mod-name ".")) (unpack def-id) of
+      let short = (case foreign-drop-prefix (unpack (string/concat mod-name ".")) (unpack def-id) of
             Some local -> pack local
             None -> def-id) in
       JArr (JObj "assumptions" (sorted-strings (strings row.row-assumptions))
@@ -510,7 +515,7 @@ module-contract-facts mod-name rows = foldr (\row more ->
 checked-temporal-rows: CheckedProgram -> Json
 checked-temporal-rows checked =
   JObj "contracts" (temporal-manifest-rows checked.elaboration.temporal) JObjEnd
-temporal-manifest-rows: List TemporalRow -> Json
+temporal-manifest-rows: list/List TemporalRow -> Json
 temporal-manifest-rows rows = foldr (\row more ->
     let def-id = temporal-display-identity row.row-definition in
     JArr (JObj "assumptions" (strings row.row-assumptions)
@@ -522,8 +527,8 @@ temporal-manifest-rows rows = foldr (\row more ->
 source-hash: Bytes -> Json -> Result String String
 source-hash source context = case (field "source_start" context, field "source_end" context) of
   (JNum begin, JNum end) -> if begin >= 0 && end >= begin then
-    (let lo = nat-from-int begin in let hi = nat-from-int end in
-      if hi <= bytes-len source then Ok (fnv-source-hash (bytes-slice source (nat-to-u64-clamped lo) (nat-to-u64-clamped hi))) else Err "module source span leaves input bytes")
+    (let lo = from-int begin in let hi = from-int end in
+      if hi <= bytes/len source then Ok (fnv-source-hash (bytes-slice source (nat-to-u64-clamped lo) (nat-to-u64-clamped hi))) else Err "module source span leaves input bytes")
     else Err "invalid module source span"
   other -> Err "module source span is missing"
 -- The contract identity of a document this producer wrote. The rule lives
@@ -537,43 +542,43 @@ source-hash source context = case (field "source_start" context, field "source_e
 interface-hash: Json -> String
 interface-hash doc = iface-hash-document doc
 
-build-manifest: String -> Json -> List LoadedInterface -> List (String, Json) -> Json
+build-manifest: String -> Json -> list/List LoadedInterface -> list/List (String, Json) -> Json
 build-manifest entry provider interfaces rows =
   let target-facts = JObj "triple" (field "target" provider)
         (JObj "word_size" (field "word_size" provider) (JObj "endian" (field "endian" provider) JObjEnd)) in
   build-profile-manifest entry target-facts interfaces rows
 
-build-profile-manifest: String -> Json -> List LoadedInterface -> List (String, Json) -> Json
+build-profile-manifest: String -> Json -> list/List LoadedInterface -> list/List (String, Json) -> Json
 build-profile-manifest entry target-facts interfaces rows = build-generated-manifest [] JArrEnd (JObj "contracts" JArrEnd JObjEnd) entry target-facts interfaces rows
 checked-primitive-rows: CheckedProgram -> Json
 checked-primitive-rows checked = primitive-rows (elaboration-bindings (checked.elaboration)) JArrEnd
-checked-proof-cache-entries: CheckedProgram -> List (String, String, String)
+checked-proof-cache-entries: CheckedProgram -> list/List (String, String, String)
 checked-proof-cache-entries checked = binding-proof-cache-entries (elaboration-bindings (checked.elaboration))
-binding-proof-cache-entries: List CheckedBinding -> List (String, String, String)
+binding-proof-cache-entries: list/List CheckedBinding -> list/List (String, String, String)
 binding-proof-cache-entries bindings = concat-map (\binding -> case checked-foreign-plan binding of
     Some plan -> foreign-primitive-cache-entries plan
     None -> []) bindings
-primitive-rows: List CheckedBinding -> Json -> Json
+primitive-rows: list/List CheckedBinding -> Json -> Json
 primitive-rows bindings rows = foldl (\acc binding -> case checked-foreign-plan binding of
     Some plan -> (case foreign-primitive-selection plan of
       Some selection -> (case export-global (checked-name binding) of
         Ok symbol -> let owner = nominal-owner symbol in
-          (case foreign-drop-prefix (unpack (string-concat owner ".")) (unpack symbol) of
+          (case foreign-drop-prefix (unpack (string/concat owner ".")) (unpack symbol) of
             Some local -> insert-row "identity" (JObj "module" (JStr owner) (JObj "name" (JStr (pack local)) selection)) acc
             None -> acc)
         Err message -> acc)
       None -> acc)
     None -> acc) rows bindings
-generated-modules: List (String, List String) -> Json
+generated-modules: list/List (String, list/List String) -> Json
 generated-modules reports = foldr (\(owner, names) more -> JObj owner (sort-list (sorted names [])) more) JObjEnd reports
 qualify-prim-proof-rows: String -> Json -> Json
 qualify-prim-proof-rows owner rows = case rows of
   JArr row rest ->
     let local = text (field "name" row)
-        qname = string-concat-all [owner, ".", local]
+        qname = concat-all [owner, ".", local]
     in JArr (JObj "module" (JStr owner) (JObj "qualified_name" (JStr qname) row)) (qualify-prim-proof-rows owner rest)
   other -> JArrEnd
-build-prim-proof-rows: List (String, String, Json) -> Json
+build-prim-proof-rows: list/List (String, String, Json) -> Json
 build-prim-proof-rows contracts = foldr (\(name, hash, doc) more -> append (qualify-prim-proof-rows name (field "prim_proofs" doc)) more) JArrEnd contracts
 expand-safety-fact-list: String -> Json -> Json
 expand-safety-fact-list def-name facts = case facts of
@@ -588,19 +593,19 @@ qualify-safety-assertion-rows: String -> Json -> Json
 qualify-safety-assertion-rows owner rows = case rows of
   JArr row rest ->
     let local = text (field "name" row)
-        qname = string-concat-all [owner, ".", local]
+        qname = concat-all [owner, ".", local]
     in append (expand-safety-fact-list qname (field "facts" row)) (qualify-safety-assertion-rows owner rest)
   other -> JArrEnd
-build-safety-assertion-rows: List (String, String, Json) -> Json
+build-safety-assertion-rows: list/List (String, String, Json) -> Json
 build-safety-assertion-rows contracts = foldr (\(name, hash, doc) more -> append (qualify-safety-assertion-rows name (field "assertions" doc)) more) JArrEnd contracts
 attach-optional-safety: Json -> Json -> Json
 attach-optional-safety rows obj = case rows of
   JArrEnd -> obj
   other -> JObj "safety" (JObj "assertions" rows (JObj "jpl" JNull JObjEnd)) obj
-build-generated-manifest: List (String, List String) -> Json -> Json -> String -> Json -> List LoadedInterface -> List (String, Json) -> Json
+build-generated-manifest: list/List (String, list/List String) -> Json -> Json -> String -> Json -> list/List LoadedInterface -> list/List (String, Json) -> Json
 build-generated-manifest generated primitives temporal entry target-facts interfaces rows =
   build-generated-manifest-hashed generated primitives temporal entry target-facts interfaces (source-build-contracts rows)
-build-generated-manifest-hashed: List (String, List String) -> Json -> Json -> String -> Json -> List LoadedInterface -> List (String, String, Json) -> Json
+build-generated-manifest-hashed: list/List (String, list/List String) -> Json -> Json -> String -> Json -> list/List LoadedInterface -> list/List (String, String, Json) -> Json
 build-generated-manifest-hashed generated primitives temporal entry target-facts interfaces source-rows =
   let contracts = source-rows <> admitted-build-contracts interfaces in
   let trust = JObj "primitives" (build-assumptions "primitives" contracts)
@@ -614,25 +619,25 @@ build-generated-manifest-hashed generated primitives temporal entry target-facts
         (JObj "prims" primitives (JObj "generated" (generated-modules generated) (JObj "modules" (sort-rows "module" (build-module-rows contracts))
           (JObj "assumptions" trust (JObj "laws" (build-law-rows contracts) (JObj "temporal" temporal (JObj "target" target-facts JObjEnd))))))))))
 
-specialization-site-rows: List (String, String) -> Json
+specialization-site-rows: list/List (String, String) -> Json
 specialization-site-rows sites = foldr (\(unit, kind) more -> JArr (JObj "kind" (JStr kind) (JObj "unit" (JStr unit) JObjEnd)) more) JArrEnd sites
 
-attach-specialization-sites: List (String, String) -> Json -> Json
+attach-specialization-sites: list/List (String, String) -> Json -> Json
 attach-specialization-sites sites obj = case sites of
   [] -> obj
   _ : _ -> JObj "specialization" (JObj "sites" (specialization-site-rows sites) JObjEnd) obj
 
-source-build-contracts: List (String, Json) -> List (String, String, Json)
+source-build-contracts: list/List (String, Json) -> list/List (String, String, Json)
 source-build-contracts rows = map (\(name, doc) -> (name, interface-hash doc, doc)) rows
-admitted-build-contracts: List LoadedInterface -> List (String, String, Json)
+admitted-build-contracts: list/List LoadedInterface -> list/List (String, String, Json)
 admitted-build-contracts interfaces = map (\first -> ((first: LoadedInterface).name, first.hash, first.doc)) interfaces
-build-module-rows: List (String, String, Json) -> Json
+build-module-rows: list/List (String, String, Json) -> Json
 build-module-rows contracts = foldr (\(name, hash, doc) more -> JArr (JObj "module" (JStr name) (JObj "iface_hash" (JStr hash) JObjEnd)) more) JArrEnd contracts
-build-assumptions: String -> List (String, String, Json) -> Json
+build-assumptions: String -> list/List (String, String, Json) -> Json
 build-assumptions key contracts = sorted-strings (build-assumption-rows key contracts)
-build-assumption-rows: String -> List (String, String, Json) -> Json
+build-assumption-rows: String -> list/List (String, String, Json) -> Json
 build-assumption-rows key contracts = foldr (\(name, hash, doc) more -> append (field key (field "assumptions" doc)) more) JArrEnd contracts
-build-law-rows: List (String, String, Json) -> Json
+build-law-rows: list/List (String, String, Json) -> Json
 build-law-rows contracts = foldr (\(name, hash, doc) more -> append (field "laws" doc) more) JArrEnd contracts
 
 data ExportTask = {
@@ -640,10 +645,10 @@ data ExportTask = {
   name: String,
   context: Json,
   hash: String,
-  deps: List String,
+  deps: list/List String,
 
 }
-context-import-names: Json -> List String
+context-import-names: Json -> list/List String
 context-import-names rows = case rows of
   JArr row rest -> case row of
     JStr name -> name : (context-import-names rest)
@@ -652,26 +657,26 @@ context-import-names rows = case rows of
       other2 -> context-import-names rest
   other -> []
 
-prepare-export-tasks: Bytes -> Nat -> List Json -> List ExportTask -> Result String (List ExportTask)
+prepare-export-tasks: Bytes -> Nat -> list/List Json -> list/List ExportTask -> Result String (list/List ExportTask)
 prepare-export-tasks source position contexts backwards =
-  case fold-m (\(pos, acc) context -> case field "module" context of
+  case foldl-monadic (\(pos, acc) context -> case field "module" context of
       JStr name -> case source-hash source context of
-        Err error -> Err (string-concat-all [name, ": ", error])
+        Err error -> Err (concat-all [name, ": ", error])
         Ok hash -> Ok (pos + 1, (ExportTask pos name context hash (context-import-names (field "imports" context))) : acc)
       other -> Ok (pos, acc)) (position, backwards) contexts of
     Err error -> Err error
     Ok (final-position, final-backwards) -> Ok (reverse final-backwards)
 
-export-task-names: List ExportTask -> HashMap String Nat -> HashMap String Nat
+export-task-names: list/List ExportTask -> HashMap String Nat -> HashMap String Nat
 export-task-names tasks known = foldl (\acc task -> case task of
     ExportTask position name context hash deps -> hash-map-insert name 0 acc) known tasks
 
-task-deps-ready: List String -> HashMap String Nat -> HashMap String Nat -> Bool
+task-deps-ready: list/List String -> HashMap String Nat -> HashMap String Nat -> Bool
 task-deps-ready deps local produced = all (\dep -> case hash-map-lookup dep local of
     Some known -> (case hash-map-lookup dep produced of Some done -> True; None -> False)
     None -> True) deps
 
-split-export-wave: List ExportTask -> HashMap String Nat -> HashMap String Nat -> List ExportTask -> List ExportTask -> (List ExportTask, List ExportTask)
+split-export-wave: list/List ExportTask -> HashMap String Nat -> HashMap String Nat -> list/List ExportTask -> list/List ExportTask -> (list/List ExportTask, list/List ExportTask)
 split-export-wave tasks local produced ready waiting =
   let (more-ready, more-waiting) = partition (\task -> case task of
         ExportTask position name context hash deps -> task-deps-ready deps local produced) tasks in
@@ -679,12 +684,12 @@ split-export-wave tasks local produced ready waiting =
 
 -- One module-local compile-time table, independent of the public source
 -- namespace. Imported tables are retained in their own defining artifacts.
-source-mutator: String -> List Decl -> Bool
+source-mutator: String -> list/List Decl -> Bool
 source-mutator name declarations = case declarations of
   [] -> False
   (DMutateAttr sp symbol (Ok (MkMutateAttrSpec MutatePluginKind []))) : rest -> symbol == name || source-mutator name rest
   other : rest -> source-mutator name rest
-home-native-declarations: String -> List Decl -> List Decl
+home-native-declarations: String -> list/List Decl -> list/List Decl
 home-native-declarations home declarations = case declarations of
   [] -> []
   declaration : rest ->
@@ -699,7 +704,7 @@ is-mutator-symbol: String -> ExportIndex -> Bool
 is-mutator-symbol name index = case hash-map-lookup name (index.mutator-symbols) of
   Some _ -> True
   None -> False
-native-module-table: Elaboration -> ExportIndex -> List LoadedInterface -> String -> String -> Result String Json
+native-module-table: Elaboration -> ExportIndex -> list/List LoadedInterface -> String -> String -> Result String Json
 native-module-table typed index interfaces home hash =
   case hash-map-lookup home (index.native-decls) of
     None -> Ok JNull
@@ -713,7 +718,7 @@ native-module-table typed index interfaces home hash =
           other -> Ok (JObj "schema" (JNum 1) (JObj "module" (JStr home)
             (JObj "source_hash" (JStr hash) (JObj "declarations" (native-sort-declarations declarations)
               (JObj "bindings" (sort-rows "identity" bindings) (JObj "unsupported" (sorted-strings unsupported) JObjEnd))))))
-native-declaration-rows: Elaboration -> ExportIndex -> (String -> Option String) -> List LoadedInterface -> String -> List Decl -> Result String (Json, Json, Json)
+native-declaration-rows: Elaboration -> ExportIndex -> (String -> Option String) -> list/List LoadedInterface -> String -> list/List Decl -> Result String (Json, Json, Json)
 native-declaration-rows typed index globals interfaces home declarations = case declarations of
   [] -> Ok (JArrEnd, JArrEnd, JArrEnd)
   declaration : rest -> case native-declaration-rows typed index globals interfaces home rest of
@@ -732,7 +737,7 @@ native-declaration-rows typed index globals interfaces home declarations = case 
                 other -> Ok (more, bindings, unsupported))
             Some syntax -> (case declaration of
               DFun sp name clauses -> case (indexed-binding name index, hash-map-lookup name (index.core-defs)) of
-                (Some binding, Some definition) -> if not (scheme-equivalent (definition.scheme) (checked-scheme binding)) then
+                (Some binding, Some definition) -> if bool/not (scheme-equivalent (definition.scheme) (checked-scheme binding)) then
                   Err ("portable native body lacks its checked defining scheme: " <> identity)
                   else (case resolved-value-scheme typed interfaces (index.references) name (checked-scheme binding) of
                     Err error -> if is-mutator-symbol name index then Err error
@@ -745,11 +750,11 @@ native-declaration-rows typed index globals interfaces home declarations = case 
                 other -> if is-mutator-symbol name index then Err ("native mutator has no checked defining body: " <> identity)
                   else Ok (more, bindings, JArr (JStr identity) unsupported)
               other -> Ok (JArr syntax more, bindings, unsupported))
-export-one-task: Elaboration -> ExportIndex -> List LoadedInterface -> List (String, String) -> ExportTask -> Result String (Nat, String, Json, String)
+export-one-task: Elaboration -> ExportIndex -> list/List LoadedInterface -> list/List (String, String) -> ExportTask -> Result String (Nat, String, Json, String)
 export-one-task typed index interfaces produced task = case task of
   ExportTask position name context hash deps ->
     case exports typed index interfaces (field "exports" context) (field "exports" context) of
-      Err error -> Err (string-concat-all [name, ": ", error])
+      Err error -> Err (concat-all [name, ": ", error])
       Ok (values, types) -> case instance-rows typed interfaces (index.references) context (index.guarded) (elaboration-instances typed) of
         Err error -> Err error
         Ok instances -> case signature-rows typed interfaces index (field "exports" context) (JArr values (JArr instances JArrEnd)) types (elaboration-classes typed) of
@@ -757,7 +762,7 @@ export-one-task typed index interfaces produced task = case task of
           Ok signatures -> case (imports (checked-imports name (field "imports" context) values types signatures instances) produced interfaces,
             source-foreign-rows name (elaboration-bindings typed) (source-intrinsic-foreign context (typed.contexts)),
             law-observations context (elaboration-law-observations typed)) of
-            (Err error, other, more) -> Err (string-concat-all [name, ": ", error])
+            (Err error, other, more) -> Err (concat-all [name, ": ", error])
             (other, Err error, more) -> Err error
             (other, more, Err error) -> Err error
             (Ok dependencies, Ok foreign-rows, Ok laws) ->
@@ -770,7 +775,7 @@ export-one-task typed index interfaces produced task = case task of
                         other -> set-field "exports" (set-field "native_module" native (field "exports" original)) original in
                   Ok (position, name, doc, interface-hash doc)
 
-collect-wave-outputs: List (Result String (Nat, String, Json, String)) -> List (String, String) -> HashMap String Nat -> HashMap String (String, Json) -> Result String (List (String, String), HashMap String Nat, HashMap String (String, Json))
+collect-wave-outputs: list/List (Result String (Nat, String, Json, String)) -> list/List (String, String) -> HashMap String Nat -> HashMap String (String, Json) -> Result String (list/List (String, String), HashMap String Nat, HashMap String (String, Json))
 collect-wave-outputs results produced done-set outputs = case results of
   [] -> Ok (produced, done-set, outputs)
   item : rest -> case item of
@@ -779,7 +784,7 @@ collect-wave-outputs results produced done-set outputs = case results of
       collect-wave-outputs rest ((name, hash) : produced) (hash-map-insert name 0 done-set) (hash-map-insert name (hash, doc) outputs)
 
 #[diverges]
-export-waves: Elaboration -> ExportIndex -> List LoadedInterface -> HashMap String Nat -> List (String, String) -> HashMap String Nat -> HashMap String (String, Json) -> List ExportTask -> Result String (HashMap String (String, Json))
+export-waves: Elaboration -> ExportIndex -> list/List LoadedInterface -> HashMap String Nat -> list/List (String, String) -> HashMap String Nat -> HashMap String (String, Json) -> list/List ExportTask -> Result String (HashMap String (String, Json))
 export-waves typed index interfaces local produced done-set outputs remaining = case remaining of
   [] -> Ok outputs
   first : rest ->
@@ -795,14 +800,14 @@ export-waves typed index interfaces local produced done-set outputs remaining = 
       Ok (more-produced, more-done, more-outputs) ->
         export-waves typed index interfaces local more-produced more-done more-outputs next-remaining
 
-ordered-export-outputs-hashed: List ExportTask -> HashMap String (String, Json) -> List (String, String, Json) -> List (String, String, Json)
+ordered-export-outputs-hashed: list/List ExportTask -> HashMap String (String, Json) -> list/List (String, String, Json) -> list/List (String, String, Json)
 ordered-export-outputs-hashed tasks outputs backwards =
   reverse backwards <> filter-map (\task -> case task of
     ExportTask position name context hash deps -> case hash-map-lookup name outputs of
       Some (h, doc) -> Some (name, h, doc)
       None -> None) tasks
 
-export-loop-hashed: Elaboration -> ExportIndex -> List LoadedInterface -> Bytes -> List (String, String) -> List Json -> Result String (List (String, String, Json))
+export-loop-hashed: Elaboration -> ExportIndex -> list/List LoadedInterface -> Bytes -> list/List (String, String) -> list/List Json -> Result String (list/List (String, String, Json))
 export-loop-hashed typed index interfaces source produced contexts =
   case prepare-export-tasks source 0 contexts [] of
     Err error -> Err error
@@ -812,63 +817,63 @@ export-loop-hashed typed index interfaces source produced contexts =
         Err error -> Err error
         Ok outputs -> Ok (ordered-export-outputs-hashed tasks outputs [])
 
-export-loop: Elaboration -> ExportIndex -> List LoadedInterface -> Bytes -> List (String, String) -> List Json -> Result String (List (String, Json))
+export-loop: Elaboration -> ExportIndex -> list/List LoadedInterface -> Bytes -> list/List (String, String) -> list/List Json -> Result String (list/List (String, Json))
 export-loop typed index interfaces source produced contexts =
   case export-loop-hashed typed index interfaces source produced contexts of
     Err error -> Err error
     Ok rows -> Ok (map (\row -> case row of (name, hash, doc) -> (name, doc)) rows)
 -- A direct task forwarder is callable from source. Its transfer
 -- obligations cannot travel through this interface schema.
-source-only-task-forwarders: List CoreDefinition -> List String
+source-only-task-forwarders: list/List CoreDefinition -> list/List String
 source-only-task-forwarders definitions = filter-map (\definition ->
   if task-forwarder-type (scheme-body ((definition: CoreDefinition).scheme)) && task-source-forwarder definition then Some (definition.name) else None) definitions
-interface-export-surface: List String -> Json -> Json
+interface-export-surface: list/List String -> Json -> Json
 interface-export-surface source-only rows = case rows of
   JArr row rest -> if elem (text (field "symbol" row)) source-only then interface-export-surface source-only rest
     else JArr row (interface-export-surface source-only rest)
   other -> rows
-interface-contexts: List String -> List Json -> List Json
+interface-contexts: list/List String -> list/List Json -> list/List Json
 interface-contexts source-only contexts = case source-only of
   [] -> contexts
   other -> map (\context -> set-field "exports" (interface-export-surface source-only (field "exports" context)) context) contexts
-export-interfaces: CheckedProgram -> List LoadedInterface -> Bytes -> Result String (List (String, Json))
+export-interfaces: CheckedProgram -> list/List LoadedInterface -> Bytes -> Result String (list/List (String, Json))
 export-interfaces = export-interfaces-for False False
-export-interfaces-aliased: CheckedProgram -> List LoadedInterface -> Bytes -> Result String (List (String, Json))
+export-interfaces-aliased: CheckedProgram -> list/List LoadedInterface -> Bytes -> Result String (list/List (String, Json))
 export-interfaces-aliased = export-interfaces-for False True
-export-interfaces-aliased-hashed: CheckedProgram -> List LoadedInterface -> Bytes -> Result String (List (String, String, Json))
+export-interfaces-aliased-hashed: CheckedProgram -> list/List LoadedInterface -> Bytes -> Result String (list/List (String, String, Json))
 export-interfaces-aliased-hashed = export-interfaces-for-hashed False True
 
 -- Source contracts carry the primitive's checked type and its assumptions.
 -- A library object must additionally supply a callable public worker.
-export-object-interfaces: CheckedProgram -> List LoadedInterface -> Bytes -> Result String (List (String, Json))
+export-object-interfaces: CheckedProgram -> list/List LoadedInterface -> Bytes -> Result String (list/List (String, Json))
 export-object-interfaces = export-interfaces-for True False
 
-erased-spec-symbols: List Module -> List String
+erased-spec-symbols: list/List Module -> list/List String
 erased-spec-symbols modules = concat-map (\m -> specification-names (module-decls m)) modules
 
-export-interfaces-for-hashed: Bool -> Bool -> CheckedProgram -> List LoadedInterface -> Bytes -> Result String (List (String, String, Json))
+export-interfaces-for-hashed: Bool -> Bool -> CheckedProgram -> list/List LoadedInterface -> Bytes -> Result String (list/List (String, String, Json))
 export-interfaces-for-hashed require-worker alias-display checked interfaces source = let typed = checked.elaboration in
   -- Definitions are selected from this same retained elaboration below. Replay
   -- its complete checked context once, not an empty world for each module.
   case elaboration-unrepresented-contract typed of
-   Some name -> Err (string-concat "portable native bodies lack their retained typed defining context: " name)
+   Some name -> Err (string/concat "portable native bodies lack their retained typed defining context: " name)
    None -> case unsupported-modules (checked.surface.modules) (typed.contexts) (elaboration-bindings typed) of
     Some message -> Err message
     None -> export-loop-hashed typed (export-index require-worker alias-display typed interfaces) interfaces source [] (interface-contexts (source-only-task-forwarders (elaboration-core typed) <> erased-spec-symbols (checked.surface.modules)) (typed.contexts))
-export-interfaces-for: Bool -> Bool -> CheckedProgram -> List LoadedInterface -> Bytes -> Result String (List (String, Json))
+export-interfaces-for: Bool -> Bool -> CheckedProgram -> list/List LoadedInterface -> Bytes -> Result String (list/List (String, Json))
 export-interfaces-for require-worker alias-display checked interfaces source =
   case export-interfaces-for-hashed require-worker alias-display checked interfaces source of
     Err error -> Err error
     Ok rows -> Ok (map (\row -> case row of (name, hash, doc) -> (name, doc)) rows)
-retained-intrinsic: String -> String -> List Json -> Bool
+retained-intrinsic: String -> String -> list/List Json -> Bool
 retained-intrinsic name identity rows = any (\row -> text (field "category" row) == "intrinsic" && text (field "binding" row) == name && text (field "identity" row) == identity) rows
-unsupported-modules: List Module -> List Json -> List CheckedBinding -> Option String
+unsupported-modules: list/List Module -> list/List Json -> list/List CheckedBinding -> Option String
 unsupported-modules modules contexts bindings = find-map (\m -> unsupported-declarations (module-decls m) contexts bindings) modules
-retained-c-export: String -> String -> List CheckedBinding -> Bool
+retained-c-export: String -> String -> list/List CheckedBinding -> Bool
 retained-c-export name symbol bindings = any (\binding -> case checked-c-export binding of
     Some (function, plan) | (name == function) && symbol == (plan.boundary).symbol -> True
     other -> False) bindings
-unsupported-declarations: List Decl -> List Json -> List CheckedBinding -> Option String
+unsupported-declarations: list/List Decl -> list/List Json -> list/List CheckedBinding -> Option String
 unsupported-declarations declarations contexts bindings = find-map (\declaration -> case declaration of
     DForeign sp direction abi symbol name syntax -> if (direction == "export" && retained-c-export name symbol bindings) || retained-intrinsic name symbol contexts || (case find-binding name bindings of Some binding -> (case checked-foreign-plan binding of Some plan -> True; None -> False); None -> False) then None else Some "foreign assumption interface production is incomplete"
     -- A private effect grants no public type/operation names. If a public
@@ -878,17 +883,17 @@ unsupported-declarations declarations contexts bindings = find-map (\declaration
 upgrade-type-text: UType -> String
 upgrade-type-text ty = case ty of
   UCon name _ -> diagnostic-member-name name
-  UApp f x -> string-concat-all [upgrade-type-text f, " ", upgrade-type-atom x]
+  UApp f x -> concat-all [upgrade-type-text f, " ", upgrade-type-atom x]
   other -> type-text ty
 
 #[diverges]
 upgrade-type-atom: UType -> String
 upgrade-type-atom ty = case ty of
   UCon name _ -> diagnostic-member-name name
-  UApp f x -> string-concat-all ["(", upgrade-type-text ty, ")"]
+  UApp f x -> concat-all ["(", upgrade-type-text ty, ")"]
   other -> type-text ty
 
-export-record-labels: String -> List Decl -> Option (List String)
+export-record-labels: String -> list/List Decl -> Option (list/List String)
 export-record-labels wanted decls = case decls of
   [] -> None
   (DRecord _ name _ fields) : rest ->
@@ -896,10 +901,10 @@ export-record-labels wanted decls = case decls of
     else export-record-labels wanted rest
   other : rest -> export-record-labels wanted rest
 
-export-field-names: List (String, TypeExpr) -> List String
+export-field-names: list/List (String, ast/Expr) -> list/List String
 export-field-names fields = map (\(n, _) -> n) fields
 
-export-data-fields: String -> List CoreData -> Option (List UType)
+export-data-fields: String -> list/List CoreData -> Option (list/List UType)
 export-data-fields wanted datas = case datas of
   [] -> None
   d : rest ->
@@ -909,24 +914,24 @@ export-data-fields wanted datas = case datas of
         [] -> None)
     else export-data-fields wanted rest
 
-export-record-fields: String -> List Decl -> List CoreData -> List (String, UType)
+export-record-fields: String -> list/List Decl -> list/List CoreData -> list/List (String, UType)
 export-record-fields wanted decls datas = case (export-record-labels wanted decls, export-data-fields wanted datas) of
   (Some ls, Some ts) -> zip ls ts
   other -> []
 
-export-added-fields: List (String, UType) -> List (String, UType) -> Json
+export-added-fields: list/List (String, UType) -> list/List (String, UType) -> Json
 export-added-fields old-fs new-fs = foldr (\(n, t) more ->
     case lookup n old-fs of
       Some _ -> more
       None -> insert-row "name" (JObj "name" (JStr n) (JObj "type" (JStr (upgrade-type-text t)) JObjEnd)) more) JArrEnd new-fs
 
-export-retyped-fields: List (String, UType) -> List (String, UType) -> List String
+export-retyped-fields: list/List (String, UType) -> list/List (String, UType) -> list/List String
 export-retyped-fields old-fs new-fs = filter-map (\(n, nt) ->
     case lookup n old-fs of
       Some ot -> if same-shape ot nt then None else Some n
       None -> None) new-fs
 
-export-removed-fields: List (String, UType) -> List (String, UType) -> List String
+export-removed-fields: list/List (String, UType) -> list/List (String, UType) -> list/List String
 export-removed-fields old-fs new-fs = filter-map (\(n, _) ->
     case lookup n new-fs of
       Some _ -> None
@@ -944,16 +949,16 @@ attach-opt-str key opt obj = case opt of
 
 attach-opt-nat: String -> Option Nat -> Json -> Json
 attach-opt-nat key opt obj = case opt of
-  Some n -> JObj key (JNum (nat-to-int n)) obj
+  Some n -> JObj key (JNum (to-int n)) obj
   None -> obj
 
 attach-opt-bool: String -> Bool -> Json -> Json
 attach-opt-bool key flag obj = if flag then JObj key (JBool True) obj else obj
 
-module-upgrade-rows: String -> List Decl -> List CoreData -> Json
+module-upgrade-rows: String -> list/List Decl -> list/List CoreData -> Json
 module-upgrade-rows mod-name decls datas = upgrade-rows-loop mod-name decls decls datas
 
-upgrade-rows-loop: String -> List Decl -> List Decl -> List CoreData -> Json
+upgrade-rows-loop: String -> list/List Decl -> list/List Decl -> list/List CoreData -> Json
 upgrade-rows-loop mod-name all-decls remaining datas = foldr (\d more -> case d of
     DUpgrade _ (MkUpgradeSyntax old-sym new-sym mig-opt rb-opt rel-opt strat-opt) ->
       if nominal-owner old-sym == mod-name || nominal-owner new-sym == mod-name then
@@ -979,7 +984,7 @@ upgrade-rows-loop mod-name all-decls remaining datas = foldr (\d more -> case d 
       else more
     other -> more) JArrEnd remaining
 
-module-hotpatch-rows: String -> List Decl -> Json
+module-hotpatch-rows: String -> list/List Decl -> Json
 module-hotpatch-rows mod-name decls = foldr (\d more -> case d of
     DHotpatch _ (Ok (MkHotpatchSpec kind name slot strat st-repr ver)) ->
       let belongs = if kind == "module" then name == mod-name else nominal-owner name == mod-name in

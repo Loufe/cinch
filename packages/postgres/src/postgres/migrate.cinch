@@ -16,22 +16,23 @@
 --      CHECK` without `NOT VALID` or PG19 `NOT ENFORCED`).
 --   4. `lint-n-plus-one` (`pg-n-plus-one`): Flags query execution inside loops/folds.
 
+import data/nat as nat
 import algebra/bits ((&), (|), (^), (<<), (>>))
 import algebra/semigroup ((<>))
 import category/applicative ((<*>))
 import category/functor ((<$>))
 import data/bool
 import data/bytes
-import data/int
+import data/int hiding (rem)
 import data/list
 import data/machine (
   u8-to-u64, wrapping-add-u64, wrapping-add-u8, wrapping-mul-u64,
   wrapping-sub-u8, wrapping-u64-to-i64, wrapping-u64-to-u8, wrapping-u64-to-u32
 )
-import data/nat (checked-nat-to-i64, saturating-sub)
-import data/option hiding (or-else)
+import data/nat (checked-to-i64, saturating-sub)
+import data/option hiding (or-else, from-list, map)
 import data/result (Result, Ok, Err)
-import data/string
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/io
 import effect/sql/backend (BackendError, ProtocolError, RowDecoder, decode-col)
 import effect/stm
@@ -85,15 +86,15 @@ data MigrationReport = {
 
 fnv64-bytes-loop: Bytes -> Nat -> U64 -> U64
 fnv64-bytes-loop bs idx h =
-  if idx >= bytes-len bs then h
+  if idx >= len bs then h
   else
     let
-      b = bytes-get-u8 bs idx
+      b = get-u8 bs idx
       h1 = wrapping-mul-u64 (h ^ u8-to-u64 b) 0x100000001B3
     in fnv64-bytes-loop bs (idx + 1) h1
 
 fnv64-str: String -> U64
-fnv64-str s = fnv64-bytes-loop (string-to-bytes s) 0 0xCBF29CE484222325
+fnv64-str s = fnv64-bytes-loop (to-bytes s) 0 0xCBF29CE484222325
 
 hex-u8: U64 -> U8
 hex-u8 nib =
@@ -106,15 +107,15 @@ hex16-loop w rem rev-acc =
   if rem == 0 then rev-acc
   else
     let
-      sh-i64 = case checked-nat-to-i64 ((saturating-sub rem 1) * 4) of { Some i -> i; None -> 0 }
+      sh-i64 = case nat/checked-to-i64 ((saturating-sub rem 1) * 4) of { Some i -> i; None -> 0 }
       sh = wrapping-u64-to-u32 (if 0 <= sh-i64 then (if sh-i64 == 0 then 0 else wrapping-mul-u64 (u8-to-u64 (wrapping-u64-to-u8 (if sh-i64 <= 60 then (case sh-i64 of { 4 -> 4; 8 -> 8; 12 -> 12; 16 -> 16; 20 -> 20; 24 -> 24; 28 -> 28; 32 -> 32; 36 -> 36; 40 -> 40; 44 -> 44; 48 -> 48; 52 -> 52; 56 -> 56; 60 -> 60; _ -> 0 }) else 0))) 1) else 0)
     in hex16-loop w (saturating-sub rem 1) (hex-u8 (w >> sh) : rev-acc)
 
 -- | Compute deterministic 16-hex-character FNV-1a checksum of `up-sql`.
 migration-checksum-hex: String -> String
 migration-checksum-hex up-sql =
-  let bs = bytes-from-u8s (reverse (hex16-loop (fnv64-str up-sql) 16 Nil)) in
-  case string-from-bytes bs of
+  let bs = from-u8s (reverse (hex16-loop (fnv64-str up-sql) 16 Nil)) in
+  case from-bytes bs of
     Some s -> s
     None -> "0000000000000000"
 
@@ -299,16 +300,16 @@ data PgLintFinding = {
 
 lower-str-loop: Bytes -> Nat -> List U8 -> List U8
 lower-str-loop bs idx rev-acc =
-  if idx >= bytes-len bs then rev-acc
+  if idx >= len bs then rev-acc
   else
     let
-      b = bytes-get-u8 bs idx
+      b = get-u8 bs idx
       lo = if b >= 65 && b <= 90 then wrapping-add-u8 b 32 else b
     in lower-str-loop bs (idx + 1) (lo : rev-acc)
 
 low-str: String -> String
 low-str s =
-  case string-from-bytes (bytes-from-u8s (reverse (lower-str-loop (string-to-bytes s) 0 Nil))) of
+  case from-bytes (from-u8s (reverse (lower-str-loop (to-bytes s) 0 Nil))) of
     Some out -> out
     None -> s
 

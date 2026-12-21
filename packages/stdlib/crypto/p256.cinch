@@ -11,15 +11,17 @@
 -- ECDH yields the shared point's x-coordinate. Crypto.Ecdsa signs and verifies
 -- over this module.
 
+import data/bool as bool
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
 import crypto/modinv
-import data/bytes
+import data/bytes hiding (set)
 import data/bytes/word
 import data/machine
-import data/nat
+import data/nat hiding (sub)
 import data/result
-import data/string
+import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, slice)
 import data/wide
 
 export P256Error, P256InvalidPrivateKey, P256InvalidPublicKey, P256InvalidScalar, p256-error-message
@@ -63,9 +65,9 @@ data P256PublicKey
 -- | Parse a 32-byte big-endian private key in [1, n - 1].
 p256-private-key: Bytes -> Result P256Error P256PrivateKey
 p256-private-key b =
-  if not (bytes-len b == 32) then Err P256InvalidPrivateKey
+  if bool/not (len b == 32) then Err P256InvalidPrivateKey
   else case raw-pair b 0 of
-    (lo, hi) -> if n-below lo hi && not (is-zero lo hi) then Ok (P256PrivateKey (sc-to-mont (sc-of lo hi)) (copy b) (bytes-new 0)) else Err P256InvalidPrivateKey
+    (lo, hi) -> if n-below lo hi && bool/not (is-zero lo hi) then Ok (P256PrivateKey (sc-to-mont (sc-of lo hi)) (copy b) (new 0)) else Err P256InvalidPrivateKey
 
 -- | The private key's 32 bytes.
 p256-private-key-bytes: P256PrivateKey -> Bytes
@@ -82,7 +84,7 @@ p256-private-scalar k = case k of P256PrivateKey s b _ -> P256Scalar s
 p256-private-key-precompute: P256PrivateKey -> P256PrivateKey
 p256-private-key-precompute k = case k of
   P256PrivateKey s b _ -> do
-    let table = bytes-new base-table-bytes
+    let table = new base-table-bytes
     fill-base-table table 0 (generator ())
     P256PrivateKey s b table
 
@@ -91,7 +93,7 @@ p256-base-mult-for: P256PrivateKey -> P256Scalar -> P256Point
 p256-base-mult-for k s = case k of
   P256PrivateKey _ _ table -> case s of
     P256Scalar v ->
-      if 88064 <= bytes-len-i64 table then case v * (sc-raw-one ()) of
+      if 88064 <= len-i64 table then case v * (sc-raw-one ()) of
         Sc k0 k1 k2 k3 -> P256Point (base-product table k0 k1 k2 k3)
       else P256Point (base-mult (sc-to-bytes v))
 
@@ -105,8 +107,8 @@ p256-public-key-of k = case k of
 -- | Parse a SEC 1 public key: 0x04 || x || y (65 bytes) or 0x02/0x03 || x (33 bytes); the point must be on the curve.
 p256-public-key: Bytes -> Result P256Error P256PublicKey
 p256-public-key b =
-  if bytes-len b == 65 && at b 0 == 4 then uncompressed-key b
-  else if bytes-len b == 33 && (at b 0 == 2 || at b 0 == 3) then compressed-key b
+  if len b == 65 && at b 0 == 4 then uncompressed-key b
+  else if len b == 33 && (at b 0 == 2 || at b 0 == 3) then compressed-key b
   else Err P256InvalidPublicKey
 
 -- The two parsers below test a coordinate's range and then load it, rather
@@ -125,14 +127,14 @@ uncompressed-key b =
 -- | 0x02 or 0x03 || x: y is the square root of x^3 - 3x + b with the encoded parity.
 compressed-key: Bytes -> Result P256Error P256PublicKey
 compressed-key b =
-  if not (field-in-range b 1) then Err P256InvalidPublicKey
+  if bool/not (field-in-range b 1) then Err P256InvalidPublicKey
   else
     let x = field-load b 1
         rhs = curve-rhs x
         y = fe-pow rhs (p-sqrt-exponent ())
-    in if not (fe-sq y == rhs) then Err P256InvalidPublicKey
+    in if bool/not (fe-sq y == rhs) then Err P256InvalidPublicKey
     else
-      let odd = nat-rem (at (fe-to-bytes y) 31) 2 == 1 in
+      let odd = rem (at (fe-to-bytes y) 31) 2 == 1 in
       Ok (P256PublicKey x (if odd == (at b 0 == 3) then y else (fe-zero ()) - y))
 
 -- | The uncompressed encoding (65 bytes).
@@ -142,7 +144,7 @@ p256-public-key-bytes k = case k of P256PublicKey x y -> concat3 (one 4) (fe-to-
 -- | The compressed encoding (33 bytes).
 p256-public-key-compressed: P256PublicKey -> Bytes
 p256-public-key-compressed k = case k of
-  P256PublicKey x y -> let yb = fe-to-bytes y in concat3 (one (if nat-rem (at yb 31) 2 == 1 then (3: Nat) else 2)) (fe-to-bytes x) (bytes-new 0)
+  P256PublicKey x y -> let yb = fe-to-bytes y in concat3 (one (if rem (at yb 31) 2 == 1 then (3: Nat) else 2)) (fe-to-bytes x) (new 0)
 
 -- | The affine coordinates as 32-byte big-endian values.
 p256-public-key-coordinates: P256PublicKey -> (Bytes, Bytes)
@@ -177,13 +179,13 @@ data P256Scalar
 
 -- | Parse a 32-byte big-endian scalar below n.
 p256-scalar: Bytes -> Result P256Error P256Scalar
-p256-scalar b = if not (bytes-len b == 32) then Err P256InvalidScalar else case raw-pair b 0 of
+p256-scalar b = if bool/not (len b == 32) then Err P256InvalidScalar else case raw-pair b 0 of
   (lo, hi) -> if n-below lo hi then Ok (P256Scalar (sc-to-mont (sc-of lo hi))) else Err P256InvalidScalar
 
 -- | Interpret up to the first 32 bytes as a big-endian integer and reduce it modulo n (shorter inputs are left-padded).
 p256-scalar-reduce: Bytes -> P256Scalar
 p256-scalar-reduce b =
-  let padded = left-pad (if bytes-len b > 32 then slice b 0 32 else b) 32 in
+  let padded = left-pad (if len b > 32 then slice b 0 32 else b) 32 in
   case raw-pair padded 0 of (lo, hi) -> P256Scalar (sc-to-mont (n-reduce lo hi))
 
 -- | The scalar's 32-byte big-endian encoding.
@@ -274,7 +276,7 @@ instance FeMul: Mul Fe
 -- | Constant-time field equality modulo p.
 instance FeEq: Eq Fe
   (==) a b = fe-eq a b
-  (/=) a b = not (fe-eq a b)
+  (/=) a b = bool/not (fe-eq a b)
 
 -- | Zero.
 fe-zero: Unit -> Fe
@@ -734,14 +736,14 @@ store-table-point tbl idx pt = store-point-at tbl (idx * 96) pt
 -- | Store a projective point at a byte offset.
 store-point-at: Bytes -> Nat -> Point -> Unit
 store-point-at tbl off pt =
-  if off + 96 <= bytes-len tbl then case pt of
+  if off + 96 <= len tbl then case pt of
     Point (Fe x0-l x0-h x1-l x1-h) (Fe y0-l y0-h y1-l y1-h) (Fe z0-l z0-h z1-l z1-h) -> do
-      bytes-store-u128 tbl off (join64 x0-l x0-h)
-      bytes-store-u128 tbl (off + 16) (join64 x1-l x1-h)
-      bytes-store-u128 tbl (off + 32) (join64 y0-l y0-h)
-      bytes-store-u128 tbl (off + 48) (join64 y1-l y1-h)
-      bytes-store-u128 tbl (off + 64) (join64 z0-l z0-h)
-      bytes-store-u128 tbl (off + 80) (join64 z1-l z1-h)
+      store-u128 tbl off (join64 x0-l x0-h)
+      store-u128 tbl (off + 16) (join64 x1-l x1-h)
+      store-u128 tbl (off + 32) (join64 y0-l y0-h)
+      store-u128 tbl (off + 48) (join64 y1-l y1-h)
+      store-u128 tbl (off + 64) (join64 z0-l z0-h)
+      store-u128 tbl (off + 80) (join64 z1-l z1-h)
   else ()
 
 -- | Load a projective point from slot `idx` (0..15) of a 1536-byte flat window table.
@@ -751,11 +753,11 @@ load-table-point tbl idx = load-point-at tbl (idx * 96)
 -- | Load a projective point from a byte offset.
 load-point-at: Bytes -> Nat -> Point
 load-point-at tbl off =
-  if off + 96 <= bytes-len tbl then
+  if off + 96 <= len tbl then
     Point
-      (fe-of (bytes-load-u128 tbl off) (bytes-load-u128 tbl (off + 16)))
-      (fe-of (bytes-load-u128 tbl (off + 32)) (bytes-load-u128 tbl (off + 48)))
-      (fe-of (bytes-load-u128 tbl (off + 64)) (bytes-load-u128 tbl (off + 80)))
+      (fe-of (load-u128 tbl off) (load-u128 tbl (off + 16)))
+      (fe-of (load-u128 tbl (off + 32)) (load-u128 tbl (off + 48)))
+      (fe-of (load-u128 tbl (off + 64)) (load-u128 tbl (off + 80)))
   else (identity ())
 
 -- | Populate slots 0..15 of the flat window table with 0P .. 15P.
@@ -770,7 +772,7 @@ fill-multiples tbl p i cur =
 -- entry chosen by scanning all sixteen flat-buffer slots.
 point-mult: Bytes -> Point -> Point
 point-mult k p = do
-  let table = bytes-new 1536
+  let table = new 1536
   fill-multiples table p 0 (identity ())
   windows k table 0 (identity ())
 
@@ -779,8 +781,8 @@ windows: Bytes -> Bytes -> Nat -> Point -> Point
 windows k table i acc =
   if i >= 64 then acc
   else
-    let byte = at k (nat-div i 2)
-        nibble = if nat-rem i 2 == 0 then nat-div byte 16 else nat-rem byte 16
+    let byte = at k (div i 2)
+        nibble = if rem i 2 == 0 then div byte 16 else rem byte 16
         shifted = point-double (point-double (point-double (point-double acc)))
     in windows k table (i + 1) (point-add shifted (lookup-point table nibble 0 (identity ())))
 
@@ -808,16 +810,16 @@ fill-window table base twice i cur =
 -- | Store the affine coordinates of a point other than the identity at a byte offset.
 store-affine-at: Bytes -> Nat -> Point -> Unit
 store-affine-at table off pt =
-  if off + 64 <= bytes-len table then case pt of
+  if off + 64 <= len table then case pt of
     Point x y z ->
       let zi = fe-invert z in
       case x * zi of
         Fe x0 x1 x2 x3 -> case y * zi of
           Fe y0 y1 y2 y3 -> do
-            bytes-store-u128 table off (join64 x0 x1)
-            bytes-store-u128 table (off + 16) (join64 x2 x3)
-            bytes-store-u128 table (off + 32) (join64 y0 y1)
-            bytes-store-u128 table (off + 48) (join64 y2 y3)
+            store-u128 table off (join64 x0 x1)
+            store-u128 table (off + 16) (join64 x2 x3)
+            store-u128 table (off + 32) (join64 y0 y1)
+            store-u128 table (off + 48) (join64 y2 y3)
   else ()
 
 -- | Make k odd by adding the group order when k is even. For the resulting
@@ -825,7 +827,7 @@ store-affine-at table off pt =
 -- d into 2d - 63, and its last digit into 2d + 1. This represents s exactly:
 -- the adjustments telescope to 64^42 - 63 * (1 + ... + 64^41) = 1.
 -- Every digit is odd and nonzero, including for k = 0 (then s = n).
-base-product: (88064 <= bytes-len-i64 table) => (table: Bytes) -> U64 -> U64 -> U64 -> U64 -> Point
+base-product: (88064 <= len-i64 table) => (table: Bytes) -> U64 -> U64 -> U64 -> U64 -> Point
 base-product table k0 k1 k2 k3 =
   with (sub = WrappingSubU64) in
   let
@@ -846,7 +848,7 @@ base-product table k0 k1 k2 k3 =
 -- and their absolute values sum to at most 64^(w+1) - 1 < n for w < 42.
 -- Thus neither input is infinity and the two points cannot be equal or
 -- inverses. The last window, where this fails, uses complete addition.
-base-windows: (88064 <= bytes-len-i64 table) => U128 -> U128 -> (table: Bytes) -> I64 -> Point -> Point
+base-windows: (88064 <= len-i64 table) => U128 -> U128 -> (table: Bytes) -> I64 -> Point -> Point
 base-windows lo hi table w acc =
   if w >= 42 then acc
   else
@@ -875,9 +877,9 @@ mixed-add acc entry = case acc of
 -- slot d - 32. Read every slot in either case. Keep the bounds check and
 -- the straight-line scan together so LLVM can discharge all load checks.
 #[inline(never)]
-lookup-window: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> Point
+lookup-window: (88064 <= len-i64 table) => (table: Bytes) -> I64 -> I64 -> Point
 lookup-window table base digit =
-  if base < 0 || base > 86016 || bytes-len-i64 table < 88064 then identity ()
+  if base < 0 || base > 86016 || len-i64 table < 88064 then identity ()
   else
     let
       negative = wrapping-shr-i64 (wrapping-sub-i64 digit 32) 63
@@ -888,12 +890,12 @@ lookup-window table base digit =
 
 -- | Sixteen bytes of a selected slot, combined in two halves.
 #[inline(always)]
-scan-word: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> U128
+scan-word: (88064 <= len-i64 table) => (table: Bytes) -> I64 -> I64 -> U128
 scan-word table off slot =
   simd-u16x8-add (scan-half table off slot) (scan-half table (wrapping-add-i64 off 1024) (wrapping-sub-i64 slot 16))
 
 #[inline(always)]
-scan-half: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> U128
+scan-half: (88064 <= len-i64 table) => (table: Bytes) -> I64 -> I64 -> U128
 scan-half table off slot =
   simd-u16x8-add
     (simd-u16x8-add (scan-four table off slot 0) (scan-four table off slot 4))
@@ -901,14 +903,14 @@ scan-half table off slot =
 
 -- | Only one slot can contribute, so lane-wise sums equal bitwise OR.
 #[inline(always)]
-scan-four: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
+scan-four: (88064 <= len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
 scan-four table off slot i =
   simd-u16x8-add
     (simd-u16x8-add (pick table off slot i) (pick table off slot (wrapping-add-i64 i 1)))
     (simd-u16x8-add (pick table off slot (wrapping-add-i64 i 2)) (pick table off slot (wrapping-add-i64 i 3)))
 
 #[inline(always)]
-pick: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
+pick: (88064 <= len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
 pick table off slot i =
   simd-u16x8-mul (table-word table (wrapping-add-i64 off (wrapping-mul-i64 i 64))) (equal-lanes i slot)
 
@@ -917,9 +919,9 @@ pick table off slot i =
 -- whole scan instead of a length read per word: reading the length of a buffer
 -- that other threads can see costs an atomic reference count each time.
 #[inline(always)]
-table-word: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> U128
+table-word: (88064 <= len-i64 table) => (table: Bytes) -> I64 -> U128
 table-word table off =
-  if 0 <= off && off <= 88048 then bytes-load-u128-at table off else 0
+  if 0 <= off && off <= 88048 then load-u128-at table off else 0
 
 -- | One in each 16-bit lane when the indices match, otherwise zero. Scan
 -- indices lie in [-16,31], so the broadcast byte comparison is exact.
@@ -948,43 +950,43 @@ point-select flag a b = case a of
 
 -- | A byte or zero past the end.
 at: Bytes -> Nat -> Nat
-at b i = if i < bytes-len b then bytes-get b i else 0
+at b i = if i < len b then get b i else 0
 
 -- | One byte.
 one: Nat -> Bytes
 one v = do
-  let out = bytes-new 1
-  if v < 256 then bytes-set out 0 v else ()
+  let out = new 1
+  if v < 256 then bytes/set out 0 v else ()
   out
 
 -- | A fresh copy of b[x, y).
 slice: Bytes -> Nat -> Nat -> Bytes
 slice b x y = do
   let n = if x <= y then y - x else 0
-      out = bytes-new n
-  if x + n <= bytes-len b then bytes-copy-range out b 0 x n else ()
+      out = new n
+  if x + n <= len b then copy-range out b 0 x n else ()
   out
 
 -- | A fresh copy.
 copy: Bytes -> Bytes
-copy b = slice b 0 (bytes-len b)
+copy b = slice b 0 (len b)
 
 -- | Three buffers joined.
 concat3: Bytes -> Bytes -> Bytes -> Bytes
 concat3 a b c = do
-  let out = bytes-new (bytes-len a + bytes-len b + bytes-len c)
-  if bytes-len a <= bytes-len out then bytes-copy-range out a 0 0 (bytes-len a) else ()
-  if bytes-len a + bytes-len b <= bytes-len out then bytes-copy-range out b (bytes-len a) 0 (bytes-len b) else ()
-  if bytes-len a + bytes-len b + bytes-len c <= bytes-len out then bytes-copy-range out c (bytes-len a + bytes-len b) 0 (bytes-len c) else ()
+  let out = new (len a + len b + len c)
+  if len a <= len out then copy-range out a 0 0 (len a) else ()
+  if len a + len b <= len out then copy-range out b (len a) 0 (len b) else ()
+  if len a + len b + len c <= len out then copy-range out c (len a + len b) 0 (len c) else ()
   out
 
 -- | Left-pad with zeros to n bytes.
 left-pad: Bytes -> Nat -> Bytes
-left-pad b n = if bytes-len b >= n then b else concat3 (bytes-new (n - bytes-len b)) b (bytes-new 0)
+left-pad b n = if len b >= n then b else concat3 (new (n - len b)) b (new 0)
 
 -- | A big-endian 64-bit word.
 be64: Bytes -> Nat -> U64
-be64 b o = if o + 8 <= bytes-len b then swap-bytes-u64 (bytes-read-le64 b (nat-to-i64 o)) else 0
+be64 b o = if o + 8 <= len b then swap-bytes-u64 (bytes-read-le64 b (to-i64 o)) else 0
 
 -- | 32 big-endian bytes at an offset as low and high halves.
 raw-pair: Bytes -> Nat -> (U128, U128)
@@ -993,7 +995,7 @@ raw-pair b o = (join64 (be64 b (o + 24)) (be64 b (o + 16)), join64 (be64 b (o + 
 -- | Low and high halves as 32 big-endian bytes.
 pair-bytes: U128 -> U128 -> Bytes
 pair-bytes lo hi = do
-  let out = bytes-new 32
+  let out = new 32
   bytes-write-le64 out 0 (swap-bytes-u64 (high64 hi))
   bytes-write-le64 out 8 (swap-bytes-u64 (low64 hi))
   bytes-write-le64 out 16 (swap-bytes-u64 (high64 lo))
@@ -1007,8 +1009,8 @@ is-zero lo hi = (lo | hi) == 0
 -- | Bit i (0 is least significant) of a 256-bit value.
 bit-at: U128 -> U128 -> Nat -> Bool
 bit-at lo hi i =
-  if i < 128 then ((lo >> wrapping-i64-to-u32 (nat-to-i64 i)) & 1) /= 0
-  else if i < 256 then ((hi >> wrapping-i64-to-u32 (nat-to-i64 (i - 128))) & 1) /= 0
+  if i < 128 then ((lo >> wrapping-i64-to-u32 (to-i64 i)) & 1) /= 0
+  else if i < 256 then ((hi >> wrapping-i64-to-u32 (to-i64 (i - 128))) & 1) /= 0
   else False
 
 -- ---------------------------------------------------------------------

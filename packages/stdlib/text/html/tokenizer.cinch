@@ -2,14 +2,16 @@
 -- Ordinary text remains a source interval. The tree builder supplies the
 -- text mode and foreign-data-content state before requesting the next token.
 
-import data/bytes
+import data/bytes as bytes
+import data/bool as bool
+import data/bytes hiding (len)
 import data/bytes/utf8 (utf8-replace-invalid)
 import data/bytes-builder
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list, map, from)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide
 import text/html (Reference, html-token-reference-packed, html-reference-bytes)
 
@@ -54,7 +56,7 @@ data HtmlToken
 -- | Read an available byte or return zero at the boundary.
 #[inline(always)]
 byte: Bytes -> I64 -> U8
-byte input i = if 0 <= i && i < bytes-len-i64 input then bytes-get-u8-at input i else 0
+byte input i = if 0 <= i && i < len-i64 input then get-u8-at input i else 0
 
 -- | Advance by one when the caller is within the source.
 #[inline(always)]
@@ -79,23 +81,23 @@ alpha b = lt-u8 (wrapping-sub-u8 (bit-or-u8 b 32) 97) 26
 -- | Copy a source interval to fresh storage.
 html-slice: Bytes -> I64 -> I64 -> Bytes
 html-slice input from until =
-  if 0 <= from && from <= until && until <= bytes-len-i64 input then
-    let start = nat-from-i64 from in
-    let end = nat-from-i64 until in
-    if start <= end && end <= bytes-len input then
+  if 0 <= from && from <= until && until <= len-i64 input then
+    let start = from-i64 from in
+    let end = from-i64 until in
+    if start <= end && end <= bytes/len input then
       let size = end - start in
-      let out = bytes-new size in
-      let copied = bytes-copy-range out input 0 start size in out
-    else bytes-new 0
-  else bytes-new 0
+      let out = new size in
+      let copied = copy-range out input 0 start size in out
+    else new 0
+  else new 0
 
 -- | Interpret UTF-8 and replace invalid bytes with the replacement character.
 valid-text: Bytes -> String
-valid-text raw = case string-from-bytes raw of
+valid-text raw = case from-bytes raw of
   Some s -> s
-  None -> case string-from-bytes (utf8-replace-invalid raw) of
+  None -> case from-bytes (utf8-replace-invalid raw) of
     Some s -> s
-    None -> empty-string
+    None -> empty
 
 -- | Materialize a source span as UTF-8 text.
 html-text-span: Bytes -> I64 -> I64 -> String
@@ -104,17 +106,17 @@ html-text-span source from until = valid-text (html-slice source from until)
 -- | Fold freshly allocated name bytes in place.
 fold-name: Bytes -> I64 -> Unit
 fold-name b i =
-  if 0 <= i && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if 0 <= i && i < len-i64 b then
+    let c = get-u8-at b i in
     let value = lower c in
-    let wrote = if eq-u8 value c then () else bytes-set-u8-at b i value in
+    let wrote = if eq-u8 value c then () else set-u8-at b i value in
     fold-name b (next i)
   else ()
 
 -- | Fold ASCII capitals in a public name.
 html-ascii-lower: String -> String
 html-ascii-lower name =
-  let raw = string-to-bytes name in
+  let raw = to-bytes name in
   let folded = fold-name raw 0 in valid-text raw
 
 -- | Skip whitespace, leaving the first non-space byte in the source.
@@ -125,12 +127,12 @@ skip-space b i = if html-space (byte b i) then skip-space b (next i) else i
 -- | Find an ordinary text run using the Wireform four-byte SIMD filter.
 scan-data: Bytes -> I64 -> I64
 scan-data source i =
-  let len = bytes-len-i64 source in
+  let len = len-i64 source in
   if 16 <= len && 0 <= i && i <= wrapping-sub-i64 len 16 then
-    let n = nat-from-i64 len in
-    let at = nat-from-i64 i in
+    let n = from-i64 len in
+    let at = from-i64 i in
     if 16 <= n && at <= n - 16 then
-      let v = bytes-load-u128 source at in
+      let v = load-u128 source at in
       let a = simd-u8x16-cmpeq v (simd-u8x16-splat 60) in
       let b = simd-u8x16-cmpeq v (simd-u8x16-splat 38) in
       let c = simd-u8x16-cmpeq v (simd-u8x16-splat 0) in
@@ -143,7 +145,7 @@ scan-data source i =
 
 -- | Classify only available scalar bytes in the final short block.
 scan-data-tail: Bytes -> I64 -> I64
-scan-data-tail source i = if i < bytes-len-i64 source then
+scan-data-tail source i = if i < len-i64 source then
   let b = byte source i in
   if eq-u8 b 60 || eq-u8 b 38 || eq-u8 b 0 || eq-u8 b 13 then i else scan-data-tail source (next i)
   else i
@@ -151,20 +153,20 @@ scan-data-tail source i = if i < bytes-len-i64 source then
 -- | Check a short fixed marker against the original buffer.
 match-marker: Bytes -> I64 -> Bytes -> I64 -> Bool -> Bool
 match-marker b at marker k fold =
-  if k < bytes-len-i64 marker then
+  if k < len-i64 marker then
     let pos = wrapping-add-i64 at k in
-    if pos < bytes-len-i64 b && eq-u8 (if fold then lower (byte b pos) else byte b pos) (byte marker k)
+    if pos < len-i64 b && eq-u8 (if fold then lower (byte b pos) else byte b pos) (byte marker k)
     then match-marker b at marker (next k) fold else False
   else True
 
 -- | Check an ASCII marker.
 matches: Bytes -> I64 -> String -> Bool -> Bool
-matches b i pattern fold = match-marker b i (string-to-bytes pattern) 0 fold
+matches b i pattern fold = match-marker b i (to-bytes pattern) 0 fold
 
 -- | Consume attribute or tag names until their appropriate separator.
 name-end: Bytes -> I64 -> Bool -> I64
 name-end b i attribute =
-  if i < bytes-len-i64 b then
+  if i < len-i64 b then
     let c = byte b i in
     if html-space c || eq-u8 c 62 || eq-u8 c 47 || (attribute && eq-u8 c 61) then i
     else name-end b (next i) attribute
@@ -184,8 +186,8 @@ read-name b i end =
 packed-name: Bytes -> I64 -> I64 -> I64 -> U64
 packed-name b i end size =
   if 0 <= i then
-    let at = nat-from-i64 i in
-    if at + 8 <= bytes-len b then fold-packed-name (bytes-load-le64 b at) size
+    let at = from-i64 i in
+    if at + 8 <= bytes/len b then fold-packed-name (load-le64 b at) size
     else short-name b i end 0 0
   else 0
 
@@ -244,15 +246,15 @@ copy-value b start special end reference builder =
   let out = bb-push-bytes-slice builder b start (wrapping-sub-i64 special start) in
   if le-i64 end start || lt-i64 special start || ge-i64 special end then out else
     let c = byte b special in
-    if eq-u8 c 0 then copy-value-next b (next special) end reference (bb-push-bytes out (string-to-bytes "�"))
+    if eq-u8 c 0 then copy-value-next b (next special) end reference (bb-push-bytes out (to-bytes "�"))
     else if eq-u8 c 13 then
       let i = wrapping-add-i64 special 1 in
       let after = if i < end && eq-u8 (byte b i) 10 then wrapping-add-i64 i 1 else i in
       if start < after && after <= end then copy-value-next b after end reference (bb-push-u8 out 10) else out
-    else if 0 <= special then case html-token-reference-packed b (nat-from-i64 special) True of
+    else if 0 <= special then case html-token-reference-packed b (from-i64 special) True of
       Reference source-end decoded ->
-        if ne-u64 decoded 0 && source-end <= bytes-len b then
-          let i = nat-to-i64 source-end in
+        if ne-u64 decoded 0 && source-end <= bytes/len b then
+          let i = to-i64 source-end in
           if start < i && i <= end then copy-value-next b i end reference (push-reference out decoded)
           else copy-value-next b (next special) end reference (bb-push-u8 out 38)
         else copy-value-next b (next special) end reference (bb-push-u8 out 38)
@@ -275,7 +277,7 @@ copy-value-next b i end reference builder =
 -- | Find a quote, unquoted separator or logical EOF.
 attr-end: Bytes -> I64 -> U8 -> I64
 attr-end b i quote =
-  if i < bytes-len-i64 b then let c = byte b i in
+  if i < len-i64 b then let c = byte b i in
     if attr-delimiter quote c then i
     else attr-end b (next i) quote
   else i
@@ -297,13 +299,13 @@ read-attr-value b i =
 #[diverges]
 attr-value-from: Bytes -> I64 -> I64 -> U8 -> (String, I64)
 attr-value-from b start i quote =
-  if 0 <= i && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if 0 <= i && i < len-i64 b then
+    let c = get-u8-at b i in
     if attr-delimiter quote c then (html-text-span b start i, if eq-u8 quote 0 then i else next i)
     else if eq-u8 c 38 || eq-u8 c 0 || eq-u8 c 13 then
       let end = attr-end b (next i) quote in
       let body = decode-value (copy-value b start i end True (bb-with-capacity (wrapping-sub-i64 end start))) in
-      (body, if ne-u8 quote 0 && end < bytes-len-i64 b then next end else end)
+      (body, if ne-u8 quote 0 && end < len-i64 b then next end else end)
     else attr-value-from b start (next i) quote
   else (html-text-span b start i, i)
 
@@ -324,7 +326,7 @@ ordered-attrs reversed = case reversed of
 read-attrs: Bytes -> I64 -> List (String, String) -> (List (String, String), Bool, I64, Bool)
 read-attrs b at reversed =
   let i = skip-space b at in
-  if i >= bytes-len-i64 b then (Nil, False, i, False) else
+  if i >= len-i64 b then (Nil, False, i, False) else
     let c = byte b i in
     if eq-u8 c 62 then (ordered-attrs reversed, False, next i, True)
     else if eq-u8 c 47 then
@@ -335,7 +337,7 @@ read-attrs b at reversed =
       let key = read-name b i stop in
       let after = skip-space b stop in
       let (value, end) = if eq-u8 (byte b after) 61 then read-attr-value b (skip-space b (next after))
-                         else (empty-string, after) in
+                         else (empty, after) in
       read-attrs b end (if seen-attr key reversed then reversed else Cons (key, value) reversed)
 
 -- | Parse a start or end tag including its closing delimiter.
@@ -347,19 +349,19 @@ tag b start closing =
     (if closing then HtmlEndTag name else HtmlStartTag name Nil False, next end)
   else case read-attrs b end Nil of
     (attrs, self, after, complete) ->
-      if not complete then (HtmlEnd, after)
+      if bool/not complete then (HtmlEnd, after)
       else (if closing then HtmlEndTag name else HtmlStartTag name attrs self, after)
 
 -- | Consume until a single byte or end of input.
 seek-byte: Bytes -> I64 -> U8 -> I64
 seek-byte b i stop =
-  if i < bytes-len-i64 b && ne-u8 (byte b i) stop then seek-byte b (next i) stop else i
+  if i < len-i64 b && ne-u8 (byte b i) stop then seek-byte b (next i) stop else i
 
 -- | Parse a regular comment including the abrupt and bang-terminated forms.
 #[diverges]
 comment: Bytes -> I64 -> I64 -> (HtmlToken, I64)
 comment b start i =
-  if i >= bytes-len-i64 b then (HtmlCommentToken (normalized b start (comment-eof b start i) False), i)
+  if i >= len-i64 b then (HtmlCommentToken (normalized b start (comment-eof b start i) False), i)
   else if eq-u8 (byte b i) 45 && eq-u8 (byte b (next i)) 45 then
     let after = wrapping-add-i64 i 2 in
     if eq-u8 (byte b after) 62 then (HtmlCommentToken (normalized b start i False), next after)
@@ -382,20 +384,20 @@ comment-eof b from end =
 bogus: Bytes -> I64 -> (HtmlToken, I64)
 bogus b start =
   let stop = seek-byte b start 62 in
-  (HtmlCommentToken (normalized b start stop False), if stop < bytes-len-i64 b then next stop else stop)
+  (HtmlCommentToken (normalized b start stop False), if stop < len-i64 b then next stop else stop)
 
 -- | Consume CDATA up to its closing marker.
 #[diverges]
 cdata: Bytes -> I64 -> I64 -> (HtmlToken, I64)
 cdata b start i =
-  if i >= bytes-len-i64 b then (HtmlCharacters (normalized b start i False), i)
+  if i >= len-i64 b then (HtmlCharacters (normalized b start i False), i)
   else if matches b i "]]>" False then (HtmlCharacters (normalized b start i False), wrapping-add-i64 i 3)
   else cdata b start (next i)
 
 -- | Find the first delimiting byte in a doctype name.
 doctype-name-end: Bytes -> I64 -> I64
 doctype-name-end b i =
-  if i >= bytes-len-i64 b || html-space (byte b i) || eq-u8 (byte b i) 62 then i
+  if i >= len-i64 b || html-space (byte b i) || eq-u8 (byte b i) 62 then i
   else doctype-name-end b (next i)
 
 -- | Read a quoted public or system identifier.
@@ -410,7 +412,7 @@ doctype-id b i =
 -- | A greater-than byte aborts the tokenizer's quoted doctype identifier.
 doctype-id-end: Bytes -> I64 -> U8 -> I64
 doctype-id-end b i quote =
-  if i >= bytes-len-i64 b || eq-u8 (byte b i) quote || eq-u8 (byte b i) 62 then i
+  if i >= len-i64 b || eq-u8 (byte b i) quote || eq-u8 (byte b i) 62 then i
   else doctype-id-end b (next i) quote
 
 -- | Construct a doctype and consume its close, preserving the force-quirks bit.
@@ -437,7 +439,7 @@ doctype b from =
 finish-doctype: Bytes -> I64 -> Option String -> Option String -> Option String -> Bool -> (HtmlToken, I64)
 finish-doctype b i name public system quirks =
   let stop = seek-byte b i 62 in
-  (HtmlDocumentType name public system (quirks || stop == bytes-len-i64 b), if stop < bytes-len-i64 b then next stop else stop)
+  (HtmlDocumentType name public system (quirks || stop == len-i64 b), if stop < len-i64 b then next stop else stop)
 
 -- | Dispatch markup after a less-than byte.
 markup: Bytes -> I64 -> Bool -> (HtmlToken, I64)
@@ -449,7 +451,7 @@ markup b i foreign-data =
     let closing = next start in
     if alpha (byte b closing) then tag b closing True
     else if eq-u8 (byte b closing) 62 then (HtmlIgnored, next closing)
-    else if closing >= bytes-len-i64 b then (HtmlSourceText i closing, closing)
+    else if closing >= len-i64 b then (HtmlSourceText i closing, closing)
     else bogus b closing
   else if eq-u8 c 33 then
     let declaration = next start in
@@ -468,9 +470,9 @@ markup b i foreign-data =
 -- | Decode one character reference in data or RCDATA.
 character-reference: Bytes -> I64 -> (HtmlToken, I64)
 character-reference b i = if 0 <= i then
-  case html-token-reference-packed b (nat-from-i64 i) False of
+  case html-token-reference-packed b (from-i64 i) False of
     Reference end decoded ->
-      if ne-u64 decoded 0 && end <= bytes-len b then (HtmlCharacters (reference-text decoded), nat-to-i64 end)
+      if ne-u64 decoded 0 && end <= bytes/len b then (HtmlCharacters (reference-text decoded), to-i64 end)
       else (HtmlSourceText i (next i), next i)
   else (HtmlEnd, i)
 
@@ -495,8 +497,8 @@ line-end b i =
 appropriate-end: Bytes -> I64 -> String -> Bool
 appropriate-end b i name =
   let start = wrapping-add-i64 i 2 in
-  let marker = string-to-bytes name in
-  let end = wrapping-add-i64 start (bytes-len-i64 marker) in
+  let marker = to-bytes name in
+  let end = wrapping-add-i64 start (len-i64 marker) in
   let c = byte b end in
   eq-u8 (byte b (next i)) 47 && match-marker b start marker 0 True && (html-space c || eq-u8 c 47 || eq-u8 c 62)
 
@@ -506,14 +508,14 @@ scan-raw: Bytes -> I64 -> Bool -> Bool -> I64
 scan-raw b i refs literal =
   let at = scan-data b i in
   let c = byte b at in
-  if at < bytes-len-i64 b && ((eq-u8 c 38 && not refs) || (eq-u8 c 60 && literal)) then scan-raw b (next at) refs literal
+  if at < len-i64 b && ((eq-u8 c 38 && bool/not refs) || (eq-u8 c 60 && literal)) then scan-raw b (next at) refs literal
   else at
 
 -- | Consume raw text, RCDATA or plaintext with the current context.
 raw-token: Bytes -> I64 -> String -> Bool -> Bool -> (HtmlToken, I64)
 raw-token b i name refs literal =
   let c = byte b i in
-  if eq-u8 c 60 && not literal && appropriate-end b i name then tag b (wrapping-add-i64 i 2) True
+  if eq-u8 c 60 && bool/not literal && appropriate-end b i name then tag b (wrapping-add-i64 i 2) True
   else if eq-u8 c 38 && refs then character-reference b i
   else if eq-u8 c 0 then (HtmlCharacters "�", next i)
   else if eq-u8 c 13 then line-end b i
@@ -524,7 +526,7 @@ script-marker: Bytes -> I64 -> Bool
 script-marker b at =
   let end = wrapping-add-i64 at 6 in
   let c = byte b end in
-  (end == bytes-len-i64 b || html-space c || eq-u8 c 47 || eq-u8 c 62) && matches b at "script" True
+  (end == len-i64 b || html-space c || eq-u8 c 47 || eq-u8 c 62) && matches b at "script" True
 
 -- | Scan script data through its normal, escaped and double-escaped states.
 #[diverges]
@@ -562,7 +564,7 @@ script-boundary b start end =
 -- A bounded lookahead retains possible script delimiters plus their ending byte.
 html-stream-script-token: Bytes -> I64 -> U8 -> Bool -> (HtmlToken, I64, U8)
 html-stream-script-token b i state final =
-  let len = bytes-len-i64 b in
+  let len = len-i64 b in
   if final then script-token-up-to b i state len
   else script-token-up-to b i state (script-boundary b i (wrapping-sub-i64 len 9))
 
@@ -579,7 +581,7 @@ script-token-up-to b i state limit =
 -- | Read one token and the next byte position.
 html-token: Bytes -> I64 -> HtmlMode -> (HtmlToken, I64)
 html-token b i mode =
-  if i < 0 || i >= bytes-len-i64 b then (HtmlEnd, bytes-len-i64 b)
+  if i < 0 || i >= len-i64 b then (HtmlEnd, len-i64 b)
   else case mode of
     HtmlRawText name -> if name == "script" then script-token b i else raw-token b i name False False
     HtmlRcdata name -> raw-token b i name True False

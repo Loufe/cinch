@@ -26,13 +26,14 @@
 --     discarding any torn/corrupted tail block while restoring exact
 --     `durable-lsn`, `chain-crc`, and 4 KiB `write-offset` for continued writes.
 
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
 import data/machine
-import data/nat
-import data/option
-import data/result
+import data/nat hiding (rem)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
 import engine/mem/dma-pool
 import engine/reactor/darwin
 import engine/sim
@@ -198,7 +199,7 @@ id-opt o = o
 -- | Convert a `Nat` to a clamped `U32`.
 nat-to-u32-clamped: Nat -> U32
 nat-to-u32-clamped n =
-  if n < 4294967295 then wrapping-i64-to-u32 (nat-to-i64 n)
+  if n < 4294967295 then wrapping-i64-to-u32 (to-i64 n)
   else 4294967295
 
 -- | Copy `len` raw DMA bytes from `src-addr` into a freshly allocated `Bytes`
@@ -206,13 +207,13 @@ nat-to-u32-clamped n =
 dma-to-bytes-loop: Bytes -> I64 -> Nat -> Nat -> [MVar] Unit
 dma-to-bytes-loop dst src pos rem =
   if rem == 0 then ()
-  else if 8 <= rem && pos + 8 <= bytes-len dst then do
+  else if 8 <= rem && pos + 8 <= bytes/len dst then do
     w <- raw-load-u64 src
-    let _ = bytes-store-le64 dst pos w
+    let _ = store-le64 dst pos w
     dma-to-bytes-loop dst (wrapping-add-i64 src 8) (pos + 8) (rem - 8)
-  else if pos < bytes-len dst then do
+  else if pos < bytes/len dst then do
     b <- raw-load-u8 src
-    let _ = bytes-set-u8 dst pos b
+    let _ = set-u8 dst pos b
     dma-to-bytes-loop dst (wrapping-add-i64 src 1) (pos + 1) (rem - 1)
   else ()
 
@@ -221,7 +222,7 @@ dma-to-bytes: I64 -> U32 -> [MVar] Bytes
 dma-to-bytes src-addr len = do
   let
     n = u32-to-nat len
-    out = bytes-new n
+    out = new n
   dma-to-bytes-loop out src-addr 0 n
   out
 
@@ -229,12 +230,12 @@ dma-to-bytes src-addr len = do
 bytes-to-dma-loop: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 bytes-to-dma-loop dst src pos rem =
   if rem == 0 then ()
-  else if 8 <= rem && pos + 8 <= bytes-len src then do
-    let w = bytes-load-le64 src pos
+  else if 8 <= rem && pos + 8 <= bytes/len src then do
+    let w = load-le64 src pos
     raw-store-u64 dst w
     bytes-to-dma-loop (wrapping-add-i64 dst 8) src (pos + 8) (rem - 8)
-  else if pos < bytes-len src then do
-    let b = bytes-get-u8 src pos
+  else if pos < bytes/len src then do
+    let b = get-u8 src pos
     raw-store-u8 dst b
     bytes-to-dma-loop (wrapping-add-i64 dst 1) src (pos + 1) (rem - 1)
   else ()
@@ -244,7 +245,7 @@ bytes-to-dma-loop dst src pos rem =
 bytes-to-dma: I64 -> U32 -> Bytes -> [MVar] U32
 bytes-to-dma dst-addr max-len src = do
   let
-    slen = nat-to-u32-clamped (bytes-len src)
+    slen = nat-to-u32-clamped (bytes/len src)
     n = if lt-u32 slen max-len then slen else max-len
   bytes-to-dma-loop dst-addr src 0 (u32-to-nat n)
   n
@@ -624,9 +625,9 @@ wal-append-dma eng flags payload-addr payload-len = do
 -- batch buffer is full).
 wal-append: WalEngine -> Bytes -> [MVar] U64
 wal-append eng payload = do
-  let plen = nat-to-u32-clamped (bytes-len payload)
+  let plen = nat-to-u32-clamped (bytes/len payload)
   lsn <- wal-append-dma eng wal-flag-data (bytes-data payload) plen
-  let _keep = bytes-len payload
+  let _keep = bytes/len payload
   lsn
 
 -- | Rotate to a fresh segment when the next 4 KiB-aligned group-commit batch

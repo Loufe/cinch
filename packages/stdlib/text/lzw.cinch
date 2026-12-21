@@ -5,17 +5,19 @@
 -- directly backwards into a `%1`-linearly-threaded growable output buffer with zero per-code
 -- allocations, preserving exact bit-for-bit parity on both LSB and MSB bit orders.
 
+import data/string as string
+import data/bytes as bytes
 import algebra/arithmetic
-import algebra/bits
-import data/bytes
+import algebra/bits hiding (clear)
+import data/bytes hiding (set, len)
 import data/bytes/build
 import data/bytes/word
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (clear, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide (u128-to-u128)
 import text/show (nat-to-string)
 
@@ -44,9 +46,9 @@ data LzwError
 -- | Render an LZW error.
 lzw-error-message: LzwError -> String
 lzw-error-message error = case error of
-  InvalidLiteralWidth width -> string-concat "LZW literal width must be 2 to 8 bits; received " (nat-to-string width)
-  LiteralTooLarge offset -> string-concat "LZW input byte is too large for the literal width at offset " (nat-to-string offset)
-  InvalidLzwCode code index -> string-concat "invalid LZW code " (string-concat (nat-to-string code) (string-concat " at code index " (nat-to-string index)))
+  InvalidLiteralWidth width -> string/concat "LZW literal width must be 2 to 8 bits; received " (nat-to-string width)
+  LiteralTooLarge offset -> string/concat "LZW input byte is too large for the literal width at offset " (nat-to-string offset)
+  InvalidLzwCode code index -> string/concat "invalid LZW code " (string/concat (nat-to-string code) (string/concat " at code index " (nat-to-string index)))
   UnexpectedLzwEnd -> "LZW data ended before the end-of-data code"
 
 -- | How a bounded decompression stopped.
@@ -65,8 +67,8 @@ data LzwEnd
 -- | Private raw single-byte store returning its buffer.
 put-u8-raw: Bytes -> I64 -> U8 -> Bytes
 put-u8-raw b pos v =
-  if 0 <= pos && pos < bytes-len-i64 b then do
-    bytes-set-u8-at b pos v
+  if 0 <= pos && pos < len-i64 b then do
+    set-u8-at b pos v
     b
   else b
 
@@ -79,11 +81,11 @@ put-le16-raw: Bytes -> I64 -> I64 -> Bytes
 put-le16-raw b idx v = with (add = WrappingAddI64) in
   let
     off = idx << 1
-    n = bytes-len-i64 b
+    n = len-i64 b
   in if 0 <= off && off < n then do
     let off1 = off + 1
-    bytes-set-u8-at b off (wrapping-i64-to-u8 v)
-    if 0 <= off1 && off1 < n then bytes-set-u8-at b off1 (wrapping-i64-to-u8 (v >> 8)) else ()
+    set-u8-at b off (wrapping-i64-to-u8 v)
+    if 0 <= off1 && off1 < n then set-u8-at b off1 (wrapping-i64-to-u8 (v >> 8)) else ()
     b
   else b
 
@@ -94,11 +96,11 @@ put-le16-lin b idx v = put-le16-raw b idx v
 -- | Private raw 32-bit little-endian store returning its buffer.
 put-le32-raw: Bytes -> I64 -> U32 -> Bytes
 put-le32-raw b pos v =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 4 <= n && 0 <= pos then
-    let nn = nat-from-i64 n in
-    if 4 <= nn && nat-from-i64 pos <= nn - 4 then do
-      bytes-store-le32-at b pos v
+    let nn = from-i64 n in
+    if 4 <= nn && from-i64 pos <= nn - 4 then do
+      store-le32-at b pos v
       b
     else b
   else b
@@ -110,20 +112,20 @@ put-le32-lin b pos v = put-le32-raw b pos v
 -- | Checked 32-bit little-endian load at an I64 byte offset.
 load-le32-safe: Bytes -> I64 -> U32
 load-le32-safe b off =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 4 <= n && 0 <= off then
-    let nn = nat-from-i64 n in
-    if 4 <= nn && nat-from-i64 off <= nn - 4 then bytes-load-le32-at b off else 0
+    let nn = from-i64 n in
+    if 4 <= nn && from-i64 off <= nn - 4 then load-le32-at b off else 0
   else 0
 
 -- | Private raw 16-byte zero store returning its buffer.
 put-u128-raw: Bytes -> I64 -> U128 -> Bytes
 put-u128-raw b pos v =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 16 <= n && 0 <= pos then
-    let nn = nat-from-i64 n in
-    if 16 <= nn && nat-from-i64 pos <= nn - 16 then do
-      bytes-store-u128-at b pos v
+    let nn = from-i64 n in
+    if 16 <= nn && from-i64 pos <= nn - 16 then do
+      store-u128-at b pos v
       b
     else b
   else b
@@ -144,23 +146,23 @@ zero64-lin b pos = zero64-raw b pos
 
 -- | Convert a non-negative I64 to Nat, clamping negatives to 0.
 i64-to-nat: I64 -> Nat
-i64-to-nat x = if 0 <= x then nat-from-i64 x else 0
+i64-to-nat x = if 0 <= x then from-i64 x else 0
 
 -- | Convert a Nat to I64, clamping overflow to `max-bound-i64`.
 nat-to-i64-cap: Nat -> I64
-nat-to-i64-cap n = if n <= 9223372036854775807 then nat-to-i64 n else max-bound-i64
+nat-to-i64-cap n = if n <= 9223372036854775807 then to-i64 n else max-bound-i64
 
 -- | Private raw linear buffer growth preserving the first `len` bytes.
 grow-raw: Bytes -> I64 -> I64 -> (Bytes, I64)
 grow-raw out len need = with (add = WrappingAddI64) in do
   let
-    cur = bytes-len-i64 out
+    cur = len-i64 out
     new-cap = ((cur << 1) + need) + 1024
     nc-nat = i64-to-nat new-cap
-    bigger = bytes-new nc-nat
+    bigger = new nc-nat
     ln = i64-to-nat len
-  if ln <= bytes-len out && ln <= bytes-len bigger then bytes-copy-range bigger out 0 0 ln else ()
-  (bigger, bytes-len-i64 bigger)
+  if ln <= bytes/len out && ln <= bytes/len bigger then copy-range bigger out 0 0 ln else ()
+  (bigger, len-i64 bigger)
 
 -- | Linearly grow a uniquely owned output buffer to hold at least `need` bytes.
 grow-lin: Bytes %1 -> I64 -> I64 -> (Bytes, I64)
@@ -170,16 +172,16 @@ grow-lin out len need = grow-raw out len need
 trim-raw: Bytes -> I64 -> Bytes
 trim-raw out len =
   if 0 <= len then
-    if len == bytes-len-i64 out then out
+    if len == len-i64 out then out
     else
       let
-        ln = nat-from-i64 len
-        exact = bytes-new ln
-      in if ln <= bytes-len out && ln <= bytes-len exact then do
-        bytes-copy-range exact out 0 0 ln
+        ln = from-i64 len
+        exact = new ln
+      in if ln <= bytes/len out && ln <= bytes/len exact then do
+        copy-range exact out 0 0 ln
         exact
       else exact
-  else bytes-new 0
+  else new 0
 
 -- | Linearly trim a uniquely owned output buffer to its exact written length.
 trim-lin: Bytes %1 -> I64 -> Bytes
@@ -212,10 +214,10 @@ get-le16-keep-raw: Bytes -> I64 -> (I64, Bytes)
 get-le16-keep-raw tbl idx = with (add = WrappingAddI64) in
   let
     off = idx << 1
-    n = bytes-len-i64 tbl
+    n = len-i64 tbl
     off1 = off + 1
     v = if 0 <= off && off < n && 0 <= off1 && off1 < n then
-          u8-to-i64 (bytes-get-u8-at tbl off) + (u8-to-i64 (bytes-get-u8-at tbl off1) << 8)
+          u8-to-i64 (get-u8-at tbl off) + (u8-to-i64 (get-u8-at tbl off1) << 8)
         else 0
   in (v, tbl)
 
@@ -226,7 +228,7 @@ get-le16-lin tbl idx = get-le16-keep-raw tbl idx
 -- | Private raw read of one suffix byte while retaining ownership.
 get-u8-keep-raw: Bytes -> I64 -> (U8, Bytes)
 get-u8-keep-raw tbl idx =
-  let b = if 0 <= idx && idx < bytes-len-i64 tbl then bytes-get-u8-at tbl idx else 0 in
+  let b = if 0 <= idx && idx < len-i64 tbl then get-u8-at tbl idx else 0 in
   (b, tbl)
 
 -- | Linearly read a suffix byte from a uniquely owned dictionary table.
@@ -320,7 +322,7 @@ finish-writer-lin is-lsb acc bcnt out cap len = with (sub = WrappingSubI64) in
 first-too-large: Bytes -> I64 -> I64 -> U8 -> Option Nat
 first-too-large input n i limit-u8 = with (add = WrappingAddI64) in
   if i < n then
-    let b = if 0 <= i && i < bytes-len-i64 input then bytes-get-u8-at input i else 0 in
+    let b = if 0 <= i && i < len-i64 input then get-u8-at input i else 0 in
     if b >= limit-u8 then Some (i64-to-nat i)
     else first-too-large input n (i + 1) limit-u8
   else None
@@ -332,8 +334,8 @@ lzw-compress order width input =
   else
     with (add = WrappingAddI64) in
     let
-      in-len = bytes-len-i64 input
-      lit = nat-to-i64 width
+      in-len = len-i64 input
+      lit = to-i64 width
       clear = 1 << wrapping-i64-to-u32 lit
       check = if lit < 8 then first-too-large input in-len 0 (wrapping-i64-to-u8 clear) else None
     in case check of
@@ -341,9 +343,9 @@ lzw-compress order width input =
       None ->
         let
           is-lsb = case order of LzwLsb -> True; LzwMsb -> False
-          init-cap-nat = bytes-len input + 64
-          out0 = bytes-new init-cap-nat
-          cap0 = bytes-len-i64 out0
+          init-cap-nat = bytes/len input + 64
+          out0 = new init-cap-nat
+          cap0 = len-i64 out0
           start-w = lit + 1
         in case write-code-lin is-lsb 0 0 out0 cap0 0 clear start-w of
           (acc1, bcnt1, out1, cap1, len1) ->
@@ -352,8 +354,8 @@ lzw-compress order width input =
                 (acc2, bcnt2, out2, cap2, len2) -> Ok (finish-writer-lin is-lsb acc2 bcnt2 out2 cap2 len2)
             else
               let
-                table0 = bytes-new 65536
-                first-code = if 0 < bytes-len-i64 input then u8-to-i64 (bytes-get-u8-at input 0) else 0
+                table0 = new 65536
+                first-code = if 0 < len-i64 input then u8-to-i64 (get-u8-at input 0) else 0
               in Ok (encode-loop is-lsb input in-len 1 first-code lit clear start-w (clear + 1) (clear << 1) acc1 bcnt1 table0 out1 cap1 len1)
 
 -- | Hot tail-recursive encoder loop with unboxed state and `%1`-linear `table` and `out`.
@@ -363,7 +365,7 @@ encode-loop is-lsb input in-len i code lit clear width next-code overflow acc bc
   with (add64 = WrappingAddI64) in with (addu = WrappingAddU32) in
   if i < in-len then
     let
-      byte = if 0 <= i && i < bytes-len-i64 input then u8-to-i64 (bytes-get-u8-at input i) else 0
+      byte = if 0 <= i && i < len-i64 input then u8-to-i64 (get-u8-at input i) else 0
       key = wrapping-i64-to-u32 ((code << 8) + byte)
       h = hash-key key
     in case probe-lin table key h of
@@ -430,15 +432,15 @@ decode-fresh order width input has-limit limit =
   let
     lit = nat-to-i64-cap width
     clear = 1 << wrapping-i64-to-u32 lit
-    prefixes0 = bytes-new 8192
-    suffixes0 = bytes-new 4096
-    lengths0 = literal-lengths-lin (bytes-new 8192) 0 clear
-    in-len = bytes-len-i64 input
+    prefixes0 = new 8192
+    suffixes0 = new 4096
+    lengths0 = literal-lengths-lin (new 8192) 0 clear
+    in-len = len-i64 input
     init-cap-nat = if has-limit && limit < (with (add = WrappingAddI64) in (in-len << 2) + 64) then
                      i64-to-nat (with (add = WrappingAddI64) in limit + 64)
-                   else bytes-len input * 4 + 64
-    out0 = bytes-new init-cap-nat
-    cap0 = bytes-len-i64 out0
+                   else bytes/len input * 4 + 64
+    out0 = new init-cap-nat
+    cap0 = len-i64 out0
     is-lsb = case order of LzwLsb -> True; LzwMsb -> False
   in with (add = WrappingAddI64) in
     decode-loop is-lsb input in-len prefixes0 suffixes0 lengths0 lit clear (lit + 1) (clear + 2) 4096 0 0 0 out0 cap0 0 0 has-limit limit
@@ -477,8 +479,8 @@ read-code is-lsb input in-len acc bcnt at width =
         be32 = u32-to-u64 (swap-bytes-u32 w32)
         acc1 = acc | (be32 << wrapping-i64-to-u32 (32 - bcnt))
       in read-code False input in-len acc1 (bcnt + 32) (at + 4) width
-  else if at < in-len && 0 <= at && at < bytes-len-i64 input then
-    let byte = u8-to-u64 (bytes-get-u8-at input at) in
+  else if at < in-len && 0 <= at && at < len-i64 input then
+    let byte = u8-to-u64 (get-u8-at input at) in
     if is-lsb then
       let acc1 = acc | (byte << wrapping-i64-to-u32 bcnt) in
       read-code True input in-len acc1 (bcnt + 8) (at + 1) width

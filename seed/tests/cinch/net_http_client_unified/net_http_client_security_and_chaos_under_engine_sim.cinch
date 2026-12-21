@@ -1,13 +1,14 @@
 
+import data/string as string
 import data/bool
 import data/bytes
 import data/core
 import data/machine
 import data/mutable/var
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/sim
 import engine/sim/faults
 import engine/types
@@ -18,9 +19,9 @@ import net/http/types
 
 bytes-contains-str: Bytes -> String -> Bool
 bytes-contains-str hay needle-s =
-  let nb = string-to-bytes needle-s in
-  let hlen = bytes-len hay in
-  let nlen = bytes-len nb in
+  let nb = to-bytes needle-s in
+  let hlen = len hay in
+  let nlen = len nb in
   if nlen == 0 then True
   else if hlen < nlen then False
   else bytes-find-loop hay nb 0 (hlen - nlen) nlen
@@ -34,16 +35,16 @@ bytes-find-loop hay nb pos lim nlen =
 bytes-match-at: Bytes -> Bytes -> Nat -> Nat -> Nat -> Bool
 bytes-match-at hay nb pos i nlen =
   if i >= nlen then True
-  else if pos + i < bytes-len hay && i < bytes-len nb then
-    if ne-u8 (bytes-get-u8 hay (pos + i)) (bytes-get-u8 nb i) then False
+  else if pos + i < len hay && i < len nb then
+    if ne-u8 (get-u8 hay (pos + i)) (get-u8 nb i) then False
     else bytes-match-at hay nb pos (i + 1) nlen
   else False
 
 str-eq: String -> String -> Bool
-str-eq a b = eq-i64 (string-compare a b) 0
+str-eq a b = eq-i64 (string/compare a b) 0
 
 bytes-to-str: Bytes -> String
-bytes-to-str b = case string-from-bytes b of
+bytes-to-str b = case from-bytes b of
   Some s -> s
   None -> ""
 
@@ -62,18 +63,18 @@ main =
       let v-final-leaked = var-new False in
       let redir-srv = (\sw sfd url _ has-auth raw-req ->
         if str-eq url.cu-host "origin-a.example" && str-eq url.cu-path "/start" then
-          let _s = sim-tcp-send sw sfd (string-to-bytes "HTTP/1.1 302 Found\r\nLocation: /step2\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n") in
+          let _s = sim-tcp-send sw sfd (to-bytes "HTTP/1.1 302 Found\r\nLocation: /step2\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n") in
           ()
         else if str-eq url.cu-host "origin-a.example" && str-eq url.cu-path "/step2" then
           let _w1 = var-write v-step2-had-auth (has-auth && bytes-contains-str raw-req "Bearer secret-tok") in
-          let _s = sim-tcp-send sw sfd (string-to-bytes "HTTP/1.1 302 Found\r\nLocation: https://origin-b.example/final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n") in
+          let _s = sim-tcp-send sw sfd (to-bytes "HTTP/1.1 302 Found\r\nLocation: https://origin-b.example/final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n") in
           ()
         else
           let leaked = has-auth || bytes-contains-str raw-req "secret-tok" || bytes-contains-str raw-req "sid=xyz" in
           let _w2 = var-write v-final-leaked leaked in
-          let _s = sim-tcp-send sw sfd (string-to-bytes "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\narrived") in
+          let _s = sim-tcp-send sw sfd (to-bytes "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\narrived") in
           ()) in
-      let req1 = client-request-make method-code-get "https://origin-a.example/start" (bytes-new 0) "Bearer secret-tok" "sid=xyz" in
+      let req1 = client-request-make method-code-get "https://origin-a.example/start" (new 0) "Bearer secret-tok" "sid=xyz" in
       let r1 = http-client-sim-exchange w hc req1 redir-srv in
       let ok-redir = eq-u8 r1.cresp-err client-err-ok
                        && eq-u16 r1.cresp-status 200
@@ -88,10 +89,10 @@ main =
       let down-srv = (\sw sfd url _ _ _ ->
         if str-eq url.cu-scheme "http" then
           let _w = var-write v-downgrade-hit True in
-          let _s = sim-tcp-send sw sfd (string-to-bytes "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfail") in
+          let _s = sim-tcp-send sw sfd (to-bytes "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfail") in
           ()
         else
-          let _s = sim-tcp-send sw sfd (string-to-bytes "HTTP/1.1 302 Found\r\nLocation: http://secure.example/plain\r\nContent-Length: 0\r\n\r\n") in
+          let _s = sim-tcp-send sw sfd (to-bytes "HTTP/1.1 302 Found\r\nLocation: http://secure.example/plain\r\nContent-Length: 0\r\n\r\n") in
           ()) in
       let r2 = http-client-sim-exchange w hc (client-request-get "https://secure.example/start") down-srv in
       let ok-downgrade = eq-u8 r2.cresp-err client-err-redirect-downgrade && not (var-read v-downgrade-hit) in
@@ -101,10 +102,10 @@ main =
       let ssrf-srv = (\sw sfd url _ _ _ ->
         if str-eq url.cu-host "169.254.169.254" then
           let _w = var-write v-ssrf-hit True in
-          let _s = sim-tcp-send sw sfd (string-to-bytes "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret") in
+          let _s = sim-tcp-send sw sfd (to-bytes "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret") in
           ()
         else
-          let _s = sim-tcp-send sw sfd (string-to-bytes "HTTP/1.1 302 Found\r\nLocation: https://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n") in
+          let _s = sim-tcp-send sw sfd (to-bytes "HTTP/1.1 302 Found\r\nLocation: https://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n") in
           ()) in
       let r3a = http-client-sim-exchange w hc (client-request-get "http://169.254.169.254/latest/meta-data/") ssrf-srv in
       let r3b = http-client-sim-exchange w hc (client-request-get "https://public.example/go") ssrf-srv in
@@ -116,9 +117,9 @@ main =
       let v-post-hits = var-new (0: U32) in
       let post-srv = (\sw sfd _ _ _ _ ->
         let _w = var-write v-post-hits (wrapping-add-u32 (var-read v-post-hits) 1) in
-        let _s = sim-tcp-send sw sfd (string-to-bytes "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n") in
+        let _s = sim-tcp-send sw sfd (to-bytes "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n") in
         ()) in
-      let req-post = client-request-make method-code-post "https://api-post.example/charge" (string-to-bytes "amt=100") "" "" in
+      let req-post = client-request-make method-code-post "https://api-post.example/charge" (to-bytes "amt=100") "" "" in
       let r4a = http-client-sim-exchange w hc req-post post-srv in
       let ok-post-no-retry = eq-u8 r4a.cresp-err client-err-ok
                                && eq-u16 r4a.cresp-status 503
@@ -130,10 +131,10 @@ main =
         let n = wrapping-add-u32 (var-read v-get-hits) 1 in
         let _w = var-write v-get-hits n in
         if lt-u32 n 3 then
-          let _s = sim-tcp-send sw sfd (string-to-bytes "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n") in
+          let _s = sim-tcp-send sw sfd (to-bytes "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n") in
           ()
         else
-          let _s = sim-tcp-send sw sfd (string-to-bytes "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: keep-alive\r\n\r\nrecovered") in
+          let _s = sim-tcp-send sw sfd (to-bytes "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: keep-alive\r\n\r\nrecovered") in
           ()) in
       let r4b = http-client-sim-exchange w hc (client-request-get "https://api-get.example/data") get-srv in
       let ok-get-retry = eq-u8 r4b.cresp-err client-err-ok
@@ -144,7 +145,7 @@ main =
 
       -- 5. Smuggling TE+CL response rejected & closes socket WITHOUT pool poisoning!
       let smug-srv = (\sw sfd _ _ _ _ ->
-        let _s = sim-tcp-send sw sfd (string-to-bytes "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n") in
+        let _s = sim-tcp-send sw sfd (to-bytes "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n") in
         ()) in
       let r5 = http-client-sim-exchange w hc (client-request-get "https://smug.example/evil") smug-srv in
       let smug-ip = ssrf-ipv4-from-octets 203 0 113 115 in -- 's' = 115
@@ -164,7 +165,7 @@ main =
             let v-cb-hits = var-new (0: U32) in
             let fail-srv = (\sw sfd _ _ _ _ ->
               let _w = var-write v-cb-hits (wrapping-add-u32 (var-read v-cb-hits) 1) in
-              let _s = sim-tcp-send sw sfd (string-to-bytes "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n") in
+              let _s = sim-tcp-send sw sfd (to-bytes "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n") in
               ()) in
             let cb-req = client-request-get "https://flaky.example/op" in
             let _f1 = http-client-sim-exchange w hc-cb cb-req fail-srv in

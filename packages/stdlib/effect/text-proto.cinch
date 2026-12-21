@@ -6,9 +6,9 @@ import data/bytes
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import effect/net
 import effect/stream
 import text/show
@@ -43,33 +43,33 @@ data TextProtoReader
 
 -- | Create a `TextProtoReader` wrapping `reader`.
 tp-reader: ByteReader -> TextProtoReader
-tp-reader reader = TextProtoReader reader (bytes-new 0) 0 False
+tp-reader reader = TextProtoReader reader (new 0) 0 False
 
 -- | Slice a byte buffer `[start, stop)`.
 slice-bytes: Bytes -> Nat -> Nat -> Bytes
 slice-bytes b start stop =
-  if start < stop && stop <= bytes-len b then
+  if start < stop && stop <= len b then
     let n = stop - start in
-    let out = bytes-new n in
-    let done = bytes-copy-range out b 0 start n in
+    let out = new n in
+    let done = copy-range out b 0 start n in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Concatenate two byte buffers.
 concat2: Bytes -> Bytes -> Bytes
 concat2 a b =
-  let la = bytes-len a in
-  let lb = bytes-len b in
-  let out = bytes-new (la + lb) in
-  let c1 = if la > 0 then bytes-copy-range out a 0 0 la else () in
-  let c2 = if lb > 0 then bytes-copy-range out b la 0 lb else () in
+  let la = len a in
+  let lb = len b in
+  let out = new (la + lb) in
+  let c1 = if la > 0 then copy-range out a 0 0 la else () in
+  let c2 = if lb > 0 then copy-range out b la 0 lb else () in
   out
 
 -- | Find the first `'\n'` (byte 10) at or after `i`.
 find-lf: Bytes -> Nat -> Option Nat
 find-lf b i =
-  if i >= bytes-len b then None
-  else if bytes-get b i == 10 then Some i
+  if i >= len b then None
+  else if get b i == 10 then Some i
   else find-lf b (i + 1)
 
 -- | Refill unread buffer with up to 4096 bytes from the underlying `ByteReader`.
@@ -80,8 +80,8 @@ refill-tp rdr = case rdr of
     else case stream-read src 4096 of
       (Err se, next-s) -> (Err (TpStreamIo se), TextProtoReader next-s buf pos eof)
       (Ok more, next-s) ->
-        let tail = slice-bytes buf pos (bytes-len buf) in
-        if bytes-len more == 0 then (Ok False, TextProtoReader next-s tail 0 True)
+        let tail = slice-bytes buf pos (len buf) in
+        if len more == 0 then (Ok False, TextProtoReader next-s tail 0 True)
         else (Ok True, TextProtoReader next-s (concat2 tail more) 0 False)
 
 -- | Read a single `\r\n`- or `\n`-terminated line (stripping the line ending).
@@ -91,14 +91,14 @@ tp-read-line rdr = case rdr of
   TextProtoReader src buf pos eof ->
     case find-lf buf pos of
       Some lf ->
-        let stop = if lf > pos && lf > 0 && lf - 1 < bytes-len buf && bytes-get buf (lf - 1) == 13 then lf - 1 else lf in
+        let stop = if lf > pos && lf > 0 && lf - 1 < len buf && get buf (lf - 1) == 13 then lf - 1 else lf in
         let line = slice-bytes buf pos stop in
         (Ok line, TextProtoReader src buf (lf + 1) eof)
       None ->
         if eof then
-          if pos < bytes-len buf then
-            let line = slice-bytes buf pos (bytes-len buf) in
-            (Ok line, TextProtoReader src (bytes-new 0) 0 True)
+          if pos < len buf then
+            let line = slice-bytes buf pos (len buf) in
+            (Ok line, TextProtoReader src (new 0) 0 True)
           else (Err (TpProtocolError (UnexpectedEnd 0)), rdr)
         else case refill-tp rdr of
           (Err e, next-r) -> (Err e, next-r)
@@ -109,7 +109,7 @@ tp-read-line rdr = case rdr of
 peek-byte: TextProtoReader -> [IO] (Result TextProtoStreamError (Option Nat), TextProtoReader)
 peek-byte rdr = case rdr of
   TextProtoReader src buf pos eof ->
-    if pos < bytes-len buf then (Ok (Some (bytes-get buf pos)), rdr)
+    if pos < len buf then (Ok (Some (get buf pos)), rdr)
     else if eof then (Ok None, rdr)
     else case refill-tp rdr of
       (Err e, next-r) -> (Err e, next-r)
@@ -120,7 +120,7 @@ tp-read-continued-line: TextProtoReader -> [IO] (Result TextProtoStreamError Byt
 tp-read-continued-line rdr = case tp-read-line rdr of
   (Err e, r1) -> (Err e, r1)
   (Ok first, r1) ->
-    if bytes-len first == 0 then (Ok first, r1)
+    if len first == 0 then (Ok first, r1)
     else read-continuations r1 (trim-bytes first)
 
 -- | Consume any subsequent lines starting with space (32) or tab (9), joining with one space.
@@ -134,7 +134,7 @@ read-continuations rdr acc = case peek-byte rdr of
         (Err e, r2) -> (Err e, r2)
         (Ok line, r2) ->
           let trimmed = trim-bytes line in
-          let next-acc = if bytes-len trimmed == 0 then acc else concat2 (concat2 acc (bytes-from-u8s [32])) trimmed in
+          let next-acc = if len trimmed == 0 then acc else concat2 (concat2 acc (from-u8s [32])) trimmed in
           read-continuations r2 next-acc
     else (Ok acc, r1)
   (Ok None, r1) -> (Ok acc, r1)
@@ -149,7 +149,7 @@ read-header-lines: TextProtoReader -> List Bytes -> [IO] (Result TextProtoStream
 read-header-lines rdr acc = case tp-read-line rdr of
   (Err e, r1) -> (Err e, r1)
   (Ok line, r1) ->
-    if bytes-len line == 0 then
+    if len line == 0 then
       let block = join-crlf (reverse acc) in
       case read-mime-header block 0 of
         Err pe -> (Err (TpProtocolError pe), r1)
@@ -159,15 +159,15 @@ read-header-lines rdr acc = case tp-read-line rdr of
 -- | Join lines with CRLF and append the terminating blank CRLF line.
 join-crlf: List Bytes -> Bytes
 join-crlf lines = case lines of
-  Nil -> string-to-bytes "\r\n"
-  Cons l rest -> concat2 l (concat2 (string-to-bytes "\r\n") (join-crlf rest))
+  Nil -> to-bytes "\r\n"
+  Cons l rest -> concat2 l (concat2 (to-bytes "\r\n") (join-crlf rest))
 
 -- | Parse a single-line status response `NNN message` checking `expect-code` (0 accepts any 3-digit code).
 tp-read-code-line: TextProtoReader -> Nat -> [IO] (Result TextProtoStreamError (Nat, Bytes), TextProtoReader)
 tp-read-code-line rdr expect-code = case tp-read-line rdr of
   (Err e, r1) -> (Err e, r1)
   (Ok line, r1) ->
-    let wire = concat2 line (string-to-bytes "\r\n") in
+    let wire = concat2 line (to-bytes "\r\n") in
     case read-code-line wire 0 expect-code of
       Err pe -> (Err (TpProtocolError pe), r1)
       Ok (code, msg, _) -> (Ok (code, msg), r1)
@@ -183,7 +183,7 @@ read-response-lines rdr expect-code acc = case tp-read-line rdr of
   (Err e, r1) -> (Err e, r1)
   (Ok line, r1) ->
     let next-acc = Cons line acc in
-    if bytes-len line >= 4 && bytes-get line 3 == 45 then
+    if len line >= 4 && get line 3 == 45 then
       read-response-lines r1 expect-code next-acc
     else
       let wire = join-lines-only (reverse next-acc) in
@@ -194,8 +194,8 @@ read-response-lines rdr expect-code acc = case tp-read-line rdr of
 -- | Join lines with CRLF without an extra trailing blank line.
 join-lines-only: List Bytes -> Bytes
 join-lines-only lines = case lines of
-  Nil -> bytes-new 0
-  Cons l rest -> concat2 l (concat2 (string-to-bytes "\r\n") (join-lines-only rest))
+  Nil -> new 0
+  Cons l rest -> concat2 l (concat2 (to-bytes "\r\n") (join-lines-only rest))
 
 -- | Read a dot-encoded block terminated by a line containing only `.`, unstuffing leading `..`.
 tp-read-dot-bytes: TextProtoReader -> [IO] (Result TextProtoStreamError Bytes, TextProtoReader)
@@ -208,7 +208,7 @@ read-dot-loop rdr acc = case tp-read-line rdr of
   (Err e, r1) -> (Err e, r1)
   (Ok line, r1) ->
     let next-acc = Cons line acc in
-    if bytes-len line == 1 && bytes-get line 0 == 46 then
+    if len line == 1 && get line 0 == 46 then
       let wire = join-lines-only (reverse next-acc) in
       case read-dot-bytes wire 0 of
         Err pe -> (Err (TpProtocolError pe), r1)
@@ -232,7 +232,7 @@ tp-writer-sink tw = case tw of TextProtoWriter w -> w
 tp-write-line: TextProtoWriter -> String -> [IO] (Result TextProtoStreamError Unit, TextProtoWriter)
 tp-write-line tw line = case tw of
   TextProtoWriter w ->
-    let wire = concat2 (string-to-bytes line) (string-to-bytes "\r\n") in
+    let wire = concat2 (to-bytes line) (to-bytes "\r\n") in
     case stream-write-all w wire of
       (Err se, next-w) -> (Err (TpStreamIo se), TextProtoWriter next-w)
       (Ok _, next-w) -> (Ok (), TextProtoWriter next-w)
@@ -252,11 +252,11 @@ data TextProtoConn
 
 -- | Convert a Nat to U64, clamping above max-bound-u64.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None ->
     let trimmed = saturating-sub n 9223372036854775808 in
-    case checked-nat-to-i64 trimmed of
+    case checked-to-i64 trimmed of
       Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
       None -> max-bound-u64
 

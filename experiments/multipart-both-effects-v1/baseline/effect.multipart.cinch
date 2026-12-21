@@ -12,10 +12,10 @@ import data/list
 import data/machine
 import data/mutable/var
 import data/nat
-import data/option
+import data/option hiding (from-list, map)
 import data/ordering
-import data/result
-import data/string (String, string-to-bytes, string-concat)
+import data/result hiding (from, map)
+import data/string (String, to-bytes, concat)
 
 export MultipartError, MultipartProtocolFailure, MultipartCallerFailure
 export MultipartInvalidCount, MultipartShortWrite, MultipartAfterWrite, MultipartFinishedPart
@@ -110,8 +110,8 @@ multipart-sink-write sink input = case sink of Sink step -> step input
 -- The underlying stream retains its documented inert zero-read policy.
 multipart-source-from-stream: forall (r: Region) e. (io: Io r) => (StreamError -> e) -> ByteReader r -> MultipartSource r e
 multipart-source-from-stream mapError reader = multipart-source (\wanted -> case stream-read reader wanted of
-  (Err error, next) -> ((bytes-new 0, MultipartReadFailure (mapError error)), multipart-source-from-stream mapError next)
-  (Ok output, next) -> ((output, if wanted > 0 && bytes-len output == 0 then MultipartEnd else MultipartMore), multipart-source-from-stream mapError next))
+  (Err error, next) -> ((new 0, MultipartReadFailure (mapError error)), multipart-source-from-stream mapError next)
+  (Ok output, next) -> ((output, if wanted > 0 && len output == 0 then MultipartEnd else MultipartMore), multipart-source-from-stream mapError next))
 
 -- | Adapt a stream sink with explicit caller interpretation of error progress.
 -- Error recovery supplies both the confirmed prefix and the original typed
@@ -123,21 +123,21 @@ multipart-sink-from-stream recover sink = multipart-sink (\input -> case stream-
 
 -- | Copy a proved source span before retaining or publishing it.
 part: Bytes -> Nat -> Nat -> Bytes
-part input at count = if at + count <= bytes-len input then
-  let out = bytes-new count in let copied = bytes-copy-range out input 0 at count in out
-  else bytes-new 0
+part input at count = if at + count <= len input then
+  let out = new count in let copied = copy-range out input 0 at count in out
+  else new 0
 
 -- | Own a complete input snapshot without retaining caller mutation authority.
-copy-bytes: (input: Bytes) -> { r: Bytes | bytes-len r == bytes-len input }
+copy-bytes: (input: Bytes) -> { r: Bytes | len r == len input }
 copy-bytes input =
-  let output = bytes-new (bytes-len input) in
-  let copied = bytes-copy-range output input 0 0 (bytes-len input) in output
+  let output = new (len input) in
+  let copied = copy-range output input 0 0 (len input) in output
 
 -- | Join two independently owned spans in one checked aggregate.
 join: Bytes -> Bytes -> Bytes
-join first second = let out = bytes-new (bytes-len first + bytes-len second) in
-  let one = bytes-copy-range out first 0 0 (bytes-len first) in
-  let two = bytes-copy-range out second (bytes-len first) 0 (bytes-len second) in out
+join first second = let out = new (len first + len second) in
+  let one = copy-range out first 0 0 (len first) in
+  let two = copy-range out second (len first) 0 (len second) in out
 
 -- | A body state has no backlink to its writer, preventing ownership cycles.
 data OutputState e
@@ -171,16 +171,16 @@ random-digit value = if value < 10 then value + 48 else if value < 16 then value
 
 -- | Fill lowercase entropy digits only where both source and output indices fit.
 random-fill: Bytes -> Bytes -> Nat -> Unit
-random-fill output input at = if at < bytes-len input && at * 2 + 1 < bytes-len output then
-  let byte = bytes-get input at in
-  let high = bytes-set output (at * 2) (random-digit (nat-div byte 16)) in
-  let low = bytes-set output (at * 2 + 1) (random-digit (nat-rem byte 16)) in
+random-fill output input at = if at < len input && at * 2 + 1 < len output then
+  let byte = get input at in
+  let high = set output (at * 2) (random-digit (div byte 16)) in
+  let low = set output (at * 2 + 1) (random-digit (rem byte 16)) in
   random-fill output input (at + 1)
   else ()
 
 -- | Render exactly two hexadecimal bytes for each owned entropy byte.
 random-boundary: Bytes -> Bytes
-random-boundary input = let output = bytes-new (bytes-len input * 2) in let filled = random-fill output input 0 in output
+random-boundary input = let output = new (len input * 2) in let filled = random-fill output input 0 in output
 
 -- | Draw an exact entropy prefix, ignoring a terminal status only after an exact fill.
 random-read: forall (r: Region) e. MultipartSource r e -> Nat -> List Bytes -> [IO r] (Result (MultipartError e) Bytes, MultipartSource r e)
@@ -188,12 +188,12 @@ random-read source remaining pieces =
   if remaining == 0 then (Ok (pieces-output pieces), source)
   else case multipart-source-read source remaining of
     ((output, status), next) ->
-      if bytes-len output > remaining then (Err (MultipartInvalidCount remaining (bytes-len output)), next)
+      if len output > remaining then (Err (MultipartInvalidCount remaining (len output)), next)
       else
         let owned = copy-bytes output in
-        if bytes-len owned == remaining then (Ok (pieces-output (Cons owned pieces)), next)
+        if len owned == remaining then (Ok (pieces-output (Cons owned pieces)), next)
         else case status of
-          MultipartMore -> random-read next (remaining - bytes-len owned) (Cons owned pieces)
+          MultipartMore -> random-read next (remaining - len owned) (Cons owned pieces)
           MultipartReadFailure error -> (Err (MultipartCallerFailure error), next)
           MultipartEnd -> (Err (MultipartProtocolFailure (if pieces-size (Cons owned pieces) 0 == 0 then MultipartInputEnd else MultipartUnexpectedEnd)), next)
 
@@ -243,14 +243,14 @@ send cell input =
     WriterState boundary sink current -> case multipart-sink-write sink input of
       ((count, error), next) ->
         let written = var-write cell (WriterState boundary next current) in
-        if count > bytes-len input then (count, Some (MultipartInvalidCount (bytes-len input) count))
+        if count > len input then (count, Some (MultipartInvalidCount (len input) count))
         else (count, case error of None -> None; Some failure -> Some (MultipartCallerFailure failure))
 
 -- | Offer a header block once and synthesize a short-write refusal only here.
 create-output: forall (r: Region) e. Var r (WriterState r e) -> Bytes -> [IO r, Mut r] Result (MultipartError e) (MultipartOutputPart r e)
 create-output cell wire = case send cell wire of
   (count, Some error) -> Err error
-  (count, None) -> if count /= bytes-len wire then Err (MultipartShortWrite (bytes-len wire) count)
+  (count, None) -> if count /= len wire then Err (MultipartShortWrite (len wire) count)
     else
       let state = var-read cell in
       case state of
@@ -266,7 +266,7 @@ multipart-create-part writer headers = case writer of
     let state = var-read cell in
     case state of
       WriterState boundary sink current ->
-        let wire = join (join (string-to-bytes (case current of None -> "--"; Some old -> "\r\n--")) boundary) (join (string-to-bytes "\r\n") (multipart-header-wire headers)) in
+        let wire = join (join (to-bytes (case current of None -> "--"; Some old -> "\r\n--")) boundary) (join (to-bytes "\r\n") (multipart-header-wire headers)) in
         case current of
           None -> create-output cell wire
           Some previous -> case close-output previous of
@@ -276,13 +276,13 @@ multipart-create-part writer headers = case writer of
 -- | Create a named field with the exact byte disposition escaping policy.
 multipart-create-field: forall (r: Region) e. MultipartWriter r e -> Bytes -> [IO r, Mut r] Result (MultipartError e) (MultipartOutputPart r e)
 multipart-create-field writer name = multipart-create-part writer
-  (multipart-headers (Cons (string-to-bytes "Content-Disposition", Cons (multipart-field-disposition name) Nil) Nil))
+  (multipart-headers (Cons (to-bytes "Content-Disposition", Cons (multipart-field-disposition name) Nil) Nil))
 
 -- | Create a named file field with an octet-stream content type.
 multipart-create-file: forall (r: Region) e. MultipartWriter r e -> Bytes -> Bytes -> [IO r, Mut r] Result (MultipartError e) (MultipartOutputPart r e)
 multipart-create-file writer name filename = multipart-create-part writer
-  (multipart-headers (Cons (string-to-bytes "Content-Disposition", Cons (multipart-file-disposition name filename) Nil)
-    (Cons (string-to-bytes "Content-Type", Cons (string-to-bytes "application/octet-stream") Nil) Nil)))
+  (multipart-headers (Cons (to-bytes "Content-Disposition", Cons (multipart-file-disposition name filename) Nil)
+    (Cons (to-bytes "Content-Type", Cons (to-bytes "application/octet-stream") Nil) Nil)))
 
 -- | Write once through an active body, retaining the latest nonempty error.
 multipart-output-write: forall (r: Region) e. MultipartOutputPart r e -> Bytes -> [IO r, Mut r] (Nat, Option (MultipartError e))
@@ -309,7 +309,7 @@ multipart-write-field writer name value = case multipart-create-field writer nam
 finish-writer: forall (r: Region) e. Var r (WriterState r e) -> Bytes -> MultipartSink r e -> [IO r, Mut r] Result (MultipartError e) Unit
 finish-writer cell boundary sink =
   let written = var-write cell (WriterState boundary sink None) in
-  case send cell (join (join (string-to-bytes "\r\n--") boundary) (string-to-bytes "--\r\n")) of
+  case send cell (join (join (to-bytes "\r\n--") boundary) (to-bytes "--\r\n")) of
     (count, None) -> Ok ()
     (count, Some error) -> Err error
 
@@ -354,15 +354,15 @@ fill-input cell empty =
   let state = var-read cell in
   case state of
     InputState source buffer terminal ->
-      if has-more terminal && bytes-len buffer < 4096 then
-        case multipart-source-read source (4096 - bytes-len buffer) of
+      if has-more terminal && len buffer < 4096 then
+        case multipart-source-read source (4096 - len buffer) of
           ((output, status), next) ->
-            if bytes-len output > 4096 - bytes-len buffer then
-              var-write cell (InputState next buffer (MultipartReadFailure (MultipartInvalidCount (4096 - bytes-len buffer) (bytes-len output))))
+            if len output > 4096 - len buffer then
+              var-write cell (InputState next buffer (MultipartReadFailure (MultipartInvalidCount (4096 - len buffer) (len output))))
             else
               let joined = join buffer output in
               let written = var-write cell (InputState next joined (source-status status)) in
-              if bytes-len output == 0 && has-more status then
+              if len output == 0 && has-more status then
                 if empty + 1 < 100 then fill-input cell (empty + 1)
                 else var-write cell (InputState next joined (MultipartReadFailure (MultipartProtocolFailure MultipartNoProgress)))
               else ()
@@ -375,7 +375,7 @@ peek-input cell wanted =
   case state of
     InputState source buffer terminal ->
       if wanted > 4096 then (buffer, MultipartReadFailure (MultipartProtocolFailure MultipartBufferFull))
-      else if wanted <= bytes-len buffer then (buffer, MultipartMore)
+      else if wanted <= len buffer then (buffer, MultipartMore)
       else if has-more terminal then
         let filled = fill-input cell 0 in peek-input cell wanted
       else (buffer, terminal)
@@ -390,11 +390,11 @@ take-input cell count =
   let state = var-read cell in
   case state of
     InputState source buffer terminal ->
-      if count <= bytes-len buffer then
+      if count <= len buffer then
         let output = part buffer 0 count in
-        let rest = part buffer count (bytes-len buffer - count) in
+        let rest = part buffer count (len buffer - count) in
         let written = var-write cell (InputState source rest terminal) in output
-      else bytes-new 0
+      else new 0
 
 -- | Read one bounded physical line, preserving a simultaneous terminal prefix.
 input-line: forall (r: Region) e. Var r (InputState r e) -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
@@ -403,11 +403,11 @@ input-line cell =
   case state of
     InputState source buffer terminal ->
       let newline = multipart-find-byte buffer 0 10 in
-      if newline < bytes-len buffer then
+      if newline < len buffer then
         let line = take-input cell (newline + 1) in (line, MultipartMore)
       else if not (has-more terminal) then
-        let line = take-input cell (bytes-len buffer) in (line, terminal)
-      else if bytes-len buffer == 4096 then
+        let line = take-input cell (len buffer) in (line, terminal)
+      else if len buffer == 4096 then
         let line = take-input cell 4096 in (line, MultipartReadFailure (MultipartProtocolFailure MultipartBufferFull))
       else
         let filled = fill-input cell 0 in input-line cell
@@ -423,22 +423,22 @@ buffer-full status = case status of
 -- | Strip a physical header newline, including its optional preceding CR.
 strip-newline: Bytes -> Bytes
 strip-newline line =
-  let size = bytes-len line in
+  let size = len line in
   if size > 0 then
-    if bytes-get line (size - 1) == 10 then
+    if get line (size - 1) == 10 then
       if size > 1 then
-        if bytes-get line (size - 2) == 13 then part line 0 (size - 2) else part line 0 (size - 1)
-      else bytes-new 0
+        if get line (size - 2) == 13 then part line 0 (size - 2) else part line 0 (size - 1)
+      else new 0
     else copy-bytes line
-  else bytes-new 0
+  else new 0
 
 -- | Retain a trailing CR across a full header fragment so its following LF stays paired.
 header-fragment: forall (r: Region) e. Var r (InputState r e) -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 header-fragment cell = case input-line cell of
   (line, status) ->
-    if buffer-full status && bytes-len line > 0 then
-      let size = bytes-len line in
-      if bytes-get line (size - 1) == 13 then
+    if buffer-full status && len line > 0 then
+      let size = len line in
+      if get line (size - 1) == 13 then
         let state = var-read cell in
         case state of
           InputState source buffer terminal ->
@@ -452,12 +452,12 @@ header-pieces: forall (r: Region) e. Var r (InputState r e) -> Nat -> Nat -> Lis
 header-pieces cell limit size pieces = case header-fragment cell of
   (line, status) ->
     if buffer-full status then
-      if size + bytes-len line > limit then Err (MultipartProtocolFailure MultipartMessageTooLarge)
-      else header-pieces cell limit (size + bytes-len line) (Cons line pieces)
-    else if bytes-len line == 0 && not (has-more status) then Err (status-error status)
+      if size + len line > limit then Err (MultipartProtocolFailure MultipartMessageTooLarge)
+      else header-pieces cell limit (size + len line) (Cons line pieces)
+    else if len line == 0 && not (has-more status) then Err (status-error status)
     else
       let stripped = strip-newline line in
-      if size + bytes-len stripped > limit then Err (MultipartProtocolFailure MultipartMessageTooLarge)
+      if size + len stripped > limit then Err (MultipartProtocolFailure MultipartMessageTooLarge)
       else Ok (pieces-output (Cons stripped pieces))
 
 -- | Assemble a physical header under its exact remaining memory bound in linear copy work.
@@ -466,8 +466,8 @@ header-line cell limit = header-pieces cell limit 0 Nil
 
 -- | Consume only horizontal header continuation whitespace across lookahead boundaries.
 header-space-size: Bytes -> Nat -> Nat
-header-space-size input at = if at < bytes-len input then
-  let byte = bytes-get input at in
+header-space-size input at = if at < len input then
+  let byte = get input at in
   if byte == 32 || byte == 9 then header-space-size input (at + 1) else at
   else at
 
@@ -476,15 +476,15 @@ drop-header-space: forall (r: Region) e. Var r (InputState r e) -> Nat -> [Mut r
 drop-header-space cell count =
   let state = var-read cell in
   case state of
-    InputState source buffer terminal -> if count <= bytes-len buffer then
-      var-write cell (InputState source (part buffer count (bytes-len buffer - count)) terminal)
+    InputState source buffer terminal -> if count <= len buffer then
+      var-write cell (InputState source (part buffer count (len buffer - count)) terminal)
       else ()
 
 -- | Consume complete horizontal whitespace runs across lookahead boundaries.
 skip-header-space: forall (r: Region) e. Var r (InputState r e) -> Bool -> [IO r, Mut r] Bool
 skip-header-space cell skipped = case peek-input cell 1 of
   (buffer, status) ->
-    if bytes-len buffer > 0 then
+    if len buffer > 0 then
       let count = header-space-size buffer 0 in
       if count > 0 then
         let dropped = drop-header-space cell count in skip-header-space cell True
@@ -502,23 +502,23 @@ unfold-pieces cell limit size pieces =
       Err error -> Err error
       Ok line ->
         let trimmed = multipart-trim-header-line line in
-        unfold-pieces cell limit (nextSize + bytes-len trimmed) (Cons trimmed (Cons (string-to-bytes " ") pieces))
+        unfold-pieces cell limit (nextSize + len trimmed) (Cons trimmed (Cons (to-bytes " ") pieces))
   else Ok (pieces-output pieces)
 
 -- | Unfold a complete logical header with linear payload copies and owned output.
 unfold-header: forall (r: Region) e. Var r (InputState r e) -> Nat -> Bytes -> [IO r, Mut r] Result (MultipartError e) Bytes
-unfold-header cell limit logical = unfold-pieces cell limit (bytes-len logical) (Cons logical Nil)
+unfold-header cell limit logical = unfold-pieces cell limit (len logical) (Cons logical Nil)
 
 -- | Parse one first physical header line before consuming any continuation.
 logical-header: forall (r: Region) e. Var r (InputState r e) -> Nat -> [IO r, Mut r] Result (MultipartError e) Bytes
 logical-header cell limit = case header-line cell limit of
   Err error -> Err error
   Ok physical ->
-    if bytes-len physical == 0 then Ok physical
-    else if multipart-find-byte physical 0 58 == bytes-len physical then Err (MultipartProtocolFailure (MultipartHeaderMissingColon physical))
+    if len physical == 0 then Ok physical
+    else if multipart-find-byte physical 0 58 == len physical then Err (MultipartProtocolFailure (MultipartHeaderMissingColon physical))
     else
       let logical = multipart-trim-header-line physical in
-      if bytes-len logical <= limit then unfold-header cell (limit - bytes-len logical) logical
+      if len logical <= limit then unfold-header cell (limit - len logical) logical
       else Err (MultipartProtocolFailure MultipartMessageTooLarge)
 
 -- | Account one logical header after validating its bytes and before publication.
@@ -526,14 +526,14 @@ read-headers: forall (r: Region) e. Var r (InputState r e) -> Nat -> Nat -> Mult
 read-headers cell memory count headers = case logical-header cell memory of
   Err error -> Err error
   Ok line ->
-    if bytes-len line == 0 then Ok headers
+    if len line == 0 then Ok headers
     else case multipart-parse-header-line line of
       Err error -> Err (MultipartProtocolFailure error)
       Ok pair -> case pair of
         (key, value) ->
           if count == 0 then Err (MultipartProtocolFailure MultipartMessageTooLarge)
           else
-            let charge = bytes-len value + (case multipart-header-values key headers of Nil -> bytes-len key + 200; _ -> 0) in
+            let charge = len value + (case multipart-header-values key headers of Nil -> len key + 200; _ -> 0) in
             if charge <= memory then read-headers cell (memory - charge) (count - 1) (multipart-header-append-raw key value headers)
             else Err (MultipartProtocolFailure MultipartMessageTooLarge)
 
@@ -541,7 +541,7 @@ read-headers cell memory count headers = case logical-header cell memory of
 start-headers: forall (r: Region) e. Var r (InputState r e) -> Nat -> Nat -> [IO r, Mut r] Result (MultipartError e) MultipartHeaders
 start-headers cell memory count = case peek-input cell 1 of
   (buffer, status) ->
-    if bytes-len buffer > 0 && (if bytes-len buffer > 0 then bytes-get buffer 0 == 32 || bytes-get buffer 0 == 9 else False) then
+    if len buffer > 0 && (if len buffer > 0 then get buffer 0 == 32 || get buffer 0 == 9 else False) then
       case header-line cell 80 of
         Err error -> Err error
         Ok line -> Err (MultipartProtocolFailure (MultipartHeaderInitial line))
@@ -593,7 +593,7 @@ data MultipartPart r e
 -- | Snapshot arbitrary reader boundary bytes without applying writer restrictions.
 multipart-reader-with-policy: forall (r: Region) e. MultipartSource r e -> Bytes -> MultipartPolicy -> [Mut r] MultipartReader r e
 multipart-reader-with-policy source boundary policy =
-  let input = var-new (InputState source (bytes-new 0) MultipartMore) in
+  let input = var-new (InputState source (new 0) MultipartMore) in
   let cell = var-new (ReaderState (copy-bytes boundary) False 0 input None policy) in
   Reader cell
 
@@ -625,28 +625,28 @@ disposition-cache cell =
     PartState headers cache raw qp -> case cache of
       Some parsed -> parsed
       None ->
-        let parsed = mime-parse-media-type (multipart-header-get (string-to-bytes "Content-Disposition") headers) in
+        let parsed = mime-parse-media-type (multipart-header-get (to-bytes "Content-Disposition") headers) in
         let written = var-write cell (PartState headers (Some parsed) raw qp) in parsed
 
 -- | Return the first exact parameter snapshot, with an empty value for absent/failed maps.
 disposition-parameter: Bytes -> MimeMediaResult -> Bytes
 disposition-parameter key parsed = case mime-media-parameters parsed of
-  None -> bytes-new 0
-  Some parameters -> case mime-parameter-find key parameters of None -> bytes-new 0; Some value -> value
+  None -> new 0
+  Some parameters -> case mime-parameter-find key parameters of None -> new 0; Some value -> value
 
 -- | Observe a form-data name through the shared lazy disposition cache.
 multipart-part-form-name: forall (r: Region) e. MultipartPart r e -> [Mut r] Bytes
 multipart-part-form-name borrowed = case borrowed of
   InputPart reader cell -> let parsed = disposition-cache cell in
-    if mime-media-base parsed == "form-data" then disposition-parameter (string-to-bytes "name") parsed else bytes-new 0
+    if mime-media-base parsed == "form-data" then disposition-parameter (to-bytes "name") parsed else new 0
 
 -- | Observe a filename through the same cache and the explicit basename policy.
 multipart-part-filename: forall (r: Region) e. MultipartPart r e -> [Mut r] Bytes
 multipart-part-filename borrowed = case borrowed of
   InputPart reader cell ->
     let parsed = disposition-cache cell in
-    let filename = disposition-parameter (string-to-bytes "filename") parsed in
-    if bytes-len filename == 0 then filename
+    let filename = disposition-parameter (to-bytes "filename") parsed in
+    if len filename == 0 then filename
     else let state = var-read reader in case state of
       ReaderState boundary lf parts input current policy -> case policy of Policy memory headers maximum combine basename -> copy-bytes (basename filename)
 
@@ -687,46 +687,46 @@ read-raw reader cell wanted =
             let remaining = count - amount in
             let written = put-raw cell (RawState (total + amount) remaining terminal readError) in
             (output, if remaining == 0 then terminal else MultipartMore)
-          else if not (has-more terminal) then (bytes-new 0, terminal)
+          else if not (has-more terminal) then (new 0, terminal)
           else
             let buffer = buffered-input input in
-            if bytes-len buffer <= 4096 then
+            if len buffer <= 4096 then
               case multipart-body-scan buffer boundary lf (total == 0) (not (has-more readError)) of
                 MultipartBodyEnd prefix -> raw-span reader cell total prefix MultipartEnd readError wanted
                 MultipartBodyPrefix prefix ->
-                  if prefix > 0 && prefix <= bytes-len buffer then raw-span reader cell total prefix (if prefix == bytes-len buffer then readError else MultipartMore) readError wanted
+                  if prefix > 0 && prefix <= len buffer then raw-span reader cell total prefix (if prefix == len buffer then readError else MultipartMore) readError wanted
                   else raw-lookahead reader cell input buffer total readError wanted
                 MultipartBodyNeedMore -> raw-lookahead reader cell input buffer total readError wanted
 
-            else (bytes-new 0, MultipartReadFailure (MultipartInvalidCount 4096 (bytes-len buffer)))
+            else (new 0, MultipartReadFailure (MultipartInvalidCount 4096 (len buffer)))
 -- | Fetch one additional lookahead byte only while no earlier terminal status exists.
 raw-lookahead: forall (r: Region) e. Var r (ReaderState r e) -> Var r (PartState e) -> Var r (InputState r e) -> Bytes -> Nat -> MultipartReadStatus (MultipartError e) -> Nat -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 raw-lookahead reader cell input buffer total readError wanted =
-  if has-more readError then case peek-input input (bytes-len buffer + 1) of
+  if has-more readError then case peek-input input (len buffer + 1) of
     (peeked, status) ->
       let written = put-raw cell (RawState total 0 MultipartMore (raw-status status)) in
       read-raw reader cell wanted
   else
     let written = put-raw cell (RawState total 0 readError readError) in
-    (bytes-new 0, readError)
+    (new 0, readError)
 
 -- | Total independently retained output chunks before a single final allocation.
 pieces-size: List Bytes -> Nat -> Nat
-pieces-size pieces size = case pieces of Nil -> size; Cons piece rest -> pieces-size rest (size + bytes-len piece)
+pieces-size pieces size = case pieces of Nil -> size; Cons piece rest -> pieces-size rest (size + len piece)
 
 -- | Copy confirmed output chunks once without reusing callback-owned buffers.
 pieces-fill: Bytes -> Nat -> List Bytes -> Unit
 pieces-fill output at pieces = case pieces of
   Nil -> ()
-  Cons piece rest -> if at + bytes-len piece <= bytes-len output then
-    let copied = bytes-copy-range output piece at 0 (bytes-len piece) in pieces-fill output (at + bytes-len piece) rest
+  Cons piece rest -> if at + len piece <= len output then
+    let copied = copy-range output piece at 0 (len piece) in pieces-fill output (at + len piece) rest
     else ()
 
 -- | Flatten reverse-ordered chunks in linear payload-copy work.
 pieces-output: List Bytes -> Bytes
 pieces-output reversePieces =
   let pieces = reverse reversePieces in
-  let output = bytes-new (pieces-size pieces 0) in
+  let output = new (pieces-size pieces 0) in
   let copied = pieces-fill output 0 pieces in output
 
 -- | Identify clean EOF separately from source and codec failures.
@@ -738,10 +738,10 @@ pump-qp: forall (r: Region) e. Var r (ReaderState r e) -> Var r (PartState e) ->
 pump-qp reader cell codec =
   let capacity = quoted-printable-decoder-capacity codec in
   case quoted-printable-decoder-error codec of
-    Some error -> put-qp cell (QPState codec (bytes-new 0) (MultipartReadFailure (MultipartQuotedPrintableFailure error)))
+    Some error -> put-qp cell (QPState codec (new 0) (MultipartReadFailure (MultipartQuotedPrintableFailure error)))
     None ->
       if capacity == 0 then
-        put-qp cell (QPState codec (bytes-new 0) (MultipartReadFailure (MultipartProtocolFailure MultipartBufferFull)))
+        put-qp cell (QPState codec (new 0) (MultipartReadFailure (MultipartProtocolFailure MultipartBufferFull)))
       else case read-raw reader cell capacity of
         (input, status) -> case quoted-printable-decoder-feed codec input of
           (output, pair) -> case pair of
@@ -765,10 +765,10 @@ read-qp reader cell remaining pieces =
         None -> read-raw reader cell remaining
         Some decoded -> case decoded of
           QPState codec pending terminal ->
-            if bytes-len pending > 0 then
-              let count = smaller remaining (bytes-len pending) in
+            if len pending > 0 then
+              let count = smaller remaining (len pending) in
               let output = part pending 0 count in
-              let rest = part pending count (bytes-len pending - count) in
+              let rest = part pending count (len pending - count) in
               let written = put-qp cell (QPState codec rest terminal) in
               read-qp reader cell (remaining - count) (Cons output pieces)
             else if has-more terminal then
@@ -794,10 +794,10 @@ multipart-part-close borrowed = case multipart-part-read borrowed 8192 of
 -- | Allocate a part after headers succeed and remove only the selected transfer header.
 begin-part: forall (r: Region) e. Var r (ReaderState r e) -> MultipartHeaders -> Bool -> [Mut r] MultipartPart r e
 begin-part reader headers raw =
-  let transfer = multipart-header-get (string-to-bytes "Content-Transfer-Encoding") headers in
-  let decoded = not raw && eq-i64 (bytes-compare (multipart-header-key transfer) (string-to-bytes "Quoted-Printable")) 0 in
-  let visible = if decoded then multipart-header-drop (string-to-bytes "Content-Transfer-Encoding") headers else headers in
-  let qp = if decoded then Some (QPState quoted-printable-decoder (bytes-new 0) MultipartMore) else None in
+  let transfer = multipart-header-get (to-bytes "Content-Transfer-Encoding") headers in
+  let decoded = not raw && eq-i64 (compare (multipart-header-key transfer) (to-bytes "Quoted-Printable")) 0 in
+  let visible = if decoded then multipart-header-drop (to-bytes "Content-Transfer-Encoding") headers else headers in
+  let qp = if decoded then Some (QPState quoted-printable-decoder (new 0) MultipartMore) else None in
   let cell = var-new (PartState visible None (RawState 0 0 MultipartMore MultipartMore) qp) in
   let state = var-read reader in
   case state of
@@ -828,7 +828,7 @@ next-lines reader raw memory headers expect =
           MultipartNoDelimiter ->
             if expect then Err (MultipartProtocolFailure (MultipartExpectedPart line))
             else if parts == 0 then next-lines reader raw memory headers False
-            else if eq-i64 (bytes-compare line (string-to-bytes (if lf then "\n" else "\r\n"))) 0 then next-lines reader raw memory headers True
+            else if eq-i64 (compare line (to-bytes (if lf then "\n" else "\r\n"))) 0 then next-lines reader raw memory headers True
             else Err (MultipartProtocolFailure (MultipartUnexpectedLine line))
 
 -- | Drain the current body before framing, retaining a negative-budget sentinel.
@@ -839,7 +839,7 @@ next-budget reader raw memory headers = case reader of
     case state of
       ReaderState boundary lf parts input current policy ->
         let drained = case current of None -> (); Some previous -> multipart-part-close (InputPart cell previous) in
-        if bytes-len boundary == 0 then Err (MultipartProtocolFailure MultipartEmptyBoundary)
+        if len boundary == 0 then Err (MultipartProtocolFailure MultipartEmptyBoundary)
         else next-lines cell raw memory headers False
 
 -- | Use ordinary nonnegative header memory limits for the public part iterators.
@@ -984,7 +984,7 @@ data MultipartFile r e key fileHandle state
 multipart-file-memory: forall (r: Region) e key fileHandle state. Bytes -> MultipartHeaders -> Bytes -> [Mut r] MultipartFileHeader r e key fileHandle state
 multipart-file-memory filename headers content =
   let owned = copy-bytes content in
-  let cell = var-new (FileHeaderState (copy-bytes filename) headers (nat-to-i64 (bytes-len owned)) (MemoryBacking owned)) in FileHeader cell
+  let cell = var-new (FileHeaderState (copy-bytes filename) headers (to-i64 (len owned)) (MemoryBacking owned)) in FileHeader cell
 
 -- | Observe an independently mutable filename snapshot.
 multipart-file-filename: forall (r: Region) e key fileHandle state. MultipartFileHeader r e key fileHandle state -> [Mut r] Bytes
@@ -1034,34 +1034,34 @@ multipart-file-open header = case header of
 -- | Own callback output before publishing it and validate every requested bound.
 checked-read: forall e. Nat -> (Bytes, MultipartReadStatus e) -> (Bytes, MultipartReadStatus (MultipartError e))
 checked-read wanted result = case result of
-  (output, status) -> if bytes-len output > wanted then (bytes-new 0, MultipartReadFailure (MultipartInvalidCount wanted (bytes-len output)))
+  (output, status) -> if len output > wanted then (new 0, MultipartReadFailure (MultipartInvalidCount wanted (len output)))
     else (copy-bytes output, source-status status)
 
 -- | Read owned memory through positioned semantics, preserving exact-fill success.
 memory-read-at: forall e. Bytes -> Nat -> I64 -> (Bytes, MultipartReadStatus (MultipartError e))
 memory-read-at content wanted offset =
-  if offset < 0 || offset >= nat-to-i64 (bytes-len content) then (bytes-new 0, MultipartEnd)
+  if offset < 0 || offset >= to-i64 (len content) then (new 0, MultipartEnd)
   else
-    let at = nat-from-i64 offset in
-    if at < bytes-len content then
-      let count = smaller wanted (bytes-len content - at) in
+    let at = from-i64 offset in
+    if at < len content then
+      let count = smaller wanted (len content - at) in
       (part content at count, if count < wanted then MultipartEnd else MultipartMore)
-    else (bytes-new 0, MultipartEnd)
+    else (new 0, MultipartEnd)
 
 -- | Apply section-read clipping without synthesizing EOF merely from clipping.
 memory-read: forall (r: Region) e. Bytes -> Var r I64 -> Nat -> [Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 memory-read content cursor wanted =
   let offset = var-read cursor in
-  if offset >= nat-to-i64 (bytes-len content) then (bytes-new 0, MultipartEnd)
+  if offset >= to-i64 (len content) then (new 0, MultipartEnd)
   else if offset >= 0 then
-    let at = nat-from-i64 offset in
-    if at < bytes-len content then
-      let count = smaller wanted (bytes-len content - at) in
+    let at = from-i64 offset in
+    if at < len content then
+      let count = smaller wanted (len content - at) in
       case memory-read-at content count offset of
         (output, status) ->
-          let written = var-write cursor (wrapping-add-i64 offset (nat-to-i64 (bytes-len output))) in (output, status)
-    else (bytes-new 0, MultipartEnd)
-  else (bytes-new 0, MultipartReadFailure MultipartSeekOffset)
+          let written = var-write cursor (wrapping-add-i64 offset (to-i64 (len output))) in (output, status)
+    else (new 0, MultipartEnd)
+  else (new 0, MultipartReadFailure MultipartSeekOffset)
 
 -- | Read at most the requested prefix while retaining backing-specific cursor behavior.
 multipart-file-read: forall (r: Region) e key fileHandle state. MultipartFile r e key fileHandle state -> Nat -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
@@ -1070,17 +1070,17 @@ multipart-file-read file wanted = case file of
   DiskFile storage backend -> checked-read wanted (storage-read storage backend wanted)
   SectionFile storage backend base limit cursor ->
     let offset = var-read cursor in
-    if offset >= limit then (bytes-new 0, MultipartEnd)
+    if offset >= limit then (new 0, MultipartEnd)
     else
       let remaining = wrapping-sub-i64 limit offset in
       if remaining >= 0 then
-        let maximum = nat-from-i64 remaining in
+        let maximum = from-i64 remaining in
         let count = smaller wanted maximum in
         case storage-read-at storage backend count offset of
           result -> case checked-read count result of
             (output, status) ->
-              let written = var-write cursor (wrapping-add-i64 offset (nat-to-i64 (bytes-len output))) in (output, status)
-      else (bytes-new 0, MultipartEnd)
+              let written = var-write cursor (wrapping-add-i64 offset (to-i64 (len output))) in (output, status)
+      else (new 0, MultipartEnd)
 
 -- | Convert an over-section positioned read's otherwise successful result into EOF.
 clipped-read: forall e. Bool -> (Bytes, MultipartReadStatus (MultipartError e)) -> (Bytes, MultipartReadStatus (MultipartError e))
@@ -1094,15 +1094,15 @@ multipart-file-read-at file wanted offset = case file of
   DiskFile storage backend -> checked-read wanted (storage-read-at storage backend wanted offset)
   SectionFile storage backend base limit cursor ->
     let size = wrapping-sub-i64 limit base in
-    if offset < 0 || offset >= size then (bytes-new 0, MultipartEnd)
+    if offset < 0 || offset >= size then (new 0, MultipartEnd)
     else
       let absolute = wrapping-add-i64 base offset in
       let remaining = wrapping-sub-i64 limit absolute in
       if remaining >= 0 then
-        let maximum = nat-from-i64 remaining in
+        let maximum = from-i64 remaining in
         let count = smaller wanted maximum in
         clipped-read (wanted > maximum) (checked-read count (storage-read-at storage backend count absolute))
-      else (bytes-new 0, MultipartEnd)
+      else (new 0, MultipartEnd)
 
 -- | Seek a memory or disk section with signed wrap behavior and exact named refusals.
 seek-section: forall (r: Region) e. Var r I64 -> I64 -> I64 -> I64 -> I64 -> [Mut r] Result (MultipartError e) I64
@@ -1117,7 +1117,7 @@ seek-section cursor base limit offset whence =
 -- | Seek through the complete file capability, keeping native backend errors typed.
 multipart-file-seek: forall (r: Region) e key fileHandle state. MultipartFile r e key fileHandle state -> I64 -> I64 -> [IO r, Mut r] Result (MultipartError e) I64
 multipart-file-seek file offset whence = case file of
-  MemoryFile content cursor -> seek-section cursor 0 (nat-to-i64 (bytes-len content)) offset whence
+  MemoryFile content cursor -> seek-section cursor 0 (to-i64 (len content)) offset whence
   SectionFile storage backend base limit cursor -> seek-section cursor base limit offset whence
   DiskFile storage backend -> case storage-seek storage backend offset whence of
     Err error -> Err (MultipartCallerFailure error)
@@ -1134,19 +1134,19 @@ multipart-file-close file = case file of
 fields-get: forall a. Bytes -> List (Bytes, List a) -> List a
 fields-get name fields = case fields of
   Nil -> Nil
-  Cons field rest -> case field of (key, values) -> if eq-i64 (bytes-compare key name) 0 then values else fields-get name rest
+  Cons field rest -> case field of (key, values) -> if eq-i64 (compare key name) 0 then values else fields-get name rest
 
 -- | Replace a complete ordered value list for one owned exact key.
 fields-set: forall a. Bytes -> List a -> List (Bytes, List a) -> List (Bytes, List a)
 fields-set name values fields = case fields of
   Nil -> Cons (name, values) Nil
-  Cons field rest -> case field of (key, old) -> if eq-i64 (bytes-compare key name) 0 then Cons (name, values) rest else Cons field (fields-set name values rest)
+  Cons field rest -> case field of (key, old) -> if eq-i64 (compare key name) 0 then Cons (name, values) rest else Cons field (fields-set name values rest)
 
 -- | Remove only the exact key, preserving other field lists and insertion order.
 fields-drop: forall a. Bytes -> List (Bytes, List a) -> List (Bytes, List a)
 fields-drop name fields = case fields of
   Nil -> Nil
-  Cons field rest -> case field of (key, values) -> if eq-i64 (bytes-compare key name) 0 then rest else Cons field (fields-drop name rest)
+  Cons field rest -> case field of (key, values) -> if eq-i64 (compare key name) 0 then rest else Cons field (fields-drop name rest)
 
 -- | Append one ordered value without mutating an earlier list snapshot.
 fields-append: forall a. List a -> a -> List a
@@ -1159,7 +1159,7 @@ values-copy values = case values of Nil -> Nil; Cons value rest -> Cons (copy-by
 -- | Compare exact form keys for deterministic public enumeration.
 fields-compare: forall a. (Bytes, List a) -> (Bytes, List a) -> Ordering
 fields-compare first second = case first of
-  (a, av) -> case second of (b, bv) -> let order = bytes-compare a b in if lt-i64 order 0 then LT else if gt-i64 order 0 then GT else EQ
+  (a, av) -> case second of (b, bv) -> let order = compare a b in if lt-i64 order 0 then LT else if gt-i64 order 0 then GT else EQ
 
 -- | Snapshot complete byte-valued field maps into fresh key and value buffers.
 values-map-copy: List (Bytes, List Bytes) -> List (Bytes, List Bytes)
@@ -1335,7 +1335,7 @@ form-budgets: I64 -> (Nat, Nat)
 form-budgets maximum =
   if maximum < 0 then (0, 10485760)
   else
-    let memory = nat-from-i64 maximum in
+    let memory = from-i64 maximum in
     (if memory == 9223372036854775807 then memory - 1 else memory,
       if memory > 9223372036844290047 then 9223372036854775807 else memory + 10485760)
 
@@ -1343,7 +1343,7 @@ form-budgets maximum =
 header-values-count: List (Bytes, List Bytes) -> Nat -> Nat
 header-values-count pairs count = case pairs of
   Nil -> count
-  Cons pair rest -> case pair of (key, values) -> header-values-count rest (count + list-length values)
+  Cons pair rest -> case pair of (key, values) -> header-values-count rest (count + length-nat values)
 
 -- | Read a bounded body prefix; an exact requested count suppresses terminal status here.
 limited-body: forall (r: Region) e. MultipartPart r e -> Nat -> List Bytes -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
@@ -1351,28 +1351,28 @@ limited-body borrowed remaining pieces =
   if remaining == 0 then (pieces-output pieces, MultipartMore)
   else case multipart-part-read borrowed remaining of
     (output, status) ->
-      if bytes-len output > remaining then (pieces-output pieces, MultipartReadFailure (MultipartInvalidCount remaining (bytes-len output)))
-      else if bytes-len output == remaining then (pieces-output (Cons output pieces), MultipartMore)
-      else if has-more status then limited-body borrowed (remaining - bytes-len output) (Cons output pieces)
+      if len output > remaining then (pieces-output pieces, MultipartReadFailure (MultipartInvalidCount remaining (len output)))
+      else if len output == remaining then (pieces-output (Cons output pieces), MultipartMore)
+      else if has-more status then limited-body borrowed (remaining - len output) (Cons output pieces)
       else (pieces-output (Cons output pieces), status)
 
 -- | Attempt one real scratch write, retaining error identity and short-prefix progress.
 write-scratch: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> Bytes -> [IO r, Mut r] (Nat, Option (MultipartError e))
 write-scratch storage file input = case storage-write storage file input of
   (count, error) ->
-    if count > bytes-len input then (count, Some (MultipartInvalidCount (bytes-len input) count))
+    if count > len input then (count, Some (MultipartInvalidCount (len input) count))
     else case error of
       Some failure -> (count, Some (MultipartCallerFailure failure))
-      None -> if count < bytes-len input then (count, Some (MultipartShortWrite (bytes-len input) count)) else (count, None)
+      None -> if count < len input then (count, Some (MultipartShortWrite (len input) count)) else (count, None)
 
 -- | Copy remaining body bytes with one write per read and no hidden short-write retries.
 copy-scratch: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartStorage r e key fileHandle state -> fileHandle -> I64 -> [IO r, Mut r] (I64, Option (MultipartError e))
 copy-scratch borrowed storage file total = case multipart-part-read borrowed 32768 of
   (input, status) ->
-    if bytes-len input > 0 then case write-scratch storage file input of
-      (count, Some error) -> (wrapping-add-i64 total (if count <= bytes-len input then nat-to-i64 count else 0), Some error)
+    if len input > 0 then case write-scratch storage file input of
+      (count, Some error) -> (wrapping-add-i64 total (if count <= len input then to-i64 count else 0), Some error)
       (count, None) ->
-        let next = wrapping-add-i64 total (nat-to-i64 (bytes-len input)) in
+        let next = wrapping-add-i64 total (to-i64 (len input)) in
         if has-more status then copy-scratch borrowed storage file next
         else if clean-end status then (next, None) else (next, Some (status-error status))
     else if has-more status then copy-scratch borrowed storage file total
@@ -1418,7 +1418,7 @@ spill-file borrowed form storage work name filename header prefix = case ensure-
             (accepted, Some error) -> Err error
             (accepted, None) -> case copy-scratch borrowed storage file 0 of
               (remaining, Some error) -> Err error
-              (remaining, None) -> finish-disk-header form storage work name filename header key file (wrapping-add-i64 (nat-to-i64 (bytes-len prefix)) remaining)
+              (remaining, None) -> finish-disk-header form storage work name filename header key file (wrapping-add-i64 (to-i64 (len prefix)) remaining)
 
 -- | Store a file in memory or spill it after the precise file-budget-plus-one probe.
 collect-file: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Bytes -> MultipartHeaders -> [IO r, Mut r] Result (MultipartError e) Unit
@@ -1428,25 +1428,25 @@ collect-file borrowed form storage work name filename header =
     FormWork memory fileMemory headers parts active offset count combine -> case limited-body borrowed (fileMemory + 1) Nil of
       (prefix, status) ->
         if not (has-more status || clean-end status) then Err (status-error status)
-        else if bytes-len prefix > fileMemory then spill-file borrowed form storage work name filename header prefix
+        else if len prefix > fileMemory then spill-file borrowed form storage work name filename header prefix
         else
           let file = multipart-file-memory filename header prefix in
           let appended = multipart-form-append-file form name file in
-          let remainingMemory = case memory of None -> None; Some budget -> if bytes-len prefix <= budget then Some (budget - bytes-len prefix) else None in
-          let written = var-write work (FormWork remainingMemory (fileMemory - bytes-len prefix) headers parts active offset count combine) in Ok ()
+          let remainingMemory = case memory of None -> None; Some budget -> if len prefix <= budget then Some (budget - len prefix) else None in
+          let written = var-write work (FormWork remainingMemory (fileMemory - len prefix) headers parts active offset count combine) in Ok ()
 
 -- | Collect an in-memory value under its exact total-budget-plus-one refusal threshold.
 collect-value: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Nat -> [IO r, Mut r] Result (MultipartError e) Unit
 collect-value borrowed form work name memory = case limited-body borrowed (memory + 1) Nil of
   (value, status) ->
     if not (has-more status || clean-end status) then Err (status-error status)
-    else if bytes-len value > memory then Err (MultipartProtocolFailure MultipartMessageTooLarge)
+    else if len value > memory then Err (MultipartProtocolFailure MultipartMessageTooLarge)
     else
       let state = var-read work in
       case state of
         FormWork old fileMemory headers parts active offset count combine ->
           let appended = multipart-form-append-value form name value in
-          let written = var-write work (FormWork (Some (memory - bytes-len value)) fileMemory headers parts active offset count combine) in Ok ()
+          let written = var-write work (FormWork (Some (memory - len value)) fileMemory headers parts active offset count combine) in Ok ()
 
 -- | Charge file metadata and aggregate visible file headers before fetching its content.
 prepare-file: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Bytes -> Nat -> [IO r, Mut r] Result (MultipartError e) Unit
@@ -1468,12 +1468,12 @@ prepare-file borrowed form storage work name filename memory =
 collect-form-part: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Nat -> [IO r, Mut r] Result (MultipartError e) Unit
 collect-form-part borrowed form storage work memory =
   let name = multipart-part-form-name borrowed in
-  if bytes-len name == 0 then Ok ()
+  if len name == 0 then Ok ()
   else
     let filename = multipart-part-filename borrowed in
-    let charge = bytes-len name + 200 in
+    let charge = len name + 200 in
     if charge > memory then Err (MultipartProtocolFailure MultipartMessageTooLarge)
-    else if bytes-len filename == 0 then collect-value borrowed form work name (memory - charge)
+    else if len filename == 0 then collect-value borrowed form work name (memory - charge)
     else prepare-file borrowed form storage work name filename (memory - charge)
 
 -- | Accumulate parts with shrinking per-header budgets and exact part-count precedence.

@@ -18,6 +18,7 @@
 --     cleanly fall back to a fresh `PureDb` — never crashing and never
 --     weakening proofs, refinements, or contracts.
 
+import data/list as list
 import algebra/semigroup
 import category/foldable (foldr)
 import cinch/document (Json, JObj, JObjEnd, JArr, JArrEnd, JStr, JNum, JNull, parse-json, ordered-json-bytes)
@@ -29,14 +30,15 @@ import cinch/query/item-tree (ModuleProjection, project-module, item-tree-hash, 
 import cinch/query/types (CompilerDbSnapshot, QueryDbSnapshot, QueryKey, QSourceFile, QItemTree, QItemBodyAst, QItemBodyCore, QItemLlvmIr, query-key-id, Durability, DurLow, DurMedium, DurHigh, MemoMeta)
 import data/bool (not)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-delete, hash-map-to-list)
-import data/int (int-from-i64)
+import data/int (from-i64)
 import data/list (map)
 import data/machine (wrapping-add-u64, wrapping-u64-to-i64, wrapping-i64-to-u64)
-import data/nat (nat-from-int, nat-to-i64)
+import data/nat (from-int, to-i64)
 import data/option (Option, Some, None)
 import data/path (path-from-string)
 import data/result (Result, Ok, Err)
 import data/string (string-from-bytes, string-to-bytes)
+import data/string (from-bytes)
 import effect/fs (fs-read, fs-write, fs-rename)
 import text/parse (Parsed)
 import text/scan (string-starts-with, string-drop)
@@ -46,15 +48,15 @@ export query-cache-build-module-stateful
 export query-cache-build-module-for-epoch, query-cache-build-module
 
 u64-to-json: U64 -> Json
-u64-to-json u = JNum (int-from-i64 (wrapping-u64-to-i64 u))
+u64-to-json u = JNum (from-i64 (wrapping-u64-to-i64 u))
 
 json-to-u64: Json -> Option U64
 json-to-u64 j = case j of
   JNum n ->
     if n < 0 then None
     else
-      let k = nat-from-int n in
-      if k <= 9223372036854775807 then Some (wrapping-i64-to-u64 (nat-to-i64 k))
+      let k = from-int n in
+      if k <= 9223372036854775807 then Some (wrapping-i64-to-u64 (to-i64 k))
       else None
   _ -> None
 
@@ -70,10 +72,10 @@ str-to-dur s =
   else if s == "medium" then DurMedium
   else DurLow
 
-encode-strings: List String -> Json
+encode-strings: list/List String -> Json
 encode-strings xs = foldr (\x acc -> JArr (JStr x) acc) JArrEnd xs
 
-decode-strings: Json -> Option (List String)
+decode-strings: Json -> Option (list/List String)
 decode-strings j = case j of
   JArrEnd -> Some []
   JArr (JStr s) rest -> case decode-strings rest of
@@ -93,7 +95,7 @@ encode-entry item = case item of
               (JObj "deps" (encode-strings (metadata.meta-deps))
                 (JObj "payload" p JObjEnd))))))
 
-encode-entries: List (String, MemoMeta, Option String) -> Json
+encode-entries: list/List (String, MemoMeta, Option String) -> Json
 encode-entries xs = foldr (\x acc -> JArr (encode-entry x) acc) JArrEnd xs
 
 encode-compiler-db-snapshot: String -> CompilerDbSnapshot -> Json
@@ -133,7 +135,7 @@ decode-entry item =
         None -> None
     _ -> None
 
-decode-entries: Json -> Option (List (String, MemoMeta, Option String))
+decode-entries: Json -> Option (list/List (String, MemoMeta, Option String))
 decode-entries j = case j of
   JArrEnd -> Some []
   JArr item rest ->
@@ -441,14 +443,14 @@ save-pure-db-for-epoch expected-epoch path db =
         Err _ -> Err ("failed to atomically install query cache: " <> path)
         Ok _ -> Ok ()
 
-sync-pure-files: PureDb -> List String -> [IO] Result String PureDb
+sync-files-from-disk: forall r. CompilerDb -> list/List String -> [IO r, MVar] Result String Unit
 sync-pure-files db paths = case paths of
   [] -> Ok db
   p : rest ->
     case fs-read (path-from-string p) of
       Err _ -> Err ("failed to read source file: " <> p)
       Ok bytes ->
-        case string-from-bytes bytes of
+        case from-bytes bytes of
           None -> Err ("invalid UTF-8 in source file: " <> p)
           Some text -> sync-pure-files (pdb-set-file db p text DurLow) rest
 
@@ -517,9 +519,9 @@ query-cache-build-module-for-epoch: forall e.
      String
   -> String
   -> String
-  -> List String
+  -> list/List String
   -> LoweringScope
-  -> (String -> List String -> [..e] Result String String)
+  -> (String -> list/List String -> [MVar] Result String String)
   -> (LoweringScope -> String -> [..e] Result String String)
   -> [IO, ..e] Result String String
 query-cache-build-module-for-epoch expected-epoch cache-path entry-file dep-files scope check-fn emit-fn = do
@@ -571,9 +573,9 @@ query-cache-build-module-for-epoch expected-epoch cache-path entry-file dep-file
 query-cache-build-module: forall e.
      String
   -> String
-  -> List String
+  -> list/List String
   -> LoweringScope
-  -> (String -> List String -> [..e] Result String String)
+  -> (String -> list/List String -> [MVar] Result String String)
   -> (LoweringScope -> String -> [..e] Result String String)
   -> [IO, ..e] Result String String
 query-cache-build-module cache-path entry-file dep-files scope check-fn emit-fn =

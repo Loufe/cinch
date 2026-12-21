@@ -3,15 +3,19 @@
 -- Ported from `wireform-toml` (`TOML.Value`, `TOML.Decode`, `TOML.Encode`)
 -- with backward-compatible `toml-parse` / `toml-print` over `Data.Json`.
 
+import data/string as string
+import data/bytes as bytes
+import data/nat as nat
+import data/int as int
 import data/json
-import data/string
-import data/bytes
-import data/nat
-import data/int
+import data/string hiding (is-empty, length, concat, slice-bytes, len)
+import data/bytes hiding (compare, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, len, new, set)
+import data/nat hiding (from-int, from-i64, rem, sub)
+import data/int hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/char
 import data/list
-import data/option
-import data/result
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
 import data/bool
 import data/machine
 import text/show
@@ -53,19 +57,19 @@ data TomlError
 -- ---------------------------------------------------------------------------
 
 nat-eq: Nat -> Nat -> Bool
-nat-eq a b = eq-i64 (nat-cmp a b) 0
+nat-eq a b = eq-i64 (cmp a b) 0
 
 nat-lt: Nat -> Nat -> Bool
-nat-lt a b = lt-i64 (nat-cmp a b) 0
+nat-lt a b = lt-i64 (cmp a b) 0
 
 nat-le: Nat -> Nat -> Bool
-nat-le a b = le-i64 (nat-cmp a b) 0
+nat-le a b = le-i64 (cmp a b) 0
 
 nat-ge: Nat -> Nat -> Bool
-nat-ge a b = ge-i64 (nat-cmp a b) 0
+nat-ge a b = ge-i64 (cmp a b) 0
 
 str-eq: String -> String -> Bool
-str-eq a b = eq-i64 (string-compare a b) 0
+str-eq a b = eq-i64 (compare a b) 0
 
 and-then: forall e a b. Result e a -> (a -> Result e b) -> Result e b
 and-then r k = case r of
@@ -74,18 +78,18 @@ and-then r k = case r of
 
 join-strings: String -> List String -> String
 join-strings sep xs = case xs of
-  Nil -> empty-string
+  Nil -> empty
   Cons h t -> join-strings-go sep h t
 
 join-strings-go: String -> String -> List String -> String
 join-strings-go sep acc xs = case xs of
   Nil -> acc
-  Cons h t -> join-strings-go sep (string-concat acc (string-concat sep h)) t
+  Cons h t -> join-strings-go sep (string/concat acc (string/concat sep h)) t
 
 bytes-to-string: Bytes -> String
-bytes-to-string b = case string-from-bytes b of
+bytes-to-string b = case from-bytes b of
   Some s -> s
-  None -> empty-string
+  None -> empty
 
 
 -- ---------------------------------------------------------------------------
@@ -156,7 +160,7 @@ st-line: St -> Nat
 st-line s = case s of
   St _ _ ln -> ln
 byte-at: Bytes -> Nat -> Nat
-byte-at b i = if i < bytes-len b then bytes-get b i else 0
+byte-at b i = if i < bytes/len b then get b i else 0
 nat-sub-sat: Nat -> Nat -> Nat
 nat-sub-sat a b = if b <= a then a - b else 0
 nat-to-byte: Nat -> InRange 0 255 Nat
@@ -168,7 +172,7 @@ nats-to-bytes-list xs = case xs of
   Cons h t -> Cons (nat-to-byte h) (nats-to-bytes-list t)
 
 nats-to-bytes: List Nat -> Bytes
-nats-to-bytes xs = bytes-from-list (nats-to-bytes-list xs)
+nats-to-bytes xs = from-list (nats-to-bytes-list xs)
 
 
 
@@ -176,21 +180,21 @@ nats-to-bytes xs = bytes-from-list (nats-to-bytes-list xs)
 peek-b: St -> Option Nat
 peek-b s = case s of
   St b off _ ->
-    if off < bytes-len b then Some (bytes-get b off)
+    if off < bytes/len b then Some (get b off)
     else None
 
 peek-n: St -> Nat -> Option Nat
 peek-n s k = case s of
   St b off _ ->
     let i = off + k in
-    if i < bytes-len b then Some (bytes-get b i)
+    if i < bytes/len b then Some (get b i)
     else None
 
 advance1: St -> St
 advance1 s = case s of
   St b off ln ->
-    if off < bytes-len b then
-      if nat-eq (bytes-get b off) 10 then St b (off + 1) (ln + 1)
+    if off < bytes/len b then
+      if nat-eq (get b off) 10 then St b (off + 1) (ln + 1)
       else St b (off + 1) ln
     else s
 advance-n: Nat -> St -> St
@@ -235,11 +239,11 @@ data TopAction
 
 toml-decode: String -> Result TomlError TomlValue
 toml-decode src =
-  let s0 = St (string-to-bytes src) 0 1 in
+  let s0 = St (to-bytes src) 0 1 in
   and-then (parse-document s0 Nil) (\acts -> assemble-document acts)
 
 toml-decode-bytes: Bytes -> Result TomlError TomlValue
-toml-decode-bytes bs = case string-from-bytes bs of
+toml-decode-bytes bs = case from-bytes bs of
   None -> Err (TomlSyntax 1 "invalid UTF-8")
   Some s -> toml-decode s
 
@@ -249,7 +253,7 @@ toml-encode v = case v of
   other -> encode-inline-value other
 
 toml-encode-bytes: TomlValue -> Bytes
-toml-encode-bytes v = string-to-bytes (toml-encode v)
+toml-encode-bytes v = to-bytes (toml-encode v)
 
 toml-parse: String -> Result TomlError Json
 toml-parse src = and-then (toml-decode src) toml-to-json
@@ -257,7 +261,7 @@ toml-parse src = and-then (toml-decode src) toml-to-json
 toml-print: Json -> Result TomlError String
 toml-print v = case v of
   JObj _ _ _ -> and-then (toml-from-json v) (\tv -> Ok (toml-encode tv))
-  JObjEnd -> Ok empty-string
+  JObjEnd -> Ok empty
   _ -> Err (TomlNotRepresentable "a TOML document must be a table at the root")
 
 
@@ -539,7 +543,7 @@ parse-value s = case peek-b s of
 
 parse-literal-keyword: String -> TomlValue -> St -> Result TomlError (TomlValue, St)
 parse-literal-keyword kw v s =
-  let b = string-to-bytes kw in
+  let b = to-bytes kw in
   and-then (consume-exact b 0 s) (\s1 ->
     case peek-b s1 of
       Some c ->
@@ -551,7 +555,7 @@ parse-literal-keyword kw v s =
 #[diverges]
 consume-exact: Bytes -> Nat -> St -> Result TomlError St
 consume-exact b i s =
-  if nat-ge i (bytes-len b) then Ok s
+  if nat-ge i (bytes/len b) then Ok s
   else case peek-b s of
     Some c ->
       if nat-eq c (byte-at b i) then consume-exact b (i + 1) (advance1 s)
@@ -741,19 +745,19 @@ push-utf8: Nat -> List Nat -> List Nat
 push-utf8 cp acc =
   if nat-lt cp 128 then Cons cp acc
   else if nat-lt cp 2048 then
-    let b1 = 192 + nat-div cp 64 in
-    let b2 = 128 + nat-rem cp 64 in
+    let b1 = 192 + div cp 64 in
+    let b2 = 128 + nat/rem cp 64 in
     Cons b2 (Cons b1 acc)
   else if nat-lt cp 65536 then
-    let b1 = 224 + nat-div cp 4096 in
-    let b2 = 128 + nat-rem (nat-div cp 64) 64 in
-    let b3 = 128 + nat-rem cp 64 in
+    let b1 = 224 + div cp 4096 in
+    let b2 = 128 + nat/rem (div cp 64) 64 in
+    let b3 = 128 + nat/rem cp 64 in
     Cons b3 (Cons b2 (Cons b1 acc))
   else
-    let b1 = 240 + nat-div cp 262144 in
-    let b2 = 128 + nat-rem (nat-div cp 4096) 64 in
-    let b3 = 128 + nat-rem (nat-div cp 64) 64 in
-    let b4 = 128 + nat-rem cp 64 in
+    let b1 = 240 + div cp 262144 in
+    let b2 = 128 + nat/rem (div cp 4096) 64 in
+    let b3 = 128 + nat/rem (div cp 64) 64 in
+    let b4 = 128 + nat/rem cp 64 in
     Cons b4 (Cons b3 (Cons b2 (Cons b1 acc)))
 
 
@@ -894,10 +898,10 @@ looks-like-just-date b off =
 
 resolve-scalar: St -> String -> List Nat -> Result TomlError TomlValue
 resolve-scalar s raw raw-bs =
-  if str-eq raw "inf" || str-eq raw "+inf" then Ok (TFloat (f64-from-decimal (string-to-bytes "inf")))
-  else if str-eq raw "-inf" then Ok (TFloat (f64-from-decimal (string-to-bytes "-inf")))
-  else if str-eq raw "nan" || str-eq raw "+nan" then Ok (TFloat (f64-from-decimal (string-to-bytes "nan")))
-  else if str-eq raw "-nan" then Ok (TFloat (f64-from-decimal (string-to-bytes "-nan")))
+  if str-eq raw "inf" || str-eq raw "+inf" then Ok (TFloat (f64-from-decimal (to-bytes "inf")))
+  else if str-eq raw "-inf" then Ok (TFloat (f64-from-decimal (to-bytes "-inf")))
+  else if str-eq raw "nan" || str-eq raw "+nan" then Ok (TFloat (f64-from-decimal (to-bytes "nan")))
+  else if str-eq raw "-nan" then Ok (TFloat (f64-from-decimal (to-bytes "-nan")))
   else case raw-bs of
     Cons 48 (Cons 120 rest) -> parse-radix-int s 16 is-hex-b rest
     Cons 48 (Cons 111 rest) -> parse-radix-int s 8 is-oct-b rest
@@ -915,14 +919,14 @@ parse-radix-int s base ok-digit body =
   case clean-underscores body ok-digit Nil False True of
     (clean, ok) ->
       if ok && not (is-empty clean) then
-        Ok (TInteger (radix-to-int base clean (int-from-i64 0)))
+        Ok (TInteger (radix-to-int base clean (int/from-i64 0)))
       else syntax-err s "invalid radix integer"
 
 radix-to-int: Nat -> List Nat -> Int -> Int
 radix-to-int base ds acc = case ds of
   Nil -> acc
   Cons d rest ->
-    radix-to-int base rest (int-add (int-mul acc (nat-to-int base)) (nat-to-int (hex-val d)))
+    radix-to-int base rest (int/add (int/mul acc (to-int base)) (to-int (hex-val d)))
 
 clean-underscores: List Nat -> (Nat -> Bool) -> List Nat -> Bool -> Bool -> (List Nat, Bool)
 clean-underscores xs ok-digit acc last-us at-start = case xs of
@@ -949,14 +953,14 @@ parse-int-lit s raw-bs =
           else case clean of
             Cons 48 (Cons _ _) -> syntax-err s "leading zero in integer"
             _ ->
-              let mag = dec-to-int clean (int-from-i64 0) in
-              Ok (TInteger (if is-neg then int-neg mag else mag))
+              let mag = dec-to-int clean (int/from-i64 0) in
+              Ok (TInteger (if is-neg then neg mag else mag))
 
 dec-to-int: List Nat -> Int -> Int
 dec-to-int ds acc = case ds of
   Nil -> acc
   Cons c rest ->
-    dec-to-int rest (int-add (int-mul acc (int-from-i64 10)) (int-sub (nat-to-int c) (int-from-i64 48)))
+    dec-to-int rest (int/add (int/mul acc (int/from-i64 10)) (int/sub (to-int c) (int/from-i64 48)))
 
 looks-like-float: List Nat -> Bool
 looks-like-float bs = case bs of
@@ -997,7 +1001,7 @@ strip-underscores bs = case bs of
 valid-float-body: List Nat -> Bool
 valid-float-body body =
   let b = nats-to-bytes body in
-  let len = bytes-len b in
+  let len = bytes/len b in
   if nat-eq len 0 then False
   else
     let first = byte-at b 0 in
@@ -1042,7 +1046,7 @@ valid-float-scan b i len seen-dot seen-exp =
 
 classify-datetime: String -> Bytes -> Option TomlValue
 classify-datetime raw b =
-  let len = bytes-len b in
+  let len = bytes/len b in
   if has-date-shape b len then
     if nat-eq len 10 then
       if valid-date b len then Some (TDate raw) else None
@@ -1146,12 +1150,12 @@ days-in-month yy mm =
   else 31
 
 is-leap-year: Nat -> Bool
-is-leap-year y = (nat-eq (nat-rem y 4) 0 && not (nat-eq (nat-rem y 100) 0)) || nat-eq (nat-rem y 400) 0
+is-leap-year y = (nat-eq (nat/rem y 4) 0 && not (nat-eq (nat/rem y 100) 0)) || nat-eq (nat/rem y 400) 0
 
 digits-at-b: Bytes -> Nat -> Nat -> Bool
 digits-at-b b off count =
   if 1 <= count then
-    if nat-ge off (bytes-len b) then False
+    if nat-ge off (bytes/len b) then False
     else if is-digit-b (byte-at b off) then digits-at-b b (off + 1) (count - 1)
     else False
   else True
@@ -1490,10 +1494,10 @@ emit-values es = case es of
   Nil -> Nil
   Cons e rest -> case e of
     (k, v) ->
-      Cons (string-concat (enc-key k) (string-concat " = " (encode-inline-value v))) (emit-values rest)
+      Cons (string/concat (enc-key k) (string/concat " = " (encode-inline-value v))) (emit-values rest)
 
 header-line: String -> String -> List String -> String
-header-line open close path = string-concat open (string-concat (enc-path path) close)
+header-line open close path = string/concat open (string/concat (enc-path path) close)
 
 #[diverges]
 emit-tables: List String -> List (String, TomlValue) -> List String
@@ -1541,10 +1545,10 @@ encode-inline-value v = case v of
   TDateTime s -> s
   TDate s -> s
   TTime s -> s
-  TArray xs -> string-concat "[" (string-concat (join-strings ", " (encode-array-elems xs)) "]")
+  TArray xs -> string/concat "[" (string/concat (join-strings ", " (encode-array-elems xs)) "]")
   TTable kvs ->
     if is-empty kvs then "{}"
-    else string-concat "{ " (string-concat (join-strings ", " (encode-inline-pairs kvs)) " }")
+    else string/concat "{ " (string/concat (join-strings ", " (encode-inline-pairs kvs)) " }")
 
 encode-array-elems: List TomlValue -> List String
 encode-array-elems xs = case xs of
@@ -1556,11 +1560,11 @@ encode-inline-pairs kvs = case kvs of
   Nil -> Nil
   Cons p rest -> case p of
     (k, v) ->
-      Cons (string-concat (enc-key k) (string-concat " = " (encode-inline-value v))) (encode-inline-pairs rest)
+      Cons (string/concat (enc-key k) (string/concat " = " (encode-inline-value v))) (encode-inline-pairs rest)
 
 write-float: F64 -> String
 write-float f =
-  if is-na-nf64 f then "nan"
+  if is-nf64 f then "nan"
   else if is-infinite-f64 f then (if sign-bit-f64 f then "-inf" else "inf")
   else bytes-to-string (f64-to-decimal f)
 
@@ -1573,26 +1577,26 @@ enc-key k =
 all-bare-chars: List Char -> Bool
 all-bare-chars cs = case cs of
   Nil -> True
-  Cons c rest -> if is-bare-key-char (char-code c) then all-bare-chars rest else False
+  Cons c rest -> if is-bare-key-char (code c) then all-bare-chars rest else False
 
 enc-path: List String -> String
 enc-path ks = case ks of
-  Nil -> empty-string
+  Nil -> empty
   Cons k rest -> case rest of
     Nil -> enc-key k
-    _ -> string-concat (enc-key k) (string-concat "." (enc-path rest))
+    _ -> string/concat (enc-key k) (string/concat "." (enc-path rest))
 
 write-basic-string: String -> String
-write-basic-string s = string-concat "\"" (string-concat (write-chars (unpack s)) "\"")
+write-basic-string s = string/concat "\"" (string/concat (write-chars (unpack s)) "\"")
 
 write-chars: List Char -> String
 write-chars cs = case cs of
-  Nil -> empty-string
-  Cons c rest -> string-concat (write-char c) (write-chars rest)
+  Nil -> empty
+  Cons c rest -> string/concat (write-char c) (write-chars rest)
 
 write-char: Char -> String
 write-char c =
-  let cp = char-code c in
+  let cp = code c in
   if nat-eq cp 34 then "\\\""
   else if nat-eq cp 92 then "\\\\"
   else if nat-eq cp 8 then "\\b"
@@ -1600,15 +1604,15 @@ write-char c =
   else if nat-eq cp 10 then "\\n"
   else if nat-eq cp 12 then "\\f"
   else if nat-eq cp 13 then "\\r"
-  else if nat-lt cp 32 || nat-eq cp 127 then string-concat "\\u" (hex4 cp)
+  else if nat-lt cp 32 || nat-eq cp 127 then string/concat "\\u" (hex4 cp)
   else char-string c
 
 hex4: Nat -> String
 hex4 cp =
-  string-concat (hex-digit (nat-div cp 4096))
-    (string-concat (hex-digit (nat-rem (nat-div cp 256) 16))
-      (string-concat (hex-digit (nat-rem (nat-div cp 16) 16))
-        (hex-digit (nat-rem cp 16))))
+  string/concat (hex-digit (div cp 4096))
+    (string/concat (hex-digit (nat/rem (div cp 256) 16))
+      (string/concat (hex-digit (nat/rem (div cp 16) 16))
+        (hex-digit (nat/rem cp 16))))
 
 hex-digit: Nat -> String
 hex-digit n =

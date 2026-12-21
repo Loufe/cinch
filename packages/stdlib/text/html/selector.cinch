@@ -2,15 +2,17 @@
 -- As in Wireform, selector chains are matched from the subject back to
 -- the leftmost compound and only element siblings affect structural tests.
 
+import data/string as string
+import data/nat as nat
 import data/bytes
-import data/char (char-from-code)
-import data/int (int-rem)
+import data/char (from-code)
+import data/int (rem)
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list, map, from)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/html/document
 import text/html/tokenizer (html-ascii-lower, html-space, html-text-span)
 import text/scan (string-contains, string-starts-with, string-ends-with, string-words, string-strip, string-split-on)
@@ -65,7 +67,7 @@ every-item predicate items = case items of
 -- | Read a source byte with an EOF sentinel.
 #[inline(always)]
 byte: Bytes -> I64 -> U8
-byte b i = if 0 <= i && i < bytes-len-i64 b then bytes-get-u8-at b i else 0
+byte b i = if 0 <= i && i < len-i64 b then get-u8-at b i else 0
 
 -- | Increment a position already within the selector.
 #[inline(always)]
@@ -101,14 +103,14 @@ read-css-text b start i quote parts =
     else if start < i || not (is-empty parts) then Ok (css-text b start i parts, i)
     else Err (InvalidSelector i)
   else if eq-u8 c quote then Ok (css-text b start i parts, next i)
-  else if i >= bytes-len-i64 b || css-newline c then Err (InvalidSelector i)
+  else if i >= len-i64 b || css-newline c then Err (InvalidSelector i)
   else read-css-text b start (next i) quote parts
 
 -- | Finish a CSS token, avoiding concatenation for an unescaped source span.
 css-text: Bytes -> I64 -> I64 -> List String -> String
 css-text b start end parts = case parts of
   Nil -> html-text-span b start end
-  _ -> string-concat-all (reverse (Cons (html-text-span b start end) parts))
+  _ -> concat-all (reverse (Cons (html-text-span b start end) parts))
 
 -- | CSS normalizes carriage return, line feed and form feed as newlines.
 css-newline: U8 -> Bool
@@ -123,7 +125,7 @@ css-after-space b i =
 css-escape: Bytes -> I64 -> U8 -> Result HtmlSelectorError (String, I64)
 css-escape b i quote =
   let c = byte b i in
-  if i >= bytes-len-i64 b then Err (InvalidSelector i)
+  if i >= len-i64 b then Err (InvalidSelector i)
   else if css-newline c then
     if eq-u8 quote 0 then Err (InvalidSelector i) else Ok ("", css-after-space b i)
   else if lt-u8 (hex-digit c) 16 then Ok (css-hex b i 0 0)
@@ -153,13 +155,13 @@ css-hex b i digits value =
     css-hex b (next i) (wrapping-add-u8 digits 1) (value * 16 + u8-to-nat digit)
   else
     let end = if html-space c then css-after-space b i else i in
-    let decoded = if value == 0 then "�" else case char-from-code value of Some scalar -> pack [scalar]; None -> "�" in
+    let decoded = if value == 0 then "�" else case from-code value of Some scalar -> pack [scalar]; None -> "�" in
     (decoded, end)
 
 -- | Parse a nonempty comma-separated list.
 html-parse-selector: String -> Result HtmlSelectorError HtmlSelector
 html-parse-selector source =
-  let b = string-to-bytes source in parse-groups b (skip b 0) Nil
+  let b = to-bytes source in parse-groups b (skip b 0) Nil
 
 -- | Collect selector groups and require the whole input to be consumed.
 #[diverges]
@@ -169,7 +171,7 @@ parse-groups b i groups =
     Err e -> Err e
     Ok (chain, end) ->
       let after = skip b end in
-      if after == bytes-len-i64 b then Ok (Selector (reverse (Cons chain groups)))
+      if after == len-i64 b then Ok (Selector (reverse (Cons chain groups)))
       else if eq-u8 (byte b after) 44 then parse-groups b (skip b (next after)) (Cons chain groups)
       else Err (InvalidSelector after)
 
@@ -183,7 +185,7 @@ parse-chain b i relation reversed =
       let chain = Cons (relation, tests) reversed in
       let after = skip b end in
       let c = byte b after in
-      if after == bytes-len-i64 b || eq-u8 c 44 then Ok (chain, after)
+      if after == len-i64 b || eq-u8 c 44 then Ok (chain, after)
       else if eq-u8 c 62 then parse-chain b (skip b (next after)) Child chain
       else if eq-u8 c 43 then parse-chain b (skip b (next after)) Adjacent chain
       else if eq-u8 c 126 then parse-chain b (skip b (next after)) Sibling chain
@@ -302,7 +304,7 @@ pseudo-test b i = case identifier b i of
 #[diverges]
 pseudo-end: Bytes -> I64 -> I64 -> U8 -> I64
 pseudo-end b i depth quote =
-  if i >= bytes-len-i64 b then i else
+  if i >= len-i64 b then i else
     let c = byte b i in
     if eq-u8 c 92 then pseudo-end b (wrapping-add-i64 i 2) depth quote
     else if ne-u8 quote 0 then pseudo-end b (next i) depth (if eq-u8 c quote then 0 else quote)
@@ -347,12 +349,12 @@ relative-test: String -> Option (Position -> Bool)
 relative-test source =
   if string-starts-with "+" source || string-starts-with "~" source then
     let adjacent = string-starts-with "+" source in
-    let b = string-to-bytes source in
-    case html-parse-selector (html-text-span b 1 (bytes-len-i64 b)) of
+    let b = to-bytes source in
+    case html-parse-selector (html-text-span b 1 (len-i64 b)) of
       Ok selector -> Some (\position -> relative-sibling selector position adjacent)
       Err _ -> None
   else
-    let anchor = if string-starts-with ">" source then string-concat ":scope " source else source in
+    let anchor = if string-starts-with ">" source then string/concat ":scope " source else source in
     case html-parse-selector anchor of
       Ok selector -> Some (\position -> relative-subtree selector position)
       Err _ -> None
@@ -542,7 +544,7 @@ compare-attribute name op value actual flag =
   let expected = if fold then html-ascii-lower value else value in
   let observed = if fold then html-ascii-lower actual else actual in
   if eq-u8 op 61 then observed == expected
-  else if eq-u8 op 124 then observed == expected || string-starts-with (string-concat expected "-") observed
+  else if eq-u8 op 124 then observed == expected || string-starts-with (string/concat expected "-") observed
   else if expected == "" then False
   else if eq-u8 op 126 then member expected (string-words observed)
   else if eq-u8 op 94 then string-starts-with expected observed
@@ -607,7 +609,7 @@ language-matches argument position = case position of
     Some value ->
       let key = html-ascii-lower argument in
       let language = html-ascii-lower value in
-      key == "*" || key == language || string-starts-with (string-concat key "-") language
+      key == "*" || key == language || string-starts-with (string/concat key "-") language
 
 -- | Resolve inherited explicit direction, with HTML's LTR default.
 direction-matches: String -> Position -> Bool
@@ -649,18 +651,18 @@ later-count node tag count = case node of
 -- | Evaluate the An+B grammar against a one-based position.
 nth-match: String -> Nat -> Bool
 nth-match expression position =
-  let formula = html-ascii-lower (string-concat-all (string-words expression)) in
-  if formula == "odd" then nat-rem position 2 == 1
-  else if formula == "even" then nat-rem position 2 == 0
+  let formula = html-ascii-lower (concat-all (string-words expression)) in
+  if formula == "odd" then nat/rem position 2 == 1
+  else if formula == "even" then nat/rem position 2 == 0
   else case string-split-on "n" formula of
     Cons coefficient (Cons constant Nil) ->
       let a = if coefficient == "" || coefficient == "+" then Some 1
               else if coefficient == "-" then Some (-1) else parse-number coefficient in
       let b = if constant == "" then Some 0 else parse-number constant in
       case (a, b) of
-        (Some step, Some start) -> follows step start (nat-to-int position)
+        (Some step, Some start) -> follows step start (to-int position)
         _ -> False
-    Cons number Nil -> case parse-number number of Some n -> n == nat-to-int position; None -> False
+    Cons number Nil -> case parse-number number of Some n -> n == to-int position; None -> False
     _ -> False
 
 -- | Test the nonnegative terms of an arithmetic progression.
@@ -674,23 +676,23 @@ follows step start position =
 -- | Exact division for nonnegative CSS position differences.
 divides: Int -> Int -> Bool
 divides difference divisor =
-  if divisor == 0 then False else int-rem difference divisor == 0
+  if divisor == 0 then False else rem difference divisor == 0
 
 -- | Parse a signed decimal CSS position.
 parse-number: String -> Option Int
 parse-number value =
-  let b = string-to-bytes value in
+  let b = to-bytes value in
   let first = byte b 0 in
   let from = if eq-u8 first 43 || eq-u8 first 45 then 1 else 0 in
-  if from >= bytes-len-i64 b then None
+  if from >= len-i64 b then None
   else case number-from b from 0 of
     None -> None
     Some n -> Some (if eq-u8 first 45 then 0 - n else n)
 
 -- | Accumulate decimal digits without machine-width overflow.
 number-from: Bytes -> I64 -> Int -> Option Int
-number-from b i n = if i < bytes-len-i64 b then
+number-from b i n = if i < len-i64 b then
   let c = byte b i in
-  if ge-u8 c 48 && le-u8 c 57 then number-from b (next i) (n * 10 + nat-to-int (u8-to-nat (wrapping-sub-u8 c 48)))
+  if ge-u8 c 48 && le-u8 c 57 then number-from b (next i) (n * 10 + to-int (u8-to-nat (wrapping-sub-u8 c 48)))
   else None
   else Some n

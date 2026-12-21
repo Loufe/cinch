@@ -1,6 +1,7 @@
 
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/machine
 import data/nat
 import prim/atomic
@@ -9,43 +10,43 @@ import engine/simd/mask
 
 fill-pattern: Bytes -> Nat -> Unit
 fill-pattern b i =
-  if i < bytes-len b then
-    let v = wrapping-i64-to-u8 (nat-to-i64 (nat-rem (i * 37 + 11) 251 + 1)) in
-    let _ = bytes-set-u8 b i v in
+  if i < bytes/len b then
+    let v = wrapping-i64-to-u8 (to-i64 (rem (i * 37 + 11) 251 + 1)) in
+    let _ = set-u8 b i v in
     fill-pattern b (i + 1)
   else ()
 
 to-u64: Nat -> U64
-to-u64 n = if n <= 9223372036854775807 then wrapping-i64-to-u64 (nat-to-i64 n) else 0
+to-u64 n = if n <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 n) else 0
 
 from-u64-nat: U64 -> Nat
-from-u64-nat x = let xi = wrapping-u64-to-i64 x in if 0 <= xi then nat-from-i64 xi else 0
+from-u64-nat x = let xi = wrapping-u64-to-i64 x in if 0 <= xi then from-i64 xi else 0
 
 from-u32-nat: U32 -> Nat
-from-u32-nat x = let xi = u32-to-i64 x in if 0 <= xi then nat-from-i64 xi else 0
+from-u32-nat x = let xi = u32-to-i64 x in if 0 <= xi then from-i64 xi else 0
 
 -- Scalar RFC 6455 reference masking over `b[off..off+len)`.
 scalar-mask: Bytes -> Nat -> Nat -> U32 -> Nat -> Unit
 scalar-mask b off len mask i =
-  if i < len && off + i < bytes-len b then
-    let shift = wrapping-shl-u32 (bit-and-u32 (wrapping-i64-to-u32 (nat-to-i64 i)) 3) 3 in
+  if i < len && off + i < bytes/len b then
+    let shift = wrapping-shl-u32 (bit-and-u32 (wrapping-i64-to-u32 (to-i64 i)) 3) 3 in
     let k = wrapping-u32-to-u8 (wrapping-shr-u32 mask shift) in
-    let cur = bytes-get-u8 b (off + i) in
-    let _ = bytes-set-u8 b (off + i) (bit-xor-u8 cur k) in
+    let cur = get-u8 b (off + i) in
+    let _ = set-u8 b (off + i) (bit-xor-u8 cur k) in
     scalar-mask b off len mask (i + 1)
   else ()
 
 copy-bytes-to-dma: Bytes -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma b base i =
-  if i < bytes-len b then do
-    _ <- raw-store-u8 (wrapping-add-i64 base (nat-to-i64 i)) (bytes-get-u8 b i)
+  if i < bytes/len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 base (to-i64 i)) (get-u8 b i)
     copy-bytes-to-dma b base (i + 1)
   else ()
 
 dma-eq-bytes: Bytes -> I64 -> Nat -> [MVar] Bool
 dma-eq-bytes b base i =
-  if i < bytes-len b then
-    if eq-u8 (bytes-get-u8 b i) (raw-load-u8 (wrapping-add-i64 base (nat-to-i64 i))) then
+  if i < bytes/len b then
+    if eq-u8 (get-u8 b i) (raw-load-u8 (wrapping-add-i64 base (to-i64 i))) then
       dma-eq-bytes b base (i + 1)
     else False
   else True
@@ -56,20 +57,20 @@ dma-eq-bytes b base i =
 test-one: I64 -> Nat -> Nat -> U32 -> [MVar] Bool
 test-one dma off len mask = do
   let total = off + len + 16
-  let orig = bytes-new total
+  let orig = new total
   let _ = fill-pattern orig 0
-  let ref = bytes-new total
-  let _ = bytes-copy-range ref orig 0 0 total
+  let ref = new total
+  let _ = copy-range ref orig 0 0 total
   let _ = scalar-mask ref off len mask 0
-  let got = bytes-new total
-  let _ = bytes-copy-range got orig 0 0 total
+  let got = new total
+  let _ = copy-range got orig 0 0 total
   let _ = ws-mask-bytes-in-place got (to-u64 off) (to-u64 len) mask
-  let ok-bytes-masked = eq-i64 (bytes-compare got ref) 0
+  let ok-bytes-masked = eq-i64 (compare got ref) 0
   let _ = ws-mask-bytes-in-place got (to-u64 off) (to-u64 len) mask
-  let ok-bytes-inv = eq-i64 (bytes-compare got orig) 0
+  let ok-bytes-inv = eq-i64 (compare got orig) 0
   _ <- copy-bytes-to-dma orig dma 0
-  let dma-slice = wrapping-add-i64 dma (nat-to-i64 off)
-  let len32 = wrapping-i64-to-u32 (nat-to-i64 len)
+  let dma-slice = wrapping-add-i64 dma (to-i64 off)
+  let len32 = wrapping-i64-to-u32 (to-i64 len)
   _ <- ws-mask-dma-in-place dma-slice len32 mask
   ok-dma-masked <- dma-eq-bytes ref dma 0
   _ <- ws-mask-dma-in-place dma-slice len32 mask
@@ -80,7 +81,7 @@ test-offsets: I64 -> Nat -> Nat -> [MVar] Bool
 test-offsets dma len off =
   if off >= 16 then True
   else if len <= 200 then
-    let mask = wrapping-add-u32 0xA5C391F7 (wrapping-mul-u32 (wrapping-i64-to-u32 (nat-to-i64 (len + off))) 2654435761) in
+    let mask = wrapping-add-u32 0xA5C391F7 (wrapping-mul-u32 (wrapping-i64-to-u32 (to-i64 (len + off))) 2654435761) in
     if test-one dma off len mask then test-offsets dma len (off + 1) else False
   else False
 
@@ -94,10 +95,10 @@ test-lengths dma len =
 test-phase-rotation: I64 -> [MVar] Bool
 test-phase-rotation dma = do
   let mask = 0xDEADBEEF
-  let ref = bytes-new 100
+  let ref = new 100
   let _ = fill-pattern ref 0
-  let chunked = bytes-new 100
-  let _ = bytes-copy-range chunked ref 0 0 100
+  let chunked = new 100
+  let _ = copy-range chunked ref 0 0 100
   _ <- copy-bytes-to-dma ref dma 0
   let _ = ws-mask-bytes-in-place ref 0 100 mask
   -- Bytes chunked masking with phase tracking
@@ -109,7 +110,7 @@ test-phase-rotation dma = do
   let m6 = ws-mask-bytes-in-place-at-phase chunked 24 17 m5 0
   let m7 = ws-mask-bytes-in-place-at-phase chunked 41 31 m6 0
   let _  = ws-mask-bytes-in-place-at-phase chunked 72 28 m7 0
-  let ok-bytes = eq-i64 (bytes-compare chunked ref) 0
+  let ok-bytes = eq-i64 (compare chunked ref) 0
   -- DMA chunked masking with explicit initial phase offsets (testing non-zero `phase` param directly)
   _ <- ws-mask-dma-in-place-at-phase dma 1 mask 0
   _ <- ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 1) 2 mask 1

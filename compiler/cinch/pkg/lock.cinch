@@ -2,17 +2,19 @@
 -- integrity verification, and SLSA Build L1 in-toto DSSE provenance
 -- verification matching `seed/src/pkg.rs`.
 
+import data/bytes as bytes
+import data/bool as bool
 import algebra/semigroup ((<>))
 import cinch/document (Json, JArr, JArrEnd, JNum, JObj, JObjEnd, JStr, ordered-json-bytes, parse-json)
 import cinch/interface (sha256-hex)
 import cinch/pkg/manifest (PackageManifest, compute-package-identity, parse-package-manifest, pkg-source-paths)
-import data/bytes (bytes-get, bytes-len, bytes-new)
-import data/char (char-code, char-from-code)
-import data/list (List, append-list, list-length, map, reverse)
-import data/nat (nat-from-int, saturating-sub)
+import data/bytes (get, len, new)
+import data/char (code, from-code)
+import data/list (List, append, length-nat, map, reverse)
+import data/nat (from-int, saturating-sub)
 import data/option (Option, None, Some)
 import data/path (path-from-string, path-join, path-to-string)
-import data/string (pack, string-from-bytes, string-to-bytes, unpack)
+import data/string (pack, from-bytes, to-bytes, unpack)
 import effect/fs (fs-read, fs-write)
 import text/parse (Parsed)
 import text/scan (string-contains, string-strip)
@@ -141,7 +143,7 @@ upsert-lock-entry: String -> LockEntry -> [IO] Result String Unit
 upsert-lock-entry project entry = do
   eres <- read-lock-entries project
   let existing = case eres of Ok xs -> xs; Err _ -> []
-      next = append-list (remove-lock-named entry.le-name existing) [entry]
+      next = append (remove-lock-named entry.le-name existing) [entry]
   write-lock-entries project next
 
 -- ------------------------------------------------------- base64 codec
@@ -160,7 +162,7 @@ b64-char-at cs idx = case (idx, cs) of
 
 b64-val: Char -> Option Nat
 b64-val c =
-  let k = char-code c in
+  let k = code c in
   if k >= 65 && k <= 90 then Some (saturating-sub k 65)
   else if k >= 97 && k <= 122 then Some (saturating-sub k 71)
   else if k >= 48 && k <= 57 then Some (k + 4)
@@ -178,14 +180,14 @@ nat-mod x m = if m == 0 then 0 else saturating-sub x ((x / m) * m)
 
 b64-enc-bytes: Bytes -> Nat -> List Char -> String
 b64-enc-bytes bs idx acc =
-  let len = bytes-len bs in
+  let len = bytes/len bs in
   if idx >= len then pack (reverse acc)
-  else if idx < bytes-len bs then
-    let b0 = bytes-get bs idx
-        has1 = idx + 1 < bytes-len bs
-        has2 = idx + 2 < bytes-len bs
-        b1 = if idx + 1 < bytes-len bs then bytes-get bs (idx + 1) else 0
-        b2 = if idx + 2 < bytes-len bs then bytes-get bs (idx + 2) else 0
+  else if idx < bytes/len bs then
+    let b0 = get bs idx
+        has1 = idx + 1 < bytes/len bs
+        has2 = idx + 2 < bytes/len bs
+        b1 = if idx + 1 < bytes/len bs then get bs (idx + 1) else 0
+        b2 = if idx + 2 < bytes/len bs then get bs (idx + 2) else 0
         triple = b0 * 65536 + b1 * 256 + b2
         c0 = b64-char (nat-mod (nat-shr triple 18) 64)
         c1 = b64-char (nat-mod (nat-shr triple 12) 64)
@@ -195,7 +197,7 @@ b64-enc-bytes bs idx acc =
   else pack (reverse acc)
 
 base64-encode-str: String -> String
-base64-encode-str s = b64-enc-bytes (string-to-bytes s) 0 []
+base64-encode-str s = b64-enc-bytes (to-bytes s) 0 []
 
 b64-dec-chars: List Char -> List Nat -> Result String String
 b64-dec-chars cs acc = case cs of
@@ -223,7 +225,7 @@ b64-dec-chars cs acc = case cs of
 chars-from-nats: List Nat -> List Char -> Result String String
 chars-from-nats ns acc = case ns of
   [] -> Ok (pack (reverse acc))
-  n : rest -> case char-from-code n of
+  n : rest -> case from-code n of
     Some c -> chars-from-nats rest (c : acc)
     None -> Err "decoded base64 is not valid UTF-8"
 
@@ -262,7 +264,7 @@ write-slsa-provenance source-dir name version package-id =
                          (JObj "name" (JStr (name <> "@" <> version)) JObjEnd))
                        JArrEnd)
                      JObjEnd)))
-      stmt-str = case string-from-bytes (ordered-json-bytes stmt) of Some s -> s; None -> "{}"
+      stmt-str = case from-bytes (ordered-json-bytes stmt) of Some s -> s; None -> "{}"
       envelope = JObj "payload" (JStr (base64-encode-str stmt-str))
                    (JObj "payloadType" (JStr "application/vnd.in-toto+json")
                      (JObj "signatures" JArrEnd JObjEnd))
@@ -294,7 +296,7 @@ verify-one-entry project e =
       mpath = path-to-string (path-join (path-from-string src-dir) (path-from-string "package.toml"))
   in case fs-read (path-from-string mpath) of
     Err _ -> Err ("cannot read `" <> mpath <> "`")
-    Ok mbs -> case string-from-bytes mbs of
+    Ok mbs -> case from-bytes mbs of
       None -> Err ("invalid UTF-8 in `" <> mpath <> "`")
       Some mtxt -> case parse-package-manifest mtxt of
         Err err -> Err err
@@ -346,13 +348,13 @@ verify-one-slsa project e = case (e.le-prov-path, e.le-prov-digest) of
             None -> Err (full <> ": provenance envelope has no payload")
             Some b64 -> case base64-decode-str b64 of
               Err err -> Err (full <> ": " <> err)
-              Ok inner -> case parse-json full (string-to-bytes inner) of
+              Ok inner -> case parse-json full (to-bytes inner) of
                 Parsed stmt [] ->
                   let pt = case jstr "predicateType" stmt of Some s -> s; None -> ""
                       expected-hex = case string-drop-colon (unpack e.le-package-id) of Some h -> h; None -> e.le-package-id
-                  in if not (string-contains "slsa.dev/provenance" pt) then
+                  in if bool/not (string-contains "slsa.dev/provenance" pt) then
                        Err (full <> ": unexpected predicateType `" <> pt <> "`")
-                     else if not (string-contains expected-hex inner) then
+                     else if bool/not (string-contains expected-hex inner) then
                        Err (full <> ": provenance subject digest does not match " <> e.le-package-id)
                      else Ok (e.le-name <> "@" <> e.le-version <> " SLSA Build L1")
                 _ -> Err (full <> ": invalid provenance statement JSON")

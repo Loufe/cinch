@@ -1,5 +1,6 @@
 -- Scoped cleanup, causal context and typed catch dispatch.
-import cinch/ast
+import data/list as list
+import cinch/ast hiding (Expr)
 import cinch/nominal (interface-global)
 import cinch/type/syntax (KType, UCon, Kind, Store, UType, UMeta, KRow, add-error, URow, URowJoin, UEnd)
 import cinch/type/pretty (fresh-id)
@@ -16,7 +17,7 @@ import cinch/infer/decision (DecisionHooks)
 import text/lex/token (Span)
 import text/show (nat-to-string)
 import data/list (elem)
-import data/string (string-concat)
+import data/string (concat)
 import cinch/infer/try-catch (active-try-groups, build-try-dispatch, build-try-nest, catch-arm-list, group-catch-arms, throw-binding-symbol)
 
 export check-using-bind, infer-cause-scope, infer-forward-trace, infer-take-trace, infer-try-catch
@@ -32,7 +33,7 @@ using-body-consumes needle term = case term of
     else using-children-consume needle (runtime-term-children term)
   other -> using-children-consume needle (runtime-term-children term)
 #[diverges]
-using-children-consume: Nat -> List CoreTerm -> Bool
+using-children-consume: Nat -> list/List CoreTerm -> Bool
 using-children-consume needle terms = case terms of
   [] -> False
   first : rest -> using-body-consumes needle first || using-children-consume needle rest
@@ -67,7 +68,7 @@ close-cleanup-row sp row st = case row of
   URowJoin a b -> close-cleanup-row sp b (close-cleanup-row sp a st)
   _ -> st
 
-check-using-bind: DecisionHooks -> (List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> UType -> Store -> (CoreTerm, Store)) -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Span -> String -> Expr -> Expr -> UType -> Store -> (CoreTerm, Store)
+check-using-bind: DecisionHooks -> (list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> UType -> Store -> (CoreTerm, Store)) -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Span -> String -> Expr -> Expr -> UType -> Store -> (CoreTerm, Store)
 check-using-bind hooks check-do classes kinds families env locals sp location binder rhs rest expected st =
   case rhs of
     ETuple _ (EArg _ acquire (EArg _ close (EArgsEnd _))) ->
@@ -92,7 +93,7 @@ check-using-bind hooks check-do classes kinds families env locals sp location bi
                       closed = close-cleanup-row location (normalize resolved row) resolved
                       after-close-domain = case check-row-property-tree (env-givens env) "Direct" (normalize closed row) of
                         None -> closed
-                        Some message -> add-error location (string-concat "using cleanup must be Direct: " message) closed
+                        Some message -> add-error location (concat "using cleanup must be Direct: " message) closed
                   in case fresh-id after-close-domain of
                     (close-id, after-close-id) ->
                       let close-ty = normalize after-close-id (core-type close-term)
@@ -106,7 +107,7 @@ check-using-bind hooks check-do classes kinds families env locals sp location bi
                                   protect-live-prefix location res-id res-local close-local body
                                 else
                                   CPrimitive location expected "using-cleanup" (CArgument location body (CArgument location res-local (CArgument location close-local (CArgumentsEnd location))))
-                          in (CLet location expected res-id (string-concat "#using:" binder) res-scheme resource (CLet location expected close-id "#using-close" close-scheme cleanup primitive), done)))
+                          in (CLet location expected res-id (concat "#using:" binder) res-scheme resource (CLet location expected close-id "#using-close" close-scheme cleanup primitive), done)))
     other -> term-error location "using binding needs an acquisition and cleanup pair" st
 trace-type: UType
 trace-type = UCon (interface-global "effect/throw.Trace") KType
@@ -114,13 +115,13 @@ trace-type = UCon (interface-global "effect/throw.Trace") KType
 infer-take-trace: Span -> Store -> (CoreTerm, Store)
 infer-take-trace sp st = (CPrimitive sp trace-type "take-trace" (CArgumentsEnd sp), st)
 
-infer-forward-trace: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Expr -> Store -> (CoreTerm, Store)
+infer-forward-trace: DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> Expr -> Store -> (CoreTerm, Store)
 infer-forward-trace hooks classes kinds families env locals sp trace err st =
   case (hooks.hook-check) classes kinds families env locals trace trace-type st of
     (tr, s1) -> case (hooks.hook-infer) classes kinds families env locals err s1 of
       (value, s2) -> (CPrimitive sp (core-type value) "forward-trace" (CArgument sp tr (CArgument sp value (CArgumentsEnd sp))), s2)
 
-infer-cause-scope: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Expr -> Option UType -> Store -> (CoreTerm, Store)
+infer-cause-scope: DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> Expr -> Option UType -> Store -> (CoreTerm, Store)
 infer-cause-scope hooks classes kinds families env locals sp cause body expected st =
   case (case expected of
     Some wanted -> (hooks.hook-check) classes kinds families env locals body wanted st
@@ -130,7 +131,7 @@ infer-cause-scope hooks classes kinds families env locals sp cause body expected
       _ -> case (hooks.hook-infer) classes kinds families env locals cause checked of
         (segment, done) -> (CPrimitive sp (core-type arm) "with-cause" (CArgument sp segment (CArgument sp arm (CArgumentsEnd sp))), done)
 
-infer-try-catch: DecisionHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Expr -> Option UType -> Store -> (CoreTerm, Store)
+infer-try-catch: DecisionHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> Expr -> Option UType -> Store -> (CoreTerm, Store)
 infer-try-catch hooks classes kinds families env locals sp body-expr arms-expr expected st =
   let arms = catch-arm-list arms-expr in
   case (hooks.hook-infer) classes kinds families env locals body-expr st of
@@ -143,7 +144,7 @@ infer-try-catch hooks classes kinds families env locals sp body-expr arms-expr e
               let nested-ty = normalize s3 (core-type nested) in
               case fresh-id s3 of
                 (id, s4) ->
-                  let local-name = string-concat "#try-result-" (nat-to-string id)
+                  let local-name = concat "#try-result-" (nat-to-string id)
                       sc = mono nested-ty
                       binding = MkLocalBinding local-name sc id (s4.level)
                       env2 = proof-let-env env binding id sc nested s4

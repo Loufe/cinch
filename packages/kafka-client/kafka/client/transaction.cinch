@@ -2,16 +2,18 @@
 -- InitProducerId, AddPartitionsToTxn, AddOffsetsToTxn, EndTxn (commit / abort)
 -- with explicit state-machine transition validation.
 
+import data/list as list
+import data/string as string
 import data/bool
-import data/bytes
+import data/bytes hiding (get-u8)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/mutable/var
-import data/option
+import data/option hiding (from-list, map)
 import data/ordering
-import data/result
-import data/string
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
 import kafka/common
 import kafka/errors
 import kafka/protocol/primitives
@@ -54,7 +56,7 @@ data TxnState = {
   phase: TxnPhase,
   producer-id: I64,
   producer-epoch: I16,
-  added-partitions: List TopicPartition,
+  added-partitions: list/List TopicPartition,
   coordinator-contacted: Bool,
   owns-pool: Bool,
 
@@ -95,7 +97,7 @@ txn-create cfg pool owns-pool =
         producer-id = -1,
         producer-epoch = -1,
         owns-pool = owns-pool,
-        coordinator-contacted = False, added-partitions = Nil
+        coordinator-contacted = False, added-partitions = list/Nil
       }
       st-var <- var-new st
       Ok (MkTxnProducer cfg pool prod st-var)
@@ -137,7 +139,7 @@ txn-observe-error tp err = case tp of
       let next = kernel-next (txn-kernel-step (phase-to-u8 st.phase) 0 0 txn-evt-fenced)
       var-write st-var (TxnState {
         phase = phase-from-u8 next, producer-id = st.producer-id,
-        producer-epoch = st.producer-epoch, coordinator-contacted = False, added-partitions = Nil, owns-pool = st.owns-pool
+        producer-epoch = st.producer-epoch, coordinator-contacted = False, added-partitions = list/Nil, owns-pool = st.owns-pool
       })
     else ()
 
@@ -191,7 +193,7 @@ txn-initialize tp evt = case tp of
               Ok (pid, epoch) -> do
                 _ <- producer-set-transaction-identity prod pid epoch cfg.transactional-id
                 _ <- var-write st-var (TxnState {
-                  phase = next-phase, producer-id = pid, producer-epoch = epoch, coordinator-contacted = False, added-partitions = Nil, owns-pool = st.owns-pool
+                  phase = next-phase, producer-id = pid, producer-epoch = epoch, coordinator-contacted = False, added-partitions = list/Nil, owns-pool = st.owns-pool
                 })
                 Ok (pid, epoch)
 
@@ -206,7 +208,7 @@ txn-begin tp = case tp of
           producer-id = st.producer-id,
           producer-epoch = st.producer-epoch,
           owns-pool = st.owns-pool,
-          coordinator-contacted = False, added-partitions = Nil
+          coordinator-contacted = False, added-partitions = list/Nil
         })
         Ok ()
       None ->
@@ -229,27 +231,27 @@ txn-finish-locally tp next-phase = case tp of
     st <- var-read st-var
     _ <- var-write st-var (TxnState {
       phase = next-phase, producer-id = st.producer-id, producer-epoch = st.producer-epoch,
-      coordinator-contacted = False, added-partitions = Nil, owns-pool = st.owns-pool
+      coordinator-contacted = False, added-partitions = list/Nil, owns-pool = st.owns-pool
     })
     Ok ()
 
-tp-already-added: TopicPartition -> List TopicPartition -> Bool
+tp-already-added: TopicPartition -> list/List TopicPartition -> Bool
 tp-already-added x xs = case xs of
-  Nil -> False
-  Cons y rest -> if topic-partition-eq x y then True else tp-already-added x rest
+  list/Nil -> False
+  list/Cons y rest -> if topic-partition-eq x y then True else tp-already-added x rest
 
-check-added-partitions: I32 -> List AptResp/AddPartitionsToTxnPartitionResult -> Result KafkaError Unit
+check-added-partitions: I32 -> list/List AptResp/AddPartitionsToTxnPartitionResult -> Result KafkaError Unit
 check-added-partitions partition parts = case parts of
-  Nil -> Err (mk-kafka-error NetworkError "AddPartitionsToTxn omitted requested partition")
-  Cons part rest ->
+  list/Nil -> Err (mk-kafka-error NetworkError "AddPartitionsToTxn omitted requested partition")
+  list/Cons part rest ->
     if ne-i32 partition part.partition-index then check-added-partitions partition rest
     else check-response-code part.partition-error-code "AddPartitionsToTxn"
 
-check-added-topics: TopicPartition -> List AptResp/AddPartitionsToTxnTopicResult -> Result KafkaError Unit
+check-added-topics: TopicPartition -> list/List AptResp/AddPartitionsToTxnTopicResult -> Result KafkaError Unit
 check-added-topics tp topics = case topics of
-  Nil -> Err (mk-kafka-error NetworkError "AddPartitionsToTxn omitted requested topic")
-  Cons topic rest ->
-    if eq-i64 (string-compare tp.topic (kafka-string-or "" topic.name)) 0 then check-added-partitions tp.partition (kafka-array-items topic.results-by-partition)
+  list/Nil -> Err (mk-kafka-error NetworkError "AddPartitionsToTxn omitted requested topic")
+  list/Cons topic rest ->
+    if eq-i64 (string/compare tp.topic (kafka-string-or "" topic.name)) 0 then check-added-partitions tp.partition (kafka-array-items topic.results-by-partition)
     else check-added-topics tp rest
 
 register-partition-if-needed: forall (r: Region). TransactionalProducer r -> TopicPartition -> [IO, Mut r, Cancel r] Result KafkaError Unit
@@ -286,13 +288,13 @@ register-partition-if-needed tp part = case tp of
                       phase = next-phase, producer-id = st.producer-id,
                       producer-epoch = st.producer-epoch,
                       owns-pool = st.owns-pool,
-                      coordinator-contacted = True, added-partitions = Cons part st.added-partitions
+                      coordinator-contacted = True, added-partitions = list/Cons part st.added-partitions
                     })
                     Ok ()
 
 -- | Send a record inside an active transaction, automatically registering the partition
 -- and checking authorization through `Kafka.Client.Kernel.txn-kernel-step`.
-txn-send: forall (r: Region). TransactionalProducer r -> String -> I32 -> Option Bytes -> Option Bytes -> List RecordHeader -> [IO, Mut r, Cancel r] Result KafkaError RecordMetadata
+txn-send: forall (r: Region). TransactionalProducer r -> String -> I32 -> Option Bytes -> Option Bytes -> list/List RecordHeader -> [IO, Mut r, Cancel r] Result KafkaError RecordMetadata
 txn-send tp topic part key-opt val-opt hdrs = case tp of
   MkTxnProducer _ _ prod st-var ->
     let target-tp = TopicPartition { topic = topic, partition = part } in
@@ -309,13 +311,13 @@ txn-send tp topic part key-opt val-opt hdrs = case tp of
                 _ <- if is-fenced e then
                     var-write st-var (TxnState {
                       phase = TxnFenced, producer-id = st.producer-id,
-                      producer-epoch = st.producer-epoch, coordinator-contacted = False, added-partitions = Nil, owns-pool = st.owns-pool
+                      producer-epoch = st.producer-epoch, coordinator-contacted = False, added-partitions = list/Nil, owns-pool = st.owns-pool
                     })
                   else ()
                 Err e
           None -> Err (mk-kafka-error NotInTransactionError "txn-send rejected by Kafka.Client.Kernel")
 
-txn-send-auto: forall (r: Region). TransactionalProducer r -> String -> Option Bytes -> Option Bytes -> List RecordHeader -> [IO, Mut r, Cancel r] Result KafkaError RecordMetadata
+txn-send-auto: forall (r: Region). TransactionalProducer r -> String -> Option Bytes -> Option Bytes -> list/List RecordHeader -> [IO, Mut r, Cancel r] Result KafkaError RecordMetadata
 txn-send-auto tp topic key val headers = case tp of
   MkTxnProducer _ _ prod st-var -> do
     st <- var-read st-var
@@ -327,80 +329,80 @@ txn-send-auto tp topic key val headers = case tp of
 
 txn-offset-order: (TopicPartition, I64) -> (TopicPartition, I64) -> Ordering
 txn-offset-order (left, _) (right, _) =
-  let topic = string-compare left.topic right.topic in
+  let topic = string/compare left.topic right.topic in
   if lt-i64 topic 0 then LT else if gt-i64 topic 0 then GT
   else if lt-i32 left.partition right.partition then LT
   else if gt-i32 left.partition right.partition then GT else EQ
 
-txn-offset-parts: List (TopicPartition, I64) -> List TocReq/TxnOffsetCommitRequestPartition
+txn-offset-parts: list/List (TopicPartition, I64) -> list/List TocReq/TxnOffsetCommitRequestPartition
 txn-offset-parts offsets = case offsets of
-  Nil -> Nil
-  Cons (tp, offset) rest -> Cons (TocReq/TxnOffsetCommitRequestPartition {
+  list/Nil -> list/Nil
+  list/Cons (tp, offset) rest -> list/Cons (TocReq/TxnOffsetCommitRequestPartition {
     partition-index = tp.partition, committed-offset = offset,
     committed-leader-epoch = -1, committed-metadata = null-kafka-string
   }) (txn-offset-parts rest)
 
-txn-offset-groups: List (TopicPartition, I64) -> List TocReq/TxnOffsetCommitRequestTopic
+txn-offset-groups: list/List (TopicPartition, I64) -> list/List TocReq/TxnOffsetCommitRequestTopic
 txn-offset-groups offsets = case offsets of
-  Nil -> Nil
-  Cons (tp, offset) rest -> txn-offset-group tp.topic [(tp, offset)] rest
+  list/Nil -> list/Nil
+  list/Cons (tp, offset) rest -> txn-offset-group tp.topic [(tp, offset)] rest
 
 -- Collect the run of `topic` entries (newest first in `run`) into one topic
 -- entry, then start the next run.
-txn-offset-group: String -> List (TopicPartition, I64) -> List (TopicPartition, I64) -> List TocReq/TxnOffsetCommitRequestTopic
+txn-offset-group: String -> list/List (TopicPartition, I64) -> list/List (TopicPartition, I64) -> list/List TocReq/TxnOffsetCommitRequestTopic
 txn-offset-group topic run offsets = case offsets of
-  Nil -> [txn-offset-topic topic run]
-  Cons (tp, offset) rest ->
-    if eq-i64 (string-compare tp.topic topic) 0 then txn-offset-group topic (Cons (tp, offset) run) rest
-    else Cons (txn-offset-topic topic run) (txn-offset-group tp.topic [(tp, offset)] rest)
+  list/Nil -> [txn-offset-topic topic run]
+  list/Cons (tp, offset) rest ->
+    if eq-i64 (string/compare tp.topic topic) 0 then txn-offset-group topic (list/Cons (tp, offset) run) rest
+    else list/Cons (txn-offset-topic topic run) (txn-offset-group tp.topic [(tp, offset)] rest)
 
-txn-offset-topic: String -> List (TopicPartition, I64) -> TocReq/TxnOffsetCommitRequestTopic
+txn-offset-topic: String -> list/List (TopicPartition, I64) -> TocReq/TxnOffsetCommitRequestTopic
 txn-offset-topic topic run = TocReq/TxnOffsetCommitRequestTopic {
   name = mk-kafka-string topic, partitions = mk-kafka-array (txn-offset-parts (reverse run))
 }
 
 -- Kafka requires one topic entry containing all of that topic's partitions.
-txn-offset-topics: List (TopicPartition, I64) -> List TocReq/TxnOffsetCommitRequestTopic
+txn-offset-topics: list/List (TopicPartition, I64) -> list/List TocReq/TxnOffsetCommitRequestTopic
 txn-offset-topics offsets = txn-offset-groups (sort-by txn-offset-order offsets)
 
-check-txn-offset-parts: List TocResp/TxnOffsetCommitResponsePartition -> Result KafkaError Unit
+check-txn-offset-parts: list/List TocResp/TxnOffsetCommitResponsePartition -> Result KafkaError Unit
 check-txn-offset-parts parts = case parts of
-  Nil -> Ok ()
-  Cons part rest -> case check-response-code part.error-code "TxnOffsetCommit" of
+  list/Nil -> Ok ()
+  list/Cons part rest -> case check-response-code part.error-code "TxnOffsetCommit" of
     Err e -> Err e
     Ok _ -> check-txn-offset-parts rest
 
-check-txn-offset-topics: List TocResp/TxnOffsetCommitResponseTopic -> Result KafkaError Unit
+check-txn-offset-topics: list/List TocResp/TxnOffsetCommitResponseTopic -> Result KafkaError Unit
 check-txn-offset-topics topics = case topics of
-  Nil -> Ok ()
-  Cons topic rest -> case check-txn-offset-parts (kafka-array-items topic.partitions) of
+  list/Nil -> Ok ()
+  list/Cons topic rest -> case check-txn-offset-parts (kafka-array-items topic.partitions) of
     Err e -> Err e
     Ok _ -> check-txn-offset-topics rest
 
-find-txn-offset-part: I32 -> List TocResp/TxnOffsetCommitResponsePartition -> Result KafkaError Unit
+find-txn-offset-part: I32 -> list/List TocResp/TxnOffsetCommitResponsePartition -> Result KafkaError Unit
 find-txn-offset-part partition parts = case parts of
-  Nil -> Err (mk-kafka-error NetworkError "TxnOffsetCommit omitted requested partition")
-  Cons part rest ->
+  list/Nil -> Err (mk-kafka-error NetworkError "TxnOffsetCommit omitted requested partition")
+  list/Cons part rest ->
     if eq-i32 part.partition-index partition then check-response-code part.error-code "TxnOffsetCommit"
     else find-txn-offset-part partition rest
 
-find-txn-offset-topic: TopicPartition -> List TocResp/TxnOffsetCommitResponseTopic -> Result KafkaError Unit
+find-txn-offset-topic: TopicPartition -> list/List TocResp/TxnOffsetCommitResponseTopic -> Result KafkaError Unit
 find-txn-offset-topic tp topics = case topics of
-  Nil -> Err (mk-kafka-error NetworkError "TxnOffsetCommit omitted requested topic")
-  Cons topic rest ->
-    if eq-i64 (string-compare tp.topic (kafka-string-or "" topic.name)) 0 then find-txn-offset-part tp.partition (kafka-array-items topic.partitions)
+  list/Nil -> Err (mk-kafka-error NetworkError "TxnOffsetCommit omitted requested topic")
+  list/Cons topic rest ->
+    if eq-i64 (string/compare tp.topic (kafka-string-or "" topic.name)) 0 then find-txn-offset-part tp.partition (kafka-array-items topic.partitions)
     else find-txn-offset-topic tp rest
 
-check-requested-txn-offsets: List (TopicPartition, I64) -> List TocResp/TxnOffsetCommitResponseTopic -> Result KafkaError Unit
+check-requested-txn-offsets: list/List (TopicPartition, I64) -> list/List TocResp/TxnOffsetCommitResponseTopic -> Result KafkaError Unit
 check-requested-txn-offsets offsets topics = case offsets of
-  Nil -> check-txn-offset-topics topics
-  Cons (tp, _) rest -> case find-txn-offset-topic tp topics of
+  list/Nil -> check-txn-offset-topics topics
+  list/Cons (tp, _) rest -> case find-txn-offset-topic tp topics of
     Err e -> Err e
     Ok _ -> check-requested-txn-offsets rest topics
 
 -- | Register with the transaction coordinator, then stage real offsets at
 -- the group coordinator. EndTxn publishes offsets, changelog and outputs.
-txn-send-offsets: forall (r: Region). TransactionalProducer r -> TxnGroupMetadata -> List (TopicPartition, I64) -> [IO, Mut r, Cancel r] Result KafkaError Unit
+txn-send-offsets: forall (r: Region). TransactionalProducer r -> TxnGroupMetadata -> list/List (TopicPartition, I64) -> [IO, Mut r, Cancel r] Result KafkaError Unit
 txn-send-offsets tp group offsets = case tp of
   MkTxnProducer cfg pool _ st-var -> do
     st <- var-read st-var
@@ -451,7 +453,7 @@ finish-txn tp committed = case tp of
       None -> Err (mk-kafka-error NotInTransactionError "cannot commit/abort outside an active transaction")
       Some ok-next-phase ->
         if st.coordinator-contacted then
-          case (if committed then producer-flush prod else Ok Nil) of
+          case (if committed then producer-flush prod else Ok list/Nil) of
             Err e -> Err e
             Ok _ ->
               let req = EtReq/EndTxnRequest {
@@ -489,5 +491,5 @@ txn-close tp = case tp of
       producer-id = st.producer-id,
       producer-epoch = st.producer-epoch,
       owns-pool = st.owns-pool,
-      coordinator-contacted = False, added-partitions = Nil
+      coordinator-contacted = False, added-partitions = list/Nil
     })

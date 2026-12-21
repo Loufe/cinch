@@ -12,9 +12,9 @@ import data/char
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 
 export BufferedWriter, BufferSpace
 export buffered-writer, buffered-writer-sized, buffered-writer-from-stream, buffered-writer-from-stream-sized
@@ -36,13 +36,13 @@ data BufferSpace
 
 -- | Byte buffer length as an unsigned 64-bit word.
 bytes-len-u64: Bytes -> U64
-bytes-len-u64 b = wrapping-i64-to-u64 (bytes-len-i64 b)
+bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
 
 -- | Allocate an independent byte buffer from a checked unsigned length.
 alloc-bytes-u64: U64 -> Bytes
 alloc-bytes-u64 n = case checked-u64-to-i64 n of
-  Some ni -> if 0 <= ni then bytes-new (nat-from-i64 ni) else bytes-new 0
-  None -> bytes-new 9223372036854775807
+  Some ni -> if 0 <= ni then new (from-i64 ni) else new 0
+  None -> new 9223372036854775807
 
 -- | Copy a checked half-open byte slice using unsigned machine offsets and counts.
 copy-range-u64: Bytes -> Bytes -> U64 -> U64 -> U64 -> Unit
@@ -51,11 +51,11 @@ copy-range-u64 dst src di si n =
     case (checked-u64-to-i64 di, checked-u64-to-i64 si, checked-u64-to-i64 n) of
       (Some di-i, Some si-i, Some n-i) ->
         if 0 <= di-i && 0 <= si-i && 0 < n-i then
-          let ndi = nat-from-i64 di-i in
-          let nsi = nat-from-i64 si-i in
-          let nn = nat-from-i64 n-i in
-          if ndi + nn <= bytes-len dst && nsi + nn <= bytes-len src then
-            bytes-copy-range dst src ndi nsi nn
+          let ndi = from-i64 di-i in
+          let nsi = from-i64 si-i in
+          let nn = from-i64 n-i in
+          if ndi + nn <= len dst && nsi + nn <= len src then
+            copy-range dst src ndi nsi nn
           else ()
         else ()
       _ -> ()
@@ -68,8 +68,8 @@ part input at count = case checked-add-u64 at count of
     let output = alloc-bytes-u64 count in
     let copied = copy-range-u64 output input 0 at count in
     output
-    else bytes-new 0
-  None -> bytes-new 0
+    else new 0
+  None -> new 0
 
 -- | Buffer a raw sink using the default 4096-byte capacity.
 buffered-writer: BufferSink -> BufferedWriter
@@ -201,7 +201,7 @@ buffered-write-text-bytes writer input = write-from writer input 0 0 False
 
 -- | Write a valid immutable string and report accepted encoded bytes, preserving sticky write failure semantics.
 buffered-write-text: BufferedWriter -> String -> [IO] (WriteEvent, BufferedWriter)
-buffered-write-text writer input = buffered-write-text-bytes writer (string-to-bytes input)
+buffered-write-text writer input = buffered-write-text-bytes writer (to-bytes input)
 
 -- | Buffer one byte, flushing a full buffer first; a preceding sticky error accepts no byte.
 #[diverges]
@@ -213,8 +213,8 @@ buffered-write-byte writer value = case writer of
       case buffered-flush writer of
         (Some failure, next) -> (Some failure, next)
         (None, next) -> buffered-write-byte next value
-      else let payload = bytes-new 1 in
-        let written = if 0 < bytes-len-i64 payload then bytes-set-u8-at payload 0 value else () in
+      else let payload = new 1 in
+        let written = if 0 < len-i64 payload then set-u8-at payload 0 value else () in
         (None, retain writer payload)
 
 -- | Write one non-ASCII scalar after reserving four bytes or falling back to the small-buffer text path.
@@ -227,8 +227,8 @@ write-nonascii writer value = case writer of
         (Some failure, next) -> (WriteEvent 0 (Some failure), next)
         (None, next) -> let payload = Utf8/utf8-encode-rune value in
           if lt-u64 (buffered-writer-available next) 4 then buffered-write-text-bytes next payload
-          else (WriteEvent (bytes-len-i64 payload) None, retain next payload)
-      else let payload = Utf8/utf8-encode-rune value in (WriteEvent (bytes-len-i64 payload) None, retain writer payload)
+          else (WriteEvent (len-i64 payload) None, retain next payload)
+      else let payload = Utf8/utf8-encode-rune value in (WriteEvent (len-i64 payload) None, retain writer payload)
 
 -- | Write a numeric Unicode scalar; invalid, negative and surrogate values encode one replacement scalar.
 buffered-write-rune: BufferedWriter -> I32 -> [IO] (WriteEvent, BufferedWriter)
@@ -241,7 +241,7 @@ buffered-write-rune writer value = if ge-i32 value 0 && lt-i32 value 128 then
 
 -- | Write a scalar character using its exact shortest UTF-8 encoding.
 buffered-write-char: BufferedWriter -> Char -> [IO] (WriteEvent, BufferedWriter)
-buffered-write-char writer value = let code = char-to-u32 value in let scalar = wrapping-u32-to-i32 code in buffered-write-rune writer scalar
+buffered-write-char writer value = let code = to-u32 value in let scalar = wrapping-u32-to-i32 code in buffered-write-rune writer scalar
 
 -- | Obtain a fresh empty bounded reservation advertising the writer's currently unused capacity.
 buffered-writer-space: BufferedWriter -> BufferSpace
@@ -319,13 +319,13 @@ buffered-writer-rebuffer requested writer =
 read-source: BufferSource -> U64 -> U64 -> [IO] (ReadEvent, BufferSource)
 read-source source wanted attempts = case buffer-source-read source wanted of
   (event, next) -> case buffer-read-accepted wanted event of
-    Err failure -> (ReadEvent 0 (bytes-new 0) (Some failure), next)
+    Err failure -> (ReadEvent 0 (new 0) (Some failure), next)
     Ok count -> case event of
       ReadEvent actual payload status -> if gt-u64 count 0 then (event, next)
         else case status of
           Some failure -> (event, next)
           None -> if lt-u64 attempts 99 then read-source next wanted (wrapping-add-u64 attempts 1)
-            else (ReadEvent 0 (bytes-new 0) (Some BufferNoProgress), next)
+            else (ReadEvent 0 (new 0) (Some BufferNoProgress), next)
 
 -- | Read one source event into private chunks and preserve partial progress independently of source failure.
 #[diverges]

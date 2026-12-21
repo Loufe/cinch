@@ -5,6 +5,8 @@
 -- in memory across requests, and compiles each requested module in an isolated
 -- per-request phase arena with bit-for-bit parity against `--emit-object`.
 
+import data/list as list
+import data/bool as bool
 import algebra/semigroup
 import category/foldable (foldl)
 import cinch/ast (Module, module-name-index)
@@ -34,7 +36,7 @@ import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/list (map, sort-by)
 import data/ordering (Ordering, LT, EQ, GT)
 import data/path (path-from-string)
-import data/string (string-compare, string-to-bytes, string-length)
+import data/string (compare, to-bytes, length)
 import effect/fs (fs-read)
 import text/parse (Bundle, Failed, Parsed, render-bundle)
 import text/show (int-to-string)
@@ -70,7 +72,7 @@ data ServeObjectRequest = {
   req-ir: String,
   req-output: ServedOutput,
   req-roots: String,
-  req-layers: List LayerRef,
+  req-layers: list/List LayerRef,
 }
 
 data LayerIndexes = {
@@ -78,7 +80,7 @@ data LayerIndexes = {
   indexed-nominals: NominalIndex,
   indexed-scopes: ResolutionCache,
   indexed-fixities: HashMap String Module,
-  pending-layers: List CachedLayer,
+  pending-layers: list/List CachedLayer,
 }
 data ServeObjectBase = {
   base-ctx: BaseInterfaceContext,
@@ -93,21 +95,21 @@ json-field key doc = case doc of
   JObj k v rest -> if k == key then v else json-field key rest
   _ -> JNull
 
-parse-layer-refs: Bool -> Json -> Option (List LayerRef)
+parse-layer-refs: Bool -> Json -> Option (list/List LayerRef)
 parse-layer-refs allow arr = case arr of
   JArrEnd -> Some []
   JArr row rest ->
     case (json-field "cpk" row, json-field "delta" row, json-field "key" row) of
       (JStr cpk, JStr delta, JStr key) ->
         let pending = case json-field "pending" row of JBool True -> True; _ -> False in
-        if pending && not allow then None else case parse-layer-refs (allow && not pending) rest of
+        if pending && bool/not allow then None else case parse-layer-refs (allow && bool/not pending) rest of
           Some more -> Some (LayerRef cpk delta key pending : more)
           None -> None
       _ -> None
   _ -> None
 
 parse-serve-request: String -> Result String ServeObjectRequest
-parse-serve-request line = case parse-json "<serve-object>" (string-to-bytes line) of
+parse-serve-request line = case parse-json "<serve-object>" (to-bytes line) of
   Parsed doc [] ->
     let roots = case json-field "roots" doc of JStr r -> r; _ -> "" in
     let preview = case json-field "preview" doc of JStr path -> Some path; _ -> None in
@@ -152,6 +154,7 @@ load-single-layer ref = case read-package-documents (ref.ref-cpk) of
 -- and their parsed field syntax have the same worker lifetime.
 data WorkerCache = { layers: HashMap String CachedLayer, contracts: ContractCache }
 load-request-layers: List LayerRef ->
+  list/List LayerRef ->
   WorkerCache ->
   [IO] Result String (List CachedLayer, WorkerCache)
 load-request-layers refs cache = case refs of
@@ -173,7 +176,7 @@ load-request-layers refs cache = case refs of
 -- base and added modules, so the exported proof manifest is identical.
 compare-interface-names: LoadedInterface -> LoadedInterface -> Ordering
 compare-interface-names left right =
-  let order = string-compare (left.name) (right.name) in
+  let order = compare (left.name) (right.name) in
   if order < 0 then LT else if order > 0 then GT else EQ
 
 -- Only the preceding request's path is retained. The indexes are persistent
@@ -192,7 +195,7 @@ add-scope prior layer =
 
 -- Only complete prefixes enter the cache. A preview can occur anywhere
 -- in topological order, so defer its entire ABI suffix, in that order.
-request-indexes: LayerIndexes -> List CachedLayer -> List LayerPrefix -> Result String (LayerIndexes, List LayerPrefix)
+request-indexes: LayerIndexes -> list/List CachedLayer -> list/List LayerPrefix -> Result String (LayerIndexes, list/List LayerPrefix)
 request-indexes prior layers previous = case layers of
   [] -> Ok (prior, [])
   layer : rest -> case layer.layer-delta of
@@ -211,8 +214,8 @@ request-indexes prior layers previous = case layers of
 
 await-delta: String -> [IO] Result String Json
 await-delta file = do
-  _ <- ioWrite (string-to-bytes "{\"await\":true}\n")
-  case read-stdin-line (string-to-bytes "\n") (string-to-bytes "\r") of
+  _ <- ioWrite (to-bytes "{\"await\":true}\n")
+  case read-stdin-line (to-bytes "\n") (to-bytes "\r") of
     InputLine "resume" -> read-layer-delta file
     _ -> Err "dependency did not publish its ABI"
 
@@ -234,7 +237,7 @@ run-served-module base contracts req layers previous =
   let ir = path-from-string (req.req-ir) in
   case (case req.req-output of
     ObjectClient _ _ _ -> Ok ()
-    LibraryLayer path _ -> replace-object-package (path-from-string path) (string-to-bytes "")) of
+    LibraryLayer path _ -> replace-object-package (path-from-string path) (to-bytes "")) of
     Err _ -> (pipeline-write-failed, previous)
     Ok _ ->
       let added-ifaces = map (\l -> (l: CachedLayer).layer-iface) layers
@@ -274,7 +277,7 @@ emit-served-module base contracts req admitted (LayerIndexes provider index scop
         (prepare-object-client-cached scopes contracts client profile admitted) source ir
     LibraryLayer path preview -> do
       let abi = path-from-string path
-      roots-res <- if string-length (req.req-roots) == 0 then Ok []
+      roots-res <- if length (req.req-roots) == 0 then Ok []
                    else read-object-unit-roots (req.req-roots)
       case roots-res of
         Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-emit-refused
@@ -298,32 +301,32 @@ emit-served-module base contracts req admitted (LayerIndexes provider index scop
 serve-object-loop: Bytes -> Bytes -> ServeObjectBase -> WorkerCache -> List LayerPrefix -> [IO] Int
 serve-object-loop newline cr base cache previous = case read-stdin-line newline cr of
   EndOfInput -> pipeline-ok
-  InvalidEncoding -> case ioWrite (string-to-bytes ("{\"status\":" <> int-to-string pipeline-bad-args <> "}\n")) of
+  InvalidEncoding -> case ioWrite (to-bytes ("{\"status\":" <> int-to-string pipeline-bad-args <> "}\n")) of
     _ -> serve-object-loop newline cr base cache previous
   InputLine line ->
-    if string-length line == 0 || line == "quit" then pipeline-ok
+    if length line == 0 || line == "quit" then pipeline-ok
     else case parse-serve-request line of
-      Err _ -> case ioWrite (string-to-bytes ("{\"status\":" <> int-to-string pipeline-bad-args <> "}\n")) of
+      Err _ -> case ioWrite (to-bytes ("{\"status\":" <> int-to-string pipeline-bad-args <> "}\n")) of
         _ -> serve-object-loop newline cr base cache previous
       Ok req -> case load-request-layers (req.req-layers) cache of
         Err msg -> do
           status <- write-failure (path-from-string (req.req-ir)) ("bootstrap.interfaces: " <> msg) pipeline-interface-failed
-          _ <- ioWrite (string-to-bytes ("{\"status\":" <> int-to-string status <> "}\n"))
+          _ <- ioWrite (to-bytes ("{\"status\":" <> int-to-string status <> "}\n"))
           serve-object-loop newline cr base cache previous
         Ok (layers, next-cache) -> case run-served-module base (next-cache.contracts) req layers previous of
           (status, path) -> do
-            _ <- ioWrite (string-to-bytes ("{\"status\":" <> int-to-string status <> "}\n"))
+            _ <- ioWrite (to-bytes ("{\"status\":" <> int-to-string status <> "}\n"))
             serve-object-loop newline cr base next-cache path
 
 serve-object-worker-tuned: CompileTuning -> Bool -> TargetProfile -> String -> String -> [IO] Int
 serve-object-worker-tuned tuning inlining profile manifest configuration =
   case load-object-client True (read-interface-inputs manifest) (read-runtime-object-config configuration) of
-    Err msg -> case ioWrite (string-to-bytes ("error: " <> msg <> "\n")) of _ -> pipeline-interface-failed
+    Err msg -> case ioWrite (to-bytes ("error: " <> msg <> "\n")) of _ -> pipeline-interface-failed
     Ok (admitted, provider, doc, _, _) -> case prepare-base-interface-context admitted of
-      Err msg -> case ioWrite (string-to-bytes ("error: bootstrap.interfaces: " <> msg <> "\n")) of _ -> pipeline-interface-failed
+      Err msg -> case ioWrite (to-bytes ("error: bootstrap.interfaces: " <> msg <> "\n")) of _ -> pipeline-interface-failed
       Ok base-ctx ->
-        if not (provider-matches-profile doc profile) then
-          case ioWrite (string-to-bytes "error: bootstrap.object: runtime object target mismatch\n") of _ -> pipeline-interface-failed
+        if bool/not (provider-matches-profile doc profile) then
+          case ioWrite (to-bytes "error: bootstrap.object: runtime object target mismatch\n") of _ -> pipeline-interface-failed
         else
           let
             prepared = map prepare-interface-scope ((base-ctx.base-validated).interfaces-members)
@@ -333,5 +336,5 @@ serve-object-worker-tuned tuning inlining profile manifest configuration =
             contracts = foldl cache-interface-contracts empty-contract-cache projections
             nominals = foldl add-projection empty-nominal-index projections
             base = ServeObjectBase base-ctx (LayerIndexes provider nominals (prepare-resolution-cache scopes (base-ctx.base-validated)) fixities []) tuning (effective-inlining tuning inlining) profile
-          in case ioWrite (string-to-bytes "ready\n") of
-            _ -> serve-object-loop (string-to-bytes "\n") (string-to-bytes "\r") base (WorkerCache hash-map-empty contracts) []
+          in case ioWrite (to-bytes "ready\n") of
+            _ -> serve-object-loop (to-bytes "\n") (to-bytes "\r") base (WorkerCache hash-map-empty contracts) []

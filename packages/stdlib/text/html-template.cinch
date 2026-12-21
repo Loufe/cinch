@@ -14,16 +14,20 @@
 -- its declared type. All lexing, parsing, contextual analysis, escaping, and
 -- evaluation are implemented in pure portable code with zero inline LLVM.
 
-import data/bytes
+import data/string as string
+import data/bool as bool
+import data/nat as nat
+import data/bytes as bytes
+import data/bytes hiding (from-list, set)
 import data/bytes/build
 import data/int
 import data/json
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 import data/unicode/kernel
 import text/html (html-unescape-bytes)
 import text/show (nat-to-string, int-to-string)
@@ -138,8 +142,8 @@ build-hmap entries acc = case entries of
 hmap-insert: HtmlValue -> String -> HtmlValue -> HtmlValue
 hmap-insert m k v = case m of
   HvMap key value rest ->
-    if eq-i64 (string-compare k key) 0 then HvMap k v rest
-    else if lt-i64 (string-compare k key) 0 then HvMap k v m
+    if eq-i64 (string/compare k key) 0 then HvMap k v rest
+    else if lt-i64 (string/compare k key) 0 then HvMap k v m
     else HvMap key value (hmap-insert rest k v)
   other -> HvMap k v HvMapEnd
 
@@ -151,13 +155,13 @@ html-value-from-json j = HvTemplate (template-from-json j)
 html-is-true: HtmlValue -> Bool
 html-is-true v = case v of
   HvTemplate tv -> template-is-true tv
-  HvSafeHtml s -> string-byte-length s > 0
-  HvSafeHtmlAttr s -> string-byte-length s > 0
-  HvSafeCss s -> string-byte-length s > 0
-  HvSafeJs s -> string-byte-length s > 0
-  HvSafeJsStr s -> string-byte-length s > 0
-  HvSafeUrl s -> string-byte-length s > 0
-  HvSafeSrcset s -> string-byte-length s > 0
+  HvSafeHtml s -> byte-length s > 0
+  HvSafeHtmlAttr s -> byte-length s > 0
+  HvSafeCss s -> byte-length s > 0
+  HvSafeJs s -> byte-length s > 0
+  HvSafeJsStr s -> byte-length s > 0
+  HvSafeUrl s -> byte-length s > 0
+  HvSafeSrcset s -> byte-length s > 0
   HvList x rest -> True
   HvListEnd -> False
   HvMap k x rest -> True
@@ -195,13 +199,13 @@ data HtmlTemplate
 
 -- | Create an empty HTML template set with default `{{` and `}}` delimiters.
 html-template-new: String -> HtmlTemplate
-html-template-new name = HtmlTemplate name (string-to-bytes "{{") (string-to-bytes "}}") MissingKeyDefault Nil Nil
+html-template-new name = HtmlTemplate name (to-bytes "{{") (to-bytes "}}") MissingKeyDefault Nil Nil
 
 -- | Configure action delimiters for subsequent parses; empty strings restore `{{` and `}}`.
 html-template-delims: HtmlTemplate -> String -> String -> HtmlTemplate
 html-template-delims t left right = case t of
   HtmlTemplate name l r mk fs ts ->
-    HtmlTemplate name (if left == "" then string-to-bytes "{{" else string-to-bytes left) (if right == "" then string-to-bytes "}}" else string-to-bytes right) mk fs ts
+    HtmlTemplate name (if left == "" then to-bytes "{{" else to-bytes left) (if right == "" then to-bytes "}}" else to-bytes right) mk fs ts
 
 -- | Set the missing-key mode for map field lookups.
 html-template-missing-key: HtmlTemplate -> MissingKey -> HtmlTemplate
@@ -231,23 +235,23 @@ fst-node p = case p of (n, x) -> n
 
 -- | Escape plain text for HTML text nodes (`"`, `'`, `&`, `<`, `>`, and NUL to U+FFFD).
 html-escape-string: String -> String
-html-escape-string s = text-of (template-html-escape (string-to-bytes s))
+html-escape-string s = text-of (template-html-escape (to-bytes s))
 
 -- | Escape plain text for JavaScript string literals.
 js-escape-string: String -> String
-js-escape-string s = text-of (template-js-escape (string-to-bytes s))
+js-escape-string s = text-of (template-js-escape (to-bytes s))
 
 -- | Escape plain text for URL query components.
 url-query-escape-string: String -> String
-url-query-escape-string s = text-of (template-url-query-escape (string-to-bytes s))
+url-query-escape-string s = text-of (template-url-query-escape (to-bytes s))
 
 -- | Parse template source into the set's main template and any `define`/`block` templates it declares.
 html-template-parse: HtmlTemplate -> String -> Result HtmlTemplateError HtmlTemplate
 html-template-parse t text = case t of
-  HtmlTemplate name l r mk fs ts -> case lex-template (string-to-bytes text) l r of
-    Err message -> Err (HtmlTemplateParseError (string-concat-all ["template: ", name, ":", message]))
+  HtmlTemplate name l r mk fs ts -> case lex-template (to-bytes text) l r of
+    Err message -> Err (HtmlTemplateParseError (concat-all ["template: ", name, ":", message]))
     Ok tokens -> case parse-top name (func-names fs) tokens of
-      Err message -> Err (HtmlTemplateParseError (string-concat-all ["template: ", name, ":", message]))
+      Err message -> Err (HtmlTemplateParseError (concat-all ["template: ", name, ":", message]))
       Ok (root, defs) -> Ok (HtmlTemplate name l r mk fs (associate (Cons (name, root) defs) ts))
 
 -- | Merge newly parsed templates into a set, preserving a non-empty body over a whitespace-only body.
@@ -256,7 +260,7 @@ associate fresh ts = case fresh of
   Nil -> ts
   Cons d rest -> case d of
     (n, root) -> case lookup-node ts n of
-      Some old -> if is-empty-tree root && not (is-empty-tree old) then associate rest ts else associate rest (Cons d (drop-node ts n))
+      Some old -> if is-empty-tree root && bool/not (is-empty-tree old) then associate rest ts else associate rest (Cons d (drop-node ts n))
       None -> associate rest (Cons d ts)
 
 -- | Look up a parsed template body by name.
@@ -280,7 +284,7 @@ is-empty-tree node = case node of
 
 -- | Report whether every byte in a buffer is ASCII template whitespace.
 all-space: Bytes -> Nat -> Bool
-all-space b i = if i >= bytes-len b then True else if is-space (at b i) then all-space b (i + 1) else False
+all-space b i = if i >= len b then True else if is-space (at b i) then all-space b (i + 1) else False
 
 -- | Collect all function names visible during parsing.
 func-names: List (String, HtmlTemplateFunction) -> List String
@@ -298,13 +302,13 @@ html-template-execute t data-value = html-template-execute-named t (html-templat
 html-template-execute-named: HtmlTemplate -> String -> HtmlValue -> Result HtmlTemplateError Bytes
 html-template-execute-named t name data-value = case t of
   HtmlTemplate main l r mk fs ts -> case lookup-node ts name of
-    None -> Err (HtmlTemplateExecError (string-concat-all ["html/template: \"", name, "\" is undefined"]))
+    None -> Err (HtmlTemplateExecError (concat-all ["html/template: \"", name, "\" is undefined"]))
     Some root -> case escape-template-root ts name root of
-      Err esc-msg -> Err (HtmlTemplateEscapeError (string-concat-all ["html/template:", name, ": ", esc-msg]))
+      Err esc-msg -> Err (HtmlTemplateEscapeError (concat-all ["html/template:", name, ": ", esc-msg]))
       Ok (escaped-root, derived-ts) ->
         let all-ts = append-pairs (Cons (name, escaped-root) derived-ts) ts in
         case exec-nodes (ExecCtx all-ts fs mk name 0) escaped-root data-value Nil (Cons ("$", data-value) Nil) of
-          Err message -> Err (HtmlTemplateExecError (string-concat-all ["template: ", name, ": ", message]))
+          Err message -> Err (HtmlTemplateExecError (concat-all ["template: ", name, ": ", message]))
           Ok run -> case run of Run out vars flow -> Ok (bytes-concat (reverse out))
 
 -- ---------------------------------------------------------------------
@@ -361,15 +365,15 @@ lex-template s left right = lex-text s left right 0 1 Nil
 lex-text: Bytes -> Bytes -> Bytes -> Nat -> Nat -> List Lexeme -> Result String (List Lexeme)
 lex-text s left right i line acc =
   let k = find-delim s left i in
-  if k >= bytes-len s then Ok (reverse (push-text s i (bytes-len s) line acc))
+  if k >= len s then Ok (reverse (push-text s i (len s) line acc))
   else
-    let after = k + bytes-len left in
-    let trim = after + 1 < bytes-len s && at s after == 45 && is-space (at s (after + 1)) in
+    let after = k + len left in
+    let trim = after + 1 < len s && at s after == 45 && is-space (at s (after + 1)) in
     let end = if trim then trim-right s i k else k in
     let texted = push-text s i end line acc in
     let start = if trim then after + 2 else after in
     let here = line + newlines s i k 0 in
-    if start + 1 < bytes-len s && at s start == 47 && at s (start + 1) == 42 then lex-comment s left right (start + 2) here texted
+    if start + 1 < len s && at s start == 47 && at s (start + 1) == 42 then lex-comment s left right (start + 2) here texted
     else lex-action s left right start here 0 (Cons (Lexeme TokLeft here) texted)
 
 -- | Push a non-empty text token onto the reversed accumulator.
@@ -382,7 +386,7 @@ trim-right s start end = if end > start && is-space (at s (end - 1)) then trim-r
 
 -- | Skip leading ASCII template whitespace.
 trim-left: Bytes -> Nat -> Nat
-trim-left s i = if i < bytes-len s && is-space (at s i) then trim-left s (i + 1) else i
+trim-left s i = if i < len s && is-space (at s i) then trim-left s (i + 1) else i
 
 -- | Count LF bytes in `s[i, k)`.
 newlines: Bytes -> Nat -> Nat -> Nat -> Nat
@@ -391,48 +395,48 @@ newlines s i k n = if i >= k then n else newlines s (i + 1) k (if at s i == 10 t
 -- | Scan a template comment after `/*` through `*/` and the closing delimiter.
 #[diverges]
 lex-comment: Bytes -> Bytes -> Bytes -> Nat -> Nat -> List Lexeme -> Result String (List Lexeme)
-lex-comment s left right i line acc = case find-bytes s (string-to-bytes "*/") i of
-  None -> Err (string-concat (nat-to-string line) ": unclosed comment")
+lex-comment s left right i line acc = case find-bytes s (to-bytes "*/") i of
+  None -> Err (string/concat (nat-to-string line) ": unclosed comment")
   Some k ->
     let after = k + 2 in
     let here = line + newlines s i k 0 in
-    if has-trimmed-right s after right then lex-text s left right (trim-left s (after + 2 + bytes-len right)) here acc
-    else if starts-with s after right then lex-text s left right (after + bytes-len right) here acc
-    else Err (string-concat (nat-to-string here) ": comment ends before closing delimiter")
+    if has-trimmed-right s after right then lex-text s left right (trim-left s (after + 2 + len right)) here acc
+    else if starts-with s after right then lex-text s left right (after + len right) here acc
+    else Err (string/concat (nat-to-string here) ": comment ends before closing delimiter")
 
 -- | Report whether a trim-marked closing delimiter starts at `i`.
 has-trimmed-right: Bytes -> Nat -> Bytes -> Bool
-has-trimmed-right s i right = i < bytes-len s && is-space (at s i) && at s (i + 1) == 45 && starts-with s (i + 2) right
+has-trimmed-right s i right = i < len s && is-space (at s i) && at s (i + 1) == 45 && starts-with s (i + 2) right
 
 -- | Lex tokens inside an action until the closing delimiter.
 #[diverges]
 lex-action: Bytes -> Bytes -> Bytes -> Nat -> Nat -> Nat -> List Lexeme -> Result String (List Lexeme)
 lex-action s left right i line depth acc =
-  if has-trimmed-right s i right then close-action s left right (trim-left s (i + 2 + bytes-len right)) line depth acc
-  else if starts-with s i right then close-action s left right (i + bytes-len right) line depth acc
-  else if i >= bytes-len s then Err (string-concat (nat-to-string line) ": unclosed action")
+  if has-trimmed-right s i right then close-action s left right (trim-left s (i + 2 + len right)) line depth acc
+  else if starts-with s i right then close-action s left right (i + len right) line depth acc
+  else if i >= len s then Err (string/concat (nat-to-string line) ": unclosed action")
   else
     let c = at s i in
     if is-space c then lex-space s left right i line depth acc
     else if c == 61 then lex-action s left right (i + 1) line depth (Cons (Lexeme TokAssign line) acc)
-    else if c == 58 then (if at s (i + 1) == 61 then lex-action s left right (i + 2) line depth (Cons (Lexeme TokDeclare line) acc) else Err (string-concat (nat-to-string line) ": expected :="))
+    else if c == 58 then (if at s (i + 1) == 61 then lex-action s left right (i + 2) line depth (Cons (Lexeme TokDeclare line) acc) else Err (string/concat (nat-to-string line) ": expected :="))
     else if c == 124 then lex-action s left right (i + 1) line depth (Cons (Lexeme TokPipe line) acc)
     else if c == 44 then lex-action s left right (i + 1) line depth (Cons (Lexeme TokComma line) acc)
     else if c == 40 then lex-action s left right (i + 1) line (depth + 1) (Cons (Lexeme TokOpen line) acc)
-    else if c == 41 then (if depth == 0 then Err (string-concat (nat-to-string line) ": unexpected right paren") else lex-action s left right (i + 1) line (depth - 1) (Cons (Lexeme TokClose line) acc))
+    else if c == 41 then (if depth == 0 then Err (string/concat (nat-to-string line) ": unexpected right paren") else lex-action s left right (i + 1) line (depth - 1) (Cons (Lexeme TokClose line) acc))
     else if c == 34 then lex-quote s left right (i + 1) line depth acc
     else if c == 96 then lex-raw s left right (i + 1) line depth acc
     else if c == 39 then lex-char s left right (i + 1) line depth acc
     else if c == 36 then lex-word s left right i line depth acc
-    else if c == 46 && not (i + 1 < bytes-len s && is-digit (at s (i + 1))) then lex-word s left right i line depth acc
+    else if c == 46 && bool/not (i + 1 < len s && is-digit (at s (i + 1))) then lex-word s left right i line depth acc
     else if c == 46 || c == 43 || c == 45 || is-digit c then lex-number s left right i line depth acc
     else if is-alpha c then lex-word s left right i line depth acc
-    else Err (string-concat (nat-to-string line) ": unrecognized character in action")
+    else Err (string/concat (nat-to-string line) ": unrecognized character in action")
 
 -- | Close an action after checking balanced parentheses and resume literal text scanning.
 close-action: Bytes -> Bytes -> Bytes -> Nat -> Nat -> Nat -> List Lexeme -> Result String (List Lexeme)
 close-action s left right next line depth acc =
-  if depth > 0 then Err (string-concat (nat-to-string line) ": unclosed left paren")
+  if depth > 0 then Err (string/concat (nat-to-string line) ": unclosed left paren")
   else lex-text s left right next line (Cons (Lexeme TokRight line) acc)
 
 -- | Lex whitespace inside an action without consuming a trim-marked closing delimiter.
@@ -445,14 +449,14 @@ lex-space s left right i line depth acc =
 
 -- | Find the end of an interior space run inside an action.
 space-run: Bytes -> Bytes -> Nat -> Nat
-space-run s right i = if i < bytes-len s && is-space (at s i) && not (has-trimmed-right s i right) then space-run s right (i + 1) else i
+space-run s right i = if i < len s && is-space (at s i) && bool/not (has-trimmed-right s i right) then space-run s right (i + 1) else i
 
 -- | Lex a variable, field, dot, or identifier word.
 lex-word: Bytes -> Bytes -> Bytes -> Nat -> Nat -> Nat -> List Lexeme -> Result String (List Lexeme)
 lex-word s left right start line depth acc =
   let kind = at s start in
   let j = alnum-run s (start + 1) in
-  if not (at-terminator s j right) then Err (string-concat (nat-to-string line) ": bad character in action")
+  if bool/not (at-terminator s j right) then Err (string/concat (nat-to-string line) ": bad character in action")
   else
     let word = text-of (slice s start j) in
     let token = if kind == 36 then TokVar word else if kind == 46 then (if j == start + 1 then TokDot else TokField (text-of (slice s (start + 1) j))) else TokIdent word in
@@ -460,12 +464,12 @@ lex-word s left right start line depth acc =
 
 -- | Advance past ASCII alphanumeric, underscore, or non-ASCII bytes.
 alnum-run: Bytes -> Nat -> Nat
-alnum-run s i = if i < bytes-len s && (is-alpha (at s i) || is-digit (at s i)) then alnum-run s (i + 1) else i
+alnum-run s i = if i < len s && (is-alpha (at s i) || is-digit (at s i)) then alnum-run s (i + 1) else i
 
 -- | Report whether `i` sits at a valid word terminator inside an action.
 at-terminator: Bytes -> Nat -> Bytes -> Bool
 at-terminator s i right =
-  if i >= bytes-len s then True
+  if i >= len s then True
   else
     let c = at s i in
     is-space c || c == 46 || c == 44 || c == 124 || c == 58 || c == 41 || c == 40 || starts-with s i right
@@ -474,14 +478,14 @@ at-terminator s i right =
 lex-number: Bytes -> Bytes -> Bytes -> Nat -> Nat -> Nat -> List Lexeme -> Result String (List Lexeme)
 lex-number s left right i line depth acc =
   let j = number-run s (if at s i == 43 || at s i == 45 then i + 1 else i) in
-  if j < bytes-len s && is-alpha (at s j) then Err (string-concat (nat-to-string line) ": bad number syntax")
-  else if j == i + 1 && (at s i == 43 || at s i == 45) then Err (string-concat (nat-to-string line) ": bad number syntax")
+  if j < len s && is-alpha (at s j) then Err (string/concat (nat-to-string line) ": bad number syntax")
+  else if j == i + 1 && (at s i == 43 || at s i == 45) then Err (string/concat (nat-to-string line) ": bad number syntax")
   else lex-action s left right j line depth (Cons (Lexeme (TokNumber (text-of (slice s i j))) line) acc)
 
 -- | Advance across numeric literal characters.
 number-run: Bytes -> Nat -> Nat
 number-run s i =
-  if i >= bytes-len s then i
+  if i >= len s then i
   else
     let c = at s i in
     if is-digit c || c == 46 || c == 95 || (lower c >= 97 && lower c <= 102) || lower c == 120 || lower c == 111 || lower c == 112 then number-run s (i + 1)
@@ -491,29 +495,29 @@ number-run s i =
 -- | Lex a double-quoted string literal inside an action.
 lex-quote: Bytes -> Bytes -> Bytes -> Nat -> Nat -> Nat -> List Lexeme -> Result String (List Lexeme)
 lex-quote s left right i line depth acc = case unquote s i 34 Nil of
-  Err message -> Err (string-concat-all [nat-to-string line, ": ", message])
+  Err message -> Err (concat-all [nat-to-string line, ": ", message])
   Ok (value, next) -> lex-action s left right next line depth (Cons (Lexeme (TokString (text-of value)) line) acc)
 
 -- | Lex a backquote raw string literal inside an action.
 lex-raw: Bytes -> Bytes -> Bytes -> Nat -> Nat -> Nat -> List Lexeme -> Result String (List Lexeme)
 lex-raw s left right i line depth acc = case find-byte s 96 i of
-  None -> Err (string-concat (nat-to-string line) ": unterminated raw quoted string")
+  None -> Err (string/concat (nat-to-string line) ": unterminated raw quoted string")
   Some k -> lex-action s left right (k + 1) (line + newlines s i k 0) depth (Cons (Lexeme (TokString (text-of (drop-cr (slice s i k)))) line) acc)
 
 -- | Lex a single-quoted character literal inside an action.
 lex-char: Bytes -> Bytes -> Bytes -> Nat -> Nat -> Nat -> List Lexeme -> Result String (List Lexeme)
 lex-char s left right i line depth acc = case unquote s i 39 Nil of
-  Err message -> Err (string-concat (nat-to-string line) ": unterminated character constant")
+  Err message -> Err (string/concat (nat-to-string line) ": unterminated character constant")
   Ok (value, next) ->
     let n = rune-size value 0 in
-    if n == 0 || not (n == bytes-len value) then Err (string-concat (nat-to-string line) ": malformed character constant")
+    if n == 0 || bool/not (n == len value) then Err (string/concat (nat-to-string line) ": malformed character constant")
     else lex-action s left right next line depth (Cons (Lexeme (TokChar (rune-value value 0 n)) line) acc)
 
 -- | Decode an escaped string or character literal up to delimiter `q`.
 #[diverges]
 unquote: Bytes -> Nat -> Nat -> List Bytes -> Result String (Bytes, Nat)
 unquote s i q pieces =
-  if i >= bytes-len s || at s i == 10 then Err "unterminated quoted string"
+  if i >= len s || at s i == 10 then Err "unterminated quoted string"
   else
     let c = at s i in
     if c == q then Ok (bytes-concat (reverse pieces), i + 1)
@@ -525,8 +529,8 @@ escape-seq: Bytes -> Nat -> Nat -> List Bytes -> Result String (Bytes, Nat)
 escape-seq s i q pieces =
   let c = at s i in
   let simple = if c == 97 then (7: Nat) else if c == 98 then (8: Nat) else if c == 102 then (12: Nat) else if c == 110 then (10: Nat) else if c == 13 then (13: Nat) else if c == 114 then (13: Nat) else if c == 116 then (9: Nat) else if c == 118 then (11: Nat) else if c == 92 then (92: Nat) else if c == 39 && q == 39 then (39: Nat) else if c == 34 && q == 34 then (34: Nat) else 256 in
-  if i >= bytes-len s then Err "unterminated quoted string"
-  else if simple < 256 && not (c == 13) then unquote s (i + 1) q (Cons (from-list [simple]) pieces)
+  if i >= len s then Err "unterminated quoted string"
+  else if simple < 256 && bool/not (c == 13) then unquote s (i + 1) q (Cons (from-list [simple]) pieces)
   else if c == 120 then hex-escape s (i + 1) 2 q pieces False
   else if c == 117 then hex-escape s (i + 1) 4 q pieces True
   else if c == 85 then hex-escape s (i + 1) 8 q pieces True
@@ -537,7 +541,7 @@ escape-seq s i q pieces =
 hex-escape: Bytes -> Nat -> Nat -> Nat -> List Bytes -> Bool -> Result String (Bytes, Nat)
 hex-escape s i n q pieces rune =
   let value = hex-value s i (i + n) 0 in
-  if i + n > bytes-len s || not (all-hex s i (i + n)) then Err "invalid syntax"
+  if i + n > len s || bool/not (all-hex s i (i + n)) then Err "invalid syntax"
   else if rune then (if value > 1114111 || (value >= 55296 && value <= 57343) then Err "invalid syntax" else unquote s (i + n) q (Cons (encode-rune value) pieces))
   else unquote s (i + n) q (Cons (from-list [value]) pieces)
 
@@ -545,7 +549,7 @@ hex-escape s i n q pieces rune =
 octal-escape: Bytes -> Nat -> Nat -> List Bytes -> Result String (Bytes, Nat)
 octal-escape s i q pieces =
   let d0 = at s i in let d1 = at s (i + 1) in let d2 = at s (i + 2) in
-  if not (is-octal d0 && is-octal d1 && is-octal d2) then Err "invalid syntax"
+  if bool/not (is-octal d0 && is-octal d1 && is-octal d2) then Err "invalid syntax"
   else
     let value = (minus d0 48 * 8 + minus d1 48) * 8 + minus d2 48 in
     if value > 255 then Err "invalid syntax" else unquote s (i + 3) q (Cons (from-list [value]) pieces)
@@ -564,22 +568,22 @@ drop-cr b = from-list (drop-cr-from b 0 Nil)
 
 -- | Collect non-CR bytes in order.
 drop-cr-from: Bytes -> Nat -> List Nat -> List Nat
-drop-cr-from b i acc = if i >= bytes-len b then reverse acc else drop-cr-from b (i + 1) (if at b i == 13 then acc else Cons (at b i) acc)
+drop-cr-from b i acc = if i >= len b then reverse acc else drop-cr-from b (i + 1) (if at b i == 13 then acc else Cons (at b i) acc)
 
 -- | Find the next opening delimiter at or after `i`, or `bytes-len s` if none exists.
 #[diverges]
 find-delim: Bytes -> Bytes -> Nat -> Nat
 find-delim s left i =
-  if bytes-len left == 0 || i + bytes-len left > bytes-len s then bytes-len s
+  if len left == 0 || i + len left > len s then len s
   else
     let k = scalar-find s (at left 0) i in
-    if k + bytes-len left > bytes-len s then bytes-len s
+    if k + len left > len s then len s
     else if starts-with s k left then k
     else find-delim s left (k + 1)
 
 -- | Find the first occurrence of byte `b` at or after `i`, or `bytes-len s`.
 scalar-find: Bytes -> Nat -> Nat -> Nat
-scalar-find s b i = if i >= bytes-len s then bytes-len s else if at s i == b then i else scalar-find s b (i + 1)
+scalar-find s b i = if i >= len s then len s else if at s i == b then i else scalar-find s b (i + 1)
 
 -- ---------------------------------------------------------------------
 -- Parse trees and parser.
@@ -686,7 +690,7 @@ parse-top name funcs tokens = case parse-list funcs True (Ps tokens (Cons "$" Ni
   Err e -> Err e
   Ok (body, ending, ps) -> case ending of
     EndEof -> (case ps of Ps ts vars defs depth -> Ok (body, reverse defs))
-    other -> Err (string-concat (nat-to-string (line-at ps)) ": unexpected {{end}} or {{else}}")
+    other -> Err (string/concat (nat-to-string (line-at ps)) ": unexpected {{end}} or {{else}}")
 
 -- | Source line number of the next token.
 line-at: Ps -> Nat
@@ -694,7 +698,7 @@ line-at ps = case ps of Ps ts vars defs depth -> case ts of Cons l rest -> (case
 
 -- | Produce a line-numbered parse error.
 fail-parse: forall a. Ps -> String -> Result String a
-fail-parse ps message = Err (string-concat-all [nat-to-string (line-at ps), ": ", message])
+fail-parse ps message = Err (concat-all [nat-to-string (line-at ps), ": ", message])
 
 -- | Skip whitespace tokens inside an action.
 #[diverges]
@@ -716,7 +720,7 @@ advance-tok ps = case ps of Ps ts vars defs depth -> case ts of Cons l rest -> P
 expect-right: Ps -> String -> Result String Ps
 expect-right ps context = let p = skip-ws ps in case peek-tok p of
   Some TokRight -> Ok (advance-tok p)
-  other -> fail-parse p (string-concat "unexpected item in " context)
+  other -> fail-parse p (string/concat "unexpected item in " context)
 
 -- | Parse nodes until `{{end}}`, `{{else}}`, or EOF.
 #[diverges]
@@ -758,7 +762,7 @@ plain-action funcs top ps acc = case pipeline funcs "command" ps False of
 loop-control: List String -> Bool -> String -> Ps -> List Node -> Result String (Node, Ending, Ps)
 loop-control funcs top word ps acc = case ps of
   Ps ts vars defs depth ->
-    if depth == 0 then fail-parse ps (string-concat-all ["{{", word, "}} outside {{range}}"])
+    if depth == 0 then fail-parse ps (concat-all ["{{", word, "}} outside {{range}}"])
     else case expect-right (advance-tok ps) word of
       Err e -> Err e
       Ok p -> parse-list funcs top p (Cons (if word == "break" then NdBreak NdEnd else NdContinue NdEnd) acc)
@@ -791,9 +795,9 @@ else-part funcs kind ps ending = case ending of
   EndEnd -> Ok (NdEnd, ps)
   EndElse -> (case parse-list funcs False ps Nil of
     Err e -> Err e
-    Ok (alt, ending2, rest) -> case ending2 of EndEnd -> Ok (alt, rest); other -> fail-parse rest (string-concat "expected end; found else in " kind))
-  EndElseIf -> if kind == "if" then (case control funcs "if" ps of Err e -> Err e; Ok (n, rest) -> Ok (relink n NdEnd, rest)) else fail-parse ps (string-concat "unexpected else if in " kind)
-  EndElseWith -> if kind == "with" then (case control funcs "with" ps of Err e -> Err e; Ok (n, rest) -> Ok (relink n NdEnd, rest)) else fail-parse ps (string-concat "unexpected else with in " kind)
+    Ok (alt, ending2, rest) -> case ending2 of EndEnd -> Ok (alt, rest); other -> fail-parse rest (string/concat "expected end; found else in " kind))
+  EndElseIf -> if kind == "if" then (case control funcs "if" ps of Err e -> Err e; Ok (n, rest) -> Ok (relink n NdEnd, rest)) else fail-parse ps (string/concat "unexpected else if in " kind)
+  EndElseWith -> if kind == "with" then (case control funcs "with" ps of Err e -> Err e; Ok (n, rest) -> Ok (relink n NdEnd, rest)) else fail-parse ps (string/concat "unexpected else with in " kind)
   EndEof -> fail-parse ps "unexpected EOF"
 
 -- | Construct the AST node for `if`, `range`, or `with`.
@@ -870,10 +874,10 @@ declarations ps context ranging decls assign = case peek-tok ps of
       Some TokDeclare -> Ok (reverse (Cons v decls), False, declare-var (advance-tok after) v)
       Some TokAssign -> Ok (reverse (Cons v decls), True, declare-var (advance-tok after) v)
       Some TokComma ->
-        if ranging && list-length decls == 0 then declarations (declare-var (skip-ws (advance-tok after)) v) context ranging (Cons v decls) assign
-        else fail-parse after (string-concat "too many declarations in " context)
-      other -> if list-length decls > 0 then fail-parse after "range can only initialize variables" else Ok (Nil, False, ps))
-  other -> if list-length decls > 0 then fail-parse ps "range can only initialize variables" else Ok (Nil, False, ps)
+        if ranging && length-nat decls == 0 then declarations (declare-var (skip-ws (advance-tok after)) v) context ranging (Cons v decls) assign
+        else fail-parse after (string/concat "too many declarations in " context)
+      other -> if length-nat decls > 0 then fail-parse after "range can only initialize variables" else Ok (Nil, False, ps))
+  other -> if length-nat decls > 0 then fail-parse ps "range can only initialize variables" else Ok (Nil, False, ps)
 
 -- | Add a variable name to parser scope.
 declare-var: Ps -> String -> Ps
@@ -888,13 +892,13 @@ commands funcs context ps closer decls assign acc =
     None -> fail-parse p "unclosed action"
     Some t ->
       if same-tok t closer then
-        (if list-length acc == 0 then fail-parse p (string-concat "missing value for " context)
+        (if length-nat acc == 0 then fail-parse p (string/concat "missing value for " context)
         else if has-constant-stage (reverse acc) 0 then fail-parse p "non executable command in pipeline stage"
         else Ok (ExPipe decls assign (cmd-link acc ExCmdEnd), advance-tok p))
       else if starts-operand t then (case command funcs p Nil of
         Err e -> Err e
         Ok (cmd, next) -> commands funcs context next closer decls assign (Cons cmd acc))
-      else fail-parse p (string-concat "unexpected item in " context)
+      else fail-parse p (string/concat "unexpected item in " context)
 
 -- | Report whether any pipeline stage after the first starts with a non-executable constant.
 has-constant-stage: List Expr -> Nat -> Bool
@@ -913,7 +917,7 @@ same-tok a b = case a of TokRight -> (case b of TokRight -> True; other -> False
 -- | Report whether a token can begin an operand.
 starts-operand: Tok -> Bool
 starts-operand t = case t of
-  TokIdent w -> not (is-keyword w)
+  TokIdent w -> bool/not (is-keyword w)
   TokDot -> True
   TokField f -> True
   TokVar v -> True
@@ -943,7 +947,7 @@ command funcs ps acc = case operand funcs (skip-ws ps) of
 
 -- | Finalize a non-empty command operand spine.
 finish-command: Ps -> List Expr -> Ps -> Result String (Expr, Ps)
-finish-command at-ps args next = if list-length args == 0 then fail-parse at-ps "empty command" else Ok (arg-spine args, next)
+finish-command at-ps args next = if length-nat args == 0 then fail-parse at-ps "empty command" else Ok (arg-spine args, next)
 
 -- | Parse a term followed by any chained `.field` lookups.
 operand: List String -> Ps -> Result String (Option Expr, Ps)
@@ -953,7 +957,7 @@ operand funcs ps = case term funcs ps of
     None -> Ok (None, after)
     Some t -> case chain after Nil of
       (fields, rest) ->
-        if list-length fields == 0 then Ok (Some t, rest)
+        if length-nat fields == 0 then Ok (Some t, rest)
         else case t of
           ExField fs -> Ok (Some (ExField (append-strings fs fields)), rest)
           ExVar v fs -> Ok (Some (ExVar v (append-strings fs fields)), rest)
@@ -983,12 +987,12 @@ term funcs ps = case peek-tok ps of
       else if w == "nil" then Ok (Some ExNil, advance-tok ps)
       else if is-keyword w then Ok (None, ps)
       else if has-string funcs w then Ok (Some (ExFunc w), advance-tok ps)
-      else fail-parse ps (string-concat-all ["function \"", w, "\" not defined"])
+      else fail-parse ps (concat-all ["function \"", w, "\" not defined"])
     TokDot -> Ok (Some ExDot, advance-tok ps)
     TokField f -> Ok (Some (ExField (Cons f Nil)), advance-tok ps)
-    TokVar v -> if in-scope ps v then Ok (Some (ExVar v Nil), advance-tok ps) else fail-parse ps (string-concat-all ["undefined variable \"", v, "\""])
-    TokNumber n -> (case number-value n of Some value -> Ok (Some (ExConst (HvTemplate value)), advance-tok ps); None -> fail-parse ps (string-concat-all ["illegal number syntax: \"", n, "\""]))
-    TokChar c -> Ok (Some (ExConst (HvTemplate (TvInt (nat-to-int c)))), advance-tok ps)
+    TokVar v -> if in-scope ps v then Ok (Some (ExVar v Nil), advance-tok ps) else fail-parse ps (concat-all ["undefined variable \"", v, "\""])
+    TokNumber n -> (case number-value n of Some value -> Ok (Some (ExConst (HvTemplate value)), advance-tok ps); None -> fail-parse ps (concat-all ["illegal number syntax: \"", n, "\""]))
+    TokChar c -> Ok (Some (ExConst (HvTemplate (TvInt (to-int c)))), advance-tok ps)
     TokString s -> Ok (Some (ExConst (HvTemplate (TvString s))), advance-tok ps)
     TokOpen -> (case declarations (skip-ws (advance-tok ps)) "parenthesized pipeline" False Nil False of
       Err e -> Err e
@@ -1009,33 +1013,33 @@ has-string xs s = case xs of Nil -> False; Cons x rest -> x == s || has-string r
 -- | Parse an integer or floating-point literal spelling into a `TemplateValue`.
 number-value: String -> Option TemplateValue
 number-value text =
-  let raw = strip-underscores (string-to-bytes text) in
+  let raw = strip-underscores (to-bytes text) in
   let negative = at raw 0 == 45 in
-  let body = if at raw 0 == 45 || at raw 0 == 43 then slice raw 1 (bytes-len raw) else raw in
-  if bytes-len body == 0 then None
-  else if at body 0 == 48 && bytes-len body > 2 && (lower (at body 1) == 120 || lower (at body 1) == 111 || lower (at body 1) == 98) then
-    based (slice body 2 (bytes-len body)) (if lower (at body 1) == 120 then (16: Nat) else if lower (at body 1) == 111 then (8: Nat) else 2) negative
+  let body = if at raw 0 == 45 || at raw 0 == 43 then slice raw 1 (len raw) else raw in
+  if len body == 0 then None
+  else if at body 0 == 48 && len body > 2 && (lower (at body 1) == 120 || lower (at body 1) == 111 || lower (at body 1) == 98) then
+    based (slice body 2 (len body)) (if lower (at body 1) == 120 then (16: Nat) else if lower (at body 1) == 111 then (8: Nat) else 2) negative
   else if has-float-mark body 0 then (if decimal-float body then Some (TvFloat (f64-from-decimal raw)) else None)
-  else if at body 0 == 48 && bytes-len body > 1 then based (slice body 1 (bytes-len body)) 8 negative
+  else if at body 0 == 48 && len body > 1 then based (slice body 1 (len body)) 8 negative
   else based body 10 negative
 
 -- | Convert base-`base` digits into a signed integer value.
 based: Bytes -> Nat -> Bool -> Option TemplateValue
 based digits base negative =
-  if bytes-len digits == 0 || not (all-digits digits 0 base) then None
-  else let n = nat-to-int (digits-in digits 0 base 0) in Some (TvInt (if negative then int-neg n else n))
+  if len digits == 0 || bool/not (all-digits digits 0 base) then None
+  else let n = to-int (digits-in digits 0 base 0) in Some (TvInt (if negative then neg n else n))
 
 -- | Report whether every byte in `b` is a valid digit in `base`.
 all-digits: Bytes -> Nat -> Nat -> Bool
-all-digits b i base = if i >= bytes-len b then True else if is-hex (at b i) && hex-digit (at b i) < base then all-digits b (i + 1) base else False
+all-digits b i base = if i >= len b then True else if is-hex (at b i) && hex-digit (at b i) < base then all-digits b (i + 1) base else False
 
 -- | Accumulate digits in `base`.
 digits-in: Bytes -> Nat -> Nat -> Nat -> Nat
-digits-in b i base acc = if i >= bytes-len b then acc else digits-in b (i + 1) base (acc * base + hex-digit (at b i))
+digits-in b i base acc = if i >= len b then acc else digits-in b (i + 1) base (acc * base + hex-digit (at b i))
 
 -- | Report whether a numeric literal contains a decimal point or exponent marker.
 has-float-mark: Bytes -> Nat -> Bool
-has-float-mark b i = if i >= bytes-len b then False else if at b i == 46 || lower (at b i) == 101 then True else has-float-mark b (i + 1)
+has-float-mark b i = if i >= len b then False else if at b i == 46 || lower (at b i) == 101 then True else has-float-mark b (i + 1)
 
 -- | Validate decimal floating-point literal syntax.
 decimal-float: Bytes -> Bool
@@ -1043,14 +1047,14 @@ decimal-float b =
   let i = digit-run b 0 in
   let j = if at b i == 46 then digit-run b (i + 1) else i in
   let mantissa = j > (if at b i == 46 then (1: Nat) else 0) in
-  if j >= bytes-len b then mantissa
+  if j >= len b then mantissa
   else if lower (at b j) == 101 then
-    (let k = if at b (j + 1) == 43 || at b (j + 1) == 45 then j + 2 else j + 1 in let e = digit-run b k in mantissa && e > k && e == bytes-len b)
+    (let k = if at b (j + 1) == 43 || at b (j + 1) == 45 then j + 2 else j + 1 in let e = digit-run b k in mantissa && e > k && e == len b)
   else False
 
 -- | Advance past ASCII decimal digits.
 digit-run: Bytes -> Nat -> Nat
-digit-run b i = if i < bytes-len b && is-digit (at b i) then digit-run b (i + 1) else i
+digit-run b i = if i < len b && is-digit (at b i) then digit-run b (i + 1) else i
 
 -- | Remove digit-separator underscores from a numeric literal.
 strip-underscores: Bytes -> Bytes
@@ -1058,7 +1062,7 @@ strip-underscores b = from-list (keep-not b 95 0 Nil)
 
 -- | Keep all bytes not equal to `v`.
 keep-not: Bytes -> Nat -> Nat -> List Nat -> List Nat
-keep-not b v i acc = if i >= bytes-len b then reverse acc else keep-not b v (i + 1) (if at b i == v then acc else Cons (at b i) acc)
+keep-not b v i acc = if i >= len b then reverse acc else keep-not b v (i + 1) (if at b i == v then acc else Cons (at b i) acc)
 
 -- ---------------------------------------------------------------------
 -- Contextual auto-escaping state machine.
@@ -1299,13 +1303,13 @@ mangle-name: EscCtx -> String -> String
 mangle-name c name = case c of
   EscCtx st dl up jc br ak el err ->
     if state-id st == 0 then name
-    else string-concat-all [
+    else concat-all [
       name, "$htmltemplate_", nat-to-string (state-id st),
-      if delim-id dl == 0 then "" else string-concat "_d" (nat-to-string (delim-id dl)),
-      if urlpart-id up == 0 then "" else string-concat "_u" (nat-to-string (urlpart-id up)),
-      if jsctx-id jc == 0 then "" else string-concat "_j" (nat-to-string (jsctx-id jc)),
-      if attr-id ak == 0 then "" else string-concat "_a" (nat-to-string (attr-id ak)),
-      if elem-id el == 0 then "" else string-concat "_e" (nat-to-string (elem-id el))
+      if delim-id dl == 0 then "" else string/concat "_d" (nat-to-string (delim-id dl)),
+      if urlpart-id up == 0 then "" else string/concat "_u" (nat-to-string (urlpart-id up)),
+      if jsctx-id jc == 0 then "" else string/concat "_j" (nat-to-string (jsctx-id jc)),
+      if attr-id ak == 0 then "" else string/concat "_a" (nat-to-string (attr-id ak)),
+      if elem-id el == 0 then "" else string/concat "_e" (nat-to-string (elem-id el))
     ]
 
 -- | Report whether a state is any HTML, JavaScript, or CSS comment state.
@@ -1383,11 +1387,11 @@ join-ctx a b node-name = case a of
       else
         let na = nudge a in
         let nb = nudge b in
-        if not (ctx-eq na a && ctx-eq nb b) then
+        if bool/not (ctx-eq na a && ctx-eq nb b) then
           let joined = join-ctx na nb node-name in
-          if not (state-id (ctx-state joined) == 27) then joined
-          else err-ctx (string-concat-all ["{{", node-name, "}} branches end in different contexts"])
-        else err-ctx (string-concat-all ["{{", node-name, "}} branches end in different contexts"])
+          if bool/not (state-id (ctx-state joined) == 27) then joined
+          else err-ctx (concat-all ["{{", node-name, "}} branches end in different contexts"])
+        else err-ctx (concat-all ["{{", node-name, "}} branches end in different contexts"])
 
 -- | Read the `EscState` field of an `EscCtx`.
 ctx-state: EscCtx -> EscState
@@ -1401,23 +1405,23 @@ ctx-err c = case c of EscCtx st dl up jc br ak el err -> err
 attr-type: String -> ContentType
 attr-type raw =
   let name = strip-attr-prefix raw in
-  if name == "xmlns" || has-prefix-bytes (string-to-bytes raw) (string-to-bytes "xmlns:") then CtUrl
+  if name == "xmlns" || has-prefix-bytes (to-bytes raw) (to-bytes "xmlns:") then CtUrl
   else case lookup-attr-map name of
     Some ct -> ct
     None ->
-      if has-prefix-bytes (string-to-bytes name) (string-to-bytes "on") then CtJs
-      else if contains-bytes (string-to-bytes name) (string-to-bytes "src")
-        || contains-bytes (string-to-bytes name) (string-to-bytes "uri")
-        || contains-bytes (string-to-bytes name) (string-to-bytes "url") then CtUrl
+      if has-prefix-bytes (to-bytes name) (to-bytes "on") then CtJs
+      else if contains-bytes (to-bytes name) (to-bytes "src")
+        || contains-bytes (to-bytes name) (to-bytes "uri")
+        || contains-bytes (to-bytes name) (to-bytes "url") then CtUrl
       else CtPlain
 
 -- | Strip leading `data-` or namespace prefix (`prefix:`) from a lower-case attribute name.
 strip-attr-prefix: String -> String
 strip-attr-prefix name =
-  let b = string-to-bytes name in
-  if has-prefix-bytes b (string-to-bytes "data-") then text-of (slice b 5 (bytes-len b))
+  let b = to-bytes name in
+  if has-prefix-bytes b (to-bytes "data-") then text-of (slice b 5 (len b))
   else case find-byte b 58 0 of
-    Some k -> if slice b 0 k == string-to-bytes "xmlns" then "xmlns" else text-of (slice b (k + 1) (bytes-len b))
+    Some k -> if slice b 0 k == to-bytes "xmlns" then "xmlns" else text-of (slice b (k + 1) (len b))
     None -> name
 
 -- | Static table of standard HTML attribute content types.
@@ -1486,12 +1490,12 @@ is-js-type raw =
 trim-ascii-ws: Bytes -> Bytes
 trim-ascii-ws b =
   let start = trim-ws-left b 0 in
-  let end = trim-ws-right b start (bytes-len b) in
+  let end = trim-ws-right b start (len b) in
   slice b start end
 
 -- | Advance past leading ASCII whitespace.
 trim-ws-left: Bytes -> Nat -> Nat
-trim-ws-left b i = if i < bytes-len b && is-ascii-ws (at b i) then trim-ws-left b (i + 1) else i
+trim-ws-left b i = if i < len b && is-ascii-ws (at b i) then trim-ws-left b (i + 1) else i
 
 -- | Retreat past trailing ASCII whitespace.
 trim-ws-right: Bytes -> Nat -> Nat -> Nat
@@ -1507,7 +1511,7 @@ is-html-ws c = c == 32 || c == 9 || c == 10 || c == 12 || c == 13
 
 -- | Advance past HTML whitespace starting at `i`.
 eat-ws: Bytes -> Nat -> Nat
-eat-ws s i = if i < bytes-len s && is-html-ws (at s i) then eat-ws s (i + 1) else i
+eat-ws s i = if i < len s && is-html-ws (at s i) then eat-ws s (i + 1) else i
 
 -- | Dispatch the context transition function for state `st`.
 transition-state: EscState -> EscCtx -> Bytes -> (EscCtx, Nat)
@@ -1519,7 +1523,7 @@ transition-state st c s = case st of
   StBeforeValue -> t-before-value c s
   StHtmlCmt -> t-html-cmt c s
   StRcdata -> t-special-tag-end c s
-  StAttr -> (c, bytes-len s)
+  StAttr -> (c, len s)
   StUrl -> t-url c s
   StSrcset -> t-url c s
   StJs -> t-js c s
@@ -1539,8 +1543,8 @@ transition-state st c s = case st of
   StCssUrl -> t-css-str c s
   StCssBlockCmt -> t-block-cmt c s
   StCssLineCmt -> t-line-cmt c s
-  StError -> (c, bytes-len s)
-  StDead -> (c, bytes-len s)
+  StError -> (c, len s)
+  StDead -> (c, len s)
 
 -- | Transition from `StText` across literal HTML text, comments, and tag openings.
 t-text: EscCtx -> Bytes -> (EscCtx, Nat)
@@ -1551,25 +1555,25 @@ t-text c s = t-text-loop c s 0
 t-text-loop: EscCtx -> Bytes -> Nat -> (EscCtx, Nat)
 t-text-loop c s k =
   let i = scalar-find s 60 k in
-  if i >= bytes-len s || i + 1 >= bytes-len s then (c, bytes-len s)
-  else if i + 4 <= bytes-len s && starts-with s i (string-to-bytes "<!--") then
+  if i >= len s || i + 1 >= len s then (c, len s)
+  else if i + 4 <= len s && starts-with s i (to-bytes "<!--") then
     (EscCtx StHtmlCmt DlNone UpNone JsRegexp Nil AtNone ElNone None, i + 4)
   else
     let p = i + 1 in
     let is-end = at s p == 47 in
-    if is-end && p + 1 >= bytes-len s then (c, bytes-len s)
+    if is-end && p + 1 >= len s then (c, len s)
     else
       let start = if is-end then p + 1 else p in
       case eat-tag-name s start of
         (j, el) ->
-          if not (j == start) then
+          if bool/not (j == start) then
             (EscCtx StTag DlNone UpNone JsRegexp Nil AtNone (if is-end then ElNone else el) None, j)
           else t-text-loop c s j
 
 -- | Consume an HTML tag name at `i` and classify special elements.
 eat-tag-name: Bytes -> Nat -> (Nat, EscElement)
 eat-tag-name s i =
-  if i >= bytes-len s || not (is-ascii-alpha (at s i)) then (i, ElNone)
+  if i >= len s || bool/not (is-ascii-alpha (at s i)) then (i, ElNone)
   else
     let j = tag-name-end s (i + 1) in
     let name = text-of (lower-bytes (slice s i j)) in
@@ -1579,11 +1583,11 @@ eat-tag-name s i =
 -- | Scan the remainder of an HTML tag name (allowing single `-` or `:` followed by alnum).
 tag-name-end: Bytes -> Nat -> Nat
 tag-name-end s j =
-  if j >= bytes-len s then j
+  if j >= len s then j
   else
     let x = at s j in
     if is-ascii-alnum x then tag-name-end s (j + 1)
-    else if (x == 58 || x == 45) && j + 1 < bytes-len s && is-ascii-alnum (at s (j + 1)) then tag-name-end s (j + 2)
+    else if (x == 58 || x == 45) && j + 1 < len s && is-ascii-alnum (at s (j + 1)) then tag-name-end s (j + 2)
     else j
 
 -- | Transition from `StTag`: skip whitespace, close tag on `>`, or read an attribute name.
@@ -1591,12 +1595,12 @@ t-tag: EscCtx -> Bytes -> (EscCtx, Nat)
 t-tag c s = case c of
   EscCtx st dl up jc br ak el err ->
     let i = eat-ws s 0 in
-    if i >= bytes-len s then (c, bytes-len s)
+    if i >= len s then (c, len s)
     else if at s i == 62 then (EscCtx (element-content-state el) DlNone UpNone JsRegexp Nil AtNone el None, i + 1)
     else case eat-attr-name s i of
-      Err msg -> (err-ctx msg, bytes-len s)
+      Err msg -> (err-ctx msg, len s)
       Ok j ->
-        if j == i then (err-ctx "expected space, attr name, or end of tag", bytes-len s)
+        if j == i then (err-ctx "expected space, attr name, or end of tag", len s)
         else
           let attr-name = text-of (lower-bytes (slice s i j)) in
           let next-attr = (
@@ -1607,13 +1611,13 @@ t-tag c s = case c of
               CtJs -> AtScript
               CtSrcset -> AtSrcset
               other -> AtNone) in
-          let next-state = if j >= bytes-len s then StAttrName else StAfterName in
+          let next-state = if j >= len s then StAttrName else StAfterName in
           (EscCtx next-state DlNone UpNone JsRegexp Nil next-attr el None, j)
 
 -- | Scan an HTML attribute name from `i`, rejecting quotes and `<`.
 eat-attr-name: Bytes -> Nat -> Result String Nat
 eat-attr-name s j =
-  if j >= bytes-len s then Ok j
+  if j >= len s then Ok j
   else
     let x = at s j in
     if is-html-ws x || x == 61 || x == 62 then Ok j
@@ -1624,16 +1628,16 @@ eat-attr-name s j =
 t-attr-name: EscCtx -> Bytes -> (EscCtx, Nat)
 t-attr-name c s = case c of
   EscCtx st dl up jc br ak el err -> case eat-attr-name s 0 of
-    Err msg -> (err-ctx msg, bytes-len s)
-    Ok i -> (if i < bytes-len s then EscCtx StAfterName dl up jc br ak el err else c, i)
+    Err msg -> (err-ctx msg, len s)
+    Ok i -> (if i < len s then EscCtx StAfterName dl up jc br ak el err else c, i)
 
 -- | Transition from `StAfterName`: consume `=` or return to `StTag`.
 t-after-name: EscCtx -> Bytes -> (EscCtx, Nat)
 t-after-name c s = case c of
   EscCtx st dl up jc br ak el err ->
     let i = eat-ws s 0 in
-    if i >= bytes-len s then (c, bytes-len s)
-    else if not (at s i == 61) then (EscCtx StTag dl up jc br ak el err, i)
+    if i >= len s then (c, len s)
+    else if bool/not (at s i == 61) then (EscCtx StTag dl up jc br ak el err, i)
     else (EscCtx StBeforeValue dl up jc br ak el err, i + 1)
 
 -- | Transition from `StBeforeValue`: detect quote delimiter or unquoted attribute value.
@@ -1641,7 +1645,7 @@ t-before-value: EscCtx -> Bytes -> (EscCtx, Nat)
 t-before-value c s = case c of
   EscCtx st dl up jc br ak el err ->
     let i = eat-ws s 0 in
-    if i >= bytes-len s then (c, bytes-len s)
+    if i >= len s then (c, len s)
     else
       let x = at s i in
       if x == 39 then (EscCtx (attr-start-state ak) DlSingleQuote up jc br ak el err, i + 1)
@@ -1650,37 +1654,37 @@ t-before-value c s = case c of
 
 -- | Transition from `StHtmlCmt` up to `-->`.
 t-html-cmt: EscCtx -> Bytes -> (EscCtx, Nat)
-t-html-cmt c s = case find-bytes s (string-to-bytes "-->") 0 of
+t-html-cmt c s = case find-bytes s (to-bytes "-->") 0 of
   Some i -> (init-ctx (), i + 3)
-  None -> (c, bytes-len s)
+  None -> (c, len s)
 
 -- | Check for a special raw/RCDATA closing tag (`</script`, `</style`, `</textarea`, `</title`).
 t-special-tag-end: EscCtx -> Bytes -> (EscCtx, Nat)
 t-special-tag-end c s = case c of
   EscCtx st dl up jc br ak el err ->
-    if elem-id el == 0 then (c, bytes-len s)
-    else if elem-id el == 1 && (is-in-script-literal st || is-comment-state st) then (c, bytes-len s)
+    if elem-id el == 0 then (c, len s)
+    else if elem-id el == 1 && (is-in-script-literal st || is-comment-state st) then (c, len s)
     else
       let marker = (case el of
-        ElScript -> string-to-bytes "script"
-        ElStyle -> string-to-bytes "style"
-        ElTextarea -> string-to-bytes "textarea"
-        ElTitle -> string-to-bytes "title"
+        ElScript -> to-bytes "script"
+        ElStyle -> to-bytes "style"
+        ElTextarea -> to-bytes "textarea"
+        ElTitle -> to-bytes "title"
         ElNone -> no-bytes ()) in
       case index-tag-end s marker 0 of
         Some i -> (init-ctx (), i)
-        None -> (c, bytes-len s)
+        None -> (c, len s)
 
 -- | Find the first case-insensitive `</tag` followed by a valid HTML tag-end separator.
 #[diverges]
 index-tag-end: Bytes -> Bytes -> Nat -> Option Nat
-index-tag-end s tag i = case find-bytes s (string-to-bytes "</") i of
+index-tag-end s tag i = case find-bytes s (to-bytes "</") i of
   None -> None
   Some k ->
     let after-prefix = k + 2 in
-    let after-tag = after-prefix + bytes-len tag in
-    if after-tag < bytes-len s && equal-fold-at s after-prefix tag 0 && is-tag-end-sep (at s after-tag) then Some k
-    else index-tag-end s tag (after-prefix + (if after-tag <= bytes-len s && equal-fold-at s after-prefix tag 0 then bytes-len tag else 0))
+    let after-tag = after-prefix + len tag in
+    if after-tag < len s && equal-fold-at s after-prefix tag 0 && is-tag-end-sep (at s after-tag) then Some k
+    else index-tag-end s tag (after-prefix + (if after-tag <= len s && equal-fold-at s after-prefix tag 0 then len tag else 0))
 
 -- | Report whether a byte can follow a closing tag name (`>`, space, tab, LF, FF, `/`).
 is-tag-end-sep: Nat -> Bool
@@ -1691,18 +1695,18 @@ t-url: EscCtx -> Bytes -> (EscCtx, Nat)
 t-url c s = case c of
   EscCtx st dl up jc br ak el err ->
     let next-up = (
-      if has-any-byte s (string-to-bytes "#?") 0 then UpQueryOrFrag
-      else if not (eat-ws s 0 == bytes-len s) && urlpart-id up == 0 then UpPreQuery
+      if has-any-byte s (to-bytes "#?") 0 then UpQueryOrFrag
+      else if bool/not (eat-ws s 0 == len s) && urlpart-id up == 0 then UpPreQuery
       else up) in
-    (EscCtx st dl next-up jc br ak el err, bytes-len s)
+    (EscCtx st dl next-up jc br ak el err, len s)
 
 -- | Transition from `StJs` across strings, template literals, regexps, comments, and template braces.
 t-js: EscCtx -> Bytes -> (EscCtx, Nat)
 t-js c s = case c of
   EscCtx st dl up jc br ak el err ->
-    let specials = string-to-bytes "\"`'/{}<-#" in
+    let specials = to-bytes "\"`'/{}<-#" in
     case find-any-byte s specials 0 of
-      None -> (EscCtx st dl up (next-js-ctx s jc) br ak el err, bytes-len s)
+      None -> (EscCtx st dl up (next-js-ctx s jc) br ak el err, len s)
       Some i ->
         let jc2 = next-js-ctx (slice s 0 i) jc in
         let ch = at s i in
@@ -1710,29 +1714,29 @@ t-js c s = case c of
         else if ch == 39 then (EscCtx StJsSqStr dl up JsRegexp br ak el err, i + 1)
         else if ch == 96 then (EscCtx StJsTmplLit dl up JsRegexp br ak el err, i + 1)
         else if ch == 47 then
-          (if i + 1 < bytes-len s && at s (i + 1) == 47 then (EscCtx StJsLineCmt dl up jc2 br ak el err, i + 2)
-          else if i + 1 < bytes-len s && at s (i + 1) == 42 then (EscCtx StJsBlockCmt dl up jc2 br ak el err, i + 2)
+          (if i + 1 < len s && at s (i + 1) == 47 then (EscCtx StJsLineCmt dl up jc2 br ak el err, i + 2)
+          else if i + 1 < len s && at s (i + 1) == 42 then (EscCtx StJsBlockCmt dl up jc2 br ak el err, i + 2)
           else if jsctx-id jc2 == 0 then (EscCtx StJsRegexp dl up jc2 br ak el err, i + 1)
           else if jsctx-id jc2 == 1 then (EscCtx st dl up JsRegexp br ak el err, i + 1)
-          else (err-ctx "'/' could start a division or regexp", bytes-len s))
+          else (err-ctx "'/' could start a division or regexp", len s))
         else if ch == 60 then
-          (if i + 3 < bytes-len s && starts-with s i (string-to-bytes "<!--") then (EscCtx StJsHtmlOpenCmt dl up jc2 br ak el err, i + 4)
+          (if i + 3 < len s && starts-with s i (to-bytes "<!--") then (EscCtx StJsHtmlOpenCmt dl up jc2 br ak el err, i + 4)
           else (EscCtx st dl up jc2 br ak el err, i + 1))
         else if ch == 45 then
-          (if i + 2 < bytes-len s && starts-with s i (string-to-bytes "-->") then (EscCtx StJsHtmlCloseCmt dl up jc2 br ak el err, i + 3)
+          (if i + 2 < len s && starts-with s i (to-bytes "-->") then (EscCtx StJsHtmlCloseCmt dl up jc2 br ak el err, i + 3)
           else (EscCtx st dl up jc2 br ak el err, i + 1))
         else if ch == 35 then
-          (if i + 1 < bytes-len s && at s (i + 1) == 33 then (EscCtx StJsLineCmt dl up jc2 br ak el err, i + 2)
+          (if i + 1 < len s && at s (i + 1) == 33 then (EscCtx StJsLineCmt dl up jc2 br ak el err, i + 2)
           else (EscCtx st dl up jc2 br ak el err, i + 1))
         else if ch == 123 then
           (case br of
             Nil -> (EscCtx st dl up jc2 br ak el err, i + 1)
-            Cons top rest -> (EscCtx st dl up jc2 (Cons (int-add top 1) rest) ak el err, i + 1))
+            Cons top rest -> (EscCtx st dl up jc2 (Cons (add top 1) rest) ak el err, i + 1))
         else
           (case br of
             Nil -> (EscCtx st dl up jc2 br ak el err, i + 1)
             Cons top rest ->
-              let d = int-sub top 1 in
+              let d = sub top 1 in
               if d >= 0 then (EscCtx st dl up jc2 (Cons d rest) ak el err, i + 1)
               else (EscCtx StJsTmplLit dl up jc2 rest ak el err, i + 1))
 
@@ -1740,13 +1744,13 @@ t-js c s = case c of
 next-js-ctx: Bytes -> JsCtx -> JsCtx
 next-js-ctx s preceding =
   let trimmed = trim-right-js-ws s in
-  let n = bytes-len trimmed in
+  let n = len trimmed in
   if n == 0 then preceding
   else
     let c = at trimmed (n - 1) in
     if c == 43 || c == 45 then
       let start = count-same-back trimmed (n - 1) c in
-      if nat-rem (minus n start) 2 == 1 then JsRegexp else JsDivOp
+      if nat/rem (minus n start) 2 == 1 then JsRegexp else JsDivOp
     else if c == 46 then
       if n > 1 && is-digit (at trimmed (n - 2)) then JsDivOp else JsRegexp
     else if c == 44 || c == 60 || c == 62 || c == 61 || c == 42 || c == 37 || c == 38 || c == 124 || c == 94 || c == 63
@@ -1757,7 +1761,7 @@ next-js-ctx s preceding =
 
 -- | Trim trailing JavaScript whitespace (ASCII and Unicode space/line separators).
 trim-right-js-ws: Bytes -> Bytes
-trim-right-js-ws s = slice s 0 (trim-right-js-len s (bytes-len s))
+trim-right-js-ws s = slice s 0 (trim-right-js-len s (len s))
 
 -- | Length of `s` without trailing JS whitespace code points.
 trim-right-js-len: Bytes -> Nat -> Nat
@@ -1802,15 +1806,15 @@ t-js-tmpl c s = t-js-tmpl-loop c s 0
 t-js-tmpl-loop: EscCtx -> Bytes -> Nat -> (EscCtx, Nat)
 t-js-tmpl-loop c s k = case c of
   EscCtx st dl up jc br ak el err ->
-    case find-any-byte s (string-to-bytes "`\\$") k of
-      None -> (c, bytes-len s)
+    case find-any-byte s (to-bytes "`\\$") k of
+      None -> (c, len s)
       Some i ->
         let ch = at s i in
         if ch == 92 then
-          (if i + 1 >= bytes-len s then (err-ctx "unfinished escape sequence in JS string", bytes-len s)
+          (if i + 1 >= len s then (err-ctx "unfinished escape sequence in JS string", len s)
           else t-js-tmpl-loop c s (i + 2))
         else if ch == 36 then
-          (if i + 1 < bytes-len s && at s (i + 1) == 123 then
+          (if i + 1 < len s && at s (i + 1) == 123 then
             (EscCtx StJs dl up jc (Cons 0 br) ak el err, i + 2)
           else t-js-tmpl-loop c s (i + 1))
         else (EscCtx StJs dl up jc br ak el err, i + 1)
@@ -1820,9 +1824,9 @@ t-js-delimited: EscCtx -> Bytes -> (EscCtx, Nat)
 t-js-delimited c s = case c of
   EscCtx st dl up jc br ak el err ->
     let specials = (case st of
-      StJsSqStr -> string-to-bytes "\\'"
-      StJsRegexp -> string-to-bytes "\\/[]"
-      other -> string-to-bytes "\\\"") in
+      StJsSqStr -> to-bytes "\\'"
+      StJsRegexp -> to-bytes "\\/[]"
+      other -> to-bytes "\\\"") in
     t-js-delimited-loop c s specials 0 False
 
 -- | Loop scanning a JS string or regexp literal for escapes, charsets, or closing delimiter.
@@ -1832,29 +1836,29 @@ t-js-delimited-loop c s specials k in-charset = case c of
   EscCtx st dl up jc br ak el err ->
     case find-any-byte s specials k of
       None ->
-        if in-charset then (err-ctx "unfinished JS regexp charset", bytes-len s)
-        else (c, bytes-len s)
+        if in-charset then (err-ctx "unfinished JS regexp charset", len s)
+        else (c, len s)
       Some i ->
         let ch = at s i in
         if ch == 92 then
-          (if i + 1 >= bytes-len s then (err-ctx "unfinished escape sequence in JS string", bytes-len s)
+          (if i + 1 >= len s then (err-ctx "unfinished escape sequence in JS string", len s)
           else t-js-delimited-loop c s specials (i + 2) in-charset)
         else if ch == 91 then t-js-delimited-loop c s specials (i + 1) True
         else if ch == 93 then t-js-delimited-loop c s specials (i + 1) False
         else if ch == 47 then
-          (if i > 0 && i + 7 <= bytes-len s && equal-fold-at s (i - 1) (string-to-bytes "</script") 0 then
+          (if i > 0 && i + 7 <= len s && equal-fold-at s (i - 1) (to-bytes "</script") 0 then
             t-js-delimited-loop c s specials (i + 2) in-charset
-          else if not in-charset then (EscCtx StJs dl up JsDivOp br ak el err, i + 1)
+          else if bool/not in-charset then (EscCtx StJs dl up JsDivOp br ak el err, i + 1)
           else t-js-delimited-loop c s specials (i + 1) in-charset)
         else
-          (if not in-charset then (EscCtx StJs dl up JsDivOp br ak el err, i + 1)
+          (if bool/not in-charset then (EscCtx StJs dl up JsDivOp br ak el err, i + 1)
           else t-js-delimited-loop c s specials (i + 1) in-charset)
 
 -- | Transition inside JS or CSS `/* ... */` block comments.
 t-block-cmt: EscCtx -> Bytes -> (EscCtx, Nat)
 t-block-cmt c s = case c of
-  EscCtx st dl up jc br ak el err -> case find-bytes s (string-to-bytes "*/") 0 of
-    None -> (c, bytes-len s)
+  EscCtx st dl up jc br ak el err -> case find-bytes s (to-bytes "*/") 0 of
+    None -> (c, len s)
     Some i ->
       let next-st = case st of StJsBlockCmt -> StJs; other -> StCss in
       (EscCtx next-st dl up jc br ak el err, i + 2)
@@ -1865,17 +1869,17 @@ t-line-cmt c s = case c of
   EscCtx st dl up jc br ak el err ->
     let is-css = case st of StCssLineCmt -> True; other -> False in
     case find-line-term s is-css 0 of
-      None -> (c, bytes-len s)
+      None -> (c, len s)
       Some i -> (EscCtx (if is-css then StCss else StJs) dl up jc br ak el err, i)
 
 -- | Find the first line terminator byte offset (`\n`, `\r`, `\f` for CSS; `\n`, `\r`, U+2028, U+2029 for JS).
 find-line-term: Bytes -> Bool -> Nat -> Option Nat
 find-line-term s is-css i =
-  if i >= bytes-len s then None
+  if i >= len s then None
   else
     let x = at s i in
     if x == 10 || x == 13 || (is-css && x == 12) then Some i
-    else if not is-css && x == 226 && i + 2 < bytes-len s && at s (i + 1) == 128 && (at s (i + 2) == 168 || at s (i + 2) == 169) then Some i
+    else if bool/not is-css && x == 226 && i + 2 < len s && at s (i + 1) == 128 && (at s (i + 2) == 168 || at s (i + 2) == 169) then Some i
     else find-line-term s is-css (i + 1)
 
 -- | Report whether a byte slice contains any JS line terminator (`\n`, `\r`, U+2028, U+2029).
@@ -1891,28 +1895,28 @@ t-css c s = t-css-loop c s 0
 t-css-loop: EscCtx -> Bytes -> Nat -> (EscCtx, Nat)
 t-css-loop c s k = case c of
   EscCtx st dl up jc br ak el err ->
-    case find-any-byte s (string-to-bytes "(\"'/") k of
-      None -> (c, bytes-len s)
+    case find-any-byte s (to-bytes "(\"'/") k of
+      None -> (c, len s)
       Some i ->
         let ch = at s i in
         if ch == 40 then
           let before = trim-css-right (slice s 0 i) in
-          if ends-with-css-keyword before (string-to-bytes "url") then
+          if ends-with-css-keyword before (to-bytes "url") then
             let j = eat-css-ws s (i + 1) in
-            if j < bytes-len s && at s j == 34 then (EscCtx StCssDqUrl dl UpNone jc br ak el err, j + 1)
-            else if j < bytes-len s && at s j == 39 then (EscCtx StCssSqUrl dl UpNone jc br ak el err, j + 1)
+            if j < len s && at s j == 34 then (EscCtx StCssDqUrl dl UpNone jc br ak el err, j + 1)
+            else if j < len s && at s j == 39 then (EscCtx StCssSqUrl dl UpNone jc br ak el err, j + 1)
             else (EscCtx StCssUrl dl UpNone jc br ak el err, j)
           else t-css-loop c s (i + 1)
         else if ch == 47 then
-          (if i + 1 < bytes-len s && at s (i + 1) == 47 then (EscCtx StCssLineCmt dl up jc br ak el err, i + 2)
-          else if i + 1 < bytes-len s && at s (i + 1) == 42 then (EscCtx StCssBlockCmt dl up jc br ak el err, i + 2)
+          (if i + 1 < len s && at s (i + 1) == 47 then (EscCtx StCssLineCmt dl up jc br ak el err, i + 2)
+          else if i + 1 < len s && at s (i + 1) == 42 then (EscCtx StCssBlockCmt dl up jc br ak el err, i + 2)
           else t-css-loop c s (i + 1))
         else if ch == 34 then (EscCtx StCssDqStr dl UpNone jc br ak el err, i + 1)
         else (EscCtx StCssSqStr dl UpNone jc br ak el err, i + 1)
 
 -- | Trim trailing CSS whitespace (`\t`, `\n`, `\f`, `\r`, `' '`).
 trim-css-right: Bytes -> Bytes
-trim-css-right b = slice b 0 (trim-css-right-idx b (bytes-len b))
+trim-css-right b = slice b 0 (trim-css-right-idx b (len b))
 
 -- | Length of `b` without trailing CSS whitespace.
 trim-css-right-idx: Bytes -> Nat -> Nat
@@ -1925,10 +1929,10 @@ eat-css-ws s i = eat-ws s i
 -- | Report whether `b` ends with CSS identifier `kw` (lower-case) not preceded by a CSS nmchar.
 ends-with-css-keyword: Bytes -> Bytes -> Bool
 ends-with-css-keyword b kw =
-  if bytes-len b < bytes-len kw then False
+  if len b < len kw then False
   else
-    let i = minus (bytes-len b) (bytes-len kw) in
-    let boundary-ok = if i == 0 then True else not (is-css-nmchar (last-rune-before b i)) in
+    let i = minus (len b) (len kw) in
+    let boundary-ok = if i == 0 then True else bool/not (is-css-nmchar (last-rune-before b i)) in
     boundary-ok && equal-fold-at b i kw 0
 
 -- | Decode the last UTF-8 scalar ending at byte offset `end`.
@@ -1958,10 +1962,10 @@ t-css-str: EscCtx -> Bytes -> (EscCtx, Nat)
 t-css-str c s = case c of
   EscCtx st dl up jc br ak el err ->
     let end-esc = (case st of
-      StCssDqStr -> string-to-bytes "\\\""
-      StCssDqUrl -> string-to-bytes "\\\""
-      StCssSqStr -> string-to-bytes "\\'"
-      StCssSqUrl -> string-to-bytes "\\'"
+      StCssDqStr -> to-bytes "\\\""
+      StCssDqUrl -> to-bytes "\\\""
+      StCssSqStr -> to-bytes "\\'"
+      StCssSqUrl -> to-bytes "\\'"
       other -> from-list [92, 9, 10, 12, 13, 32, 41]) in
     t-css-str-loop c s end-esc 0
 
@@ -1971,10 +1975,10 @@ t-css-str-loop: EscCtx -> Bytes -> Bytes -> Nat -> (EscCtx, Nat)
 t-css-str-loop c s end-esc k = case c of
   EscCtx st dl up jc br ak el err ->
     case find-any-byte s end-esc k of
-      None -> case t-url c (decode-css (slice s k (bytes-len s))) of (c2, nread) -> (c2, bytes-len s)
+      None -> case t-url c (decode-css (slice s k (len s))) of (c2, nread) -> (c2, len s)
       Some i ->
         if at s i == 92 then
-          if i + 1 >= bytes-len s then (err-ctx "unfinished escape sequence in CSS string", bytes-len s)
+          if i + 1 >= len s then (err-ctx "unfinished escape sequence in CSS string", len s)
           else case t-url c (decode-css (slice s 0 (i + 2))) of (c2, nread) -> t-css-str-loop c2 s end-esc (i + 2)
         else (EscCtx StCss dl UpNone jc br ak el err, i + 1)
 
@@ -1988,18 +1992,18 @@ decode-css s = case find-byte s 92 0 of
 #[diverges]
 decode-css-from: Bytes -> Nat -> List Bytes -> List Bytes
 decode-css-from s i acc =
-  if i >= bytes-len s then acc
+  if i >= len s then acc
   else case find-byte s 92 i of
-    None -> Cons (slice s i (bytes-len s)) acc
+    None -> Cons (slice s i (len s)) acc
     Some k ->
       let acc1 = if k > i then Cons (slice s i k) acc else acc in
-      if k + 1 >= bytes-len s then acc1
+      if k + 1 >= len s then acc1
       else
         let next = at s (k + 1) in
         if is-hex next then
           let j = css-hex-end s (k + 2) (k + 7) in
           let r0 = hex-value s (k + 1) j 0 in
-          let r = if r0 > 1114111 then nat-div r0 16 else r0 in
+          let r = if r0 > 1114111 then nat/div r0 16 else r0 in
           let j2 = if r0 > 1114111 then minus j 1 else j in
           let after = skip-css-space s j2 in
           decode-css-from s after (Cons (encode-rune r) acc1)
@@ -2010,23 +2014,23 @@ decode-css-from s i acc =
 
 -- | Scan up to 6 CSS hex escape digits.
 css-hex-end: Bytes -> Nat -> Nat -> Nat
-css-hex-end s j limit = if j < bytes-len s && j < limit && is-hex (at s j) then css-hex-end s (j + 1) limit else j
+css-hex-end s j limit = if j < len s && j < limit && is-hex (at s j) then css-hex-end s (j + 1) limit else j
 
 -- | Skip a single optional CSS whitespace terminator (including CRLF) after a hex escape.
 skip-css-space: Bytes -> Nat -> Nat
 skip-css-space s i =
-  if i >= bytes-len s then i
+  if i >= len s then i
   else
     let x = at s i in
     if x == 9 || x == 10 || x == 12 || x == 32 then i + 1
-    else if x == 13 then (if i + 1 < bytes-len s && at s (i + 1) == 10 then i + 2 else i + 1)
+    else if x == 13 then (if i + 1 < len s && at s (i + 1) == 10 then i + 2 else i + 1)
     else i
 
 -- | Delimiter bytes that close an HTML attribute value.
 delim-end-bytes: EscDelim -> Bytes
 delim-end-bytes d = case d of
-  DlDoubleQuote -> string-to-bytes "\""
-  DlSingleQuote -> string-to-bytes "'"
+  DlDoubleQuote -> to-bytes "\""
+  DlSingleQuote -> to-bytes "'"
   DlSpaceOrTagEnd -> from-list [32, 9, 10, 12, 13, 62]
   DlNone -> no-bytes ()
 
@@ -2038,16 +2042,16 @@ context-after-text c s = case c of
       case t-special-tag-end c s of
         (c1, i) -> if i == 0 then (c1, 0) else transition-state st c (slice s 0 i)
     other ->
-      let end-pos = case find-any-byte s (delim-end-bytes dl) 0 of Some k -> k; None -> bytes-len s in
+      let end-pos = case find-any-byte s (delim-end-bytes dl) 0 of Some k -> k; None -> len s in
       let bad-unquoted = (case dl of
-        DlSpaceOrTagEnd -> has-any-byte (slice s 0 end-pos) (string-to-bytes "\"'<=`") 0
+        DlSpaceOrTagEnd -> has-any-byte (slice s 0 end-pos) (to-bytes "\"'<=`") 0
         other2 -> False) in
-      if bad-unquoted then (err-ctx "bad character in unquoted attr", bytes-len s)
-      else if end-pos == bytes-len s then
+      if bad-unquoted then (err-ctx "bad character in unquoted attr", len s)
+      else if end-pos == len s then
         let unescaped = html-unescape-bytes s in
-        (run-attr-transitions c unescaped 0, bytes-len s)
+        (run-attr-transitions c unescaped 0, len s)
       else
-        let el2 = if state-id st == 7 && elem-id el == 1 && attr-id ak == 2 && not (is-js-type (slice s 0 end-pos)) then ElNone else el in
+        let el2 = if state-id st == 7 && elem-id el == 1 && attr-id ak == 2 && bool/not (is-js-type (slice s 0 end-pos)) then ElNone else el in
         let consumed = case dl of DlSpaceOrTagEnd -> end-pos; other2 -> end-pos + 1 in
         (EscCtx StTag DlNone UpNone JsRegexp Nil AtNone el2 None, consumed)
 
@@ -2055,11 +2059,11 @@ context-after-text c s = case c of
 #[diverges]
 run-attr-transitions: EscCtx -> Bytes -> Nat -> EscCtx
 run-attr-transitions c u i =
-  if i >= bytes-len u then c
+  if i >= len u then c
   else case c of
     EscCtx st dl up jc br ak el err ->
       if state-id st == 27 then c
-      else case transition-state st c (slice u i (bytes-len u)) of
+      else case transition-state st c (slice u i (len u)) of
         (c1, nread) ->
           if nread == 0 && state-id (ctx-state c1) == state-id st then c1
           else run-attr-transitions c1 u (i + nread)
@@ -2072,13 +2076,13 @@ escape-text c s = escape-text-loop c s 0 0 Nil
 #[diverges]
 escape-text-loop: EscCtx -> Bytes -> Nat -> Nat -> List Bytes -> (EscCtx, Bytes)
 escape-text-loop c s i written acc =
-  if i >= bytes-len s then
+  if i >= len s then
     if written == 0 || state-id (ctx-state c) == 27 then (c, s)
     else
-      let final-acc = if not (is-comment-state (ctx-state c)) || not (delim-id (ctx-delim c) == 0) then Cons (slice s written (bytes-len s)) acc else acc in
+      let final-acc = if bool/not (is-comment-state (ctx-state c)) || bool/not (delim-id (ctx-delim c) == 0) then Cons (slice s written (len s)) acc else acc in
       (c, bytes-concat (reverse final-acc))
   else
-    case context-after-text c (slice s i (bytes-len s)) of
+    case context-after-text c (slice s i (len s)) of
       (c1, nread) ->
         let i1 = i + nread in
         let st = ctx-state c in
@@ -2087,19 +2091,19 @@ escape-text-loop c s i written acc =
         let dl1 = ctx-delim c1 in
         let step1 = (
           if state-id st == 0 || state-id st == 6 then
-            let end = if not (state-id st1 == state-id st) then find-tag-open-back s i i1 else i1 in
+            let end = if bool/not (state-id st1 == state-id st) then find-tag-open-back s i i1 else i1 in
             escape-stray-lt s i end written acc
           else if is-comment-state st && delim-id dl == 0 then
             let cmt-acc = (case st of
-              StJsBlockCmt -> Cons (string-to-bytes (if has-js-line-term (slice s written i1) then "\n" else " ")) acc
-              StCssBlockCmt -> Cons (string-to-bytes " ") acc
+              StJsBlockCmt -> Cons (to-bytes (if has-js-line-term (slice s written i1) then "\n" else " ")) acc
+              StCssBlockCmt -> Cons (to-bytes " ") acc
               other -> acc) in
             (i1, cmt-acc)
           else (written, acc)) in
         let w1 = fst-nat-bytes step1 in
         let a1 = snd-nat-bytes step1 in
         let step2 = (
-          if not (state-id st == state-id st1) && is-comment-state st1 && delim-id dl1 == 0 then
+          if bool/not (state-id st == state-id st1) && is-comment-state st1 && delim-id dl1 == 0 then
             let open-len = (case st1 of
               StHtmlCmt -> (4: Nat)
               StJsHtmlOpenCmt -> (4: Nat)
@@ -2142,8 +2146,8 @@ find-tag-open-back s start end =
 escape-stray-lt: Bytes -> Nat -> Nat -> Nat -> List Bytes -> (Nat, List Bytes)
 escape-stray-lt s j end written acc =
   if j >= end then (written, acc)
-  else if at s j == 60 && not (equal-fold-at s j (string-to-bytes "<!doctype") 0) then
-    escape-stray-lt s (j + 1) end (j + 1) (Cons (string-to-bytes "&lt;") (Cons (slice s written j) acc))
+  else if at s j == 60 && bool/not (equal-fold-at s j (to-bytes "<!doctype") 0) then
+    escape-stray-lt s (j + 1) end (j + 1) (Cons (to-bytes "&lt;") (Cons (slice s written j) acc))
   else escape-stray-lt s (j + 1) end written acc
 
 -- | Report whether `s` contains case-insensitive `<script`, `</script`, or `<!--`.
@@ -2151,16 +2155,16 @@ escape-stray-lt s j end written acc =
 contains-special-script-tag: Bytes -> Nat -> Bool
 contains-special-script-tag s i =
   let k = scalar-find s 60 i in
-  if k >= bytes-len s then False
+  if k >= len s then False
   else if is-special-script-at s k then True
   else contains-special-script-tag s (k + 1)
 
 -- | Report whether `<script`, `</script`, or `<!--` starts at offset `k`.
 is-special-script-at: Bytes -> Nat -> Bool
 is-special-script-at s k =
-  equal-fold-at s k (string-to-bytes "<script") 0
-    || equal-fold-at s k (string-to-bytes "</script") 0
-    || starts-with s k (string-to-bytes "<!--")
+  equal-fold-at s k (to-bytes "<script") 0
+    || equal-fold-at s k (to-bytes "</script") 0
+    || starts-with s k (to-bytes "<!--")
 
 -- | Replace `<` in `<script`, `</script`, and `<!--` inside JS literals with `\x3C`.
 escape-special-script-tags: Bytes -> Bytes
@@ -2171,9 +2175,9 @@ escape-special-script-tags s = bytes-concat (reverse (escape-special-script-from
 escape-special-script-from: Bytes -> Nat -> Nat -> List Bytes -> List Bytes
 escape-special-script-from s i written acc =
   let k = scalar-find s 60 i in
-  if k >= bytes-len s then Cons (slice s written (bytes-len s)) acc
+  if k >= len s then Cons (slice s written (len s)) acc
   else if is-special-script-at s k then
-    escape-special-script-from s (k + 1) (k + 1) (Cons (string-to-bytes "\\x3C") (Cons (slice s written k) acc))
+    escape-special-script-from s (k + 1) (k + 1) (Cons (to-bytes "\\x3C") (Cons (slice s written k) acc))
   else escape-special-script-from s (k + 1) written acc
 
 -- | Escape an action pipeline according to the current context `c`.
@@ -2215,8 +2219,8 @@ check-predef-cmds c cmds = case cmds of
       Some ident ->
         if is-predefined-escaper ident then
           let bad-unquoted = state-id (ctx-state c) == 7 && delim-id (ctx-delim c) == 3 && ident == "html" in
-          if not is-last || bad-unquoted then
-            Some (string-concat-all ["predefined escaper \"", ident, "\" disallowed in template"])
+          if bool/not is-last || bad-unquoted then
+            Some (concat-all ["predefined escaper \"", ident, "\" disallowed in template"])
           else check-predef-cmds c rest
         else check-predef-cmds c rest
       None -> check-predef-cmds c rest
@@ -2310,10 +2314,10 @@ merge-predefined cmds escs = case split-last cmds Nil of
   Some (prefix, last-cmd) -> case cmd-head-ident last-cmd of
     None -> (cmds, escs)
     Some ident ->
-      if not (is-predefined-escaper ident) then (cmds, escs)
+      if bool/not (is-predefined-escaper ident) then (cmds, escs)
       else
         let expanded = (
-          if list-length prefix == 0 && has-extra-args last-cmd then
+          if length-nat prefix == 0 && has-extra-args last-cmd then
             (Cons (replace-cmd-head last-cmd "_eval_args_") Nil, ident)
           else (prefix, ident)) in
         let base = case expanded of (b, id2) -> b in
@@ -2421,7 +2425,7 @@ escape-template-root raw name root =
     (env1, c-end, root1) -> case ctx-err c-end of
       Some msg -> Err msg
       None ->
-        if not (state-id (ctx-state c-end) == 0) then Err "ends in a non-text context"
+        if bool/not (state-id (ctx-state c-end) == 0) then Err "ends in a non-text context"
         else case env1 of EscEnv r o derived ca br co -> Ok (root1, derived)
 
 -- | Escape a spine of template nodes, returning updated environment, end context, and rewritten spine.
@@ -2516,7 +2520,7 @@ escape-template-call env c name =
     EscEnv raw out derived called brks conts -> case lookup-out-ctx out dname of
       Some out-c -> (env1, out-c, dname)
       None -> case lookup-node raw name of
-        None -> (env1, err-ctx (string-concat-all ["no such template \"", name, "\""]), dname)
+        None -> (env1, err-ctx (concat-all ["no such template \"", name, "\""]), dname)
         Some body ->
           case escape-template-body env1 c c dname body of
             (env2, c1, ok1) ->
@@ -2526,7 +2530,7 @@ escape-template-call env c name =
                 (env3, c2, ok2) ->
                   if ok2 then (env3, c2, dname)
                   else if state-id (ctx-state c2) == 27 then (env1, c2, dname)
-                  else (env1, err-ctx (string-concat "cannot compute output context for template " dname), dname)
+                  else (env1, err-ctx (string/concat "cannot compute output context for template " dname), dname)
 
 -- | Attempt escaping a template body under an assumed output context `assumed`.
 #[diverges]
@@ -2540,7 +2544,7 @@ escape-template-body env start-c assumed dname body = case env of
           if state-id (ctx-state c1) == 27 then (env, c1, False)
           else
             let recursive = has-string ca1 dname in
-            let ok = not recursive || ctx-eq assumed c1 in
+            let ok = bool/not recursive || ctx-eq assumed c1 in
             if ok then
               let merged = EscEnv raw (Cons (dname, c1) o1) (Cons (dname, body1) (drop-node d1 dname)) (append-strings ca1 called) brks conts in
               (merged, c1, True)
@@ -2621,14 +2625,14 @@ esc-nospace args = case stringify-args args of
 -- | Replace HTML specials according to norm (skip `&`), nospace (escape whitespace/`=`/`` ` ``), and allow-bad-runes flags.
 html-replacer: String -> Bool -> Bool -> Bool -> String
 html-replacer s norm nospace allow-bad =
-  let b = string-to-bytes s in
+  let b = to-bytes s in
   text-of (bytes-concat (reverse (html-replace-from b 0 norm nospace allow-bad Nil)))
 
 -- | Scan UTF-8 scalars in `b` and emit HTML replacements.
 #[diverges]
 html-replace-from: Bytes -> Nat -> Bool -> Bool -> Bool -> List Bytes -> List Bytes
 html-replace-from b i norm nospace allow-bad acc =
-  if i >= bytes-len b then acc
+  if i >= len b then acc
   else
     let rlen = rune-size b i in
     let step = if rlen == 0 then (1: Nat) else rlen in
@@ -2641,49 +2645,49 @@ html-replace-from b i norm nospace allow-bad acc =
 -- | Replacement bytes for a single Unicode scalar under HTML escaping rules.
 html-rune-repl: Nat -> Bool -> Bool -> Bool -> Option Bytes
 html-rune-repl r norm nospace allow-bad =
-  if r == 0 then Some (if nospace then string-to-bytes "&#xfffd;" else encode-rune 65533)
-  else if r == 34 then Some (string-to-bytes "&#34;")
-  else if r == 38 && not norm then Some (string-to-bytes "&amp;")
-  else if r == 39 then Some (string-to-bytes "&#39;")
-  else if r == 43 then Some (string-to-bytes "&#43;")
-  else if r == 60 then Some (string-to-bytes "&lt;")
-  else if r == 62 then Some (string-to-bytes "&gt;")
-  else if nospace && r == 9 then Some (string-to-bytes "&#9;")
-  else if nospace && r == 10 then Some (string-to-bytes "&#10;")
-  else if nospace && r == 11 then Some (string-to-bytes "&#11;")
-  else if nospace && r == 12 then Some (string-to-bytes "&#12;")
-  else if nospace && r == 13 then Some (string-to-bytes "&#13;")
-  else if nospace && r == 32 then Some (string-to-bytes "&#32;")
-  else if nospace && r == 61 then Some (string-to-bytes "&#61;")
-  else if nospace && r == 96 then Some (string-to-bytes "&#96;")
-  else if not allow-bad && ((r >= 64976 && r <= 65007) || (r >= 65520 && r <= 65535)) then
-    Some (bytes-concat [string-to-bytes "&#x", digits-of r 16 False, string-to-bytes ";"])
+  if r == 0 then Some (if nospace then to-bytes "&#xfffd;" else encode-rune 65533)
+  else if r == 34 then Some (to-bytes "&#34;")
+  else if r == 38 && bool/not norm then Some (to-bytes "&amp;")
+  else if r == 39 then Some (to-bytes "&#39;")
+  else if r == 43 then Some (to-bytes "&#43;")
+  else if r == 60 then Some (to-bytes "&lt;")
+  else if r == 62 then Some (to-bytes "&gt;")
+  else if nospace && r == 9 then Some (to-bytes "&#9;")
+  else if nospace && r == 10 then Some (to-bytes "&#10;")
+  else if nospace && r == 11 then Some (to-bytes "&#11;")
+  else if nospace && r == 12 then Some (to-bytes "&#12;")
+  else if nospace && r == 13 then Some (to-bytes "&#13;")
+  else if nospace && r == 32 then Some (to-bytes "&#32;")
+  else if nospace && r == 61 then Some (to-bytes "&#61;")
+  else if nospace && r == 96 then Some (to-bytes "&#96;")
+  else if bool/not allow-bad && ((r >= 64976 && r <= 65007) || (r >= 65520 && r <= 65535)) then
+    Some (bytes-concat [to-bytes "&#x", digits-of r 16 False, to-bytes ";"])
   else None
 
 -- | Strip HTML tags, comments, and raw `<script>`/`<style>` bodies from an HTML snippet, preserving text and RCDATA.
 strip-tags: String -> String
 strip-tags html =
-  let s = string-to-bytes html in
+  let s = to-bytes html in
   strip-tags-loop html s (init-ctx ()) 0 True Nil
 
 -- | Loop for `strip-tags` driven by the HTML context transition machine.
 #[diverges]
 strip-tags-loop: String -> Bytes -> EscCtx -> Nat -> Bool -> List Bytes -> String
 strip-tags-loop orig s c i all-text acc =
-  if i >= bytes-len s then
+  if i >= len s then
     if all-text then orig
     else text-of (bytes-concat (reverse acc))
   else case c of
     EscCtx st dl up jc br ak el err -> case dl of
       DlNone ->
-        let eff-st = if not (elem-id el == 0) && not (is-in-tag st) then StRcdata else st in
-        case transition-state eff-st c (slice s i (bytes-len s)) of
+        let eff-st = if bool/not (elem-id el == 0) && bool/not (is-in-tag st) then StRcdata else st in
+        case transition-state eff-st c (slice s i (len s)) of
           (d, nread) ->
             let i1 = i + nread in
             let is-text = state-id st == 0 || state-id st == 6 in
             let next-acc = (
               if is-text then
-                let j = if not (state-id (ctx-state d) == state-id st) then find-tag-open-back s i i1 else i1 in
+                let j = if bool/not (state-id (ctx-state d) == state-id st) then find-tag-open-back s i i1 else i1 in
                 if j > i then Cons (slice s i j) acc else acc
               else acc) in
             let next-all = all-text && is-text in
@@ -2703,15 +2707,15 @@ esc-html-name args = case stringify-args args of
     if ct-id ct == 3 then s
     else if s == "" then filter-failsafe
     else
-      let low = text-of (lower-bytes (string-to-bytes s)) in
-      if not (ct-id (attr-type low) == 0) then filter-failsafe
-      else if all-lower-alnum (string-to-bytes low) 0 then low
+      let low = text-of (lower-bytes (to-bytes s)) in
+      if bool/not (ct-id (attr-type low) == 0) then filter-failsafe
+      else if all-lower-alnum (to-bytes low) 0 then low
       else filter-failsafe
 
 -- | Report whether every byte is ASCII `0-9` or `a-z`.
 all-lower-alnum: Bytes -> Nat -> Bool
 all-lower-alnum b i =
-  if i >= bytes-len b then True
+  if i >= len b then True
   else
     let x = at b i in
     if (x >= 48 && x <= 57) || (x >= 97 && x <= 122) then all-lower-alnum b (i + 1)
@@ -2726,8 +2730,8 @@ esc-url-filter: List HtmlValue -> String
 esc-url-filter args = case stringify-args args of
   (s, ct) ->
     if ct-id ct == 6 then s
-    else if is-safe-url (string-to-bytes s) then s
-    else string-concat "#" filter-failsafe
+    else if is-safe-url (to-bytes s) then s
+    else string/concat "#" filter-failsafe
 
 -- | Report whether a URL has no scheme or has an allowed scheme (`http`, `https`, `mailto`).
 is-safe-url: Bytes -> Bool
@@ -2751,7 +2755,7 @@ esc-url-escaper args = url-processor False args
 -- | Normalize or percent-encode URL bytes, switching to normalization for trusted `HvSafeUrl`.
 url-processor: Bool -> List HtmlValue -> String
 url-processor norm args = case stringify-args args of
-  (s, ct) -> text-of (process-url-bytes (string-to-bytes s) (norm || ct-id ct == 6))
+  (s, ct) -> text-of (process-url-bytes (to-bytes s) (norm || ct-id ct == 6))
 
 -- | Percent-encode URL bytes with lowercase `%xx`.
 process-url-bytes: Bytes -> Bool -> Bytes
@@ -2761,16 +2765,16 @@ process-url-bytes b norm = bytes-concat (reverse (process-url-from b 0 norm Nil)
 #[diverges]
 process-url-from: Bytes -> Nat -> Bool -> List Bytes -> List Bytes
 process-url-from b i norm acc =
-  if i >= bytes-len b then acc
+  if i >= len b then acc
   else
     let c = at b i in
     let keep = (
       (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
         || c == 45 || c == 46 || c == 95 || c == 126
         || (norm && is-url-norm-char c)
-        || (norm && c == 37 && i + 2 < bytes-len b && is-hex (at b (i + 1)) && is-hex (at b (i + 2)))) in
+        || (norm && c == 37 && i + 2 < len b && is-hex (at b (i + 1)) && is-hex (at b (i + 2)))) in
     if keep then process-url-from b (i + 1) norm (Cons (slice b i (i + 1)) acc)
-    else process-url-from b (i + 1) norm (Cons (bytes-concat [string-to-bytes "%", pad-left-zeros (digits-of c 16 False) 2]) acc)
+    else process-url-from b (i + 1) norm (Cons (bytes-concat [to-bytes "%", pad-left-zeros (digits-of c 16 False) 2]) acc)
 
 -- | Report whether a byte is a reserved URL character preserved during URL normalization.
 is-url-norm-char: Nat -> Bool
@@ -2783,15 +2787,15 @@ esc-srcset: List HtmlValue -> String
 esc-srcset args = case stringify-args args of
   (s, ct) ->
     if ct-id ct == 7 then s
-    else if ct-id ct == 6 then text-of (replace-byte (process-url-bytes (string-to-bytes s) True) 44 (string-to-bytes "%2c"))
-    else text-of (bytes-concat (reverse (filter-srcset-from (string-to-bytes s) 0 Nil)))
+    else if ct-id ct == 6 then text-of (replace-byte (process-url-bytes (to-bytes s) True) 44 (to-bytes "%2c"))
+    else text-of (bytes-concat (reverse (filter-srcset-from (to-bytes s) 0 Nil)))
 
 -- | Split `srcset` bytes on `,` and filter each candidate entry.
 #[diverges]
 filter-srcset-from: Bytes -> Nat -> List Bytes -> List Bytes
 filter-srcset-from b left acc = case find-byte b 44 left of
-  None -> Cons (filter-srcset-element b left (bytes-len b)) acc
-  Some k -> filter-srcset-from b (k + 1) (Cons (string-to-bytes ",") (Cons (filter-srcset-element b left k) acc))
+  None -> Cons (filter-srcset-element b left (len b)) acc
+  Some k -> filter-srcset-from b (k + 1) (Cons (to-bytes ",") (Cons (filter-srcset-element b left k) acc))
 
 -- | Filter a single comma-delimited `srcset` candidate (URL plus optional descriptor).
 filter-srcset-element: Bytes -> Nat -> Nat -> Bytes
@@ -2801,7 +2805,7 @@ filter-srcset-element b left right =
   let url = slice b start end in
   if is-safe-url url && all-html-ws-or-alnum b end right then
     bytes-concat [slice b left start, process-url-bytes url True, slice b end right]
-  else string-to-bytes (string-concat "#" filter-failsafe)
+  else to-bytes (string/concat "#" filter-failsafe)
 
 -- | Advance past HTML whitespace within `[i, right)`.
 skip-html-ws-bounded: Bytes -> Nat -> Nat -> Nat
@@ -2809,7 +2813,7 @@ skip-html-ws-bounded b i right = if i < right && is-html-ws (at b i) then skip-h
 
 -- | Find the first HTML whitespace byte within `[i, right)`.
 find-html-ws-bounded: Bytes -> Nat -> Nat -> Nat
-find-html-ws-bounded b i right = if i < right && not (is-html-ws (at b i)) then find-html-ws-bounded b (i + 1) right else i
+find-html-ws-bounded b i right = if i < right && bool/not (is-html-ws (at b i)) then find-html-ws-bounded b (i + 1) right else i
 
 -- | Report whether every byte in `[i, right)` is HTML whitespace or ASCII alphanumeric.
 all-html-ws-or-alnum: Bytes -> Nat -> Nat -> Bool
@@ -2826,7 +2830,7 @@ replace-byte b needle repl = bytes-concat (reverse (replace-byte-from b 0 needle
 #[diverges]
 replace-byte-from: Bytes -> Nat -> Nat -> Bytes -> List Bytes -> List Bytes
 replace-byte-from b i needle repl acc = case find-byte b needle i of
-  None -> Cons (slice b i (bytes-len b)) acc
+  None -> Cons (slice b i (len b)) acc
   Some k -> replace-byte-from b (k + 1) needle repl (Cons repl (Cons (slice b i k) acc))
 
 -- | Escape a value as a safe JavaScript expression (`_html_template_jsvalescaper`).
@@ -2835,7 +2839,7 @@ esc-js-val args = case args of
   Cons x rest -> (case rest of
     Nil -> case x of
       HvSafeJs s -> s
-      HvSafeJsStr s -> string-concat-all ["\"", s, "\""]
+      HvSafeJsStr s -> concat-all ["\"", s, "\""]
       other -> encode-js-json x
     Cons y more -> encode-js-json (HvTemplate (TvString (text-of (sprint-html args)))))
   Nil -> " \"\" "
@@ -2843,18 +2847,18 @@ esc-js-val args = case args of
 -- | Marshal an `HtmlValue` to JS-safe JSON, adding space padding when first or last byte is a JS identifier part.
 encode-js-json: HtmlValue -> String
 encode-js-json v = case json-encode-value v of
-  Err msg -> string-concat-all [" /* ", sanitize-js-comment-err msg, " */null "]
+  Err msg -> concat-all [" /* ", sanitize-js-comment-err msg, " */null "]
   Ok raw ->
-    if bytes-len raw == 0 then " null "
+    if len raw == 0 then " null "
     else
-      let pad = is-js-ident-part (at raw 0) || is-js-ident-part (at raw (minus (bytes-len raw) 1)) in
-      if pad then text-of (bytes-concat [string-to-bytes " ", raw, string-to-bytes " "])
+      let pad = is-js-ident-part (at raw 0) || is-js-ident-part (at raw (minus (len raw) 1)) in
+      if pad then text-of (bytes-concat [to-bytes " ", raw, to-bytes " "])
       else text-of raw
 
 -- | Neutralize `*/`, `<!--`, `<script`, and `</script` inside a JSON error comment.
 sanitize-js-comment-err: String -> String
 sanitize-js-comment-err s =
-  text-of (replace-bytes-seq (escape-special-script-tags (string-to-bytes s)) (string-to-bytes "*/") (string-to-bytes "* /"))
+  text-of (replace-bytes-seq (escape-special-script-tags (to-bytes s)) (to-bytes "*/") (to-bytes "* /"))
 
 -- | Replace all occurrences of `needle` with `repl`.
 replace-bytes-seq: Bytes -> Bytes -> Bytes -> Bytes
@@ -2864,41 +2868,41 @@ replace-bytes-seq s needle repl = bytes-concat (reverse (replace-seq-from s 0 ne
 #[diverges]
 replace-seq-from: Bytes -> Nat -> Bytes -> Bytes -> List Bytes -> List Bytes
 replace-seq-from s i needle repl acc = case find-bytes s needle i of
-  None -> Cons (slice s i (bytes-len s)) acc
-  Some k -> replace-seq-from s (k + bytes-len needle) needle repl (Cons repl (Cons (slice s i k) acc))
+  None -> Cons (slice s i (len s)) acc
+  Some k -> replace-seq-from s (k + len needle) needle repl (Cons repl (Cons (slice s i k) acc))
 
 -- | Encode an `HtmlValue` as HTML-safe JSON bytes (`<`, `>`, `&`, U+2028, U+2029 escaped).
 json-encode-value: HtmlValue -> Result String Bytes
 json-encode-value v = case v of
   HvTemplate tv -> json-encode-tv tv
-  HvSafeHtml s -> Ok (json-encode-str (string-to-bytes s))
-  HvSafeHtmlAttr s -> Ok (json-encode-str (string-to-bytes s))
-  HvSafeCss s -> Ok (json-encode-str (string-to-bytes s))
-  HvSafeJs s -> Ok (json-encode-str (string-to-bytes s))
-  HvSafeJsStr s -> Ok (json-encode-str (string-to-bytes s))
-  HvSafeUrl s -> Ok (json-encode-str (string-to-bytes s))
-  HvSafeSrcset s -> Ok (json-encode-str (string-to-bytes s))
+  HvSafeHtml s -> Ok (json-encode-str (to-bytes s))
+  HvSafeHtmlAttr s -> Ok (json-encode-str (to-bytes s))
+  HvSafeCss s -> Ok (json-encode-str (to-bytes s))
+  HvSafeJs s -> Ok (json-encode-str (to-bytes s))
+  HvSafeJsStr s -> Ok (json-encode-str (to-bytes s))
+  HvSafeUrl s -> Ok (json-encode-str (to-bytes s))
+  HvSafeSrcset s -> Ok (json-encode-str (to-bytes s))
   HvList x rest -> json-encode-hlist v Nil
-  HvListEnd -> Ok (string-to-bytes "[]")
+  HvListEnd -> Ok (to-bytes "[]")
   HvMap k x rest -> json-encode-hmap v Nil
-  HvMapEnd -> Ok (string-to-bytes "{}")
+  HvMapEnd -> Ok (to-bytes "{}")
 
 -- | Encode a `TemplateValue` as HTML-safe JSON bytes.
 json-encode-tv: TemplateValue -> Result String Bytes
 json-encode-tv tv = case tv of
-  TvNil -> Ok (string-to-bytes "null")
-  TvBool b -> Ok (string-to-bytes (if b then "true" else "false"))
-  TvInt n -> Ok (string-to-bytes (int-to-string n))
+  TvNil -> Ok (to-bytes "null")
+  TvBool b -> Ok (to-bytes (if b then "true" else "false"))
+  TvInt n -> Ok (to-bytes (int-to-string n))
   TvFloat f ->
     let txt = template-sprintf "%v" [TvFloat f] in
     let s = text-of txt in
-    if s == "NaN" || s == "+Inf" || s == "-Inf" then Err (string-concat "json: unsupported value: " s)
+    if s == "NaN" || s == "+Inf" || s == "-Inf" then Err (string/concat "json: unsupported value: " s)
     else Ok txt
-  TvString s -> Ok (json-encode-str (string-to-bytes s))
+  TvString s -> Ok (json-encode-str (to-bytes s))
   TvList x rest -> json-encode-tvlist tv Nil
-  TvListEnd -> Ok (string-to-bytes "[]")
+  TvListEnd -> Ok (to-bytes "[]")
   TvMap k x rest -> json-encode-tvmap tv Nil
-  TvMapEnd -> Ok (string-to-bytes "{}")
+  TvMapEnd -> Ok (to-bytes "{}")
 
 -- | Encode an `HvList` spine as a JSON array.
 json-encode-hlist: HtmlValue -> List Bytes -> Result String Bytes
@@ -2906,7 +2910,7 @@ json-encode-hlist v acc = case v of
   HvList x rest -> case json-encode-value x of
     Err e -> Err e
     Ok item -> json-encode-hlist rest (Cons item acc)
-  other -> Ok (bytes-concat [string-to-bytes "[", bytes-join (reverse acc) (string-to-bytes ","), string-to-bytes "]"])
+  other -> Ok (bytes-concat [to-bytes "[", bytes-join (reverse acc) (to-bytes ","), to-bytes "]"])
 
 -- | Encode a `TvList` spine as a JSON array.
 json-encode-tvlist: TemplateValue -> List Bytes -> Result String Bytes
@@ -2914,50 +2918,50 @@ json-encode-tvlist v acc = case v of
   TvList x rest -> case json-encode-tv x of
     Err e -> Err e
     Ok item -> json-encode-tvlist rest (Cons item acc)
-  other -> Ok (bytes-concat [string-to-bytes "[", bytes-join (reverse acc) (string-to-bytes ","), string-to-bytes "]"])
+  other -> Ok (bytes-concat [to-bytes "[", bytes-join (reverse acc) (to-bytes ","), to-bytes "]"])
 
 -- | Encode a sorted `HvMap` spine as a JSON object.
 json-encode-hmap: HtmlValue -> List Bytes -> Result String Bytes
 json-encode-hmap v acc = case v of
   HvMap k x rest -> case json-encode-value x of
     Err e -> Err e
-    Ok val -> json-encode-hmap rest (Cons (bytes-concat [json-encode-str (string-to-bytes k), string-to-bytes ":", val]) acc)
-  other -> Ok (bytes-concat [string-to-bytes "{", bytes-join (reverse acc) (string-to-bytes ","), string-to-bytes "}"])
+    Ok val -> json-encode-hmap rest (Cons (bytes-concat [json-encode-str (to-bytes k), to-bytes ":", val]) acc)
+  other -> Ok (bytes-concat [to-bytes "{", bytes-join (reverse acc) (to-bytes ","), to-bytes "}"])
 
 -- | Encode a sorted `TvMap` spine as a JSON object.
 json-encode-tvmap: TemplateValue -> List Bytes -> Result String Bytes
 json-encode-tvmap v acc = case v of
   TvMap k x rest -> case json-encode-tv x of
     Err e -> Err e
-    Ok val -> json-encode-tvmap rest (Cons (bytes-concat [json-encode-str (string-to-bytes k), string-to-bytes ":", val]) acc)
-  other -> Ok (bytes-concat [string-to-bytes "{", bytes-join (reverse acc) (string-to-bytes ","), string-to-bytes "}"])
+    Ok val -> json-encode-tvmap rest (Cons (bytes-concat [json-encode-str (to-bytes k), to-bytes ":", val]) acc)
+  other -> Ok (bytes-concat [to-bytes "{", bytes-join (reverse acc) (to-bytes ","), to-bytes "}"])
 
 -- | Encode UTF-8 bytes as a double-quoted JSON string with `<`, `>`, `&`, U+2028, and U+2029 escaped.
 json-encode-str: Bytes -> Bytes
-json-encode-str b = bytes-concat [string-to-bytes "\"", bytes-concat (reverse (json-str-from b 0 Nil)), string-to-bytes "\""]
+json-encode-str b = bytes-concat [to-bytes "\"", bytes-concat (reverse (json-str-from b 0 Nil)), to-bytes "\""]
 
 -- | Scan UTF-8 scalars for JSON string encoding.
 #[diverges]
 json-str-from: Bytes -> Nat -> List Bytes -> List Bytes
 json-str-from b i acc =
-  if i >= bytes-len b then acc
+  if i >= len b then acc
   else
     let rlen = rune-size b i in
-    if rlen == 0 then json-str-from b (i + 1) (Cons (string-to-bytes "\\ufffd") acc)
+    if rlen == 0 then json-str-from b (i + 1) (Cons (to-bytes "\\ufffd") acc)
     else
       let r = rune-value b i rlen in
       let piece = (
-        if r == 34 then string-to-bytes "\\\""
-        else if r == 92 then string-to-bytes "\\\\"
-        else if r == 10 then string-to-bytes "\\n"
-        else if r == 13 then string-to-bytes "\\r"
-        else if r == 9 then string-to-bytes "\\t"
-        else if r == 60 then string-to-bytes "\\u003c"
-        else if r == 62 then string-to-bytes "\\u003e"
-        else if r == 38 then string-to-bytes "\\u0026"
-        else if r == 8232 then string-to-bytes "\\u2028"
-        else if r == 8233 then string-to-bytes "\\u2029"
-        else if r < 32 then bytes-concat [string-to-bytes "\\u00", pad-left-zeros (digits-of r 16 False) 2]
+        if r == 34 then to-bytes "\\\""
+        else if r == 92 then to-bytes "\\\\"
+        else if r == 10 then to-bytes "\\n"
+        else if r == 13 then to-bytes "\\r"
+        else if r == 9 then to-bytes "\\t"
+        else if r == 60 then to-bytes "\\u003c"
+        else if r == 62 then to-bytes "\\u003e"
+        else if r == 38 then to-bytes "\\u0026"
+        else if r == 8232 then to-bytes "\\u2028"
+        else if r == 8233 then to-bytes "\\u2029"
+        else if r < 32 then bytes-concat [to-bytes "\\u00", pad-left-zeros (digits-of r 16 False) 2]
         else slice b i (i + rlen)) in
       json-str-from b (i + rlen) (Cons piece acc)
 
@@ -2980,13 +2984,13 @@ esc-js-regexp args = case stringify-args args of
 
 -- | Apply JavaScript string/template/regexp replacement table (mode: 0=str, 1=normStr, 2=tmplLit, 3=regexp).
 js-replace-str: String -> Nat -> String
-js-replace-str s mode = text-of (bytes-concat (reverse (js-replace-from (string-to-bytes s) 0 mode Nil)))
+js-replace-str s mode = text-of (bytes-concat (reverse (js-replace-from (to-bytes s) 0 mode Nil)))
 
 -- | Scan UTF-8 scalars in `b` and emit JS string/regexp escapes.
 #[diverges]
 js-replace-from: Bytes -> Nat -> Nat -> List Bytes -> List Bytes
 js-replace-from b i mode acc =
-  if i >= bytes-len b then acc
+  if i >= len b then acc
   else
     let rlen = rune-size b i in
     let step = if rlen == 0 then (1: Nat) else rlen in
@@ -2999,20 +3003,20 @@ js-replace-from b i mode acc =
 js-rune-repl: Nat -> Nat -> Option Bytes
 js-rune-repl r mode =
   if r < 32 then Some (js-low-unicode r)
-  else if r == 8232 then Some (string-to-bytes "\\u2028")
-  else if r == 8233 then Some (string-to-bytes "\\u2029")
-  else if r == 34 then Some (string-to-bytes "\\u0022")
-  else if r == 38 then Some (string-to-bytes "\\u0026")
-  else if r == 39 then Some (string-to-bytes "\\u0027")
-  else if r == 43 then Some (string-to-bytes "\\u002b")
-  else if r == 47 then Some (string-to-bytes "\\/")
-  else if r == 60 then Some (string-to-bytes "\\u003c")
-  else if r == 62 then Some (string-to-bytes "\\u003e")
-  else if r == 92 && not (mode == 1) then Some (string-to-bytes "\\\\")
-  else if r == 96 && not (mode == 3) then Some (string-to-bytes "\\u0060")
-  else if mode == 2 && r == 36 then Some (string-to-bytes "\\u0024")
-  else if mode == 2 && r == 123 then Some (string-to-bytes "\\u007b")
-  else if mode == 2 && r == 125 then Some (string-to-bytes "\\u007d")
+  else if r == 8232 then Some (to-bytes "\\u2028")
+  else if r == 8233 then Some (to-bytes "\\u2029")
+  else if r == 34 then Some (to-bytes "\\u0022")
+  else if r == 38 then Some (to-bytes "\\u0026")
+  else if r == 39 then Some (to-bytes "\\u0027")
+  else if r == 43 then Some (to-bytes "\\u002b")
+  else if r == 47 then Some (to-bytes "\\/")
+  else if r == 60 then Some (to-bytes "\\u003c")
+  else if r == 62 then Some (to-bytes "\\u003e")
+  else if r == 92 && bool/not (mode == 1) then Some (to-bytes "\\\\")
+  else if r == 96 && bool/not (mode == 3) then Some (to-bytes "\\u0060")
+  else if mode == 2 && r == 36 then Some (to-bytes "\\u0024")
+  else if mode == 2 && r == 123 then Some (to-bytes "\\u007b")
+  else if mode == 2 && r == 125 then Some (to-bytes "\\u007d")
   else if mode == 3 && (r == 36 || r == 40 || r == 41 || r == 42 || r == 45 || r == 46 || r == 63 || r == 91 || r == 93 || r == 94 || r == 123 || r == 124 || r == 125) then
     Some (from-list [92, r])
   else None
@@ -3020,22 +3024,22 @@ js-rune-repl r mode =
 -- | Escape an ASCII control code (`0x00..0x1f`) for JS literals.
 js-low-unicode: Nat -> Bytes
 js-low-unicode r =
-  if r == 9 then string-to-bytes "\\t"
-  else if r == 10 then string-to-bytes "\\n"
-  else if r == 12 then string-to-bytes "\\f"
-  else if r == 13 then string-to-bytes "\\r"
-  else bytes-concat [string-to-bytes "\\u00", pad-left-zeros (digits-of r 16 False) 2]
+  if r == 9 then to-bytes "\\t"
+  else if r == 10 then to-bytes "\\n"
+  else if r == 12 then to-bytes "\\f"
+  else if r == 13 then to-bytes "\\r"
+  else bytes-concat [to-bytes "\\u00", pad-left-zeros (digits-of r 16 False) 2]
 
 -- | Escape HTML and CSS special characters using `\hex` escapes (`_html_template_cssescaper`).
 esc-css-str: List HtmlValue -> String
 esc-css-str args = case stringify-args args of
-  (s, ct) -> text-of (bytes-concat (reverse (css-esc-from (string-to-bytes s) 0 Nil)))
+  (s, ct) -> text-of (bytes-concat (reverse (css-esc-from (to-bytes s) 0 Nil)))
 
 -- | Scan UTF-8 scalars for CSS string escaping, appending a space after hex escapes when required.
 #[diverges]
 css-esc-from: Bytes -> Nat -> List Bytes -> List Bytes
 css-esc-from b i acc =
-  if i >= bytes-len b then acc
+  if i >= len b then acc
   else
     let rlen = rune-size b i in
     let step = if rlen == 0 then (1: Nat) else rlen in
@@ -3044,32 +3048,32 @@ css-esc-from b i acc =
       None -> css-esc-from b (i + step) (Cons (slice b i (i + step)) acc)
       Some repl ->
         let next-i = i + step in
-        let need-space = not (r == 92) && (next-i >= bytes-len b || is-hex (at b next-i) || is-html-ws (at b next-i)) in
-        let piece = if need-space then bytes-concat [repl, string-to-bytes " "] else repl in
+        let need-space = bool/not (r == 92) && (next-i >= len b || is-hex (at b next-i) || is-html-ws (at b next-i)) in
+        let piece = if need-space then bytes-concat [repl, to-bytes " "] else repl in
         css-esc-from b next-i (Cons piece acc)
 
 -- | CSS hex escape sequence for special characters.
 css-rune-repl: Nat -> Option Bytes
 css-rune-repl r =
-  if r == 0 then Some (string-to-bytes "\\0")
-  else if r == 9 then Some (string-to-bytes "\\9")
-  else if r == 10 then Some (string-to-bytes "\\a")
-  else if r == 12 then Some (string-to-bytes "\\c")
-  else if r == 13 then Some (string-to-bytes "\\d")
-  else if r == 34 then Some (string-to-bytes "\\22")
-  else if r == 38 then Some (string-to-bytes "\\26")
-  else if r == 39 then Some (string-to-bytes "\\27")
-  else if r == 40 then Some (string-to-bytes "\\28")
-  else if r == 41 then Some (string-to-bytes "\\29")
-  else if r == 43 then Some (string-to-bytes "\\2b")
-  else if r == 47 then Some (string-to-bytes "\\2f")
-  else if r == 58 then Some (string-to-bytes "\\3a")
-  else if r == 59 then Some (string-to-bytes "\\3b")
-  else if r == 60 then Some (string-to-bytes "\\3c")
-  else if r == 62 then Some (string-to-bytes "\\3e")
-  else if r == 92 then Some (string-to-bytes "\\\\")
-  else if r == 123 then Some (string-to-bytes "\\7b")
-  else if r == 125 then Some (string-to-bytes "\\7d")
+  if r == 0 then Some (to-bytes "\\0")
+  else if r == 9 then Some (to-bytes "\\9")
+  else if r == 10 then Some (to-bytes "\\a")
+  else if r == 12 then Some (to-bytes "\\c")
+  else if r == 13 then Some (to-bytes "\\d")
+  else if r == 34 then Some (to-bytes "\\22")
+  else if r == 38 then Some (to-bytes "\\26")
+  else if r == 39 then Some (to-bytes "\\27")
+  else if r == 40 then Some (to-bytes "\\28")
+  else if r == 41 then Some (to-bytes "\\29")
+  else if r == 43 then Some (to-bytes "\\2b")
+  else if r == 47 then Some (to-bytes "\\2f")
+  else if r == 58 then Some (to-bytes "\\3a")
+  else if r == 59 then Some (to-bytes "\\3b")
+  else if r == 60 then Some (to-bytes "\\3c")
+  else if r == 62 then Some (to-bytes "\\3e")
+  else if r == 92 then Some (to-bytes "\\\\")
+  else if r == 123 then Some (to-bytes "\\7b")
+  else if r == 125 then Some (to-bytes "\\7d")
   else None
 
 -- | Filter CSS property values (`_html_template_cssvaluefilter`), allowing safe values and rejecting injection vectors.
@@ -3078,19 +3082,19 @@ esc-css-value args = case stringify-args args of
   (s, ct) ->
     if ct-id ct == 1 then s
     else
-      let decoded = decode-css (string-to-bytes s) in
+      let decoded = decode-css (to-bytes s) in
       case check-css-value decoded 0 Nil of
         None -> filter-failsafe
         Some id-bytes ->
           let low-id = lower-bytes (from-list id-bytes) in
-          if contains-bytes low-id (string-to-bytes "expression") || contains-bytes low-id (string-to-bytes "mozbinding") then
+          if contains-bytes low-id (to-bytes "expression") || contains-bytes low-id (to-bytes "mozbinding") then
             filter-failsafe
           else text-of decoded
 
 -- | Validate decoded CSS value bytes and collect ASCII identifier characters for blocklist scanning.
 check-css-value: Bytes -> Nat -> List Nat -> Option (List Nat)
 check-css-value b i id-acc =
-  if i >= bytes-len b then Some (reverse id-acc)
+  if i >= len b then Some (reverse id-acc)
   else
     let c = at b i in
     if c == 0 || c == 34 || c == 39 || c == 40 || c == 41 || c == 47 || c == 59 || c == 64
@@ -3162,12 +3166,12 @@ scoped ctx next dot vars result = case result of
   Err e -> Err e
   Ok run -> case run of
     Run out2 vars2 flow ->
-      let kept = pop-to vars2 (list-length vars) in
+      let kept = pop-to vars2 (length-nat vars) in
       if is-flow-next flow then exec-nodes ctx next dot out2 kept else Ok (Run out2 kept flow)
 
 -- | Pop inner variable bindings down to `n` entries.
 pop-to: List (String, HtmlValue) -> Nat -> List (String, HtmlValue)
-pop-to vars n = if list-length vars <= n then vars else case vars of Nil -> Nil; Cons v rest -> pop-to rest n
+pop-to vars n = if length-nat vars <= n then vars else case vars of Nil -> Nil; Cons v rest -> pop-to rest n
 
 -- | Append reversed inner output chunks onto the outer reversed accumulator.
 append-bytes: List Bytes -> List Bytes -> List Bytes
@@ -3179,13 +3183,13 @@ append-bytes-in pieces out = case pieces of Nil -> out; Cons b rest -> append-by
 
 -- | Report whether a pipeline declares or assigns variables.
 declares: Expr -> Bool
-declares p = case p of ExPipe decls assign cmds -> list-length decls > 0; other -> False
+declares p = case p of ExPipe decls assign cmds -> length-nat decls > 0; other -> False
 
 -- | Execute an associated (possibly context-mangled) template.
 call-template: ExecCtx -> String -> Expr -> HtmlValue -> List (String, HtmlValue) -> Result String (List Bytes)
 call-template ctx name p dot vars = case ctx of
   ExecCtx ts fs mk current depth -> case lookup-node ts name of
-    None -> Err (string-concat-all ["no such template \"", name, "\""])
+    None -> Err (concat-all ["no such template \"", name, "\""])
     Some root ->
       if depth >= 10000 then Err "exceeded maximum template depth (10000)"
       else
@@ -3208,31 +3212,31 @@ range-over ctx p body alt dot v out vars = case v of
     TvMap k x rest -> iterate-range ctx p body (tv-items tv 0 Nil) out vars
     TvInt n ->
       if n <= 0 then exec-nodes ctx alt dot out vars
-      else if list-length (decl-names p) > 1 then Err (string-concat-all ["can't use ", int-to-string n, " to iterate over more than one variable"])
+      else if length-nat (decl-names p) > 1 then Err (concat-all ["can't use ", int-to-string n, " to iterate over more than one variable"])
       else iterate-range ctx p body (counting 0 n Nil) out vars
     TvListEnd -> exec-nodes ctx alt dot out vars
     TvMapEnd -> exec-nodes ctx alt dot out vars
     TvNil -> exec-nodes ctx alt dot out vars
-    other -> Err (string-concat "range can't iterate over " (sprint-one-html v))
-  other -> Err (string-concat "range can't iterate over " (sprint-one-html v))
+    other -> Err (string/concat "range can't iterate over " (sprint-one-html v))
+  other -> Err (string/concat "range can't iterate over " (sprint-one-html v))
 
 -- | Extract `(index/key, element)` pairs from an `HvList` or `HvMap`.
 h-items: HtmlValue -> Nat -> List (HtmlValue, HtmlValue) -> List (HtmlValue, HtmlValue)
 h-items v i acc = case v of
-  HvList x rest -> h-items rest (i + 1) (Cons (HvTemplate (TvInt (nat-to-int i)), x) acc)
+  HvList x rest -> h-items rest (i + 1) (Cons (HvTemplate (TvInt (to-int i)), x) acc)
   HvMap k x rest -> h-items rest (i + 1) (Cons (HvTemplate (TvString k), x) acc)
   other -> reverse acc
 
 -- | Extract `(index/key, element)` pairs from a `TvList` or `TvMap`.
 tv-items: TemplateValue -> Nat -> List (HtmlValue, HtmlValue) -> List (HtmlValue, HtmlValue)
 tv-items v i acc = case v of
-  TvList x rest -> tv-items rest (i + 1) (Cons (HvTemplate (TvInt (nat-to-int i)), HvTemplate x) acc)
+  TvList x rest -> tv-items rest (i + 1) (Cons (HvTemplate (TvInt (to-int i)), HvTemplate x) acc)
   TvMap k x rest -> tv-items rest (i + 1) (Cons (HvTemplate (TvString k), HvTemplate x) acc)
   other -> reverse acc
 
 -- | Build `(i, i)` integer pairs for `0 <= i < n`.
 counting: Int -> Int -> List (HtmlValue, HtmlValue) -> List (HtmlValue, HtmlValue)
-counting i n acc = if i >= n then reverse acc else counting (int-add i 1) n (Cons (HvTemplate (TvInt i), HvTemplate (TvInt i)) acc)
+counting i n acc = if i >= n then reverse acc else counting (add i 1) n (Cons (HvTemplate (TvInt i), HvTemplate (TvInt i)) acc)
 
 -- | Extract declared variable names from a pipeline.
 decl-names: Expr -> List String
@@ -3253,7 +3257,7 @@ iterate-range ctx p body pairs out vars = case pairs of
         Err e -> Err e
         Ok run -> case run of
           Run out2 vars2 flow ->
-            let kept = pop-to vars2 (list-length vars) in
+            let kept = pop-to vars2 (length-nat vars) in
             case flow of
               FlowBreak -> Ok (Run out2 kept FlowNext)
               other -> iterate-range ctx p body rest out2 kept
@@ -3269,14 +3273,14 @@ bind-range p index elem vars = case decl-names p of
 -- | Update an existing variable binding in scope.
 set-var: List (String, HtmlValue) -> String -> HtmlValue -> Result String (List (String, HtmlValue))
 set-var vars name value = case vars of
-  Nil -> Err (string-concat "undefined variable: " name)
+  Nil -> Err (string/concat "undefined variable: " name)
   Cons v rest -> case v of
     (n, old) -> if n == name then Ok (Cons (n, value) rest) else (case set-var rest name value of Err e -> Err e; Ok r -> Ok (Cons v r))
 
 -- | Look up a variable binding in scope.
 get-var: List (String, HtmlValue) -> String -> Result String HtmlValue
 get-var vars name = case vars of
-  Nil -> Err (string-concat "undefined variable: " name)
+  Nil -> Err (string/concat "undefined variable: " name)
   Cons v rest -> case v of (n, value) -> if n == name then Ok value else get-var rest name
 
 -- | Evaluate a pipeline and apply its variable declarations or assignments.
@@ -3318,7 +3322,7 @@ eval-command ctx cmd dot vars final = case operands cmd of
     ExFunc name -> call-func ctx name args final dot vars
     ExNil -> Err "nil is not a command"
     other ->
-      if list-length args > 0 || is-some-hv final then Err (string-concat "can't give argument to non-function " (describe-expr head))
+      if length-nat args > 0 || is-some-hv final then Err (string/concat "can't give argument to non-function " (describe-expr head))
       else eval-arg ctx head dot vars
 
 -- | Report whether an `Option HtmlValue` holds a value.
@@ -3329,14 +3333,14 @@ is-some-hv o = case o of Some v -> True; None -> False
 describe-expr: Expr -> String
 describe-expr e = case e of
   ExDot -> "."
-  ExField fs -> string-concat "." (join-names fs)
-  ExVar v fs -> if list-length fs == 0 then v else string-concat-all [v, ".", join-names fs]
+  ExField fs -> string/concat "." (join-names fs)
+  ExVar v fs -> if length-nat fs == 0 then v else concat-all [v, ".", join-names fs]
   ExConst v -> sprint-one-html v
   other -> "value"
 
 -- | Join field names with `.`.
 join-names: List String -> String
-join-names fs = case fs of Nil -> ""; Cons f rest -> case rest of Nil -> f; Cons g more -> string-concat-all [f, ".", join-names rest]
+join-names fs = case fs of Nil -> ""; Cons f rest -> case rest of Nil -> f; Cons g more -> concat-all [f, ".", join-names rest]
 
 -- | Evaluate a single operand expression.
 eval-arg: ExecCtx -> Expr -> HtmlValue -> List (String, HtmlValue) -> Result String HtmlValue
@@ -3371,13 +3375,13 @@ eval-field ctx v name = case ctx of
         None -> missing-key-result mk name False)
       TvMapEnd -> missing-key-result mk name False
       TvNil -> missing-key-result mk name True
-      other -> Err (string-concat-all ["can't evaluate field ", name, " in type ", html-type-name v])
-    other -> Err (string-concat-all ["can't evaluate field ", name, " in type ", html-type-name v])
+      other -> Err (concat-all ["can't evaluate field ", name, " in type ", html-type-name v])
+    other -> Err (concat-all ["can't evaluate field ", name, " in type ", html-type-name v])
 
 -- | Handle a missing map entry or nil data lookup according to `MissingKey`.
 missing-key-result: MissingKey -> String -> Bool -> Result String HtmlValue
 missing-key-result mk name is-nil = case mk of
-  MissingKeyError -> Err (string-concat-all [if is-nil then "nil data; no entry for key \"" else "map has no entry for key \"", name, "\""])
+  MissingKeyError -> Err (concat-all [if is-nil then "nil data; no entry for key \"" else "map has no entry for key \"", name, "\""])
   other -> Ok (HvTemplate TvNil)
 
 -- | Look up a key in an `HvMap` spine.
@@ -3428,14 +3432,14 @@ call-func ctx name args final dot vars = case ctx of
         Ok values -> case f of
           HtmlTemplateFunction g -> case g (with-final values final) of
             Ok v -> Ok v
-            Err message -> Err (string-concat-all ["error calling ", name, ": ", message]))
+            Err message -> Err (concat-all ["error calling ", name, ": ", message]))
       None ->
         if name == "and" || name == "or" then eval-lazy ctx (name == "and") args final dot vars (HvTemplate TvNil) False
         else case eval-args ctx args dot vars Nil of
           Err e -> Err e
           Ok values -> case eval-builtin name (with-final values final) of
             Ok v -> Ok v
-            Err message -> Err (string-concat-all ["error calling ", name, ": ", message])
+            Err message -> Err (concat-all ["error calling ", name, ": ", message])
 
 -- | Report whether `name` is an internal contextual escaper injected by the auto-escaper.
 is-internal-escaper: String -> Bool
@@ -3504,10 +3508,10 @@ eval-lazy: ExecCtx -> Bool -> List Expr -> Option HtmlValue -> HtmlValue -> List
 eval-lazy ctx conj args final dot vars last seen = case args of
   Cons a rest -> (case eval-arg ctx a dot vars of
     Err e -> Err e
-    Ok v -> if html-is-true v == not conj then Ok v else eval-lazy ctx conj rest final dot vars v True)
+    Ok v -> if html-is-true v == bool/not conj then Ok v else eval-lazy ctx conj rest final dot vars v True)
   Nil -> case final of
     Some v -> Ok v
-    None -> if seen then Ok last else Err (string-concat-all ["wrong number of args for ", if conj then "and" else "or", ": want at least 1 got 0"])
+    None -> if seen then Ok last else Err (concat-all ["wrong number of args for ", if conj then "and" else "or", ": want at least 1 got 0"])
 
 -- ---------------------------------------------------------------------
 -- Builtin functions.
@@ -3516,7 +3520,7 @@ eval-lazy ctx conj args final dot vars last seen = case args of
 -- | Evaluate a standard builtin function over `HtmlValue` arguments.
 eval-builtin: String -> List HtmlValue -> Result String HtmlValue
 eval-builtin name args =
-  if name == "not" then (case args of Cons x Nil -> Ok (HvTemplate (TvBool (not (html-is-true x)))); other -> arity-err name 1 args)
+  if name == "not" then (case args of Cons x Nil -> Ok (HvTemplate (TvBool (bool/not (html-is-true x)))); other -> arity-err name 1 args)
   else if name == "len" then (case args of Cons x Nil -> length-of x; other -> arity-err name 1 args)
   else if name == "index" then (case args of Cons x rest -> index-all x rest; Nil -> Err "wrong number of args for index: want at least 1 got 0")
   else if name == "slice" then (case args of Cons x rest -> slice-hval x rest; Nil -> Err "wrong number of args for slice: want at least 1 got 0")
@@ -3525,15 +3529,15 @@ eval-builtin name args =
   else if name == "printf" then (case args of
     Cons f rest -> case unwrap-string f of
       Some format -> Ok (HvTemplate (TvString (text-of (template-sprintf format (map html-to-template rest)))))
-      None -> Err (string-concat "wrong type for value; expected string; got " (html-type-name f))
+      None -> Err (string/concat "wrong type for value; expected string; got " (html-type-name f))
     Nil -> Err "wrong number of args for printf: want at least 1 got 0")
   else if name == "eq" then (case args of Cons x rest -> (case equal-any x rest of Err e -> Err e; Ok b -> Ok (HvTemplate (TvBool b))); Nil -> Err "missing argument for comparison")
   else if name == "ne" || name == "lt" || name == "le" || name == "gt" || name == "ge" then binary-cmp name args
-  else if name == "html" then Ok (HvTemplate (TvString (text-of (template-html-escape (string-to-bytes (escape-builtin-args args))))))
-  else if name == "js" then Ok (HvTemplate (TvString (text-of (template-js-escape (string-to-bytes (escape-builtin-args args))))))
-  else if name == "urlquery" then Ok (HvTemplate (TvString (text-of (template-url-query-escape (string-to-bytes (escape-builtin-args args))))))
+  else if name == "html" then Ok (HvTemplate (TvString (text-of (template-html-escape (to-bytes (escape-builtin-args args))))))
+  else if name == "js" then Ok (HvTemplate (TvString (text-of (template-js-escape (to-bytes (escape-builtin-args args))))))
+  else if name == "urlquery" then Ok (HvTemplate (TvString (text-of (template-url-query-escape (to-bytes (escape-builtin-args args))))))
   else if name == "call" then Err "call of nil"
-  else Err (string-concat-all ["\"", name, "\" is not a defined function"])
+  else Err (concat-all ["\"", name, "\" is not a defined function"])
 
 -- | Extract the string payload of a string or safe-string `HtmlValue`.
 unwrap-string: HtmlValue -> Option String
@@ -3550,7 +3554,7 @@ unwrap-string v = case v of
 
 -- | Format an arity mismatch error message.
 arity-err: String -> Nat -> List HtmlValue -> Result String HtmlValue
-arity-err name want args = Err (string-concat-all ["wrong number of args for ", name, ": want ", nat-to-string want, " got ", nat-to-string (list-length args)])
+arity-err name want args = Err (concat-all ["wrong number of args for ", name, ": want ", nat-to-string want, " got ", nat-to-string (length-nat args)])
 
 -- | Evaluate a two-argument relational builtin (`ne`, `lt`, `le`, `gt`, `ge`).
 binary-cmp: String -> List HtmlValue -> Result String HtmlValue
@@ -3561,15 +3565,15 @@ binary-cmp name args = case args of
 -- | Evaluate a relational comparison on two values.
 relation-cmp: String -> HtmlValue -> HtmlValue -> Result String Bool
 relation-cmp name x y =
-  if name == "ne" then (case equal-hv x y of Err e -> Err e; Ok b -> Ok (not b))
+  if name == "ne" then (case equal-hv x y of Err e -> Err e; Ok b -> Ok (bool/not b))
   else case less-hv x y of
     Err e -> Err e
     Ok b ->
       if name == "lt" then Ok b
-      else if name == "ge" then Ok (not b)
+      else if name == "ge" then Ok (bool/not b)
       else case equal-hv x y of
         Err e -> Err e
-        Ok q -> if name == "le" then Ok (b || q) else Ok (not (b || q))
+        Ok q -> if name == "le" then Ok (b || q) else Ok (bool/not (b || q))
 
 -- | Prepare input text for the `html`, `js`, and `urlquery` builtins.
 escape-builtin-args: List HtmlValue -> String
@@ -3580,19 +3584,19 @@ escape-builtin-args args = case args of
 -- | Compute `len` of a string (in bytes), list, or map.
 length-of: HtmlValue -> Result String HtmlValue
 length-of v = case unwrap-string v of
-  Some s -> Ok (HvTemplate (TvInt (nat-to-int (string-byte-length s))))
+  Some s -> Ok (HvTemplate (TvInt (to-int (byte-length s))))
   None -> case v of
-    HvList x rest -> Ok (HvTemplate (TvInt (nat-to-int (count-hv v 0))))
+    HvList x rest -> Ok (HvTemplate (TvInt (to-int (count-hv v 0))))
     HvListEnd -> Ok (HvTemplate (TvInt 0))
-    HvMap k x rest -> Ok (HvTemplate (TvInt (nat-to-int (count-hv v 0))))
+    HvMap k x rest -> Ok (HvTemplate (TvInt (to-int (count-hv v 0))))
     HvMapEnd -> Ok (HvTemplate (TvInt 0))
     HvTemplate tv -> case tv of
-      TvList x rest -> Ok (HvTemplate (TvInt (nat-to-int (count-tv tv 0))))
+      TvList x rest -> Ok (HvTemplate (TvInt (to-int (count-tv tv 0))))
       TvListEnd -> Ok (HvTemplate (TvInt 0))
-      TvMap k x rest -> Ok (HvTemplate (TvInt (nat-to-int (count-tv tv 0))))
+      TvMap k x rest -> Ok (HvTemplate (TvInt (to-int (count-tv tv 0))))
       TvMapEnd -> Ok (HvTemplate (TvInt 0))
-      other -> Err (string-concat "len of type " (html-type-name v))
-    other -> Err (string-concat "len of type " (html-type-name v))
+      other -> Err (string/concat "len of type " (html-type-name v))
+    other -> Err (string/concat "len of type " (html-type-name v))
 
 -- | Count elements in an `HvList` or `HvMap`.
 count-hv: HtmlValue -> Nat -> Nat
@@ -3613,36 +3617,36 @@ index-one: HtmlValue -> HtmlValue -> Result String HtmlValue
 index-one x i = case x of
   HvMap k v rest -> case unwrap-string i of
     Some key -> (case hmap-get x key of Some found -> Ok found; None -> Ok (HvTemplate TvNil))
-    None -> Err (string-concat-all ["value has type ", html-type-name i, "; should be string"])
+    None -> Err (concat-all ["value has type ", html-type-name i, "; should be string"])
   HvMapEnd -> case unwrap-string i of
     Some key -> Ok (HvTemplate TvNil)
-    None -> Err (string-concat-all ["value has type ", html-type-name i, "; should be string"])
+    None -> Err (concat-all ["value has type ", html-type-name i, "; should be string"])
   HvList v rest -> hlist-index x i
   HvListEnd -> hlist-index x i
   HvTemplate tv -> case tv of
     TvNil -> Err "index of untyped nil"
     TvMap k v rest -> case unwrap-string i of
       Some key -> (case tvmap-get tv key of Some found -> Ok (HvTemplate found); None -> Ok (HvTemplate TvNil))
-      None -> Err (string-concat-all ["value has type ", html-type-name i, "; should be string"])
+      None -> Err (concat-all ["value has type ", html-type-name i, "; should be string"])
     TvMapEnd -> case unwrap-string i of
       Some key -> Ok (HvTemplate TvNil)
-      None -> Err (string-concat-all ["value has type ", html-type-name i, "; should be string"])
+      None -> Err (concat-all ["value has type ", html-type-name i, "; should be string"])
     TvList v rest -> tvlist-index tv i
     TvListEnd -> tvlist-index tv i
-    other -> Err (string-concat "can't index item of type " (html-type-name x))
-  other -> Err (string-concat "can't index item of type " (html-type-name x))
+    other -> Err (string/concat "can't index item of type " (html-type-name x))
+  other -> Err (string/concat "can't index item of type " (html-type-name x))
 
 -- | Bounds-checked list indexing on `HvList`.
 hlist-index: HtmlValue -> HtmlValue -> Result String HtmlValue
 hlist-index x i = case i of
-  HvTemplate (TvInt n) -> if n < 0 || n >= nat-to-int (count-hv x 0) then Err (string-concat "index out of range: " (int-to-string n)) else Ok (nth-hv x (int-nat n))
-  other -> Err (string-concat "cannot index slice/array with type " (html-type-name i))
+  HvTemplate (TvInt n) -> if n < 0 || n >= to-int (count-hv x 0) then Err (string/concat "index out of range: " (int-to-string n)) else Ok (nth-hv x (int-nat n))
+  other -> Err (string/concat "cannot index slice/array with type " (html-type-name i))
 
 -- | Bounds-checked list indexing on `TvList`.
 tvlist-index: TemplateValue -> HtmlValue -> Result String HtmlValue
 tvlist-index x i = case i of
-  HvTemplate (TvInt n) -> if n < 0 || n >= nat-to-int (count-tv x 0) then Err (string-concat "index out of range: " (int-to-string n)) else Ok (HvTemplate (nth-tv x (int-nat n)))
-  other -> Err (string-concat "cannot index slice/array with type " (html-type-name i))
+  HvTemplate (TvInt n) -> if n < 0 || n >= to-int (count-tv x 0) then Err (string/concat "index out of range: " (int-to-string n)) else Ok (HvTemplate (nth-tv x (int-nat n)))
+  other -> Err (string/concat "cannot index slice/array with type " (html-type-name i))
 
 -- | Retrieve the `n`-th element of an `HvList`.
 nth-hv: HtmlValue -> Nat -> HtmlValue
@@ -3656,7 +3660,7 @@ nth-tv x n = case x of TvList v rest -> if n == 0 then v else nth-tv rest (n - 1
 slice-hval: HtmlValue -> List HtmlValue -> Result String HtmlValue
 slice-hval x idx =
   let size = (case unwrap-string x of
-    Some s -> string-byte-length s
+    Some s -> byte-length s
     None -> case x of
       HvList v rest -> count-hv x 0
       HvListEnd -> 0
@@ -3666,8 +3670,8 @@ slice-hval x idx =
     Err e -> Err e
     Ok bounds -> case unwrap-string x of
       Some s ->
-        if list-length bounds > 2 then Err "cannot 3-index slice a string"
-        else Ok (HvTemplate (TvString (text-of (slice (string-to-bytes s) (nth-nat bounds 0 0) (nth-nat bounds 1 size)))))
+        if length-nat bounds > 2 then Err "cannot 3-index slice a string"
+        else Ok (HvTemplate (TvString (text-of (slice (to-bytes s) (nth-nat bounds 0 0) (nth-nat bounds 1 size)))))
       None -> case x of
         HvList v rest -> Ok (html-list (take-range (hlist-values x) (nth-nat bounds 0 0) (nth-nat bounds 1 size)))
         HvListEnd -> Ok HvListEnd
@@ -3675,16 +3679,16 @@ slice-hval x idx =
           TvList v rest -> Ok (html-list (take-range (tvlist-values tv) (nth-nat bounds 0 0) (nth-nat bounds 1 size)))
           TvListEnd -> Ok HvListEnd
           TvNil -> Err "slice of untyped nil"
-          other -> Err (string-concat "can't slice item of type " (html-type-name x))
-        other -> Err (string-concat "can't slice item of type " (html-type-name x))
+          other -> Err (string/concat "can't slice item of type " (html-type-name x))
+        other -> Err (string/concat "can't slice item of type " (html-type-name x))
 
 -- | Validate non-decreasing slice bounds in `[0, size]`.
 slice-indices: List HtmlValue -> Nat -> List Nat -> Result String (List Nat)
 slice-indices idx size acc = case idx of
   Nil -> if ordered-nats (reverse acc) then Ok (reverse acc) else Err "invalid slice index"
   Cons i rest -> case i of
-    HvTemplate (TvInt n) -> if n < 0 || n > nat-to-int size then Err (string-concat "index out of range: " (int-to-string n)) else slice-indices rest size (Cons (int-nat n) acc)
-    other -> Err (string-concat "cannot index slice/array with type " (html-type-name i))
+    HvTemplate (TvInt n) -> if n < 0 || n > to-int size then Err (string/concat "index out of range: " (int-to-string n)) else slice-indices rest size (Cons (int-nat n) acc)
+    other -> Err (string/concat "cannot index slice/array with type " (html-type-name i))
 
 -- | Report whether a list of natural numbers is non-decreasing.
 ordered-nats: List Nat -> Bool
@@ -3720,14 +3724,14 @@ equal-hv x y = case html-to-template x of
   TvInt a -> (case html-to-template y of TvInt b -> Ok (a == b); TvNil -> Ok False; other -> Err "incompatible types for comparison")
   TvFloat a -> (case html-to-template y of TvFloat b -> Ok (feq-f64 a b); TvNil -> Ok False; other -> Err "incompatible types for comparison")
   TvString a -> (case html-to-template y of TvString b -> Ok (a == b); TvNil -> Ok False; other -> Err "incompatible types for comparison")
-  other -> (case html-to-template y of TvNil -> Ok False; other2 -> Err (string-concat "non-comparable type " (html-type-name x)))
+  other -> (case html-to-template y of TvNil -> Ok False; other2 -> Err (string/concat "non-comparable type " (html-type-name x)))
 
 -- | Strict ordering comparison (`<`) for integers, floats, or strings.
 less-hv: HtmlValue -> HtmlValue -> Result String Bool
 less-hv x y = case html-to-template x of
   TvInt a -> (case html-to-template y of TvInt b -> Ok (a < b); other -> bad-compare (html-to-template y))
   TvFloat a -> (case html-to-template y of TvFloat b -> Ok (flt-f64 a b); other -> bad-compare (html-to-template y))
-  TvString a -> (case html-to-template y of TvString b -> Ok (lt-i64 (string-compare a b) 0); other -> bad-compare (html-to-template y))
+  TvString a -> (case html-to-template y of TvString b -> Ok (lt-i64 (string/compare a b) 0); other -> bad-compare (html-to-template y))
   other -> Err "invalid type for comparison"
 
 -- | Produce a comparison type error.
@@ -3741,8 +3745,8 @@ bad-compare y = case y of TvBool b -> Err "invalid type for comparison"; other -
 -- | Render a final action result (`TvNil` prints `<no value>`, though escaped actions normally return `TvString`).
 print-html-value: HtmlValue -> Bytes
 print-html-value v = case v of
-  HvTemplate TvNil -> string-to-bytes "<no value>"
-  other -> string-to-bytes (sprint-one-html v)
+  HvTemplate TvNil -> to-bytes "<no value>"
+  other -> to-bytes (sprint-one-html v)
 
 -- | Default textual representation of a single `HtmlValue`.
 sprint-one-html: HtmlValue -> String
@@ -3760,8 +3764,8 @@ sprint-html-from args previous first acc = case args of
   Nil -> reverse acc
   Cons x rest ->
     let current = is-string-hv x in
-    let spaced = if not first && not current && not previous then Cons (string-to-bytes " ") acc else acc in
-    sprint-html-from rest current False (Cons (string-to-bytes (sprint-one-html x)) spaced)
+    let spaced = if bool/not first && bool/not current && bool/not previous then Cons (to-bytes " ") acc else acc in
+    sprint-html-from rest current False (Cons (to-bytes (sprint-one-html x)) spaced)
 
 -- | Report whether an `HtmlValue` is a plain or safe string.
 is-string-hv: HtmlValue -> Bool
@@ -3769,11 +3773,11 @@ is-string-hv v = case unwrap-string v of Some s -> True; None -> False
 
 -- | Print values separated by spaces followed by a newline.
 sprintln-html: List HtmlValue -> Bytes
-sprintln-html args = bytes-concat [bytes-join (map default-html-bytes args) (string-to-bytes " "), string-to-bytes "\n"]
+sprintln-html args = bytes-concat [bytes-join (map default-html-bytes args) (to-bytes " "), to-bytes "\n"]
 
 -- | Default formatted bytes of an `HtmlValue`.
 default-html-bytes: HtmlValue -> Bytes
-default-html-bytes v = string-to-bytes (sprint-one-html v)
+default-html-bytes v = to-bytes (sprint-one-html v)
 
 -- ---------------------------------------------------------------------
 -- Pure portable byte, UTF-8, and character helpers (zero inline LLVM).
@@ -3781,15 +3785,15 @@ default-html-bytes v = string-to-bytes (sprint-one-html v)
 
 -- | Convert a non-negative `Int` to a `Nat` (clamping negatives to 0).
 int-nat: Int -> Nat
-int-nat n = case checked-int-to-i64 n of Some k -> if 0 <= k then nat-from-i64 k else 0; None -> 0
+int-nat n = case checked-to-i64 n of Some k -> if 0 <= k then nat/from-i64 k else 0; None -> 0
 
 -- | Allocate an empty `Bytes` buffer.
 no-bytes: Unit -> Bytes
-no-bytes unit = bytes-new 0
+no-bytes unit = new 0
 
 -- | Checked byte read returning 0 when out of bounds.
 at: Bytes -> Nat -> Nat
-at s i = if i < bytes-len s then bytes-get s i else 0
+at s i = if i < len s then get s i else 0
 
 -- | Saturating natural subtraction.
 minus: Nat -> Nat -> Nat
@@ -3799,28 +3803,28 @@ minus a b = if b <= a then a - b else 0
 slice: Bytes -> Nat -> Nat -> Bytes
 slice s a b =
   let n = minus b a in
-  let out = bytes-new n in
-  if a + n <= bytes-len s then let copied = bytes-copy-range out s 0 a n in out else out
+  let out = new n in
+  if a + n <= len s then let copied = copy-range out s 0 a n in out else out
 
 -- | Construct a `Bytes` buffer from a list of byte values.
 from-list: List Nat -> Bytes
-from-list values = let out = bytes-new (list-length values) in let filled = fill-bytes out 0 values in out
+from-list values = let out = new (length-nat values) in let filled = fill-bytes out 0 values in out
 
 -- | Populate a `Bytes` buffer from offset `i`.
 fill-bytes: Bytes -> Nat -> List Nat -> Unit
 fill-bytes out i values = case values of
   Nil -> ()
-  Cons v rest -> let w = if i < bytes-len out && v < 256 then bytes-set out i v else () in fill-bytes out (i + 1) rest
+  Cons v rest -> let w = if i < len out && v < 256 then bytes/set out i v else () in fill-bytes out (i + 1) rest
 
 -- | Decode bytes to UTF-8 `String`, replacing invalid byte sequences with U+FFFD.
 #[diverges]
 text-of: Bytes -> String
-text-of b = case string-from-bytes b of Some t -> t; None -> text-of (repair-utf8 b 0 Nil)
+text-of b = case from-bytes b of Some t -> t; None -> text-of (repair-utf8 b 0 Nil)
 
 -- | Replace invalid UTF-8 sequences with U+FFFD.
 repair-utf8: Bytes -> Nat -> List Bytes -> Bytes
 repair-utf8 b i acc =
-  if i >= bytes-len b then bytes-concat (reverse acc)
+  if i >= len b then bytes-concat (reverse acc)
   else let n = rune-size b i in if n == 0 then repair-utf8 b (i + 1) (Cons (encode-rune 65533) acc) else repair-utf8 b (i + n) (Cons (slice b i (i + n)) acc)
 
 -- | Report whether a byte is ASCII template whitespace (` `, `\t`, `\r`, `\n`).
@@ -3865,11 +3869,11 @@ lower-bytes b = from-list (lower-bytes-from b 0 Nil)
 
 -- | Lowercase bytes from offset `i`.
 lower-bytes-from: Bytes -> Nat -> List Nat -> List Nat
-lower-bytes-from b i acc = if i >= bytes-len b then reverse acc else lower-bytes-from b (i + 1) (Cons (lower (at b i)) acc)
+lower-bytes-from b i acc = if i >= len b then reverse acc else lower-bytes-from b (i + 1) (Cons (lower (at b i)) acc)
 
 -- | Report whether `p` occurs at offset `i` in `s`.
 starts-with: Bytes -> Nat -> Bytes -> Bool
-starts-with s i p = if i + bytes-len p > bytes-len s then False else matches-at s p i 0
+starts-with s i p = if i + len p > len s then False else matches-at s p i 0
 
 -- | Report whether `s` starts with prefix `p`.
 has-prefix-bytes: Bytes -> Bytes -> Bool
@@ -3877,19 +3881,19 @@ has-prefix-bytes s p = starts-with s 0 p
 
 -- | Byte-by-byte match of `needle` at `s[i..]`.
 matches-at: Bytes -> Bytes -> Nat -> Nat -> Bool
-matches-at s needle i k = if k >= bytes-len needle then True else if at s (i + k) == at needle k then matches-at s needle i (k + 1) else False
+matches-at s needle i k = if k >= len needle then True else if at s (i + k) == at needle k then matches-at s needle i (k + 1) else False
 
 -- | ASCII case-insensitive match of `needle` (lower-case) at `s[i..]`.
 equal-fold-at: Bytes -> Nat -> Bytes -> Nat -> Bool
 equal-fold-at s i needle k =
-  if i + bytes-len needle > bytes-len s then False
-  else if k >= bytes-len needle then True
+  if i + len needle > len s then False
+  else if k >= len needle then True
   else if lower (at s (i + k)) == lower (at needle k) then equal-fold-at s i needle (k + 1)
   else False
 
 -- | Find the first occurrence of byte sequence `needle` at or after `i`.
 find-bytes: Bytes -> Bytes -> Nat -> Option Nat
-find-bytes s needle i = if i + bytes-len needle > bytes-len s then None else if matches-at s needle i 0 then Some i else find-bytes s needle (i + 1)
+find-bytes s needle i = if i + len needle > len s then None else if matches-at s needle i 0 then Some i else find-bytes s needle (i + 1)
 
 -- | Report whether `needle` occurs anywhere in `s`.
 contains-bytes: Bytes -> Bytes -> Bool
@@ -3897,16 +3901,16 @@ contains-bytes s needle = case find-bytes s needle 0 of Some k -> True; None -> 
 
 -- | Find the first occurrence of byte `b` at or after `i`.
 find-byte: Bytes -> Nat -> Nat -> Option Nat
-find-byte s b i = let k = scalar-find s b i in if k < bytes-len s then Some k else None
+find-byte s b i = let k = scalar-find s b i in if k < len s then Some k else None
 
 -- | Report whether byte `b` occurs in `s` at or after `i`.
 has-byte: Bytes -> Nat -> Nat -> Bool
-has-byte s b i = scalar-find s b i < bytes-len s
+has-byte s b i = scalar-find s b i < len s
 
 -- | Find the first offset at or after `i` whose byte appears in `set`.
 find-any-byte: Bytes -> Bytes -> Nat -> Option Nat
 find-any-byte s set i =
-  if i >= bytes-len s then None
+  if i >= len s then None
   else if has-byte set (at s i) 0 then Some i
   else find-any-byte s set (i + 1)
 
@@ -3916,7 +3920,7 @@ has-any-byte s set i = case find-any-byte s set i of Some k -> True; None -> Fal
 
 -- | Format a natural number in `base` (2, 8, 10, or 16).
 digits-of: Nat -> Nat -> Bool -> Bytes
-digits-of n base upper = if n == 0 then string-to-bytes "0" else from-list (digit-list n base upper Nil)
+digits-of n base upper = if n == 0 then to-bytes "0" else from-list (digit-list n base upper Nil)
 
 -- | Accumulate digits most-significant-first.
 #[diverges]
@@ -3924,25 +3928,25 @@ digit-list: Nat -> Nat -> Bool -> List Nat -> List Nat
 digit-list n base upper acc =
   if n == 0 || base < 2 then acc
   else
-    let d = nat-rem n (if base == 2 then (2: Nat) else if base == 8 then (8: Nat) else if base == 16 then (16: Nat) else 10) in
-    let q = nat-div n (if base == 2 then (2: Nat) else if base == 8 then (8: Nat) else if base == 16 then (16: Nat) else 10) in
+    let d = nat/rem n (if base == 2 then (2: Nat) else if base == 8 then (8: Nat) else if base == 16 then (16: Nat) else 10) in
+    let q = nat/div n (if base == 2 then (2: Nat) else if base == 8 then (8: Nat) else if base == 16 then (16: Nat) else 10) in
     digit-list q base upper (Cons (if d < 10 then 48 + d else (if upper then (55: Nat) else 87) + d) acc)
 
 -- | Left-pad byte buffer `b` with ASCII `'0'` to width `n`.
 pad-left-zeros: Bytes -> Nat -> Bytes
-pad-left-zeros b n = if bytes-len b >= n then b else bytes-concat [bytes-repeat (case checked-nat-to-i64 (minus n (bytes-len b)) of Some k -> if 0 <= k then wrapping-i64-to-u64 k else 0; None -> 0) (string-to-bytes "0"), b]
+pad-left-zeros b n = if len b >= n then b else bytes-concat [bytes-repeat (case nat/checked-to-i64 (minus n (len b)) of Some k -> if 0 <= k then wrapping-i64-to-u64 k else 0; None -> 0) (to-bytes "0"), b]
 
 -- | Length in bytes of the valid UTF-8 sequence starting at `i` (1 to 4), or 0 if invalid.
 rune-size: Bytes -> Nat -> Nat
 rune-size s i =
   let b = at s i in
-  if i >= bytes-len s then 0
+  if i >= len s then 0
   else if b < 128 then 1
-  else if b >= 194 && b <= 223 then (if i + 1 < bytes-len s && cont (at s (i + 1)) then (2: Nat) else 0)
+  else if b >= 194 && b <= 223 then (if i + 1 < len s && cont (at s (i + 1)) then (2: Nat) else 0)
   else if b >= 224 && b <= 239 then
-    (let c = at s (i + 1) in if i + 2 < bytes-len s && c >= (if b == 224 then (160: Nat) else 128) && c <= (if b == 237 then (159: Nat) else 191) && cont (at s (i + 2)) then (3: Nat) else 0)
+    (let c = at s (i + 1) in if i + 2 < len s && c >= (if b == 224 then (160: Nat) else 128) && c <= (if b == 237 then (159: Nat) else 191) && cont (at s (i + 2)) then (3: Nat) else 0)
   else if b >= 240 && b <= 244 then
-    (let c = at s (i + 1) in if i + 3 < bytes-len s && c >= (if b == 240 then (144: Nat) else 128) && c <= (if b == 244 then (143: Nat) else 191) && cont (at s (i + 2)) && cont (at s (i + 3)) then (4: Nat) else 0)
+    (let c = at s (i + 1) in if i + 3 < len s && c >= (if b == 240 then (144: Nat) else 128) && c <= (if b == 244 then (143: Nat) else 191) && cont (at s (i + 2)) && cont (at s (i + 3)) then (4: Nat) else 0)
   else 0
 
 -- | Report whether `b` is a UTF-8 continuation byte (`0x80..0xBF`).
@@ -3965,6 +3969,6 @@ low6 s i = minus (at s i) 128
 encode-rune: Nat -> Bytes
 encode-rune c =
   if c < 128 then from-list [c]
-  else if c < 2048 then from-list [192 + nat-div c 64, 128 + nat-rem c 64]
-  else if c < 65536 then from-list [224 + nat-div c 4096, 128 + nat-rem (nat-div c 64) 64, 128 + nat-rem c 64]
-  else from-list [240 + nat-div c 262144, 128 + nat-rem (nat-div c 4096) 64, 128 + nat-rem (nat-div c 64) 64, 128 + nat-rem c 64]
+  else if c < 2048 then from-list [192 + nat/div c 64, 128 + nat/rem c 64]
+  else if c < 65536 then from-list [224 + nat/div c 4096, 128 + nat/rem (nat/div c 64) 64, 128 + nat/rem c 64]
+  else from-list [240 + nat/div c 262144, 128 + nat/rem (nat/div c 4096) 64, 128 + nat/rem (nat/div c 64) 64, 128 + nat/rem c 64]

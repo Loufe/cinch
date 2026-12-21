@@ -1,21 +1,25 @@
 
+import cinch/ast as ast
+import data/bytes as bytes
+import data/char as char
+import data/string as string
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
-import cinch/ast
+import cinch/ast hiding (Expr)
 import cinch/report
-import text/lex (span-start, span-end, span-line, span-col, Token, TVar, TOp, TInt, TWord, TPunct, TEOF, LToken, lt-span, lt-virtual, lt-token, bytes-slice)
+import text/lex (span-start, span-end, line, span-col, Token, TVar, TOp, TInt, TWord, TPunct, TEOF, LToken, lt-span, lt-virtual, lt-token, bytes-slice)
 import text/lex/token (Span)
 import text/parse (ParseError, EFail)
 import text/scan (string-index-of, string-take, string-drop, string-strip, string-split-on, string-starts-with, string-ends-with)
 import category/foldable (foldr)
 import data/array
 import data/bool
-import data/bytes
-import data/char
+import data/bytes hiding (len)
+import data/char hiding (code, eq)
 import data/list hiding (foldr)
 import data/machine (bit-and-u8, ne-u8, eq-u64, lt-u64, wrapping-add-u64)
-import data/nat
+import data/nat hiding (rem)
 import data/option (Option, None, Some)
-import data/string
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, finish)
 import text/show (nat-to-string)
 import algebra/semigroup
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-size)
@@ -42,7 +46,7 @@ data Fix = {
 data LocalSyntax
   | LocalFunction: Pat -> Expr -> LocalSyntax
   | LocalStrict: Pat -> Expr -> LocalSyntax
-  | LocalSignature: Span -> String -> TypeExpr -> LocalSyntax
+  | LocalSignature: Span -> String -> ast/Expr -> LocalSyntax
   | LocalMemo: Span -> String -> Expr -> LocalSyntax
 
 -- ------------------------------------------------------------------
@@ -99,11 +103,11 @@ list-end-span ts = case ts of
 slice-src: Bytes -> Span -> String
 slice-src src s =
   let finish = u64-to-nat-clamped (span-end s) in
-  if finish <= bytes-len src then
-    case string-from-bytes (bytes-slice src (span-start s) (span-end s)) of
+  if finish <= bytes/len src then
+    case from-bytes (bytes-slice src (span-start s) (span-end s)) of
       Some t -> t
-      None -> empty-string
-  else empty-string
+      None -> empty
+  else empty
 
 run-span: List LToken -> List LToken -> Span
 run-span toks consumed = span-join (list-start-span toks) (list-end-span consumed)
@@ -113,12 +117,12 @@ run-span toks consumed = span-join (list-start-span toks) (list-end-span consume
 -- ------------------------------------------------------------------
 
 str-nat: String -> Nat
-str-nat s = str-nat-at s 0 (string-length s) 0
+str-nat s = str-nat-at s 0 (length s) 0
 
 str-nat-at: String -> Nat -> Nat -> Nat -> Nat
 str-nat-at s i n acc =
   if i >= n then acc
-  else case string-char-at s i of
+  else case char-at s i of
     None -> acc
     Some c -> case digit-value c of
       Some d -> str-nat-at s (i + 1) n (acc * 10 + d)
@@ -127,19 +131,19 @@ str-nat-at s i n acc =
 last-separator-from: String -> Nat -> Nat -> Option Nat -> Option Nat
 last-separator-from s i n acc =
   if i >= n then acc
-  else case string-char-at s i of
+  else case char-at s i of
     Some c ->
-      let next = if eq-char c '.' || eq-char c '/' then Some i else acc
+      let next = if char/eq c '.' || char/eq c '/' then Some i else acc
       in last-separator-from s (i + 1) n next
     None -> acc
 
 con-name-p: String -> Bool
-con-name-p s = case last-separator-from s 0 (string-length s) None of
+con-name-p s = case last-separator-from s 0 (length s) None of
   Some i -> upper-at s (i + 1)
   None -> upper-at s 0
 
 upper-at: String -> Nat -> Bool
-upper-at s i = case string-char-at s i of
+upper-at s i = case char-at s i of
   Some c -> is-ascii-upper c
   None -> False
 
@@ -199,7 +203,7 @@ operator-declarations = foldr (\d acc -> (case d of
   DClass _ _ _ members -> operator-decl-leaves (decls-of members)
   other -> operator-decl-leaf other) <> acc) []
 
-operator-fields: List (String, TypeExpr) -> List String
+operator-fields: List (String, ast/Expr) -> List String
 operator-fields = foldr (\(name, _) acc -> if is-operator-name name then name : acc else acc) []
 
 owned-fixes: Module -> List (String, Fix)
@@ -353,7 +357,7 @@ import-qualifier path alias = case alias of
 qualifier-chars: List Char -> List Char -> List Char
 qualifier-chars chars acc = case chars of
   [] -> reverse acc
-  c : rest -> if char-code c == 46 then qualifier-chars rest [] else qualifier-chars rest (c : acc)
+  c : rest -> if char/code c == 46 then qualifier-chars rest [] else qualifier-chars rest (c : acc)
 
 #[decreases(fuel)]
 export-member-fix: Nat -> String -> String -> List Decl -> HashMap String Module -> List String -> HashMap String (List (String, Fix)) -> FixWalk
@@ -402,9 +406,9 @@ export-fixes fuel items ds visible modules seen cache =
     item : rest ->
       let head-walk = case item of
             ExportName s ([name]) -> FixWalk (case lookup name visible of None -> []; Some fix -> [(name, fix)]) cache False
-            ExportName s parts -> export-member-fix (fuel - 1) (string-join (export-name-prefix parts) "/") (export-name-tail parts) ds modules seen cache
+            ExportName s parts -> export-member-fix (fuel - 1) (join (export-name-prefix parts) "/") (export-name-tail parts) ds modules seen cache
             ExportFull s ([name]) -> FixWalk (case lookup name visible of None -> []; Some fix -> [(name, fix)]) cache False
-            ExportFull s parts -> export-member-fix (fuel - 1) (string-join (export-name-prefix parts) "/") (export-name-tail parts) ds modules seen cache
+            ExportFull s parts -> export-member-fix (fuel - 1) (join (export-name-prefix parts) "/") (export-name-tail parts) ds modules seen cache
             ExportModule s name -> export-module-fix (fuel - 1) name ds modules seen cache in
       case head-walk of
         FixWalk f1 c1 cut1 -> case export-fixes (fuel - 1) rest ds visible modules seen c1 of
@@ -455,7 +459,7 @@ fix-conflict sp name current seen = case seen of
       case current of
         Fix assoc prec -> case previous of
           Fix old-assoc old-prec -> if assoc == old-assoc && prec == old-prec then []
-            else [EFail sp (string-concat "conflicting fixity declarations for " name)]
+            else [EFail sp (string/concat "conflicting fixity declarations for " name)]
     else fix-conflict sp name current rest
 
 module-fix-errors: List Module -> List ParseError
@@ -472,7 +476,7 @@ owner-fix-errors ds declared = foldr (\d acc -> (case d of
 owner-op-errors: Span -> List String -> List String -> List ParseError
 owner-op-errors sp ops declared = foldr (\op acc ->
   if name-seen op declared then acc
-  else EFail sp (string-concat-all ["only the module declaring operator `", op, "` may declare its fixity; an importer must inherit it"]) : acc) [] ops
+  else EFail sp (concat-all ["only the module declaring operator `", op, "` may declare its fixity; an importer must inherit it"]) : acc) [] ops
 
 -- Prelude is implicitly imported. Its fixities are part of that
 -- surface even when the current source declares none of its own.
@@ -553,17 +557,17 @@ recover-run toks field depth start last = case toks of
 parse-pool-size-digits: List Char -> Nat -> (Nat, List Char)
 parse-pool-size-digits chars acc = case chars of
   [] -> (acc, [])
-  ch : rest -> let code = char-code ch in
+  ch : rest -> let code = char/code ch in
     if code >= 48 && code <= 57 then parse-pool-size-digits rest (acc * 10 + (code - 48))
     else (acc, chars)
 
 parse-pool-size-bytes: String -> Result String Nat
 parse-pool-size-bytes raw =
   let s = string-strip raw in
-  if string-length s == 0 then
+  if length s == 0 then
     Err "`pool(N)` requires a positive byte size (e.g. `pool(65536)`, `pool(64K)`, `pool(1M)`)"
   else case unpack s of
-    ch : _ | char-code ch < 48 || char-code ch > 57 ->
+    ch : _ | char/code ch < 48 || char/code ch > 57 ->
       Err ("`" <> s <> "` is not a valid pool size: expected a positive integer optionally followed by `B`, `K`, `M`, or `G`")
     chars ->
       let (base, rem) = parse-pool-size-digits chars 0 in
@@ -590,7 +594,7 @@ parse-global-alloc-module raw =
       else if inner == "system" then "global-allocator=system"
       else if inner == "pool" then "global-allocator=pool"
       else if string-starts-with "pool(" inner && string-ends-with ")" inner then
-        let nlen = string-length inner
+        let nlen = length inner
             body = if nlen >= 6 then string-strip (string-take (nat-to-u64-clamped (nlen - 6)) (string-drop 5 inner)) else ""
         in case parse-pool-size-bytes body of
           Ok bytes -> "global-allocator=pool(" <> nat-to-string bytes <> ")"
@@ -602,34 +606,34 @@ profile-attribute raw =
   let attr = string-strip raw in
   if attr == "deny-warnings" then Some "deny-warnings"
   else if string-starts-with "allow(" attr && string-ends-with ")" attr then
-    let len = string-length attr in
-    if 8 <= len then Some ("allow:" <> string-strip (string-slice attr 6 (len - 1)))
+    let len = length attr in
+    if 8 <= len then Some ("allow:" <> string-strip (slice attr 6 (len - 1)))
     else None
   else if string-starts-with "deny(" attr && string-ends-with ")" attr then
-    let len = string-length attr in
-    if 7 <= len then Some ("deny:" <> string-strip (string-slice attr 5 (len - 1)))
+    let len = length attr in
+    if 7 <= len then Some ("deny:" <> string-strip (slice attr 5 (len - 1)))
     else None
   else if string-starts-with "global-allocator(" attr && string-ends-with ")" attr then
-    let len = string-length attr in
+    let len = length attr in
     if 19 <= len then
-      Some (parse-global-alloc-module (string-slice attr 17 (len - 1)))
+      Some (parse-global-alloc-module (slice attr 17 (len - 1)))
     else Some "global-allocator-err:`#[global-allocator]` takes one string argument in quotes"
   else if string-starts-with "global-allocator " attr then
     Some (parse-global-alloc-module (string-drop 17 attr))
   else if string-starts-with "profile(" attr && string-ends-with ")" attr then
-    let len = string-length attr in
+    let len = length attr in
     if 10 <= len then
-      let inner = string-strip (string-slice attr 8 (len - 1))
-          inner-len = string-length inner
+      let inner = string-strip (slice attr 8 (len - 1))
+          inner-len = length inner
       in if 2 <= inner-len && string-starts-with "\"" inner && string-ends-with "\"" inner then
-        Some (string-slice inner 1 (inner-len - 1))
+        Some (slice inner 1 (inner-len - 1))
       else Some inner
     else None
   else if string-starts-with "profile " attr then
     let inner = string-strip (string-drop 8 attr)
-        inner-len = string-length inner
+        inner-len = length inner
     in if 2 <= inner-len && string-starts-with "\"" inner && string-ends-with "\"" inner then
-      Some (string-slice inner 1 (inner-len - 1))
+      Some (slice inner 1 (inner-len - 1))
     else if inner-len > 0 then Some inner
     else None
   else None
@@ -645,21 +649,21 @@ attach-module-hotpatch-name mod-name ds = case ds of
 strip-quotes-opt: String -> Option String
 strip-quotes-opt raw =
   let s = string-strip raw
-      n = string-length s
+      n = length s
   in if 2 <= n && string-starts-with "\"" s && string-ends-with "\"" s then
-    Some (string-slice s 1 (n - 1))
+    Some (slice s 1 (n - 1))
   else None
 
 all-ascii-digits: String -> Nat -> Bool
-all-ascii-digits s i = all-ascii-digits-to s i (string-length s)
+all-ascii-digits s i = all-ascii-digits-to s i (length s)
 
 all-ascii-digits-to: String -> Nat -> Nat -> Bool
 all-ascii-digits-to s i n =
   if i >= n then i > 0
-  else case string-char-at s i of
+  else case char-at s i of
     None -> i > 0
     Some c ->
-      let cp = char-code c in
+      let cp = char/code c in
       (48 <= cp && cp <= 57) && all-ascii-digits-to s (i + 1) n
 
 parse-hotpatch-kv: List String -> HotpatchSpec -> Result String HotpatchSpec
@@ -696,11 +700,11 @@ parse-hotpatch-kv items hspec = case items of
 hotpatch-attribute: String -> Option (Result String HotpatchSpec)
 hotpatch-attribute text =
   let s = string-strip text
-      n = string-length s
+      n = length s
       base = MkHotpatchSpec "" "" "" None None None
   in if s == "hotpatch" then Some (Ok base)
   else if string-starts-with "hotpatch(" s && string-ends-with ")" s && 10 <= n then
-    let inner = string-strip (string-slice s 9 (n - 1)) in
+    let inner = string-strip (slice s 9 (n - 1)) in
     if inner == "" then Some (Ok base)
     else case strip-quotes-opt inner of
       Some slot-s ->
@@ -719,7 +723,7 @@ hotpatch-attribute text =
 strip-attr-quotes: String -> Option String
 strip-attr-quotes raw =
   let s = string-strip raw
-      n = string-length s
+      n = length s
   in if 2 <= n && string-starts-with "\"" s && string-ends-with "\"" s then
     Some (string-strip (string-take (nat-to-u64-clamped (n - 2)) (string-drop 1 s)))
   else None
@@ -750,25 +754,25 @@ parse-attr-nat-chars: List Char -> Nat -> Option Nat
 parse-attr-nat-chars cs acc = case cs of
   [] -> Some acc
   ch : rest ->
-    let code = char-code ch in
+    let code = char/code ch in
     if code < 48 || code > 57 then None
     else parse-attr-nat-chars rest (acc * 10 + (code - 48))
 
 parse-attr-nat: String -> Option Nat
 parse-attr-nat s =
   let t = string-strip s in
-  if string-length t == 0 then None else parse-attr-nat-chars (unpack t) 0
+  if length t == 0 then None else parse-attr-nat-chars (unpack t) 0
 
 unescape-attr-chars: List Char -> List Char -> Option String
 unescape-attr-chars cs acc = case cs of
   [] -> None
   ch : rest ->
-    let code = char-code ch in
+    let code = char/code ch in
     if code == 34 then (case rest of [] -> Some (pack (reverse acc)); other -> None)
     else if code == 92 then (case rest of
       [] -> None
       esc : more ->
-        let ec = char-code esc in
+        let ec = char/code esc in
         let out = if ec == 110 then '\n'
                   else if ec == 116 then '\t'
                   else if ec == 114 then '\r'
@@ -780,16 +784,16 @@ parse-attr-string: String -> Option String
 parse-attr-string s =
   let t = string-strip s in
   case unpack t of
-    ch : rest -> if char-code ch == 34 then unescape-attr-chars rest [] else None
+    ch : rest -> if char/code ch == 34 then unescape-attr-chars rest [] else None
     [] -> None
 
 split-attr-items-loop: List Char -> Bool -> Bool -> List Char -> List String -> List String
 split-attr-items-loop cs in-str esc cur acc = case cs of
   [] ->
     let last = string-strip (pack (reverse cur)) in
-    reverse (if string-length last == 0 then acc else last : acc)
+    reverse (if length last == 0 then acc else last : acc)
   ch : rest ->
-    let code = char-code ch in
+    let code = char/code ch in
     if in-str then
       if esc then split-attr-items-loop rest True False (ch : cur) acc
       else if code == 92 then split-attr-items-loop rest True True (ch : cur) acc
@@ -798,7 +802,7 @@ split-attr-items-loop cs in-str esc cur acc = case cs of
     else if code == 34 then split-attr-items-loop rest True False (ch : cur) acc
     else if code == 44 then
       let item = string-strip (pack (reverse cur)) in
-      split-attr-items-loop rest False False [] (if string-length item == 0 then acc else item : acc)
+      split-attr-items-loop rest False False [] (if length item == 0 then acc else item : acc)
     else split-attr-items-loop rest False False (ch : cur) acc
 
 split-attr-items: String -> List String
@@ -807,7 +811,7 @@ split-attr-items s = split-attr-items-loop (unpack s) False False [] []
 strip-attr-parens: String -> Option (String, Option String)
 strip-attr-parens raw =
   let t = string-strip raw
-      n = string-length t
+      n = length t
   in case string-index-of "(" t of
     None -> Some (t, None)
     Some open-u ->
@@ -841,7 +845,7 @@ parse-test-option-item raw =
           None -> Err "`retries = N` expects a natural number")
       else if key == "tag" || key == "group" then
         (case parse-attr-string val of
-          Some tag | string-length tag > 0 -> Ok (PTOTag tag)
+          Some tag | length tag > 0 -> Ok (PTOTag tag)
           other -> Err "`tag = \"...\"` expects a non-empty quoted string")
       else Err ("unknown `#[test(...)]` option `" <> key <> "`")
     None ->
@@ -870,11 +874,11 @@ parse-bench-option-item raw =
           None -> Err "`ignore = ...` expects a quoted string reason")
       else if key == "group" then
         (case parse-attr-string val of
-          Some gp | string-length gp > 0 -> Ok (PTOGroup gp)
+          Some gp | length gp > 0 -> Ok (PTOGroup gp)
           other -> Err "`group = \"...\"` expects a non-empty quoted string")
       else if key == "tag" then
         (case parse-attr-string val of
-          Some tag | string-length tag > 0 -> Ok (PTOTag tag)
+          Some tag | length tag > 0 -> Ok (PTOTag tag)
           other -> Err "`tag = \"...\"` expects a non-empty quoted string")
       else if key == "warmup" || key == "warm_up" then
         (case parse-attr-nat val of
@@ -931,9 +935,9 @@ test-attribute text =
       else if head == "retries" then
         Some (case parse-attr-nat rhs of Some n -> PTOpt (PTORetries n); None -> PTErr "`#[retries = N]` expects a natural number")
       else if head == "tag" then
-        Some (case parse-attr-string rhs of Some tg | string-length tg > 0 -> PTOpt (PTOTag tg); other -> PTErr "`#[tag = \"...\"]` expects a non-empty quoted string")
+        Some (case parse-attr-string rhs of Some tg | length tg > 0 -> PTOpt (PTOTag tg); other -> PTErr "`#[tag = \"...\"]` expects a non-empty quoted string")
       else if head == "group" then
-        Some (case parse-attr-string rhs of Some gp | string-length gp > 0 -> PTOpt (PTOGroup gp); other -> PTErr "`#[group = \"...\"]` expects a non-empty quoted string")
+        Some (case parse-attr-string rhs of Some gp | length gp > 0 -> PTOpt (PTOGroup gp); other -> PTErr "`#[group = \"...\"]` expects a non-empty quoted string")
       else if head == "warmup" then
         Some (case parse-attr-nat rhs of Some ms -> PTOpt (PTOWarmup ms); None -> PTErr "`#[warmup = N]` expects a natural millisecond count")
       else if head == "measurement" then
@@ -1002,7 +1006,7 @@ test-attribute text =
         else if head == "tag" then
           Some (case arg-opt of
             Some body -> case parse-attr-string body of
-              Some tg | string-length tg > 0 -> PTOpt (PTOTag tg)
+              Some tg | length tg > 0 -> PTOpt (PTOTag tg)
               other -> PTErr "`#[tag(\"...\")]` expects a non-empty quoted string"
             None -> PTErr "`#[tag(\"...\")]` requires a tag name")
         else if head == "serial" then
@@ -1010,7 +1014,7 @@ test-attribute text =
         else if head == "group" then
           Some (case arg-opt of
             Some body -> case parse-attr-string body of
-              Some gp | string-length gp > 0 -> PTOpt (PTOGroup gp)
+              Some gp | length gp > 0 -> PTOpt (PTOGroup gp)
               other -> PTErr "`#[group(\"...\")]` expects a non-empty quoted string"
             None -> PTErr "`#[group(\"...\")]` requires a group name")
         else if head == "warmup" then
@@ -1110,14 +1114,14 @@ is-ident-char-code c =
   (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95
 
 is-valid-ident-chars: List Char -> Bool
-is-valid-ident-chars = all (\ch -> is-ident-char-code (char-code ch))
+is-valid-ident-chars = all (\ch -> is-ident-char-code (char/code ch))
 
 is-valid-ident-segs: List String -> Bool
-is-valid-ident-segs = all (\seg -> string-length seg > 0 && is-valid-ident-chars (unpack seg))
+is-valid-ident-segs = all (\seg -> length seg > 0 && is-valid-ident-chars (unpack seg))
 
 is-valid-mutator-ident-path: String -> Bool
 is-valid-mutator-ident-path s =
-  if string-length s == 0 || string-starts-with "\"" s || string-ends-with "\"" s then False
+  if length s == 0 || string-starts-with "\"" s || string-ends-with "\"" s then False
   else is-valid-ident-segs (string-split-on "." s)
 
 parse-mutator-ident-list: List String -> List String -> Result String (List String)
@@ -1133,7 +1137,7 @@ parse-mutator-ident-list items acc = case items of
 parse-check-mutations-body: String -> Result String MutateAttrSpec
 parse-check-mutations-body body =
   let inner = string-strip body in
-  if string-length inner == 0 then Ok (MkMutateAttrSpec MutateCheckKind [])
+  if length inner == 0 then Ok (MkMutateAttrSpec MutateCheckKind [])
   else if not (string-starts-with "mutators" inner) then
     Err "`#[check_mutations(...)]` expects `mutators = [ident1, ident2, ...]`"
   else
@@ -1142,12 +1146,12 @@ parse-check-mutations-body body =
       Err "`#[check_mutations(mutators = [...])]` expects `=` before the mutator list"
     else
       let rhs = string-strip (string-drop 1 after-kw)
-          n = string-length rhs
+          n = length rhs
       in if n < 2 || not (string-starts-with "[" rhs) || not (string-ends-with "]" rhs) then
         Err "`mutators = [...]` expects a bracketed list of mutator identifiers"
       else
         let list-body = string-strip (string-take (nat-to-u64-clamped (n - 2)) (string-drop 1 rhs)) in
-        if string-length list-body == 0 then Ok (MkMutateAttrSpec MutateCheckKind [])
+        if length list-body == 0 then Ok (MkMutateAttrSpec MutateCheckKind [])
         else case parse-mutator-ident-list (split-attr-items list-body) [] of
           Err msg -> Err msg
           Ok idents -> Ok (MkMutateAttrSpec MutateCheckKind idents)

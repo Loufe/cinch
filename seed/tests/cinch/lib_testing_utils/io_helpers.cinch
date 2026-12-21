@@ -5,9 +5,9 @@ import data/bytes
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/stream
 import effect/test/io
 
@@ -18,7 +18,7 @@ data TimeoutExpect
 
 -- | Compare a Bytes buffer against a UTF-8 String.
 bytes-eq-str: Bytes -> String -> Bool
-bytes-eq-str b s = eq-i64 (bytes-compare b (string-to-bytes s)) 0
+bytes-eq-str b s = eq-i64 (compare b (to-bytes s)) 0
 
 -- | Drain a reader using 8-byte requests and verify the chunk sequence.
 drain-chunks: forall r. ByteReader -> List String -> [IO r] Bool
@@ -26,7 +26,7 @@ drain-chunks r expected =
   case stream-read r 8 of
     (Err _, _) -> False
     (Ok chunk, next) ->
-      if bytes-len chunk == 0 then
+      if len chunk == 0 then
         case expected of
           Nil -> True
           _ -> False
@@ -70,7 +70,7 @@ check-timeout-loop r steps = case steps of
         (Ok got, next) ->
           if want-to then False
           else if want-eof then
-            if bytes-len got == 0 then check-timeout-loop next rest else False
+            if len got == 0 then check-timeout-loop next rest else False
           else
             if bytes-eq-str got want-data then check-timeout-loop next rest else False
 
@@ -95,7 +95,7 @@ check-truncate-loop: forall r. ByteWriter -> List String -> List U64 -> String -
 check-truncate-loop w chunks wants expected = case (chunks, wants) of
   (Nil, Nil) -> True
   (Cons ch crest, Cons want wrest) ->
-    case stream-write w (string-to-bytes ch) of
+    case stream-write w (to-bytes ch) of
       (Err _, _) -> False
       (Ok n, next) ->
         if eq-u64 n want then check-truncate-loop next crest wrest expected
@@ -105,30 +105,30 @@ check-truncate-loop w chunks wants expected = case (chunks, wants) of
 -- | Capture written bytes using a side-channel preallocated buffer and length slot.
 buf-capture-writer: Bytes -> Bytes -> ByteWriter
 buf-capture-writer cap-len cap-buf = stream-writer (\chunk ->
-  let n = bytes-len chunk in
-  let pos = if 0 < bytes-len cap-len then bytes-get cap-len 0 else 0 in
+  let n = len chunk in
+  let pos = if 0 < len cap-len then get cap-len 0 else 0 in
   let written =
-        if pos + n <= bytes-len cap-buf && 0 < bytes-len cap-len && pos + n < 256 then
-          let c = bytes-copy-range cap-buf chunk pos 0 n in
-          bytes-set cap-len 0 (pos + n)
+        if pos + n <= len cap-buf && 0 < len cap-len && pos + n < 256 then
+          let c = copy-range cap-buf chunk pos 0 n in
+          set cap-len 0 (pos + n)
         else () in
-  (Ok (wrapping-i64-to-u64 (bytes-len-i64 chunk)), buf-capture-writer cap-len cap-buf))
+  (Ok (wrapping-i64-to-u64 (len-i64 chunk)), buf-capture-writer cap-len cap-buf))
 
 -- | Verify TruncateWriter vector.
 check-truncate: forall r. List String -> U64 -> List U64 -> String -> [IO r] Bool
 check-truncate chunks limit reported expected =
-  let cap-len = bytes-new 1 in
-  let cap-buf = bytes-new 64 in
+  let cap-len = new 1 in
+  let cap-buf = new 64 in
   let sink = truncate-writer (buf-capture-writer cap-len cap-buf) limit in
   if not (check-truncate-loop sink chunks reported expected) then False
   else
-    let total = if 0 < bytes-len cap-len then bytes-get cap-len 0 else 0 in
-    let want = string-to-bytes expected in
-    if total /= bytes-len want then False
-    else if total <= bytes-len cap-buf then
-      let actual = bytes-new total in
-      let c = bytes-copy-range actual cap-buf 0 0 total in
-      eq-i64 (bytes-compare actual want) 0
+    let total = if 0 < len cap-len then get cap-len 0 else 0 in
+    let want = to-bytes expected in
+    if total /= len want then False
+    else if total <= len cap-buf then
+      let actual = new total in
+      let c = copy-range actual cap-buf 0 0 total in
+      eq-i64 (compare actual want) 0
     else False
 
 -- | Verify TestReader vector.
@@ -143,7 +143,7 @@ check-test-reader kind inp expected should-pass =
         else if kind == "timeout" then timeout-reader base
         else if kind == "err" then err-reader (StreamEncodingError "test" 0 "boom")
         else base in
-  case test-reader r (string-to-bytes expected) of
+  case test-reader r (to-bytes expected) of
     Ok _ -> should-pass
     Err _ -> not should-pass
 
@@ -166,7 +166,7 @@ check-err-reader =
   let r = err-reader custom in
   case stream-read r 0 of
     (Ok z, r1) ->
-      if bytes-len z /= 0 then False
+      if len z /= 0 then False
       else case stream-read r1 4 of
         (Err (StreamClosed tag), r2) ->
           if tag /= "custom" then False
@@ -179,34 +179,34 @@ check-err-reader =
 -- | Append prefix and bytes into a capture buffer (slot 0 holds byte count).
 log-into: Bytes -> Bytes -> String -> Bytes -> Unit
 log-into cap-len cap-buf prefix payload =
-  let pb = string-to-bytes prefix in
-  let plen = bytes-len pb in
-  let dlen = bytes-len payload in
-  let pos = if 0 < bytes-len cap-len then bytes-get cap-len 0 else 0 in
+  let pb = to-bytes prefix in
+  let plen = len pb in
+  let dlen = len payload in
+  let pos = if 0 < len cap-len then get cap-len 0 else 0 in
   let total = pos + plen + dlen in
-  if total <= bytes-len cap-buf && total < 256 && 0 < bytes-len cap-len then
-    let c1 = bytes-copy-range cap-buf pb pos 0 plen in
-    let c2 = bytes-copy-range cap-buf payload (pos + plen) 0 dlen in
-    bytes-set cap-len 0 total
+  if total <= len cap-buf && total < 256 && 0 < len cap-len then
+    let c1 = copy-range cap-buf pb pos 0 plen in
+    let c2 = copy-range cap-buf payload (pos + plen) 0 dlen in
+    set cap-len 0 total
   else ()
 
 -- | Check captured log bytes against an expected string.
 captured-eq: Bytes -> Bytes -> String -> Bool
 captured-eq cap-len cap-buf expected =
-  let total = if 0 < bytes-len cap-len then bytes-get cap-len 0 else 0 in
-  let want = string-to-bytes expected in
-  if total /= bytes-len want then False
-  else if total <= bytes-len cap-buf then
-    let actual = bytes-new total in
-    let c = bytes-copy-range actual cap-buf 0 0 total in
-    eq-i64 (bytes-compare actual want) 0
+  let total = if 0 < len cap-len then get cap-len 0 else 0 in
+  let want = to-bytes expected in
+  if total /= len want then False
+  else if total <= len cap-buf then
+    let actual = new total in
+    let c = copy-range actual cap-buf 0 0 total in
+    eq-i64 (compare actual want) 0
   else False
 
 -- | Verify read-logger invokes callback with prefix and read chunks.
 check-read-logger: forall r. [IO r] Bool
 check-read-logger =
-  let cap-len = bytes-new 1 in
-  let cap-buf = bytes-new 128 in
+  let cap-len = new 1 in
+  let cap-buf = new 128 in
   let r = read-logger "R:" (\p b -> log-into cap-len cap-buf p b) (one-byte-reader (reader-from-string "hi")) in
   case stream-read-all 4 r of
     (Ok got, _) -> bytes-eq-str got "hi" && captured-eq cap-len cap-buf "R:hR:iR:"
@@ -215,13 +215,13 @@ check-read-logger =
 -- | Verify write-logger invokes callback with prefix and written chunks.
 check-write-logger: forall r. [IO r] Bool
 check-write-logger =
-  let cap-len = bytes-new 1 in
-  let cap-buf = bytes-new 128 in
+  let cap-len = new 1 in
+  let cap-buf = new 128 in
   let w = write-logger "W:" (\p b -> log-into cap-len cap-buf p b) writer-buffer in
-  case stream-write w (string-to-bytes "ab") of
+  case stream-write w (to-bytes "ab") of
     (Ok n1, w1) ->
       if n1 /= 2 then False
-      else case stream-write w1 (string-to-bytes "cd") of
+      else case stream-write w1 (to-bytes "cd") of
         (Ok n2, _) -> n2 == 2 && captured-eq cap-len cap-buf "W:abW:cd"
         _ -> False
     _ -> False
@@ -229,21 +229,21 @@ check-write-logger =
 -- | A faulty reader that emits data after signaling EOF once.
 extra-after-eof-reader: Nat -> ByteReader
 extra-after-eof-reader step = stream-reader (\n ->
-  if step == 0 then (Ok (string-to-bytes "a"), extra-after-eof-reader 1)
-  else if step == 1 then (Ok (bytes-new 0), extra-after-eof-reader 2)
-  else (Ok (string-to-bytes "!"), extra-after-eof-reader 3))
+  if step == 0 then (Ok (to-bytes "a"), extra-after-eof-reader 1)
+  else if step == 1 then (Ok (new 0), extra-after-eof-reader 2)
+  else (Ok (to-bytes "!"), extra-after-eof-reader 3))
 
 -- | Verify IoTestExtraData detection, is-timeout-error, and io-test-error-message coverage.
 check-extra-data-and-messages: forall r. [IO r] Bool
 check-extra-data-and-messages = do
-  extra-ok <- case test-reader (extra-after-eof-reader 0) (string-to-bytes "a") of
+  extra-ok <- case test-reader (extra-after-eof-reader 0) (to-bytes "a") of
     Err (IoTestExtraData b) -> bytes-eq-str b "!"
     _ -> False
   let to-ok = is-timeout-error err-timeout && not (is-timeout-error (StreamClosed "x"))
   let msgs-ok =
         io-test-error-message (IoTestStreamError err-timeout) /= "" &&
-        io-test-error-message (IoTestContentMismatch (bytes-new 0) (bytes-new 0)) /= "" &&
+        io-test-error-message (IoTestContentMismatch (new 0) (new 0)) /= "" &&
         io-test-error-message (IoTestShortRead 5 2) /= "" &&
-        io-test-error-message (IoTestExtraData (bytes-new 1)) /= "" &&
-        io-test-error-message (IoTestZeroReadNonEmpty (bytes-new 1)) /= ""
+        io-test-error-message (IoTestExtraData (new 1)) /= "" &&
+        io-test-error-message (IoTestZeroReadNonEmpty (new 1)) /= ""
   extra-ok && to-ok && msgs-ok

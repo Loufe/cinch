@@ -1,4 +1,6 @@
 
+import data/list as list
+import data/option as option
 import algebra/semigroup
 import cinch/document
 import data/bool
@@ -7,9 +9,9 @@ import data/list (any, elem, find, find-index, lookup, map, reverse)
 import category/traversable (traverse)
 import data/machine
 import data/nat (saturating-sub)
-import data/option (Option, None, Some, map-option)
+import data/option (Option, None, Some, map)
 import data/result (Result, Ok, Err)
-import data/string (string-concat, string-concat-all, string-length, string-slice)
+import data/string (concat, concat-all, length, slice)
 import text/scan (string-contains, string-split-on, string-starts-with, string-ends-with, string-strip)
 import cinch/prim-verify/types (LlvmEnv, MkLlvmEnv, MkSemPair, MkSemVal, MkSemVec, NBvBin, NBvCast, NBvConcat, NBvExtract, NBvTri)
 import cinch/prim-verify/types (NBvUn, NEqBool, NFpBin, NFpCast, NFpCmp, NFpUn, NXor, SBool, SBv, SFp, SVec, SemGraph, SemType, SemVal)
@@ -94,13 +96,13 @@ shift-round-trip-poison reverse-op w res b a poison g =
   let (lost, g2) = g-bv-cmp "ne" w back a g1 in
   g-or poison lost g2
 
-lower-binop: String -> String -> List String -> LlvmEnv -> Result String LlvmEnv
+lower-binop: String -> String -> list/List String -> LlvmEnv -> Result String LlvmEnv
 lower-binop lhs op args env =
   let (nsw, nuw, exact, rest) = strip-ir-flags args in
   case rest of
-    Cons ty-tok (Cons a-tok (Cons b-tok Nil)) ->
+    list/Cons ty-tok (list/Cons a-tok (list/Cons b-tok list/Nil)) ->
       case parse-llvm-type ty-tok of
-        None -> Err (string-concat "unsupported LLVM type " ty-tok)
+        None -> Err (concat "unsupported LLVM type " ty-tok)
         Some ty ->
           case resolve-operand a-tok ty env of
             Err e -> Err e
@@ -117,20 +119,20 @@ lower-binop lhs op args env =
                             let (res, g4) = g-bv-bin op w (sv-val va) (sv-val vb) g3 in
                             let (ov-p, g5) = arith-overflow-poison op w nsw nuw (sv-val va) (sv-val vb) res g4 in
                             let (p, g6) = g-or base-p ov-p g5 in
-                            Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p ty) binds) ub g6 ret)
+                            Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p ty) binds) ub g6 ret)
                           else if elem op ["and", "or", "xor"] then
                             let (res, g4) = g-bv-bin op w (sv-val va) (sv-val vb) g3 in
-                            Ok (MkLlvmEnv (Cons (lhs, MkSemVal res base-p ty) binds) ub g4 ret)
+                            Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res base-p ty) binds) ub g4 ret)
                           else if elem op ["shl", "lshr", "ashr"] then
                             let (res, p, g4) = shift-result op w nsw nuw exact (sv-val va) (sv-val vb) base-p g3 in
-                            Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p ty) binds) ub g4 ret)
+                            Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p ty) binds) ub g4 ret)
                           else if elem op ["udiv", "urem"] then
                             let (zero, g4) = g-bv w 0 g3 in
                             let (div0, g5) = g-bv-cmp "eq" w (sv-val vb) zero g4 in
                             let (ub1, g6) = g-or ub div0 g5 in
                             let (ub2, g7) = g-or ub1 (sv-poison vb) g6 in
                             let (res, g8) = g-bv-bin op w (sv-val va) (sv-val vb) g7 in
-                            Ok (MkLlvmEnv (Cons (lhs, MkSemVal res base-p ty) binds) ub2 g8 ret)
+                            Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res base-p ty) binds) ub2 g8 ret)
                           else if elem op ["sdiv", "srem"] then
                             let (zero, g4) = g-bv w 0 g3 in
                             let (div0, g5) = g-bv-cmp "eq" w (sv-val vb) zero g4 in
@@ -143,36 +145,36 @@ lower-binop lhs op args env =
                             let (ub2, g12) = g-or ub1 ov-ub g11 in
                             let (ub3, g13) = g-or ub2 (sv-poison vb) g12 in
                             let (res, g14) = g-bv-bin op w (sv-val va) (sv-val vb) g13 in
-                            Ok (MkLlvmEnv (Cons (lhs, MkSemVal res base-p ty) binds) ub3 g14 ret)
-                          else Err (string-concat "unsupported LLVM binop " op)
+                            Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res base-p ty) binds) ub3 g14 ret)
+                          else Err (concat "unsupported LLVM binop " op)
                         SVec count ew ->
                           case (va, vb) of
                             (MkSemVec la ewa, MkSemVec lb ewb) ->
                               (case lower-vec-binop-lanes op ew nsw nuw exact la lb g2 of
                                 Err e -> Err e
                                 Ok (out-lanes, g3) ->
-                                  Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes ew) binds) ub g3 ret))
-                            other -> Err (string-concat "non-vector operand to vector binop " op)
+                                  Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec out-lanes ew) binds) ub g3 ret))
+                            other -> Err (concat "non-vector operand to vector binop " op)
                         SBool ->
                           if op == "and" then
                             let (res, g4) = g-and (sv-val va) (sv-val vb) g3 in
-                            Ok (MkLlvmEnv (Cons (lhs, MkSemVal res base-p SBool) binds) ub g4 ret)
+                            Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res base-p SBool) binds) ub g4 ret)
                           else if op == "or" then
                             let (res, g4) = g-or (sv-val va) (sv-val vb) g3 in
-                            Ok (MkLlvmEnv (Cons (lhs, MkSemVal res base-p SBool) binds) ub g4 ret)
+                            Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res base-p SBool) binds) ub g4 ret)
                           else if op == "xor" then
                             let (res, g4) = g-intern (NXor (sv-val va) (sv-val vb)) g3 in
-                            Ok (MkLlvmEnv (Cons (lhs, MkSemVal res base-p SBool) binds) ub g4 ret)
-                          else Err (string-concat "unsupported i1 binop " op)
+                            Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res base-p SBool) binds) ub g4 ret)
+                          else Err (concat "unsupported i1 binop " op)
                         SFp w ->
                           let (res, g4) = g-intern (NFpBin op w (sv-val va) (sv-val vb)) g3 in
-                          Ok (MkLlvmEnv (Cons (lhs, MkSemVal res base-p ty) binds) ub g4 ret))
-    other -> Err (string-concat "malformed LLVM binop " op)
+                          Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res base-p ty) binds) ub g4 ret))
+    other -> Err (concat "malformed LLVM binop " op)
 
-lower-vec-binop-lanes: String -> Nat -> Bool -> Bool -> Bool -> List (Nat, Nat) -> List (Nat, Nat) -> SemGraph -> Result String (List (Nat, Nat), SemGraph)
+lower-vec-binop-lanes: String -> Nat -> Bool -> Bool -> Bool -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> SemGraph -> Result String (list/List (Nat, Nat), SemGraph)
 lower-vec-binop-lanes op ew nsw nuw exact la lb g = case (la, lb) of
-  (Nil, Nil) -> Ok (Nil, g)
-  (Cons (va, pa) ra, Cons (vb, pb) rb) ->
+  (list/Nil, list/Nil) -> Ok (list/Nil, g)
+  (list/Cons (va, pa) ra, list/Cons (vb, pb) rb) ->
     let (base-p, g1) = g-or pa pb g in
     if elem op ["add", "sub", "mul"] then
       let (res, g2) = g-bv-bin op ew va vb g1 in
@@ -180,23 +182,23 @@ lower-vec-binop-lanes op ew nsw nuw exact la lb g = case (la, lb) of
       let (p, g4) = g-or base-p ov-p g3 in
       (case lower-vec-binop-lanes op ew nsw nuw exact ra rb g4 of
         Err e -> Err e
-        Ok (rest, g5) -> Ok (Cons (res, p) rest, g5))
+        Ok (rest, g5) -> Ok (list/Cons (res, p) rest, g5))
     else if elem op ["and", "or", "xor"] then
       let (res, g2) = g-bv-bin op ew va vb g1 in
       (case lower-vec-binop-lanes op ew nsw nuw exact ra rb g2 of
         Err e -> Err e
-        Ok (rest, g3) -> Ok (Cons (res, base-p) rest, g3))
+        Ok (rest, g3) -> Ok (list/Cons (res, base-p) rest, g3))
     else if elem op ["shl", "lshr", "ashr"] then
       let (res, p, g2) = shift-result op ew nsw nuw exact va vb base-p g1 in
       (case lower-vec-binop-lanes op ew nsw nuw exact ra rb g2 of
         Err e -> Err e
-        Ok (rest, g3) -> Ok (Cons (res, p) rest, g3))
-    else Err (string-concat "unsupported vector binop " op)
+        Ok (rest, g3) -> Ok (list/Cons (res, p) rest, g3))
+    else Err (concat "unsupported vector binop " op)
   other -> Err "mismatched vector lane counts in binop"
 
-slice-bv-to-lanes: Nat -> Nat -> Nat -> Nat -> Nat -> SemGraph -> (List (Nat, Nat), SemGraph)
+slice-bv-to-lanes: Nat -> Nat -> Nat -> Nat -> Nat -> SemGraph -> (list/List (Nat, Nat), SemGraph)
 slice-bv-to-lanes v p count ew idx g =
-  if idx >= count then (Nil, g)
+  if idx >= count then (list/Nil, g)
   else
     let lo = idx * ew in
     let hi = saturating-sub (lo + ew) 1 in
@@ -206,19 +208,19 @@ slice-bv-to-lanes v p count ew idx g =
             let (z, ga) = g-bv 1 0 g1 in g-bv-cmp "ne" 1 lane-raw z ga
           else (lane-raw, g1) in
     case slice-bv-to-lanes v p count ew (idx + 1) g2 of
-      (rest, g3) -> (Cons (lane-val, p) rest, g3)
+      (rest, g3) -> (list/Cons (lane-val, p) rest, g3)
 
-pack-lanes-to-bv: List (Nat, Nat) -> Nat -> SemGraph -> Result String (Nat, Nat, SemGraph)
+pack-lanes-to-bv: list/List (Nat, Nat) -> Nat -> SemGraph -> Result String (Nat, Nat, SemGraph)
 pack-lanes-to-bv lanes ew g = case lanes of
-  Nil -> Err "empty vector in bitcast"
-  Cons (lv, lp) Nil ->
+  list/Nil -> Err "empty vector in bitcast"
+  list/Cons (lv, lp) list/Nil ->
     if ew == 1 then
       let (one, g1) = g-bv 1 1 g in
       let (zero, g2) = g-bv 1 0 g1 in
       let (b, g3) = g-ite lv one zero g2 in
       Ok (b, lp, g3)
     else Ok (lv, lp, g)
-  Cons (lv, lp) rest ->
+  list/Cons (lv, lp) rest ->
     case pack-lanes-to-bv rest ew g of
       Err e -> Err e
       Ok (hi-v, hi-p, g1) ->
@@ -232,10 +234,10 @@ pack-lanes-to-bv lanes ew g = case lanes of
         let (cat-p, g4) = g-or lp hi-p g3 in
         Ok (cat-v, cat-p, g4)
 
-cast-vec-lanes: String -> Nat -> Nat -> List (Nat, Nat) -> SemGraph -> (List (Nat, Nat), SemGraph)
+cast-vec-lanes: String -> Nat -> Nat -> list/List (Nat, Nat) -> SemGraph -> (list/List (Nat, Nat), SemGraph)
 cast-vec-lanes op fw tw lanes g = case lanes of
-  Nil -> (Nil, g)
-  Cons (lv, lp) rest ->
+  list/Nil -> (list/Nil, g)
+  list/Cons (lv, lp) rest ->
     let (cv, g1) =
           if fw == 1 && tw > 1 then
             let (one, ga) = if op == "sext" then g-bv-mask tw g else g-bv tw 1 g in
@@ -247,12 +249,12 @@ cast-vec-lanes op fw tw lanes g = case lanes of
             g-bv-cmp "eq" fw m one gb
           else g-bv-cast op fw tw lv g in
     case cast-vec-lanes op fw tw rest g1 of
-      (more, g2) -> (Cons (cv, lp) more, g2)
+      (more, g2) -> (list/Cons (cv, lp) more, g2)
 
-icmp-vec-lanes: String -> Nat -> List (Nat, Nat) -> List (Nat, Nat) -> SemGraph -> Result String (List (Nat, Nat), SemGraph)
+icmp-vec-lanes: String -> Nat -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> SemGraph -> Result String (list/List (Nat, Nat), SemGraph)
 icmp-vec-lanes pred ew la lb g = case (la, lb) of
-  (Nil, Nil) -> Ok (Nil, g)
-  (Cons (va, pa) ra, Cons (vb, pb) rb) ->
+  (list/Nil, list/Nil) -> Ok (list/Nil, g)
+  (list/Cons (va, pa) ra, list/Cons (vb, pb) rb) ->
     let (p, g1) = g-or pa pb g in
     let (c, g2) =
           if ew == 1 then
@@ -260,53 +262,53 @@ icmp-vec-lanes pred ew la lb g = case (la, lb) of
           else g-bv-cmp pred ew va vb g1 in
     (case icmp-vec-lanes pred ew ra rb g2 of
       Err e -> Err e
-      Ok (rest, g3) -> Ok (Cons (c, p) rest, g3))
+      Ok (rest, g3) -> Ok (list/Cons (c, p) rest, g3))
   other -> Err "mismatched vector lane counts in icmp"
 
-set-lane-at: Nat -> (Nat, Nat) -> List (Nat, Nat) -> Result String (List (Nat, Nat))
+set-lane-at: Nat -> (Nat, Nat) -> list/List (Nat, Nat) -> Result String (list/List (Nat, Nat))
 set-lane-at idx new-lane lanes = case lanes of
-  Nil -> Err "insertelement lane index out of range"
-  Cons h t ->
-    if idx == 0 then Ok (Cons new-lane t)
+  list/Nil -> Err "insertelement lane index out of range"
+  list/Cons h t ->
+    if idx == 0 then Ok (list/Cons new-lane t)
     else case set-lane-at (saturating-sub idx 1) new-lane t of
       Err e -> Err e
-      Ok rest -> Ok (Cons h rest)
+      Ok rest -> Ok (list/Cons h rest)
 
-get-lane-at: Nat -> List (Nat, Nat) -> Option (Nat, Nat)
+get-lane-at: Nat -> list/List (Nat, Nat) -> Option (Nat, Nat)
 get-lane-at idx lanes = case lanes of
-  Nil -> None
-  Cons h t -> if idx == 0 then Some h else get-lane-at (saturating-sub idx 1) t
+  list/Nil -> None
+  list/Cons h t -> if idx == 0 then Some h else get-lane-at (saturating-sub idx 1) t
 
-parse-shuffle-mask: String -> Nat -> Option (List Nat)
+parse-shuffle-mask: String -> Nat -> Option (list/List Nat)
 parse-shuffle-mask tok count =
   if tok == "zeroinitializer" then Some (repeat-nat count 0)
-  else if string-starts-with "<" tok && string-ends-with ">" tok && string-length tok > 2 then
-    let inner = string-slice tok 1 (saturating-sub (string-length tok) 1) in
+  else if string-starts-with "<" tok && string-ends-with ">" tok && length tok > 2 then
+    let inner = slice tok 1 (saturating-sub (length tok) 1) in
     parse-shuffle-items (string-split-on "~" inner)
   else None
 
-repeat-nat: Nat -> Nat -> List Nat
-repeat-nat n x = if n == 0 then Nil else Cons x (repeat-nat (saturating-sub n 1) x)
+repeat-nat: Nat -> Nat -> list/List Nat
+repeat-nat n x = if n == 0 then list/Nil else list/Cons x (repeat-nat (saturating-sub n 1) x)
 
-parse-shuffle-items: List String -> Option (List Nat)
+parse-shuffle-items: list/List String -> Option (list/List Nat)
 parse-shuffle-items items = traverse (\raw ->
   case last-nonempty (string-split-on "_" raw) of
     Some num-str -> parse-nat-str num-str
     None -> None) items
 
-last-nonempty: List String -> Option String
-last-nonempty xs = find (\s -> string-length s > 0) (reverse xs)
+last-nonempty: list/List String -> Option String
+last-nonempty xs = find (\s -> length s > 0) (reverse xs)
 
-gather-shuffle-lanes: List Nat -> List (Nat, Nat) -> Result String (List (Nat, Nat))
+gather-shuffle-lanes: list/List Nat -> list/List (Nat, Nat) -> Result String (list/List (Nat, Nat))
 gather-shuffle-lanes idxs pool = traverse (\i -> case get-lane-at i pool of
   None -> Err "shufflevector index out of bounds"
   Some lp -> Ok lp) idxs
 
-lower-cast: String -> String -> List String -> LlvmEnv -> Result String LlvmEnv
+lower-cast: String -> String -> list/List String -> LlvmEnv -> Result String LlvmEnv
 lower-cast lhs op args env =
   let (nsw, nuw, exact, rest) = strip-ir-flags args in
   case rest of
-    Cons src-ty-tok (Cons val-tok (Cons to-kw (Cons dst-ty-tok Nil))) | to-kw == "to" ->
+    list/Cons src-ty-tok (list/Cons val-tok (list/Cons to-kw (list/Cons dst-ty-tok list/Nil))) | to-kw == "to" ->
       case (parse-llvm-type src-ty-tok, parse-llvm-type dst-ty-tok) of
         (Some src-ty, Some dst-ty) ->
           case resolve-operand val-tok src-ty env of
@@ -320,45 +322,45 @@ lower-cast lhs op args env =
                       let (one, g2) = if op == "sext" then g-bv-mask tw g1 else g-bv tw 1 g1 in
                       let (zero, g3) = g-bv tw 0 g2 in
                       let (res, g4) = g-ite (sv-val v) one zero g3 in
-                      Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p dst-ty) binds) ub g4 ret)
+                      Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p dst-ty) binds) ub g4 ret)
                     (SBv fw, SBool) ->
                       let (one, g2) = g-bv fw 1 g1 in
                       let (masked, g3) = g-bv-bin "and" fw (sv-val v) one g2 in
                       let (res, g4) = g-bv-cmp "eq" fw masked one g3 in
-                      Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p SBool) binds) ub g4 ret)
+                      Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p SBool) binds) ub g4 ret)
                     (SBv fw, SBv tw) ->
                       let (res, g2) = g-bv-cast op fw tw (sv-val v) g1 in
-                      Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p dst-ty) binds) ub g2 ret)
+                      Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p dst-ty) binds) ub g2 ret)
                     (SBv fw, SVec count ew) | op == "bitcast" && count * ew == fw ->
                       let (lanes, g2) = slice-bv-to-lanes (sv-val v) p count ew 0 g1 in
-                      Ok (MkLlvmEnv (Cons (lhs, MkSemVec lanes ew) binds) ub g2 ret)
+                      Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec lanes ew) binds) ub g2 ret)
                     (SVec count ew, SBv tw) | op == "bitcast" && count * ew == tw ->
                       (case v of
                         MkSemVec lanes vew ->
                           (case pack-lanes-to-bv lanes ew g1 of
                             Err e -> Err e
                             Ok (bv-v, bv-p, g2) ->
-                              Ok (MkLlvmEnv (Cons (lhs, MkSemVal bv-v bv-p (SBv tw)) binds) ub g2 ret))
+                              Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal bv-v bv-p (SBv tw)) binds) ub g2 ret))
                         other -> Err "bitcast expects vector operand")
                     (SVec c1 ew1, SVec c2 ew2) | c1 == c2 ->
                       (case v of
                         MkSemVec lanes vew ->
                           let (out-lanes, g2) = cast-vec-lanes op ew1 ew2 lanes g1 in
-                          Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes ew2) binds) ub g2 ret)
+                          Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec out-lanes ew2) binds) ub g2 ret)
                         other -> Err "vector cast expects vector operand")
                     (other1, other2) ->
                       let (res, g2) = g-intern (NFpCast op (sem-type-width src-ty) (sem-type-width dst-ty) (sv-val v)) g1 in
-                      Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p dst-ty) binds) ub g2 ret))
-        other -> Err (string-concat "unsupported cast types in " op)
-    other -> Err (string-concat "malformed LLVM cast " op)
+                      Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p dst-ty) binds) ub g2 ret))
+        other -> Err (concat "unsupported cast types in " op)
+    other -> Err (concat "malformed LLVM cast " op)
 
-lower-icmp: String -> List String -> LlvmEnv -> Result String LlvmEnv
+lower-icmp: String -> list/List String -> LlvmEnv -> Result String LlvmEnv
 lower-icmp lhs args env =
   let (nsw, nuw, exact, rest) = strip-ir-flags args in
   case rest of
-    Cons pred (Cons ty-tok (Cons a-tok (Cons b-tok Nil))) ->
+    list/Cons pred (list/Cons ty-tok (list/Cons a-tok (list/Cons b-tok list/Nil))) ->
       case parse-llvm-type ty-tok of
-        None -> Err (string-concat "unsupported icmp type " ty-tok)
+        None -> Err (concat "unsupported icmp type " ty-tok)
         Some ty ->
           case resolve-operand a-tok ty env of
             Err e -> Err e
@@ -372,27 +374,27 @@ lower-icmp lhs args env =
                       (case ty of
                         SBv w ->
                           let (res, g4) = g-bv-cmp pred w (sv-val va) (sv-val vb) g3 in
-                          Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p SBool) binds) ub g4 ret)
+                          Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p SBool) binds) ub g4 ret)
                         SBool ->
                           let (res, g4) = if pred == "eq" then g-intern (NEqBool (sv-val va) (sv-val vb)) g3
                                 else g-intern (NXor (sv-val va) (sv-val vb)) g3 in
-                          Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p SBool) binds) ub g4 ret)
+                          Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p SBool) binds) ub g4 ret)
                         SVec count ew ->
                           (case (va, vb) of
                             (MkSemVec la ewa, MkSemVec lb ewb) ->
                               (case icmp-vec-lanes pred ew la lb g2 of
                                 Err e -> Err e
                                 Ok (out-lanes, g4) ->
-                                  Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes 1) binds) ub g4 ret))
+                                  Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec out-lanes 1) binds) ub g4 ret))
                             other -> Err "non-vector operand to vector icmp")
                         SFp w -> Err "icmp on float")
     other -> Err "malformed LLVM icmp"
 
-lower-select: String -> List String -> LlvmEnv -> Result String LlvmEnv
+lower-select: String -> list/List String -> LlvmEnv -> Result String LlvmEnv
 lower-select lhs args env = case args of
-  Cons cty (Cons ctok (Cons tty (Cons ttok (Cons fty (Cons ftok Nil))))) ->
+  list/Cons cty (list/Cons ctok (list/Cons tty (list/Cons ttok (list/Cons fty (list/Cons ftok list/Nil))))) ->
     case parse-llvm-type tty of
-      None -> Err (string-concat "unsupported select type " tty)
+      None -> Err (concat "unsupported select type " tty)
       Some ty ->
         case resolve-operand ctok SBool env of
           Err e -> Err e
@@ -408,38 +410,38 @@ lower-select lhs args env = case args of
                         let (res, g4) = g-ite (sv-val vc) (sv-val vt) (sv-val vf) g3 in
                         let (branch-p, g5) = g-ite (sv-val vc) (sv-poison vt) (sv-poison vf) g4 in
                         let (p, g6) = g-or (sv-poison vc) branch-p g5 in
-                        Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p ty) binds) ub g6 ret)
+                        Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p ty) binds) ub g6 ret)
   other -> Err "malformed LLVM select"
 
-bin-vec-intrinsic-lanes: String -> Nat -> List (Nat, Nat) -> List (Nat, Nat) -> SemGraph -> Result String (List (Nat, Nat), SemGraph)
+bin-vec-intrinsic-lanes: String -> Nat -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> SemGraph -> Result String (list/List (Nat, Nat), SemGraph)
 bin-vec-intrinsic-lanes op ew la lb g = case (la, lb) of
-  (Nil, Nil) -> Ok (Nil, g)
-  (Cons (va, pa) ra, Cons (vb, pb) rb) ->
+  (list/Nil, list/Nil) -> Ok (list/Nil, g)
+  (list/Cons (va, pa) ra, list/Cons (vb, pb) rb) ->
     let (p, g1) = g-or pa pb g in
     let (res, g2) = g-bv-bin op ew va vb g1 in
     (case bin-vec-intrinsic-lanes op ew ra rb g2 of
       Err e -> Err e
-      Ok (rest, g3) -> Ok (Cons (res, p) rest, g3))
+      Ok (rest, g3) -> Ok (list/Cons (res, p) rest, g3))
   other -> Err "mismatched vector lane counts in binary intrinsic"
 
-tri-vec-intrinsic-lanes: String -> Nat -> List (Nat, Nat) -> List (Nat, Nat) -> List (Nat, Nat) -> SemGraph -> Result String (List (Nat, Nat), SemGraph)
+tri-vec-intrinsic-lanes: String -> Nat -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> SemGraph -> Result String (list/List (Nat, Nat), SemGraph)
 tri-vec-intrinsic-lanes op ew la lb lc g = case (la, lb, lc) of
-  (Nil, Nil, Nil) -> Ok (Nil, g)
-  (Cons (va, pa) ra, Cons (vb, pb) rb, Cons (vc, pc) rc) ->
+  (list/Nil, list/Nil, list/Nil) -> Ok (list/Nil, g)
+  (list/Cons (va, pa) ra, list/Cons (vb, pb) rb, list/Cons (vc, pc) rc) ->
     let (p1, g1) = g-or pa pb g in
     let (p2, g2) = g-or p1 pc g1 in
     let (res, g3) = g-intern (NBvTri op ew va vb vc) g2 in
     (case tri-vec-intrinsic-lanes op ew ra rb rc g3 of
       Err e -> Err e
-      Ok (rest, g4) -> Ok (Cons (res, p2) rest, g4))
+      Ok (rest, g4) -> Ok (list/Cons (res, p2) rest, g4))
   other -> Err "mismatched vector lane counts in ternary intrinsic"
 
-lower-intrinsic-call: String -> List String -> LlvmEnv -> Result String LlvmEnv
+lower-intrinsic-call: String -> list/List String -> LlvmEnv -> Result String LlvmEnv
 lower-intrinsic-call lhs args env =
   let (nsw, nuw, exact, rest) = strip-ir-flags args in
   case rest of
     -- Unary intrinsic: call iN @llvm.<op>.iN(iN %a)
-    Cons rty-tok (Cons fn-tok (Cons aty-tok (Cons a-tok Nil))) | string-starts-with "@llvm." fn-tok ->
+    list/Cons rty-tok (list/Cons fn-tok (list/Cons aty-tok (list/Cons a-tok list/Nil))) | string-starts-with "@llvm." fn-tok ->
       case parse-llvm-type rty-tok of
         Some (SBv w) ->
           case resolve-operand a-tok (SBv w) env of
@@ -455,8 +457,8 @@ lower-intrinsic-call lhs args env =
                   (case op of
                     Some name ->
                       let (res, g2) = g-intern (NBvUn name w (sv-val va)) g1 in
-                      Ok (MkLlvmEnv (Cons (lhs, MkSemVal res (sv-poison va) (SBv w)) binds) ub g2 ret)
-                    None -> Err (string-concat "unsupported unary intrinsic " fn-tok))
+                      Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res (sv-poison va) (SBv w)) binds) ub g2 ret)
+                    None -> Err (concat "unsupported unary intrinsic " fn-tok))
         Some (SFp w) ->
           case resolve-operand a-tok (SFp w) env of
             Err e -> Err e
@@ -464,7 +466,7 @@ lower-intrinsic-call lhs args env =
               case env of
                 MkLlvmEnv binds ub g0 ret ->
                   let (res, g2) = g-intern (NFpUn fn-tok w (sv-val va)) g1 in
-                  Ok (MkLlvmEnv (Cons (lhs, MkSemVal res (sv-poison va) (SFp w)) binds) ub g2 ret)
+                  Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res (sv-poison va) (SFp w)) binds) ub g2 ret)
         Some (SVec n ew) | n == 16 && ew == 8 && fn-tok == "@llvm.aarch64.crypto.aesmc" && aty-tok == rty-tok ->
           case resolve-operand a-tok (SVec n ew) env of
             Err e -> Err e
@@ -474,11 +476,11 @@ lower-intrinsic-call lhs args env =
                 Ok (bits, poison, g2) ->
                   let (out, g3) = g-aes-mix-columns bits 0 bits g2 in
                   let (result, g4) = unpack-vec128-loop out poison 8 0 16 g3 in
-                  Ok (MkLlvmEnv (Cons (lhs, MkSemVec result 8) binds) ub g4 ret)
+                  Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec result 8) binds) ub g4 ret)
             other -> Err "AESMC requires <16 x i8> operand"
-        other -> Err (string-concat "unsupported intrinsic return type " rty-tok)
+        other -> Err (concat "unsupported intrinsic return type " rty-tok)
     -- Binary intrinsic: call iN @llvm.<op>.iN(iN %a, iN %b) or ctlz/cttz(iN %a, i1 %z)
-    Cons rty-tok (Cons fn-tok (Cons aty-tok (Cons a-tok (Cons bty-tok (Cons b-tok Nil))))) | string-starts-with "@llvm." fn-tok ->
+    list/Cons rty-tok (list/Cons fn-tok (list/Cons aty-tok (list/Cons a-tok (list/Cons bty-tok (list/Cons b-tok list/Nil))))) | string-starts-with "@llvm." fn-tok ->
       case parse-llvm-type rty-tok of
         Some (SBv w) ->
           if string-starts-with "@llvm.ctlz." fn-tok || string-starts-with "@llvm.cttz." fn-tok then
@@ -496,7 +498,7 @@ lower-intrinsic-call lhs args env =
                         let (is-z, g5) = g-bv-cmp "eq" w (sv-val va) zero g4 in
                         let (z-poison, g6) = g-and (sv-val vz) is-z g5 in
                         let (p, g7) = g-or (sv-poison va) z-poison g6 in
-                        Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p (SBv w)) binds) ub g7 ret)
+                        Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p (SBv w)) binds) ub g7 ret)
           else if fn-tok == "@llvm.x86.sse42.crc32.32.8" || fn-tok == "@llvm.x86.sse42.crc32.32.32" || fn-tok == "@llvm.x86.sse42.crc32.64.64" || fn-tok == "@llvm.aarch64.crc32cb" || fn-tok == "@llvm.aarch64.crc32cw" || fn-tok == "@llvm.aarch64.crc32cx" then
             let dbits =
                   if fn-tok == "@llvm.x86.sse42.crc32.32.8" || fn-tok == "@llvm.aarch64.crc32cb" then 8
@@ -513,7 +515,7 @@ lower-intrinsic-call lhs args env =
                           Err e -> Err e
                           Ok (vb, g2) ->
                             lower-crc32c-sem lhs w dbits va vb binds ub g2 ret))
-              other -> Err (string-concat "malformed CRC32C intrinsic operand types " fn-tok))
+              other -> Err (concat "malformed CRC32C intrinsic operand types " fn-tok))
           else
             case resolve-operand a-tok (SBv w) env of
               Err e -> Err e
@@ -537,8 +539,8 @@ lower-intrinsic-call lhs args env =
                         (case op of
                           Some name ->
                             let (res, g4) = g-bv-bin name w (sv-val va) (sv-val vb) g3 in
-                            Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p (SBv w)) binds) ub g4 ret)
-                          None -> Err (string-concat "unsupported binary intrinsic " fn-tok))
+                            Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p (SBv w)) binds) ub g4 ret)
+                          None -> Err (concat "unsupported binary intrinsic " fn-tok))
         Some (SVec n ew) ->
           case resolve-operand a-tok (SVec n ew) env of
             Err e -> Err e
@@ -562,7 +564,7 @@ lower-intrinsic-call lhs args env =
                         (Some name, MkSemVec la _, MkSemVec lb _) ->
                           (case bin-vec-intrinsic-lanes name ew la lb g2 of
                             Err e -> Err e
-                            Ok (lanes, g3) -> Ok (MkLlvmEnv (Cons (lhs, MkSemVec lanes ew) binds) ub g3 ret))
+                            Ok (lanes, g3) -> Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec lanes ew) binds) ub g3 ret))
                         (None, MkSemVec la _, MkSemVec lb _) | fn-tok == "@llvm.x86.ssse3.pshuf.b.128" && n == 16 && ew == 8 ->
                           lower-shuffle16-sem lhs True n ew la lb binds ub g2 ret
                         (None, MkSemVec la _, MkSemVec lb _) | fn-tok == "@llvm.aarch64.neon.tbl1.v16i8" && n == 16 && ew == 8 ->
@@ -577,8 +579,8 @@ lower-intrinsic-call lhs args env =
                                 let (out, g6) = g-intern (NBvUn "aes-enc-last-core" 128 input) g5 in
                                 let (poison, g7) = g-or ap bp g6 in
                                 let (result, g8) = unpack-vec128-loop out poison 8 0 16 g7 in
-                                Ok (MkLlvmEnv (Cons (lhs, MkSemVec result 8) binds) ub g8 ret)
-                        other -> Err (string-concat "unsupported vector binary intrinsic " fn-tok))
+                                Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec result 8) binds) ub g8 ret)
+                        other -> Err (concat "unsupported vector binary intrinsic " fn-tok))
         Some (SFp w) ->
           case resolve-operand a-tok (SFp w) env of
             Err e -> Err e
@@ -590,10 +592,10 @@ lower-intrinsic-call lhs args env =
                     Ok (vb, g2) ->
                       let (p, g3) = g-or (sv-poison va) (sv-poison vb) g2 in
                       let (res, g4) = g-intern (NFpBin fn-tok w (sv-val va) (sv-val vb)) g3 in
-                      Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p (SFp w)) binds) ub g4 ret)
-        other -> Err (string-concat "unsupported intrinsic " fn-tok)
+                      Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p (SFp w)) binds) ub g4 ret)
+        other -> Err (concat "unsupported intrinsic " fn-tok)
     -- Overflow intrinsic: call { iN, i1 } @llvm.<op>.with.overflow.iN(iN %a, iN %b)
-    Cons ty1 (Cons ty2 (Cons fn-tok (Cons aty-tok (Cons a-tok (Cons bty-tok (Cons b-tok Nil)))))) | ty2 == "i1" && string-starts-with "@llvm." fn-tok ->
+    list/Cons ty1 (list/Cons ty2 (list/Cons fn-tok (list/Cons aty-tok (list/Cons a-tok (list/Cons bty-tok (list/Cons b-tok list/Nil)))))) | ty2 == "i1" && string-starts-with "@llvm." fn-tok ->
       case parse-llvm-type ty1 of
         Some (SBv w) ->
           case resolve-operand a-tok (SBv w) env of
@@ -615,10 +617,10 @@ lower-intrinsic-call lhs args env =
                       let (res, g4) = g-bv-bin op-name w (sv-val va) (sv-val vb) g3 in
                       let (ov, g5) = arith-overflow-poison op-name w is-signed (not is-signed) (sv-val va) (sv-val vb) res g4 in
                       let pair = MkSemPair (MkSemVal res p (SBv w)) (MkSemVal ov p SBool) in
-                      Ok (MkLlvmEnv (Cons (lhs, pair) binds) ub g5 ret)
-        other -> Err (string-concat "unsupported overflow intrinsic " fn-tok)
+                      Ok (MkLlvmEnv (list/Cons (lhs, pair) binds) ub g5 ret)
+        other -> Err (concat "unsupported overflow intrinsic " fn-tok)
     -- Ternary intrinsic: call iN @llvm.fshl/fshr.iN(iN %a, iN %b, iN %c)
-    Cons rty-tok (Cons fn-tok (Cons aty (Cons a-tok (Cons bty (Cons b-tok (Cons cty (Cons c-tok Nil))))))) | string-starts-with "@llvm.fsh" fn-tok ->
+    list/Cons rty-tok (list/Cons fn-tok (list/Cons aty (list/Cons a-tok (list/Cons bty (list/Cons b-tok (list/Cons cty (list/Cons c-tok list/Nil))))))) | string-starts-with "@llvm.fsh" fn-tok ->
       case parse-llvm-type rty-tok of
         Some (SBv w) ->
           case resolve-operand a-tok (SBv w) env of
@@ -636,7 +638,7 @@ lower-intrinsic-call lhs args env =
                           let (p2, g5) = g-or p1 (sv-poison vc) g4 in
                           let op-name = if string-starts-with "@llvm.fshl." fn-tok then "fshl" else "fshr" in
                           let (res, g6) = g-intern (NBvTri op-name w (sv-val va) (sv-val vb) (sv-val vc)) g5 in
-                          Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p2 (SBv w)) binds) ub g6 ret)
+                          Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal res p2 (SBv w)) binds) ub g6 ret)
         Some (SVec n ew) ->
           case resolve-operand a-tok (SVec n ew) env of
             Err e -> Err e
@@ -654,20 +656,20 @@ lower-intrinsic-call lhs args env =
                             (MkSemVec la _, MkSemVec lb _, MkSemVec lc _) ->
                               (case tri-vec-intrinsic-lanes op-name ew la lb lc g3 of
                                 Err e -> Err e
-                                Ok (lanes, g4) -> Ok (MkLlvmEnv (Cons (lhs, MkSemVec lanes ew) binds) ub g4 ret))
-                            other -> Err (string-concat "unsupported vector funnel shift " fn-tok))
-        other -> Err (string-concat "unsupported funnel shift " fn-tok)
+                                Ok (lanes, g4) -> Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec lanes ew) binds) ub g4 ret))
+                            other -> Err (concat "unsupported vector funnel shift " fn-tok))
+        other -> Err (concat "unsupported funnel shift " fn-tok)
     other -> Err "unsupported LLVM call"
 
-lower-ir-line: List String -> LlvmEnv -> Result String LlvmEnv
+lower-ir-line: list/List String -> LlvmEnv -> Result String LlvmEnv
 lower-ir-line ws env = case ws of
-  Nil -> Ok env
-  Cons head (Cons second rest) ->
+  list/Nil -> Ok env
+  list/Cons head (list/Cons second rest) ->
     if head == "ret" then
       (case rest of
-        Cons val-tok Nil ->
+        list/Cons val-tok list/Nil ->
           case parse-llvm-type second of
-            None -> Err (string-concat "unsupported ret type " second)
+            None -> Err (concat "unsupported ret type " second)
             Some ty ->
               case resolve-operand val-tok ty env of
                 Err e -> Err e
@@ -676,7 +678,7 @@ lower-ir-line ws env = case ws of
         other -> Err "malformed LLVM ret")
     else if second == "=" then
       (case rest of
-        Cons op op-args ->
+        list/Cons op op-args ->
           if elem op ["add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "shl", "lshr", "ashr", "and", "or", "xor", "fadd", "fsub", "fmul", "fdiv", "frem"] then
             lower-binop head op op-args env
           else if elem op ["zext", "sext", "trunc", "bitcast", "fptrunc", "fpext", "fptoui", "fptosi", "uitofp", "sitofp"] then
@@ -687,31 +689,31 @@ lower-ir-line ws env = case ws of
             lower-select head op-args env
           else if op == "freeze" then
             (case op-args of
-              Cons ty-tok (Cons val-tok Nil) ->
+              list/Cons ty-tok (list/Cons val-tok list/Nil) ->
                 (case parse-llvm-type ty-tok of
                   Some ty -> (case resolve-operand val-tok ty env of
                     Err e -> Err e
                     Ok (v, g1) -> case env of
                       MkLlvmEnv binds ub g0 ret ->
                         let (clean-p, g2) = g-bool False g1 in
-                        Ok (MkLlvmEnv (Cons (head, MkSemVal (sv-val v) clean-p ty) binds) ub g2 ret))
-                  None -> Err (string-concat "unsupported freeze type " ty-tok))
+                        Ok (MkLlvmEnv (list/Cons (head, MkSemVal (sv-val v) clean-p ty) binds) ub g2 ret))
+                  None -> Err (concat "unsupported freeze type " ty-tok))
               other -> Err "malformed LLVM freeze")
           else if op == "fneg" then
             (case strip-ir-flags op-args of
-              (nsw, nuw, exact, Cons ty-tok (Cons val-tok Nil)) ->
+              (nsw, nuw, exact, list/Cons ty-tok (list/Cons val-tok list/Nil)) ->
                 (case parse-llvm-type ty-tok of
                   Some (SFp w) -> (case resolve-operand val-tok (SFp w) env of
                     Err e -> Err e
                     Ok (v, g1) -> case env of
                       MkLlvmEnv binds ub g0 ret ->
                         let (res, g2) = g-intern (NFpUn "fneg" w (sv-val v)) g1 in
-                        Ok (MkLlvmEnv (Cons (head, MkSemVal res (sv-poison v) (SFp w)) binds) ub g2 ret))
+                        Ok (MkLlvmEnv (list/Cons (head, MkSemVal res (sv-poison v) (SFp w)) binds) ub g2 ret))
                   other -> Err "unsupported fneg type")
               other -> Err "malformed LLVM fneg")
           else if op == "fcmp" then
             (case strip-ir-flags op-args of
-              (nsw, nuw, exact, Cons pred (Cons ty-tok (Cons a-tok (Cons b-tok Nil)))) ->
+              (nsw, nuw, exact, list/Cons pred (list/Cons ty-tok (list/Cons a-tok (list/Cons b-tok list/Nil)))) ->
                 (case parse-llvm-type ty-tok of
                   Some (SFp w) -> (case resolve-operand a-tok (SFp w) env of
                     Err e -> Err e
@@ -722,23 +724,23 @@ lower-ir-line ws env = case ws of
                           Ok (vb, g2) ->
                             let (p, g3) = g-or (sv-poison va) (sv-poison vb) g2 in
                             let (res, g4) = g-intern (NFpCmp pred w (sv-val va) (sv-val vb)) g3 in
-                            Ok (MkLlvmEnv (Cons (head, MkSemVal res p SBool) binds) ub g4 ret)))
+                            Ok (MkLlvmEnv (list/Cons (head, MkSemVal res p SBool) binds) ub g4 ret)))
                   other -> Err "unsupported fcmp type")
               other -> Err "malformed LLVM fcmp")
           else if op == "extractvalue" then
             (case op-args of
-              Cons ty1 (Cons ty2 (Cons agg-tok (Cons idx-tok Nil))) ->
+              list/Cons ty1 (list/Cons ty2 (list/Cons agg-tok (list/Cons idx-tok list/Nil))) ->
                 case env of
                   MkLlvmEnv binds ub g0 ret ->
                     (case env-lookup agg-tok binds of
                       Some (MkSemPair first second) ->
                         let chosen = if idx-tok == "0" then first else second in
-                        Ok (MkLlvmEnv (Cons (head, chosen) binds) ub g0 ret)
-                      other -> Err (string-concat "unresolved aggregate in extractvalue " agg-tok))
+                        Ok (MkLlvmEnv (list/Cons (head, chosen) binds) ub g0 ret)
+                      other -> Err (concat "unresolved aggregate in extractvalue " agg-tok))
               other -> Err "malformed LLVM extractvalue")
           else if op == "insertelement" then
             (case op-args of
-              Cons vty-tok (Cons v-tok (Cons ety-tok (Cons e-tok (Cons ity-tok (Cons idx-tok Nil))))) ->
+              list/Cons vty-tok (list/Cons v-tok (list/Cons ety-tok (list/Cons e-tok (list/Cons ity-tok (list/Cons idx-tok list/Nil))))) ->
                 (case (parse-llvm-type vty-tok, parse-llvm-type ety-tok, parse-nat-str idx-tok) of
                   (Some (SVec count ew), Some ety, Some idx) ->
                     (case resolve-operand v-tok (SVec count ew) env of
@@ -751,13 +753,13 @@ lower-ir-line ws env = case ws of
                               Ok (ev, g2) ->
                                 (case set-lane-at idx (sv-val ev, sv-poison ev) lanes of
                                   Err e -> Err e
-                                  Ok next-lanes -> Ok (MkLlvmEnv (Cons (head, MkSemVec next-lanes ew) binds) ub g2 ret))))
+                                  Ok next-lanes -> Ok (MkLlvmEnv (list/Cons (head, MkSemVec next-lanes ew) binds) ub g2 ret))))
                       Ok other -> Err "insertelement expects vector operand")
                   other -> Err "malformed LLVM insertelement types")
               other -> Err "malformed LLVM insertelement")
           else if op == "extractelement" then
             (case op-args of
-              Cons vty-tok (Cons v-tok (Cons ity-tok (Cons idx-tok Nil))) ->
+              list/Cons vty-tok (list/Cons v-tok (list/Cons ity-tok (list/Cons idx-tok list/Nil))) ->
                 (case (parse-llvm-type vty-tok, parse-nat-str idx-tok) of
                   (Some (SVec count ew), Some idx) ->
                     (case resolve-operand v-tok (SVec count ew) env of
@@ -769,13 +771,13 @@ lower-ir-line ws env = case ws of
                               None -> Err "extractelement lane index out of range"
                               Some (lv, lp) ->
                                 let ety = if ew == 1 then SBool else SBv ew in
-                                Ok (MkLlvmEnv (Cons (head, MkSemVal lv lp ety) binds) ub g1 ret)))
+                                Ok (MkLlvmEnv (list/Cons (head, MkSemVal lv lp ety) binds) ub g1 ret)))
                       Ok other -> Err "extractelement expects vector operand")
                   other -> Err "malformed LLVM extractelement types")
               other -> Err "malformed LLVM extractelement")
           else if op == "shufflevector" then
             (case op-args of
-              Cons vty1 (Cons v1-tok (Cons vty2 (Cons v2-tok (Cons mty-tok (Cons mask-tok Nil))))) ->
+              list/Cons vty1 (list/Cons v1-tok (list/Cons vty2 (list/Cons v2-tok (list/Cons mty-tok (list/Cons mask-tok list/Nil))))) ->
                 (case (parse-llvm-type vty1, parse-llvm-type mty-tok) of
                   (Some (SVec n ew), Some (SVec m mw)) ->
                     (case resolve-operand v1-tok (SVec n ew) env of
@@ -787,18 +789,18 @@ lower-ir-line ws env = case ws of
                               Err e -> Err e
                               Ok (MkSemVec l2 ew2, g2) ->
                                 (case parse-shuffle-mask mask-tok m of
-                                  None -> Err (string-concat "unsupported shufflevector mask " mask-tok)
+                                  None -> Err (concat "unsupported shufflevector mask " mask-tok)
                                   Some idxs ->
                                     (case gather-shuffle-lanes idxs (l1 <> l2) of
                                       Err e -> Err e
-                                      Ok out-lanes -> Ok (MkLlvmEnv (Cons (head, MkSemVec out-lanes ew) binds) ub g2 ret)))
+                                      Ok out-lanes -> Ok (MkLlvmEnv (list/Cons (head, MkSemVec out-lanes ew) binds) ub g2 ret)))
                               Ok other -> Err "shufflevector expects vector rhs"))
                       Ok other -> Err "shufflevector expects vector lhs")
                   other -> Err "malformed LLVM shufflevector types")
               other -> Err "malformed LLVM shufflevector")
           else if op == "call" then
             lower-intrinsic-call head op-args env
-          else Err (string-concat "unsupported LLVM instruction in verifier: " op)
+          else Err (concat "unsupported LLVM instruction in verifier: " op)
         other -> Err "malformed LLVM assignment")
     else Err "unsupported LLVM line in verifier"
   other -> Err "unsupported LLVM line in verifier"
@@ -854,47 +856,47 @@ g-aes-core op state g =
     g-aes-mix-columns shifted 0 shifted g1
   else g-intern (NBvUn op 128 state) g
 
-pack-vec128: List (Nat, Nat) -> SemGraph -> Result String (Nat, Nat, SemGraph)
+pack-vec128: list/List (Nat, Nat) -> SemGraph -> Result String (Nat, Nat, SemGraph)
 pack-vec128 lanes g = case lanes of
-  Nil -> Err "empty vector in crypto asm"
-  Cons (v0, p0) rest -> pack-vec128-loop v0 p0 rest g
+  list/Nil -> Err "empty vector in crypto asm"
+  list/Cons (v0, p0) rest -> pack-vec128-loop v0 p0 rest g
 
-pack-vec128-loop: Nat -> Nat -> List (Nat, Nat) -> SemGraph -> Result String (Nat, Nat, SemGraph)
+pack-vec128-loop: Nat -> Nat -> list/List (Nat, Nat) -> SemGraph -> Result String (Nat, Nat, SemGraph)
 pack-vec128-loop acc p lanes g = case lanes of
-  Nil -> Ok (acc, p, g)
-  Cons (v, vp) rest ->
+  list/Nil -> Ok (acc, p, g)
+  list/Cons (v, vp) rest ->
     let (next-acc, g1) = g-intern (NBvConcat v acc) g in
     let (next-p, g2) = g-or p vp g1 in
     pack-vec128-loop next-acc next-p rest g2
 
-unpack-vec128-loop: Nat -> Nat -> Nat -> Nat -> Nat -> SemGraph -> (List (Nat, Nat), SemGraph)
+unpack-vec128-loop: Nat -> Nat -> Nat -> Nat -> Nat -> SemGraph -> (list/List (Nat, Nat), SemGraph)
 unpack-vec128-loop bits poison ew idx count g =
-  if idx >= count then (Nil, g)
+  if idx >= count then (list/Nil, g)
   else
     let lo = idx * ew in
     let hi = saturating-sub (lo + ew) 1 in
     let (lane, g1) = g-intern (NBvExtract hi lo bits) g in
     case unpack-vec128-loop bits poison ew (idx + 1) count g1 of
-      (more, g2) -> (Cons (lane, poison) more, g2)
+      (more, g2) -> (list/Cons (lane, poison) more, g2)
 
 extract-quoted-two: String -> Option (String, String, String)
 extract-quoted-two s = case string-split-on "\"" s of
-  Cons _ (Cons q1 (Cons _ (Cons q2 rest))) -> Some (q1, q2, join-str "\"" rest)
+  list/Cons _ (list/Cons q1 (list/Cons _ (list/Cons q2 rest))) -> Some (q1, q2, join-str "\"" rest)
   other -> None
 
 extract-asm-call-args: String -> Option (String, String, String, String)
 extract-asm-call-args tail = case string-split-on "(" tail of
-  Cons _ (Cons inside _) ->
+  list/Cons _ (list/Cons inside _) ->
     (case string-split-on ")" inside of
-      Cons arg-str _ ->
+      list/Cons arg-str _ ->
         let ws = ir-words arg-str in
         (case ws of
-          Cons ty1 (Cons a1 (Cons ty2 (Cons a2 Nil))) -> Some (ty1, a1, ty2, a2)
+          list/Cons ty1 (list/Cons a1 (list/Cons ty2 (list/Cons a2 list/Nil))) -> Some (ty1, a1, ty2, a2)
           other -> None)
-      Nil -> None)
+      list/Nil -> None)
   other -> None
 
-lower-shuffle16-sem: String -> Bool -> Nat -> Nat -> List (Nat, Nat) -> List (Nat, Nat) -> List (String, SemVal) -> Nat -> SemGraph -> Option SemVal -> Result String LlvmEnv
+lower-shuffle16-sem: String -> Bool -> Nat -> Nat -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> list/List (String, SemVal) -> Nat -> SemGraph -> Option SemVal -> Result String LlvmEnv
 lower-shuffle16-sem lhs is-x86-pshufb out-n out-ew la lb binds ub g ret =
   case pack-vec128 la g of
     Err e -> Err e
@@ -910,9 +912,9 @@ lower-shuffle16-sem lhs is-x86-pshufb out-n out-ew la lb binds ub g ret =
           let (out, g4) = g-bv-bin "shuffle16" 128 tbl-bits eff-idx g3 in
           let (p, g5) = g-or tp ip g4 in
           let (out-lanes, g6) = unpack-vec128-loop out p out-ew 0 out-n g5 in
-          Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g6 ret)
+          Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g6 ret)
 
-lower-crc32c-sem: String -> Nat -> Nat -> SemVal -> SemVal -> List (String, SemVal) -> Nat -> SemGraph -> Option SemVal -> Result String LlvmEnv
+lower-crc32c-sem: String -> Nat -> Nat -> SemVal -> SemVal -> list/List (String, SemVal) -> Nat -> SemGraph -> Option SemVal -> Result String LlvmEnv
 lower-crc32c-sem lhs ret-w dbits va vb binds ub g ret =
   let acc-w = sem-type-width (sv-type va) in
   let data-w = sem-type-width (sv-type vb) in
@@ -933,32 +935,32 @@ lower-crc32c-sem lhs ret-w dbits va vb binds ub g ret =
         if ret-w == 64 then g-intern (NBvCast "zext" 32 64 crc32) g3
         else (crc32, g3) in
   let (p, g5) = g-or (sv-poison va) (sv-poison vb) g4 in
-  Ok (MkLlvmEnv (Cons (lhs, MkSemVal out p (SBv ret-w)) binds) ub g5 ret)
+  Ok (MkLlvmEnv (list/Cons (lhs, MkSemVal out p (SBv ret-w)) binds) ub g5 ret)
 
 strip-arm-aes-ext: String -> String
 strip-arm-aes-ext tpl =
   let t = string-strip tpl in
   if string-starts-with ".arch_extension aes\\0A" t then
-    string-strip (string-slice t 22 (string-length t))
+    string-strip (slice t 22 (length t))
   else if string-starts-with ".arch_extension crc\\0A" t then
-    string-strip (string-slice t 22 (string-length t))
+    string-strip (slice t 22 (length t))
   else t
 
 parse-asm-ret-type: String -> Option SemType
 parse-asm-ret-type rhs =
   case string-split-on " asm " rhs of
-    Cons prefix _ ->
+    list/Cons prefix _ ->
       (case ir-words prefix of
-        Cons "call" (Cons ty-tok _) -> parse-llvm-type ty-tok
-        Cons "tail" (Cons "call" (Cons ty-tok _)) -> parse-llvm-type ty-tok
+        list/Cons "call" (list/Cons ty-tok _) -> parse-llvm-type ty-tok
+        list/Cons "tail" (list/Cons "call" (list/Cons ty-tok _)) -> parse-llvm-type ty-tok
         other -> None)
-    Nil -> None
+    list/Nil -> None
 
 
 is-arm-crc-operands: Nat -> String -> String -> Bool
 is-arm-crc-operands dbits cons ops-str =
   case map string-strip (string-split-on "," ops-str) of
-    Cons o0 (Cons o1 (Cons o2 Nil)) ->
+    list/Cons o0 (list/Cons o1 (list/Cons o2 list/Nil)) ->
       let d-ok = o0 == "$0" || o0 == "${0:w}"
           a-ok = o1 == "$1" || o1 == "${1:w}" || (cons == "=r,0,r" && (o1 == "$0" || o1 == "${0:w}"))
           b-ok = if dbits == 64 then o2 == "$2" || o2 == "${2:x}" else o2 == "$2" || o2 == "${2:w}"
@@ -971,9 +973,9 @@ lower-crypto-asm-line raw env =
   if string-contains "sideeffect" clean || string-contains "~{memory}" clean then
     Err "sideeffect/memory inline `asm` requires an ISA semantics plugin"
   else case string-split-on "=" clean of
-    Cons lhs-raw (Cons r1 rmore) ->
+    list/Cons lhs-raw (list/Cons r1 rmore) ->
       let lhs = string-strip lhs-raw
-          rhs = string-strip (join-str "=" (Cons r1 rmore))
+          rhs = string-strip (join-str "=" (list/Cons r1 rmore))
           is-intel = string-contains "inteldialect" rhs
           rty-opt = parse-asm-ret-type rhs
       in (case (rty-opt, extract-quoted-two rhs) of
@@ -996,12 +998,12 @@ lower-crypto-asm-line raw env =
                               case rty of
                                 SVec out-n out-ew ->
                                   if string-starts-with "pclmulqdq " tpl && cons == "=x,0,x" then
-                                    let imm-part = case string-split-on "," (string-slice tpl 10 (string-length tpl)) of
-                                          Cons h _ -> string-strip h
-                                          Nil -> "" in
+                                    let imm-part = case string-split-on "," (slice tpl 10 (length tpl)) of
+                                          list/Cons h _ -> string-strip h
+                                          list/Nil -> "" in
                                     let imm-digits =
-                                          if string-starts-with "$$" imm-part then string-slice imm-part 2 (string-length imm-part)
-                                          else if string-starts-with "$" imm-part then string-slice imm-part 1 (string-length imm-part)
+                                          if string-starts-with "$$" imm-part then slice imm-part 2 (length imm-part)
+                                          else if string-starts-with "$" imm-part then slice imm-part 1 (length imm-part)
                                           else imm-part in
                                     (case (parse-nat-str imm-digits, va, vb) of
                                       (Some imm, MkSemVec la _, MkSemVec lb _) ->
@@ -1012,16 +1014,16 @@ lower-crypto-asm-line raw env =
                                             let (prod, g3) = g-intern (NBvBin "clmul" 128 a-val b-val) g2 in
                                             let (p, g4) = g-or a-p b-p g3 in
                                             let (out-lanes, g5) = unpack-vec128-loop prod p out-ew 0 out-n g4 in
-                                            Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g5 ret)
+                                            Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g5 ret)
                                           other -> Err "pclmulqdq lane out of range")
-                                      other -> Err (string-concat "unsupported pclmulqdq template: " tpl))
+                                      other -> Err (concat "unsupported pclmulqdq template: " tpl))
                                   else if tpl == "pmull $0.1q, $1.1d, $2.1d" && cons == "=w,w,w" then
                                     (case (va, vb) of
-                                      (MkSemVec (Cons (a-val, a-p) _) _, MkSemVec (Cons (b-val, b-p) _) _) ->
+                                      (MkSemVec (list/Cons (a-val, a-p) _) _, MkSemVec (list/Cons (b-val, b-p) _) _) ->
                                         let (prod, g3) = g-intern (NBvBin "clmul" 128 a-val b-val) g2 in
                                         let (p, g4) = g-or a-p b-p g3 in
                                         let (out-lanes, g5) = unpack-vec128-loop prod p out-ew 0 out-n g4 in
-                                        Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g5 ret)
+                                        Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g5 ret)
                                       other -> Err "pmull expects <1 x i64> vector operands")
                                   else if ((not is-intel && ((tpl == "pshufb $2, $0" && cons == "=x,0,x") || (tpl == "vpshufb $2, $1, $0" && cons == "=x,x,x")))
                                            || (is-intel && ((tpl == "pshufb $0, $2" && cons == "=x,0,x") || (tpl == "vpshufb $0, $1, $2" && cons == "=x,x,x")))) then
@@ -1061,7 +1063,7 @@ lower-crypto-asm-line raw env =
                                                 let (out, g6) = g-bv-bin "xor" 128 core k-bits g5 in
                                                 let (p, g7) = g-or sp kp g6 in
                                                 let (out-lanes, g8) = unpack-vec128-loop out p out-ew 0 out-n g7 in
-                                                Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g8 ret)))
+                                                Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g8 ret)))
                                       (_, Some op-nm, MkSemVec la _, MkSemVec lb _) | cons == "=w,0,w" ->
                                         (case pack-vec128 la g2 of
                                           Err e -> Err e
@@ -1073,8 +1075,8 @@ lower-crypto-asm-line raw env =
                                                 let (out, g6) = g-aes-core op-nm xored g5 in
                                                 let (p, g7) = g-or sp kp g6 in
                                                 let (out-lanes, g8) = unpack-vec128-loop out p out-ew 0 out-n g7 in
-                                                Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g8 ret)))
-                                      other -> Err (string-concat-all ["inline `asm` call `", tpl, "` requires an ISA semantics plugin"]))
+                                                Ok (MkLlvmEnv (list/Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g8 ret)))
+                                      other -> Err (concat-all ["inline `asm` call `", tpl, "` requires an ISA semantics plugin"]))
                                 SBv ret-w | ret-w == 32 || ret-w == 64 ->
                                   let x86-cons = cons == "=r,0,r" || cons == "=r,0,q" || cons == "=r,0,rm" || cons == "=r,0,qm" in
                                   let x86-crc =
@@ -1097,24 +1099,24 @@ lower-crypto-asm-line raw env =
                                   let arm-cons = cons == "=r,r,r" || cons == "=r,0,r" in
                                   let arm-crc =
                                         if not arm-cons then None
-                                        else if string-starts-with "crc32cb " tpl && is-arm-crc-operands 8 cons (string-slice tpl 8 (string-length tpl)) then Some 8
-                                        else if string-starts-with "crc32cw " tpl && is-arm-crc-operands 32 cons (string-slice tpl 8 (string-length tpl)) then Some 32
-                                        else if string-starts-with "crc32cx " tpl && is-arm-crc-operands 64 cons (string-slice tpl 8 (string-length tpl)) then Some 64
+                                        else if string-starts-with "crc32cb " tpl && is-arm-crc-operands 8 cons (slice tpl 8 (length tpl)) then Some 8
+                                        else if string-starts-with "crc32cw " tpl && is-arm-crc-operands 32 cons (slice tpl 8 (length tpl)) then Some 32
+                                        else if string-starts-with "crc32cx " tpl && is-arm-crc-operands 64 cons (slice tpl 8 (length tpl)) then Some 64
                                         else None in
                                   (case x86-crc of
                                     Some dbits -> lower-crc32c-sem lhs ret-w dbits va vb binds ub g2 ret
                                     None -> case arm-crc of
                                       Some dbits -> lower-crc32c-sem lhs ret-w dbits va vb binds ub g2 ret
-                                      None -> Err (string-concat-all ["inline `asm` call `", tpl, "` requires an ISA semantics plugin"]))
+                                      None -> Err (concat-all ["inline `asm` call `", tpl, "` requires an ISA semantics plugin"]))
                                 other -> Err "unsupported crypto inline `asm` return type"))
                 other -> Err "unsupported crypto inline `asm` operand types"))
         other -> Err "inline `asm` call requires an ISA semantics plugin")
     other -> Err "inline `asm` call requires an ISA semantics plugin"
 
-lower-ir-lines: List String -> LlvmEnv -> Result String LlvmEnv
+lower-ir-lines: list/List String -> LlvmEnv -> Result String LlvmEnv
 lower-ir-lines lines env = case lines of
-  Nil -> Ok env
-  Cons line rest ->
+  list/Nil -> Ok env
+  list/Cons line rest ->
     let step = if string-contains " asm " (strip-ir-comment line) then
                  lower-crypto-asm-line line env
                else lower-ir-line (ir-words line) env in
@@ -1129,46 +1131,46 @@ lower-ir-lines lines env = case lines of
 is-cfg-line: String -> Bool
 is-cfg-line line =
   let t = strip-ir-comment line in
-  if string-length t == 0 then False
+  if length t == 0 then False
   else if string-ends-with ":" t then True
   else case ir-words t of
-    Cons w rest -> w == "br" || elem "phi" rest
-    Nil -> False
+    list/Cons w rest -> w == "br" || elem "phi" rest
+    list/Nil -> False
 
-has-cfg-lines: List String -> Bool
+has-cfg-lines: list/List String -> Bool
 has-cfg-lines lines = any is-cfg-line lines
 
 is-label-line: String -> Option String
 is-label-line line =
   let t = strip-ir-comment line in
-  if string-length t > 1 && string-ends-with ":" t && not (string-contains " " t) then
-    Some (string-slice t 0 (saturating-sub (string-length t) 1))
+  if length t > 1 && string-ends-with ":" t && not (string-contains " " t) then
+    Some (slice t 0 (saturating-sub (length t) 1))
   else None
 
-split-ir-blocks: List String -> String -> List String -> Bool -> List (String, List String)
+split-ir-blocks: list/List String -> String -> list/List String -> Bool -> list/List (String, list/List String)
 split-ir-blocks lines cur-lbl cur-acc started = case lines of
-  Nil ->
-    if started || (case cur-acc of Nil -> False; other -> True) then
-      Cons (cur-lbl, reverse cur-acc) Nil
-    else Nil
-  Cons raw rest ->
+  list/Nil ->
+    if started || (case cur-acc of list/Nil -> False; other -> True) then
+      list/Cons (cur-lbl, reverse cur-acc) list/Nil
+    else list/Nil
+  list/Cons raw rest ->
     let t = strip-ir-comment raw in
-    if string-length t == 0 then split-ir-blocks rest cur-lbl cur-acc started
+    if length t == 0 then split-ir-blocks rest cur-lbl cur-acc started
     else case is-label-line t of
       Some next-lbl ->
-        if started || (case cur-acc of Nil -> False; other -> True) then
-          Cons (cur-lbl, reverse cur-acc) (split-ir-blocks rest next-lbl Nil True)
-        else split-ir-blocks rest next-lbl Nil True
-      None -> split-ir-blocks rest cur-lbl (Cons t cur-acc) True
+        if started || (case cur-acc of list/Nil -> False; other -> True) then
+          list/Cons (cur-lbl, reverse cur-acc) (split-ir-blocks rest next-lbl list/Nil True)
+        else split-ir-blocks rest next-lbl list/Nil True
+      None -> split-ir-blocks rest cur-lbl (list/Cons t cur-acc) True
 
-lookup-block-idx: String -> List (String, List String) -> Nat -> Option Nat
-lookup-block-idx lbl blocks idx = map-option (\i -> i + idx) (find-index (\(blbl, blines) -> lbl == blbl) blocks)
+lookup-block-idx: String -> list/List (String, list/List String) -> Nat -> Option Nat
+lookup-block-idx lbl blocks idx = option/map (\i -> i + idx) (find-index (\(blbl, blines) -> lbl == blbl) blocks)
 
 strip-percent: String -> String
 strip-percent s =
-  if string-starts-with "%" s && string-length s > 1 then string-slice s 1 (string-length s)
+  if string-starts-with "%" s && length s > 1 then slice s 1 (length s)
   else s
 
-lookup-nat-str: String -> List (String, Nat) -> Option Nat
+lookup-nat-str: String -> list/List (String, Nat) -> Option Nat
 lookup-nat-str k xs = lookup k xs
 

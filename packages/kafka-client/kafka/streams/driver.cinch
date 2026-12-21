@@ -1,16 +1,18 @@
 -- | Kafka Streams execution engine: in-process `TopologyTestDriver` for
 -- deterministic testing and live `run-streams-poll-cycle` bridging Consumer & Producer.
 
+import data/list as list
+import data/string as string
 import data/bool
 import data/bytes
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/mutable/var
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import kafka/common
 import kafka/errors
 import kafka/serde
@@ -61,7 +63,7 @@ driver-recovery-state drv = case drv of
 without-outputs: RuntimeState -> RuntimeState
 without-outputs rt = RuntimeState {
   kv-stores = rt.kv-stores, window-stores = rt.window-stores,
-  outputs = Nil, wall-clock-ms = rt.wall-clock-ms
+  outputs = list/Nil, wall-clock-ms = rt.wall-clock-ms
 }
 
 -- | Acknowledge delivery of all pending outputs and capture an atomic local
@@ -136,28 +138,28 @@ driver-from-checkpoint b checkpoint = case checkpoint of
           Err e -> Err e
           Ok _ -> Ok drv
 
-str-in: String -> List String -> Bool
+str-in: String -> list/List String -> Bool
 str-in s xs = case xs of
-  Nil -> False
-  Cons x rest -> if eq-i64 (string-compare s x) 0 then True else str-in s rest
+  list/Nil -> False
+  list/Cons x rest -> if eq-i64 (string/compare s x) 0 then True else str-in s rest
 
-children-of: String -> List NodeAction -> List NodeAction
+children-of: String -> list/List NodeAction -> list/List NodeAction
 children-of pid actions = case actions of
-  Nil -> Nil
-  Cons a rest ->
-    if str-in pid a.parents then Cons a (children-of pid rest)
+  list/Nil -> list/Nil
+  list/Cons a rest ->
+    if str-in pid a.parents then list/Cons a (children-of pid rest)
     else children-of pid rest
 
-sources-for: String -> List NodeAction -> List NodeAction
+sources-for: String -> list/List NodeAction -> list/List NodeAction
 sources-for topic actions = case actions of
-  Nil -> Nil
-  Cons a rest ->
+  list/Nil -> list/Nil
+  list/Cons a rest ->
     case a.source-topic of
-      Some t -> if eq-i64 (string-compare t topic) 0 then Cons a (sources-for topic rest) else sources-for topic rest
+      Some t -> if eq-i64 (string/compare t topic) 0 then list/Cons a (sources-for topic rest) else sources-for topic rest
       None -> sources-for topic rest
 
 -- | Recursively propagate a record through a node and all its downstream children.
-run-node: List NodeAction -> NodeAction -> RawStreamRecord -> RuntimeState -> Result String RuntimeState
+run-node: list/List NodeAction -> NodeAction -> RawStreamRecord -> RuntimeState -> Result String RuntimeState
 run-node all-actions node rec rt =
   case node.step rec rt of
     Err e -> Err e
@@ -165,18 +167,18 @@ run-node all-actions node rec rt =
       let kids = children-of node.node-id all-actions in
       propagate-records all-actions kids emitted rt1
 
-propagate-records: List NodeAction -> List NodeAction -> List RawStreamRecord -> RuntimeState -> Result String RuntimeState
+propagate-records: list/List NodeAction -> list/List NodeAction -> list/List RawStreamRecord -> RuntimeState -> Result String RuntimeState
 propagate-records all-actions kids recs rt = case recs of
-  Nil -> Ok rt
-  Cons r rest ->
+  list/Nil -> Ok rt
+  list/Cons r rest ->
     case run-nodes-on-record all-actions kids r rt of
       Err e -> Err e
       Ok rt1 -> propagate-records all-actions kids rest rt1
 
-run-nodes-on-record: List NodeAction -> List NodeAction -> RawStreamRecord -> RuntimeState -> Result String RuntimeState
+run-nodes-on-record: list/List NodeAction -> list/List NodeAction -> RawStreamRecord -> RuntimeState -> Result String RuntimeState
 run-nodes-on-record all-actions nodes rec rt = case nodes of
-  Nil -> Ok rt
-  Cons n rest ->
+  list/Nil -> Ok rt
+  list/Cons n rest ->
     case run-node all-actions n rec rt of
       Err e -> Err e
       Ok rt1 -> run-nodes-on-record all-actions rest rec rt1
@@ -197,7 +199,7 @@ driver-pipe-input drv topic key-opt val-opt ts = case drv of
         rt <- var-read rt-var
         let rec = RawStreamRecord {
           topic = topic, partition = 0, offset = 0, timestamp = ts,
-          key = key-opt, val = val-opt, headers = Nil
+          key = key-opt, val = val-opt, headers = list/Nil
         }
         case execute-stream-record g rec rt of
           Err e -> Err e
@@ -212,16 +214,16 @@ driver-pipe-typed drv top k-opt v ts =
   let vb = Some (serde-serialize top.val-serde v) in
   driver-pipe-input drv top.name kb vb ts
 
-driver-read-output: forall (r: Region). TopologyTestDriver r -> String -> [Mut r] List RawStreamRecord
+driver-read-output: forall (r: Region). TopologyTestDriver r -> String -> [Mut r] list/List RawStreamRecord
 driver-read-output drv topic = case drv of
   MkTestDriver _ rt-var _ _ -> do
     rt <- var-read rt-var
     runtime-read-output rt topic
 
-decode-typed-outputs: forall k v. Topic k v -> List RawStreamRecord -> Result String (List (Option k, v, I64))
+decode-typed-outputs: forall k v. Topic k v -> list/List RawStreamRecord -> Result String (list/List (Option k, v, I64))
 decode-typed-outputs top xs = case xs of
-  Nil -> Ok Nil
-  Cons r rest ->
+  list/Nil -> Ok list/Nil
+  list/Cons r rest ->
     let k-res = (case r.key of
       None -> Ok None
       Some kb -> case serde-deserialize top.key-serde kb of
@@ -238,9 +240,9 @@ decode-typed-outputs top xs = case xs of
               Ok v ->
                 case decode-typed-outputs top rest of
                   Err e -> Err e
-                  Ok more -> Ok (Cons (k-opt, v, r.timestamp) more)
+                  Ok more -> Ok (list/Cons (k-opt, v, r.timestamp) more)
 
-driver-read-output-typed: forall (r: Region) k v. TopologyTestDriver r -> Topic k v -> [Mut r] Result String (List (Option k, v, I64))
+driver-read-output-typed: forall (r: Region) k v. TopologyTestDriver r -> Topic k v -> [Mut r] Result String (list/List (Option k, v, I64))
 driver-read-output-typed drv top =
   decode-typed-outputs top (driver-read-output drv top.name)
 
@@ -250,7 +252,7 @@ driver-get-kv-store drv sname k = case drv of
     rt <- var-read rt-var
     runtime-lookup-kv rt sname k
 
-driver-get-window-store: forall (r: Region). TopologyTestDriver r -> String -> Bytes -> I64 -> I64 -> [Mut r] List (Window, Bytes)
+driver-get-window-store: forall (r: Region). TopologyTestDriver r -> String -> Bytes -> I64 -> I64 -> [Mut r] list/List (Window, Bytes)
 driver-get-window-store drv sname k from-ms to-ms = case drv of
   MkTestDriver _ rt-var _ _ -> do
     rt <- var-read rt-var
@@ -271,26 +273,26 @@ driver-advance-wall-clock drv delta-ms = case drv of
 -- Live Streams bridge: poll Consumer -> run Topology -> produce to output topics
 -- ---------------------------------------------------------------------------
 
-feed-consumer-records: forall (r: Region). TopologyTestDriver r -> List ConsumerRecord -> Nat -> [Mut r] Result KafkaError Nat
+feed-consumer-records: forall (r: Region). TopologyTestDriver r -> list/List ConsumerRecord -> Nat -> [Mut r] Result KafkaError Nat
 feed-consumer-records drv crs count = case crs of
-  Nil -> Ok count
-  Cons cr rest ->
+  list/Nil -> Ok count
+  list/Cons cr rest ->
     case driver-pipe-input drv cr.topic cr.key cr.val cr.timestamp of
       Err msg -> Err (mk-kafka-error SerializationError msg)
       Ok _ -> feed-consumer-records drv rest (count + 1)
 
-produce-topic-records: forall (r: Region). Producer r -> List RawStreamRecord -> [IO, Mut r, Cancel r] Result KafkaError Unit
+produce-topic-records: forall (r: Region). Producer r -> list/List RawStreamRecord -> [IO, Mut r, Cancel r] Result KafkaError Unit
 produce-topic-records prod recs = case recs of
-  Nil -> Ok ()
-  Cons r rest ->
+  list/Nil -> Ok ()
+  list/Cons r rest ->
     case producer-send prod r.topic r.key r.val r.headers of
       Err e -> Err e
       Ok _ -> produce-topic-records prod rest
 
-flush-driver-outputs: forall (r: Region). Producer r -> List TopicBuffer -> [IO, Mut r, Cancel r] Result KafkaError Unit
+flush-driver-outputs: forall (r: Region). Producer r -> list/List TopicBuffer -> [IO, Mut r, Cancel r] Result KafkaError Unit
 flush-driver-outputs prod bufs = case bufs of
-  Nil -> Ok ()
-  Cons tb rest ->
+  list/Nil -> Ok ()
+  list/Cons tb rest ->
     case produce-topic-records prod tb.records of
       Err e -> Err e
       Ok _ -> flush-driver-outputs prod rest

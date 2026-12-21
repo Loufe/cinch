@@ -1,4 +1,5 @@
 -- | Fresh observations, immutable retained handles, bounded reservations and explicit nested flush-through controls.
+import data/nat as nat
 import effect/buffered
 import effect/buffered/internal/cell as Cell
 import effect/buffered/core
@@ -13,20 +14,20 @@ import data/bytes/build
 import data/char
 import data/int
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 
 -- | Compare arbitrary owned bytes without interpreting malformed UTF-8 as text.
 same: Bytes -> Bytes -> Bool
-same first second = eq-i64 (bytes-compare first second) 0
+same first second = eq-i64 (compare first second) 0
 
 -- | Snapshot a checked byte interval into independently mutable storage.
 part: Bytes -> Nat -> Nat -> Bytes
-part input at count = if at + count <= bytes-len input then
-  let output = bytes-new count in let copied = bytes-copy-range output input 0 at count in output
-  else bytes-new 0
+part input at count = if at + count <= len input then
+  let output = new count in let copied = copy-range output input 0 at count in output
+  else new 0
 
 -- | Produce a plain source whose authoritative cursor lives in its returned continuation.
 source: forall r. (io: Io r) => Bytes -> Nat -> Nat -> BufferSource
@@ -34,16 +35,16 @@ source input at chunk = buffer-source (\wanted -> source-read input at chunk wan
 
 -- | Return bounded fragments and report ordinary end-of-input only after all source bytes have been delivered.
 source-read: forall r. (io: Io r) => Bytes -> Nat -> Nat -> U64 -> [IO] (ReadEvent, BufferSource)
-source-read input at chunk wanted = if at < bytes-len input then
-  let remaining = bytes-len input - at in
+source-read input at chunk wanted = if at < len input then
+  let remaining = len input - at in
   let w-nat = case checked-u64-to-i64 wanted of
-        Some w-i -> if 0 <= w-i then nat-from-i64 w-i else 0
+        Some w-i -> if 0 <= w-i then nat/from-i64 w-i else 0
         None -> remaining in
   let limited = if remaining < w-nat then remaining else w-nat in
   let count = if chunk > 0 && chunk < limited then chunk else limited in
   let output = part input at count in
-  (ReadEvent (bytes-len-i64 output) output None, source input (at + count) chunk)
-  else (ReadEvent 0 (bytes-new 0) (Some BufferEnd), source input at chunk)
+  (ReadEvent (len-i64 output) output None, source input (at + count) chunk)
+  else (ReadEvent 0 (new 0) (Some BufferEnd), source input at chunk)
 
 -- | Count actual source callbacks without changing their authoritative continuation behavior.
 counted-source: forall r. (io: Io r) => BufferSource -> Cell/IoCell r Nat -> BufferSource
@@ -56,10 +57,10 @@ sink output at = buffer-sink (\input -> sink-write output at input)
 
 -- | Copy a complete offer into the current transport cursor and return the exact advanced sink.
 sink-write: forall r. (io: Io r) => Bytes -> Nat -> Bytes -> [IO] (WriteEvent, BufferSink)
-sink-write output at input = let count = bytes-len input in
-  if at + count <= bytes-len output then
-    let copied = bytes-copy-range output input at 0 count in
-    (WriteEvent (bytes-len-i64 input) None, sink output (at + count))
+sink-write output at input = let count = len input in
+  if at + count <= len output then
+    let copied = copy-range output input at 0 count in
+    (WriteEvent (len-i64 input) None, sink output (at + count))
   else (WriteEvent 0 (Some (BufferCustomError "fixture output capacity")), sink output at)
 
 -- | Refuse after one confirmed byte, returning the sink's advanced continuation with the failure.
@@ -68,8 +69,8 @@ partial-sink output at = buffer-sink (\input -> partial-write output at input)
 
 -- | Preserve the accepted prefix and original failure without consuming the offered suffix.
 partial-write: forall r. (io: Io r) => Bytes -> Nat -> Bytes -> [IO] (WriteEvent, BufferSink)
-partial-write output at input = if at < bytes-len output && bytes-len input > 0 then
-  let copied = bytes-copy-range output input at 0 1 in
+partial-write output at input = if at < len output && len input > 0 then
+  let copied = copy-range output input at 0 1 in
   (WriteEvent 1 (Some (BufferCustomError "partial-once")), sink output (at + 1))
   else (WriteEvent 0 (Some (BufferCustomError "partial-once")), sink output at)
 
@@ -83,26 +84,26 @@ byte-is event expected = case event of Ok value -> eq-u8 value expected; other -
 
 -- | A peek's mutation and a source's later mutation cannot change already buffered unread bytes.
 reader-observations: forall r. (io: Io r) => [IO] Bool
-reader-observations unit = let input = string-to-bytes "A\nB" in
+reader-observations unit = let input = to-bytes "A\nB" in
   let original = buffered-reader-sized 16 (source input 0 0) in
   case buffered-peek original 1 of
     (ReadEvent count observed None, next) ->
-      if 0 < bytes-len observed && 1 < bytes-len input then
-        let changed = bytes-set observed 0 88 in let mutated = bytes-set input 1 90 in
+      if 0 < len observed && 1 < len input then
+        let changed = set observed 0 88 in let mutated = set input 1 90 in
         case buffered-read-byte next of
           (byte, after) -> case buffered-read-line after of
-            (LineEvent line prefix None, final) -> byte-is byte 65 && bytes-len line == 0 && not prefix && eq-u64 (buffered-reader-buffered original) 0 && eq-u64 (buffered-reader-buffered final) 1
+            (LineEvent line prefix None, final) -> byte-is byte 65 && len line == 0 && not prefix && eq-u64 (buffered-reader-buffered original) 0 && eq-u64 (buffered-reader-buffered final) 1
             other -> False
       else False
     other -> False
 
 -- | A direct read retains the actual last byte independently of the caller's subsequently mutable result buffer.
 direct-unread: forall r. (io: Io r) => [IO] Bool
-direct-unread unit = let reader = buffered-reader-sized 16 (source (string-to-bytes "ABCD") 0 0) in
+direct-unread unit = let reader = buffered-reader-sized 16 (source (to-bytes "ABCD") 0 0) in
   case buffered-read reader 40 of
     (ReadEvent count observed None, next) ->
-      if eq-i64 count 4 && 3 < bytes-len observed then
-        let changed = bytes-set observed 3 88 in
+      if eq-i64 count 4 && 3 < len observed then
+        let changed = set observed 3 88 in
         case buffered-unread-byte next of
           (Ok restored, after) -> case buffered-read-byte after of (value, final) -> byte-is value 68
           other -> False
@@ -111,14 +112,14 @@ direct-unread unit = let reader = buffered-reader-sized 16 (source (string-to-by
 
 -- | A zero read and nonpositive discard preserve rune rewind permission without moving the underlying stream.
 rune-history: forall r. (io: Io r) => [IO] Bool
-rune-history unit = let reader = buffered-reader-sized 16 (source (string-to-bytes "éX") 0 1) in
+rune-history unit = let reader = buffered-reader-sized 16 (source (to-bytes "éX") 0 1) in
   case buffered-read-rune reader of
     (Ok (value, width), next) -> case buffered-read next 0 of
       (ReadEvent count payload None, after-zero) -> case buffered-discard after-zero (-1) of
         (CountEvent ignored (Some (BufferNegativeCount negative)), after-negative) -> case buffered-discard after-negative 0 of
           (CountEvent discarded None, after-empty) -> case buffered-unread-rune after-empty of
             (Ok restored, rewound) -> case buffered-read-rune rewound of
-              (Ok (again, again-width), final) -> char-code value == 233 && eq-u64 width 2 && eq-i64 count 0 && eq-u64 discarded 0 && eq-char value again && eq-u64 again-width 2
+              (Ok (again, again-width), final) -> code value == 233 && eq-u64 width 2 && eq-i64 count 0 && eq-u64 discarded 0 && eq value again && eq-u64 again-width 2
               other -> False
             other -> False
           other -> False
@@ -129,35 +130,35 @@ rune-history unit = let reader = buffered-reader-sized 16 (source (string-to-byt
 -- | Check invalid destination intervals before reading or mutation, then copy exactly the accepted valid interval.
 read-into-bounds: forall r. (io: Io r) => [IO] Bool
 read-into-bounds unit = let calls = Cell/cell-new (0: Nat) in
-  let initial = buffered-reader-sized 16 (counted-source (source (string-to-bytes "ABC") 0 0) calls) in
-  let output = string-to-bytes "zzzzz" in
+  let initial = buffered-reader-sized 16 (counted-source (source (to-bytes "ABC") 0 0) calls) in
+  let output = to-bytes "zzzzz" in
   case buffered-read-into initial output 18446744073709551615 1 of
     (CountEvent 0 (Some failure), untouched) ->
-      if same output (string-to-bytes "zzzzz") && eq-u64 (buffered-reader-buffered untouched) 0 && Cell/cell-read calls == 0 then
+      if same output (to-bytes "zzzzz") && eq-u64 (buffered-reader-buffered untouched) 0 && Cell/cell-read calls == 0 then
         case buffered-read-into untouched output 1 3 of
-          (CountEvent 3 None, next) -> same output (string-to-bytes "zABCz") && eq-u64 (buffered-reader-buffered next) 0 && Cell/cell-read calls == 1
+          (CountEvent 3 None, next) -> same output (to-bytes "zABCz") && eq-u64 (buffered-reader-buffered next) 0 && Cell/cell-read calls == 1
           other -> False
       else False
     other -> False
 
 -- | Buffered inputs and reservation observations remain independent of caller mutation and prior writer handles.
 writer-observations: forall r. (io: Io r) => [IO] Bool
-writer-observations unit = let output = bytes-new 6 in let input = string-to-bytes "AB" in
+writer-observations unit = let output = new 6 in let input = to-bytes "AB" in
   let original = buffered-writer-sized 8 (sink output 0) in
   case buffered-write original input of
     (event, pending) ->
-      if 0 < bytes-len input then
-        let changed = bytes-set input 0 88 in
-        let reservation = buffered-writer-space pending in let raw = string-to-bytes "CD" in
+      if 0 < len input then
+        let changed = set input 0 88 in
+        let reservation = buffered-writer-space pending in let raw = to-bytes "CD" in
         case buffer-space-append reservation raw of
           Err failure -> False
           Ok appended -> let exposed = buffer-space-bytes appended in
-            if 0 < bytes-len exposed && 0 < bytes-len raw then
-              let altered = bytes-set exposed 0 89 in let mutated = bytes-set raw 0 90 in
-              case buffered-write pending (string-to-bytes "EF") of
+            if 0 < len exposed && 0 < len raw then
+              let altered = set exposed 0 89 in let mutated = set raw 0 90 in
+              case buffered-write pending (to-bytes "EF") of
                 (middle, advanced) -> case buffered-write-space advanced appended of
                   (last, final) -> case buffered-flush final of
-                    (None, flushed) -> written event 2 && written middle 2 && written last 2 && same output (string-to-bytes "ABEFCD") && eq-u64 (buffered-writer-buffered original) 0 && eq-u64 (buffered-writer-buffered pending) 2 && same (buffer-space-bytes appended) (string-to-bytes "CD")
+                    (None, flushed) -> written event 2 && written middle 2 && written last 2 && same output (to-bytes "ABEFCD") && eq-u64 (buffered-writer-buffered original) 0 && eq-u64 (buffered-writer-buffered pending) 2 && same (buffer-space-bytes appended) (to-bytes "CD")
                     other -> False
             else False
       else False
@@ -165,15 +166,15 @@ writer-observations unit = let output = bytes-new 6 in let input = string-to-byt
 
 -- | Bounded append refuses overflow while explicit growth preserves all earlier reservation observations.
 reservation-bounds: forall r. (io: Io r) => [IO] Bool
-reservation-bounds unit = let writer = buffered-writer-sized 2 (sink (bytes-new 0) 0) in
-  let original = buffered-writer-space writer in let input = string-to-bytes "ABC" in
+reservation-bounds unit = let writer = buffered-writer-sized 2 (sink (new 0) 0) in
+  let original = buffered-writer-space writer in let input = to-bytes "ABC" in
   case buffer-space-append original input of
     Err (BufferFull capacity requested) ->
       let grown = buffer-space-reserve original 3 in
       case buffer-space-append grown input of
         Ok appended -> let exported = buffer-space-bytes appended in
-          if 0 < bytes-len exported then
-            let changed = bytes-set exported 0 88 in
+          if 0 < len exported then
+            let changed = set exported 0 88 in
             eq-u64 capacity 2 && eq-u64 requested 3 && eq-u64 (buffer-space-length original) 0 && eq-u64 (buffer-space-capacity original) 2
               && eq-u64 (buffer-space-length appended) 3 && same (buffer-space-bytes appended) input
           else False
@@ -182,17 +183,17 @@ reservation-bounds unit = let writer = buffered-writer-sized 2 (sink (bytes-new 
 
 -- | Nested single-layer flush leaves inner bytes pending; explicit flush-through drains their advanced sink exactly once.
 nested-finish: forall r. (io: Io r) => [IO] Bool
-nested-finish unit = let output = bytes-new 6 in let inner = buffered-writer-sized 8 (sink output 0) in
+nested-finish unit = let output = new 6 in let inner = buffered-writer-sized 8 (sink output 0) in
   let outer = buffered-writer-rebuffer 16 inner in
-  case buffered-write outer (string-to-bytes "AB") of
+  case buffered-write outer (to-bytes "AB") of
     (event, pending) -> case buffered-flush pending of
-      (None, advanced) -> let not-yet = same output (bytes-new 6) in
+      (None, advanced) -> let not-yet = same output (new 6) in
         case buffered-flush-through advanced of
-          (None, drained) -> case buffered-write drained (string-to-bytes "CD") of
+          (None, drained) -> case buffered-write drained (to-bytes "CD") of
             (second, next) -> case buffered-writer-finish next of
-              (None, transport) -> case buffer-sink-write-text transport (string-to-bytes "EF") of
+              (None, transport) -> case buffer-sink-write-text transport (to-bytes "EF") of
                 (Some last, after-text) -> case buffer-sink-flush after-text of
-                  (Some None, final) -> written event 2 && written second 2 && written last 2 && not-yet && same output (string-to-bytes "ABCDEF") && eq-u64 (buffered-writer-buffered inner) 0 && eq-u64 (buffered-writer-buffered outer) 0
+                  (Some None, final) -> written event 2 && written second 2 && written last 2 && not-yet && same output (to-bytes "ABCDEF") && eq-u64 (buffered-writer-buffered inner) 0 && eq-u64 (buffered-writer-buffered outer) 0
                   other -> False
                 other -> False
               other -> False
@@ -202,16 +203,16 @@ nested-finish unit = let output = bytes-new 6 in let inner = buffered-writer-siz
 
 -- | A nested partial failure confirms one byte, retains the original error and never retries after sticky failure.
 nested-failure: forall r. (io: Io r) => [IO] Bool
-nested-failure unit = let output = bytes-new 2 in let inner = buffered-writer-sized 8 (partial-sink output 0) in
+nested-failure unit = let output = new 2 in let inner = buffered-writer-sized 8 (partial-sink output 0) in
   let outer = buffered-writer-rebuffer 16 inner in
-  case buffered-write outer (string-to-bytes "AB") of
+  case buffered-write outer (to-bytes "AB") of
     (event, pending) -> case buffered-flush-through pending of
-      (Some (BufferCustomError message), failed) -> case buffered-write failed (string-to-bytes "C") of
+      (Some (BufferCustomError message), failed) -> case buffered-write failed (to-bytes "C") of
         (WriteEvent 0 (Some (BufferCustomError repeated)), still-failed) ->
           let reset = buffered-writer-reset still-failed (sink output 1) in
-          case buffered-write reset (string-to-bytes "D") of
+          case buffered-write reset (to-bytes "D") of
             (last, advanced) -> case buffered-flush-through advanced of
-              (None, final) -> message == "partial-once" && repeated == message && same output (string-to-bytes "AD") && written last 1 && eq-u64 (buffered-writer-buffered inner) 0
+              (None, final) -> message == "partial-once" && repeated == message && same output (to-bytes "AD") && written last 1 && eq-u64 (buffered-writer-buffered inner) 0
               other -> False
         other -> False
       other -> False
@@ -219,47 +220,47 @@ nested-failure unit = let output = bytes-new 2 in let inner = buffered-writer-si
 
 -- | A final token wins over invalid advance, snapshots callback storage and preserves configuration refusal after scanning starts.
 scanner-ownership: forall r. (io: Io r) => [IO] Bool
-scanner-ownership unit = let input = string-to-bytes "X" in let held = string-to-bytes "AB" in
+scanner-ownership unit = let input = to-bytes "X" in let held = to-bytes "AB" in
   let calls = Cell/cell-new (0: Nat) in let initial = scanner (counted-source (source input 0 0) calls) in
   case scanner-split initial (scan-split (\payload terminal -> ScanStep (-99) (Some held) (Some ScanFinalToken))) of
     Err failure -> False
     Ok configured -> case scanner-next configured of
       (more, next) ->
-        if 0 < bytes-len held then
-          let changed = bytes-set held 0 88 in let exported = scanner-bytes next in
-          if 0 < bytes-len exported then
-            let mutated = bytes-set exported 0 89 in
+        if 0 < len held then
+          let changed = set held 0 88 in let exported = scanner-bytes next in
+          if 0 < len exported then
+            let mutated = set exported 0 89 in
             let late = case scanner-buffer-size next 1 1 of Err (ScanStarted operation) -> True; other -> False in
             let forbidden = case scanner-split next (scan-split scan-bytes) of Err (ScanStarted operation) -> True; other -> False in
             case scanner-next next of
-              (again, final) -> more && not again && late && forbidden && same (scanner-bytes next) (string-to-bytes "AB") && same input (string-to-bytes "X") && Cell/cell-read calls == 1
+              (again, final) -> more && not again && late && forbidden && same (scanner-bytes next) (to-bytes "AB") && same input (to-bytes "X") && Cell/cell-read calls == 1
           else False
         else False
 
 -- | Deliberately mutate a callback input snapshot, then observe the next callback's still-unmodified private source prefix.
 mutation-split: Bytes -> Bytes -> Bool -> ScanStep
-mutation-split marker input terminal = if 0 < bytes-len marker && 0 < bytes-len input then
-  if bytes-get marker 0 == 0 then
-    let marked = bytes-set marker 0 1 in let changed = bytes-set input 0 255 in
-    ScanStep 0 (Some (string-to-bytes "first")) None
-  else if bytes-get input 0 == 88 then ScanStep 1 (Some (string-to-bytes "second")) (Some ScanFinalToken)
-  else ScanStep 1 (Some (string-to-bytes "corrupt")) (Some ScanFinalToken)
+mutation-split marker input terminal = if 0 < len marker && 0 < len input then
+  if get marker 0 == 0 then
+    let marked = set marker 0 1 in let changed = set input 0 255 in
+    ScanStep 0 (Some (to-bytes "first")) None
+  else if get input 0 == 88 then ScanStep 1 (Some (to-bytes "second")) (Some ScanFinalToken)
+  else ScanStep 1 (Some (to-bytes "corrupt")) (Some ScanFinalToken)
   else ScanStep 0 None (Some ScanFinalToken)
 
 -- | Callback mutation cannot change the scanner's private buffer, even when its first token leaves the input unconsumed.
 scanner-callback-isolation: forall r. (io: Io r) => [IO] Bool
-scanner-callback-isolation unit = let marker = bytes-new 1 in
-  let initial = scanner (source (string-to-bytes "X") 0 0) in
+scanner-callback-isolation unit = let marker = new 1 in
+  let initial = scanner (source (to-bytes "X") 0 0) in
   case scanner-split initial (scan-split (mutation-split marker)) of
     Err failure -> False
     Ok configured -> case scanner-next configured of
       (first, next) -> case scanner-next next of
-        (second, final) -> first && second && same (scanner-bytes next) (string-to-bytes "first") && same (scanner-bytes final) (string-to-bytes "second")
+        (second, final) -> first && second && same (scanner-bytes next) (to-bytes "first") && same (scanner-bytes final) (to-bytes "second")
 
 -- | Updating one paired component preserves the other component's unread bytes or pending output independently.
 paired-components: forall r. (io: Io r) => [IO] Bool
-paired-components unit = let output = bytes-new 1 in
-  let reader = buffered-reader-sized 16 (source (string-to-bytes "AB") 0 0) in
+paired-components unit = let output = new 1 in
+  let reader = buffered-reader-sized 16 (source (to-bytes "AB") 0 0) in
   let writer = buffered-writer-sized 16 (sink output 0) in
   let pair = buffered-read-writer reader writer in
   case buffered-read-byte (buffered-read-writer-reader pair) of
@@ -273,7 +274,7 @@ paired-components unit = let output = bytes-new 1 in
             case buffered-flush (buffered-read-writer-writer ready) of
               (None, flushed) ->
                 let final = buffered-read-writer-with-writer ready flushed in
-                if 0 < bytes-len output then snapshots && byte-is first 65 && byte-is second 66 && bytes-get output 0 == 88 && eq-u64 (buffered-reader-buffered (buffered-read-writer-reader final)) 0 && eq-u64 (buffered-writer-buffered (buffered-read-writer-writer final)) 0 else False
+                if 0 < len output then snapshots && byte-is first 65 && byte-is second 66 && get output 0 == 88 && eq-u64 (buffered-reader-buffered (buffered-read-writer-reader final)) 0 && eq-u64 (buffered-writer-buffered (buffered-read-writer-writer final)) 0 else False
               other -> False
       other -> False
 

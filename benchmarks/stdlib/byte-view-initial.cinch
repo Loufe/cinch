@@ -9,8 +9,8 @@ import data/bytes/utf8 as Utf8
 import data/bool
 import data/machine
 import data/nat
-import data/option
-import data/result
+import data/option hiding (from-list)
+import data/result hiding (from, map)
 
 export ByteView, ByteViewError, ByteViewReversedRange, ByteViewPastEnd, ByteViewShortDestination
 export bytes-view, bytes-view-range, byte-view-slice, byte-view-length, byte-view-is-empty
@@ -29,7 +29,7 @@ export byte-view-cut-pattern, byte-view-cut-last-pattern, byte-view-cut-prefix-p
 -- | An opaque fixed range whose endpoint refinements preserve the owner's bounds.
 data ByteView
   -- | Retain the complete fixed owner and an ordered pair of bounded endpoints.
-  | View: (raw: Bytes) -> (start: Nat) -> { end: Nat | start <= end && end <= bytes-len raw } -> ByteView
+  | View: (raw: Bytes) -> (start: Nat) -> { end: Nat | start <= end && end <= len raw } -> ByteView
 
 -- | A refused view range or complete-copy destination; refusals never mutate storage.
 data ByteViewError
@@ -42,12 +42,12 @@ data ByteViewError
 
 -- | Retain the whole fixed mutable buffer without copying its contents.
 bytes-view: Bytes -> ByteView
-bytes-view raw = View raw 0 (bytes-len raw)
+bytes-view raw = View raw 0 (len raw)
 
 -- | Retain an explicitly checked half-open owner range, including empty ranges at the end.
 bytes-view-range: Bytes -> Nat -> Nat -> Result ByteViewError ByteView
 bytes-view-range raw start end = if start > end then Err (ByteViewReversedRange start end)
-  else if end > bytes-len raw then Err (ByteViewPastEnd end (bytes-len raw))
+  else if end > len raw then Err (ByteViewPastEnd end (len raw))
   else Ok (View raw start end)
 
 -- | Count logical bytes in a view without copying or releasing its retained owner.
@@ -71,21 +71,21 @@ byte-view-slice view begin finish = case view of
 byte-view-get: ByteView -> Nat -> Option U8
 byte-view-get view at = case view of
   View raw start end -> if at < end - start then
-    let absolute = start + at in Some (wrapping-i64-to-u8 (nat-to-i64 (bytes-get raw absolute)))
+    let absolute = start + at in Some (wrapping-i64-to-u8 (to-i64 (get raw absolute)))
     else None
 
 -- | Write one exact relative byte and report whether it fit; refusal leaves all aliases unchanged.
 byte-view-set: ByteView -> Nat -> U8 -> Bool
 byte-view-set view at value = case view of
   View raw start end -> if at < end - start then
-    let absolute = start + at in let written = bytes-set raw absolute (u8-to-nat value) in True
+    let absolute = start + at in let written = set raw absolute (u8-to-nat value) in True
     else False
 
 -- | Copy exactly the logical range into fresh mutable storage without retaining the source owner.
 byte-view-snapshot: ByteView -> Bytes
 byte-view-snapshot view = case view of
-  View raw start end -> let size = end - start in let out = bytes-new size in
-    let copied = bytes-copy-range out raw 0 start size in out
+  View raw start end -> let size = end - start in let out = new size in
+    let copied = copy-range out raw 0 start size in out
 
 -- | Clone a view into a new independent whole-buffer view, including empty ranges.
 byte-view-clone: ByteView -> ByteView
@@ -96,9 +96,9 @@ byte-view-clone view = bytes-view (byte-view-snapshot view)
 byte-view-copy-into: Bytes -> Nat -> ByteView -> Result ByteViewError Nat
 byte-view-copy-into destination at view = case view of
   View raw start end -> let size = end - start in
-    if at > bytes-len destination then Err (ByteViewShortDestination at size (bytes-len destination))
-    else if size > bytes-len destination - at then Err (ByteViewShortDestination at size (bytes-len destination))
-    else let copied = bytes-copy-range destination raw at start size in Ok size
+    if at > len destination then Err (ByteViewShortDestination at size (len destination))
+    else if size > len destination - at then Err (ByteViewShortDestination at size (len destination))
+    else let copied = copy-range destination raw at start size in Ok size
 
 -- | Retain up to the requested leading bytes, clamping the count to this view's length.
 byte-view-take: Nat -> ByteView -> ByteView
@@ -124,33 +124,33 @@ data BytePattern
 -- | Read an already initialized private failure entry through checked word access.
 prefix-entry: Bytes -> Nat -> Nat
 prefix-entry table index = let at = index * 8 in
-  if at + 8 <= bytes-len table then
+  if at + 8 <= len table then
     let word = bytes-read-le64 table at in let value = wrapping-u64-to-i64 word in
-    if 0 <= value then nat-from-i64 value else 0
+    if 0 <= value then from-i64 value else 0
   else 0
 
 -- | Store one bounded failure entry with ordinary checked byte stores in little-endian order.
 prefix-store: Bytes -> Nat -> Nat -> Unit
 prefix-store table index value = let at = index * 8 in
-  if at + 8 <= bytes-len table && value <= 9223372036854775807 then
-    bytes-write-le64 table at (wrapping-i64-to-u64 (nat-to-i64 value))
+  if at + 8 <= len table && value <= 9223372036854775807 then
+    bytes-write-le64 table at (wrapping-i64-to-u64 (to-i64 value))
   else ()
 
 -- | Follow already computed proper prefixes until the next needle byte can extend them.
 prefix-fallback: Bytes -> Bytes -> Nat -> InRange 0 255 Nat -> Nat
 prefix-fallback needle table matched byte =
-  if matched > 0 && matched < bytes-len needle then
-    if bytes-get needle matched == byte then matched else
+  if matched > 0 && matched < len needle then
+    if get needle matched == byte then matched else
       let previous = matched - 1 in let next = prefix-entry table previous in
       if next < matched then prefix-fallback needle table next byte else 0
   else 0
 
 -- | Build the proper-prefix table in linear time without recursive return frames.
 prefix-fill: Bytes -> Bytes -> Nat -> Nat -> Unit
-prefix-fill needle table at matched = if at < bytes-len needle then
-  let byte = bytes-get needle at in let fallback = prefix-fallback needle table matched byte in
-  let extended = ((if fallback < bytes-len needle then
-    if bytes-get needle fallback == byte then fallback + 1 else 0
+prefix-fill needle table at matched = if at < len needle then
+  let byte = get needle at in let fallback = prefix-fallback needle table matched byte in
+  let extended = ((if fallback < len needle then
+    if get needle fallback == byte then fallback + 1 else 0
     else 0): Nat) in
   let written = prefix-store table at extended in
   let next = at + 1 in prefix-fill needle table next extended
@@ -159,24 +159,24 @@ prefix-fill needle table at matched = if at < bytes-len needle then
 -- | Compile an independent needle snapshot and a reusable linear-search failure table.
 -- Caller mutation after compilation never changes this pattern or its later search results.
 bytes-compile-pattern: Bytes -> BytePattern
-bytes-compile-pattern input = let size = bytes-len input in let needle = bytes-new size in
-  let copied = bytes-copy-range needle input 0 0 size in
-  let table = bytes-new (size * 8) in let filled = prefix-fill needle table 1 0 in
+bytes-compile-pattern input = let size = len input in let needle = new size in
+  let copied = copy-range needle input 0 0 size in
+  let table = new (size * 8) in let filled = prefix-fill needle table 1 0 in
   Pattern needle table
 
 -- | Count exact needle bytes without exposing private snapshot storage.
 byte-pattern-length: BytePattern -> Nat
-byte-pattern-length pattern = case pattern of Pattern needle table -> bytes-len needle
+byte-pattern-length pattern = case pattern of Pattern needle table -> len needle
 
 -- | Copy the compiled needle into fresh caller-owned storage.
 byte-pattern-bytes: BytePattern -> Bytes
 byte-pattern-bytes pattern = case pattern of
-  Pattern needle table -> let size = bytes-len needle in let out = bytes-new size in
-    let copied = bytes-copy-range out needle 0 0 size in out
+  Pattern needle table -> let size = len needle in let out = new size in
+    let copied = copy-range out needle 0 0 size in out
 
 -- | Keep one backing owner alive until the complete private traversal has returned.
 hold-input: forall a. Bytes -> a -> a
-hold-input owner value = case bytes-len owner of _ -> value
+hold-input owner value = case len owner of _ -> value
 
 -- | Repeat one exact byte in every lane of a private packed word.
 prim repeated-byte: U8 -> U64
@@ -498,31 +498,31 @@ search-equal base at needle pos size = let left = offset-sub size pos in
 -- | Convert a private absolute match sentinel into an exact relative view offset.
 relative-match: I64 -> I64 -> Option Nat
 relative-match absolute start = if absolute >= start then
-  let offset = offset-sub absolute start in if 0 <= offset then Some (nat-from-i64 offset) else None
+  let offset = offset-sub absolute start in if 0 <= offset then Some (from-i64 offset) else None
   else None
 
 -- | Find the first compiled needle match relative to the view; an empty needle matches zero.
 byte-view-index-pattern: ByteView -> BytePattern -> Option Nat
 byte-view-index-pattern view pattern = case view of
   View raw start end -> case pattern of
-    Pattern needle table -> let size = bytes-len needle in
+    Pattern needle table -> let size = len needle in
       if size == 0 then Some 0 else if size > end - start then None else
-        let begin = nat-to-i64 start in let finish = nat-to-i64 end in
-        let first-byte = bytes-get needle 0 in let machine-byte = nat-to-i64 first-byte in
+        let begin = to-i64 start in let finish = to-i64 end in
+        let first-byte = get needle 0 in let machine-byte = to-i64 first-byte in
         let byte = wrapping-i64-to-u8 machine-byte in let repeated = repeated-byte byte in
-        let found = hold-input raw (hold-input needle (hold-input table (search-first (bytes-data raw) begin finish (bytes-data needle) (nat-to-i64 size) (bytes-data table) repeated 0))) in
+        let found = hold-input raw (hold-input needle (hold-input table (search-first (bytes-data raw) begin finish (bytes-data needle) (to-i64 size) (bytes-data table) repeated 0))) in
         relative-match found begin
 
 -- | Find the final compiled match, including overlaps; an empty needle matches the view end.
 byte-view-last-index-pattern: ByteView -> BytePattern -> Option Nat
 byte-view-last-index-pattern view pattern = case view of
   View raw start end -> case pattern of
-    Pattern needle table -> let size = bytes-len needle in
+    Pattern needle table -> let size = len needle in
       if size == 0 then Some (end - start) else if size > end - start then None else
-        let begin = nat-to-i64 start in let finish = nat-to-i64 end in
-        let first-byte = bytes-get needle 0 in let machine-byte = nat-to-i64 first-byte in
+        let begin = to-i64 start in let finish = to-i64 end in
+        let first-byte = get needle 0 in let machine-byte = to-i64 first-byte in
         let byte = wrapping-i64-to-u8 machine-byte in let repeated = repeated-byte byte in
-        let found = hold-input raw (hold-input needle (hold-input table (if size == 1 then last-byte-range (bytes-data raw) begin finish repeated else search-last (bytes-data raw) begin finish (bytes-data needle) (nat-to-i64 size) (bytes-data table) repeated 0 (-1)))) in
+        let found = hold-input raw (hold-input needle (hold-input table (if size == 1 then last-byte-range (bytes-data raw) begin finish repeated else search-last (bytes-data raw) begin finish (bytes-data needle) (to-i64 size) (bytes-data table) repeated 0 (-1)))) in
         relative-match found begin
 
 -- | Test whether a compiled needle occurs, including the empty needle in an empty view.
@@ -533,17 +533,17 @@ byte-view-contains-pattern view pattern = case byte-view-index-pattern view patt
 byte-view-has-prefix-pattern: ByteView -> BytePattern -> Bool
 byte-view-has-prefix-pattern view pattern = case view of
   View raw start end -> case pattern of
-    Pattern needle table -> if bytes-len needle <= end - start then
-      hold-input raw (hold-input needle (search-equal (bytes-data raw) (nat-to-i64 start) (bytes-data needle) 0 (nat-to-i64 (bytes-len needle))))
+    Pattern needle table -> if len needle <= end - start then
+      hold-input raw (hold-input needle (search-equal (bytes-data raw) (to-i64 start) (bytes-data needle) 0 (to-i64 (len needle))))
       else False
 
 -- | Test an exact compiled suffix without copying or scanning the unrelated prefix.
 byte-view-has-suffix-pattern: ByteView -> BytePattern -> Bool
 byte-view-has-suffix-pattern view pattern = case view of
   View raw start end -> case pattern of
-    Pattern needle table -> if bytes-len needle <= end - start then
-      let begin = end - bytes-len needle in
-      hold-input raw (hold-input needle (search-equal (bytes-data raw) (nat-to-i64 begin) (bytes-data needle) 0 (nat-to-i64 (bytes-len needle))))
+    Pattern needle table -> if len needle <= end - start then
+      let begin = end - len needle in
+      hold-input raw (hold-input needle (search-equal (bytes-data raw) (to-i64 begin) (bytes-data needle) 0 (to-i64 (len needle))))
       else False
 
 -- | Split around an already found bounded match into two owner-retaining mutable aliases.
@@ -604,21 +604,21 @@ search-count base at end needle size table repeated matched count =
 byte-view-count-pattern: ByteView -> BytePattern -> Nat
 byte-view-count-pattern view pattern = case view of
   View raw start end -> case pattern of
-    Pattern needle table -> let size = bytes-len needle in
+    Pattern needle table -> let size = len needle in
       if size == 0 then case Utf8/utf8-count-between raw start end of Some count -> count + 1; None -> 0
       else if size > end - start then 0 else
-        let begin = nat-to-i64 start in let finish = nat-to-i64 end in
-        let first-byte = bytes-get needle 0 in let machine-byte = nat-to-i64 first-byte in
+        let begin = to-i64 start in let finish = to-i64 end in
+        let first-byte = get needle 0 in let machine-byte = to-i64 first-byte in
         let byte = wrapping-i64-to-u8 machine-byte in let repeated = repeated-byte byte in
-        let count = hold-input raw (hold-input needle (hold-input table (if size == 1 then count-forward (bytes-data raw) begin finish repeated 0 else search-count (bytes-data raw) begin finish (bytes-data needle) (nat-to-i64 size) (bytes-data table) repeated 0 0))) in
-        if 0 <= count then nat-from-i64 count else 0
+        let count = hold-input raw (hold-input needle (hold-input table (if size == 1 then count-forward (bytes-data raw) begin finish repeated 0 else search-count (bytes-data raw) begin finish (bytes-data needle) (to-i64 size) (bytes-data table) repeated 0 0))) in
+        if 0 <= count then from-i64 count else 0
 
 -- | Compare two exact view ranges using complete words and scalar fringes, preserving shared mutations.
 byte-view-equal: ByteView -> ByteView -> Bool
 byte-view-equal a b = case a of
   View left first last -> case b of
     View right begin end -> if last - first == end - begin then
-      hold-input left (hold-input right (search-equal (bytes-data left) (nat-to-i64 first) (bytes-data right) (nat-to-i64 begin) (nat-to-i64 end)))
+      hold-input left (hold-input right (search-equal (bytes-data left) (to-i64 first) (bytes-data right) (to-i64 begin) (to-i64 end)))
       else False
 
 -- | Find the first unequal private byte relative to two bounded intervals, or their complete common length.
@@ -654,10 +654,10 @@ byte-view-compare a b = case a of
     View right begin end -> let size-a = last - first in let size-b = end - begin in
       let common = ((if size-a < size-b then size-a else size-b): Nat) in
       if common <= 9223372036854775807 then
-        let at = hold-input left (hold-input right (compare-prefix (bytes-data left) (nat-to-i64 first) (bytes-data right) (nat-to-i64 begin) 0 (nat-to-i64 common))) in
-        if at < nat-to-i64 common then
-          let x = hold-input left (load-byte (bytes-data left) (offset-add (nat-to-i64 first) at)) in
-          let y = hold-input right (load-byte (bytes-data right) (offset-add (nat-to-i64 begin) at)) in byte-order x y
+        let at = hold-input left (hold-input right (compare-prefix (bytes-data left) (to-i64 first) (bytes-data right) (to-i64 begin) 0 (to-i64 common))) in
+        if at < to-i64 common then
+          let x = hold-input left (load-byte (bytes-data left) (offset-add (to-i64 first) at)) in
+          let y = hold-input right (load-byte (bytes-data right) (offset-add (to-i64 begin) at)) in byte-order x y
         else if size-a < size-b then -1 else if size-a > size-b then 1 else 0
       else 0
 
@@ -680,16 +680,16 @@ byte-view-count view needle = byte-view-count-pattern view (bytes-compile-patter
 -- | Test an exact raw prefix with complete-word comparisons and no snapshots or pattern allocation.
 byte-view-has-prefix: ByteView -> Bytes -> Bool
 byte-view-has-prefix view needle = case view of
-  View raw start end -> if bytes-len needle <= end - start then
-    hold-input raw (hold-input needle (search-equal (bytes-data raw) (nat-to-i64 start) (bytes-data needle) 0 (nat-to-i64 (bytes-len needle))))
+  View raw start end -> if len needle <= end - start then
+    hold-input raw (hold-input needle (search-equal (bytes-data raw) (to-i64 start) (bytes-data needle) 0 (to-i64 (len needle))))
     else False
 
 -- | Test an exact raw suffix with no snapshots, pattern allocation or unrelated prefix scan.
 byte-view-has-suffix: ByteView -> Bytes -> Bool
 byte-view-has-suffix view needle = case view of
-  View raw start end -> if bytes-len needle <= end - start then
-    let begin = end - bytes-len needle in
-    hold-input raw (hold-input needle (search-equal (bytes-data raw) (nat-to-i64 begin) (bytes-data needle) 0 (nat-to-i64 (bytes-len needle))))
+  View raw start end -> if len needle <= end - start then
+    let begin = end - len needle in
+    hold-input raw (hold-input needle (search-equal (bytes-data raw) (to-i64 begin) (bytes-data needle) 0 (to-i64 (len needle))))
     else False
 
 -- | Cut at the first raw match into aliases that retain the complete original owner.
@@ -703,11 +703,11 @@ byte-view-cut-last view needle = byte-view-cut-last-pattern view (bytes-compile-
 -- | Remove a raw prefix as an owner-retaining alias, including an unchanged empty prefix.
 byte-view-cut-prefix: ByteView -> Bytes -> Option ByteView
 byte-view-cut-prefix view needle = if byte-view-has-prefix view needle then
-  Some (byte-view-drop (bytes-len needle) view) else None
+  Some (byte-view-drop (len needle) view) else None
 
 -- | Remove a raw suffix as an owner-retaining alias, including an unchanged empty suffix.
 byte-view-cut-suffix: ByteView -> Bytes -> Option ByteView
-byte-view-cut-suffix view needle = let size = byte-view-length view in let width = bytes-len needle in
+byte-view-cut-suffix view needle = let size = byte-view-length view in let width = len needle in
   if width <= size && byte-view-has-suffix view needle then
     let kept = size - width in Some (byte-view-take kept view)
   else None

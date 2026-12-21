@@ -1,5 +1,8 @@
 -- Recheck annotated types against actual nominal and lexical kind contexts.
 -- A printed name or a cached Kind annotation never introduces a declaration.
+import data/list as list
+import data/bytes as bytes
+import data/string as string
 import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KType, KValue, Kind, Quant, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, borrow-constructor-kind, later-kind, number-literal-valid, promoted-ctor-name, promoted-str-name, quants-list, value-carrier, value-kind)
 import cinch/type/pretty (empty-store, restore-level)
 import cinch/type/subst (index-runtime-admissible, kind-equal, refinement-view, same-shape, store-errors, type-kind, typed-index-admissible, unify, valid-kind, valid-type)
@@ -9,7 +12,7 @@ import cinch/index
 import data/char (is-ascii-alpha-numeric)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/list (elem, lookup, find)
-import data/option (map-option)
+import data/option (map)
 import text/lex/token (Span)
 import text/scan (string-starts-with)
 
@@ -23,15 +26,15 @@ export proper-type, argument-well-formed, symbolic-effect-spelling
 export borrow-scope-conflict, open-memo-region, in-memo-region
 
 data TypeScope = {
-  bound: List (Nat, Kind),
-  rigid: List (Nat, Kind),
-  locals: List (Nat, Scheme),
-  memos: List Nat,
+  bound: list/List (Nat, Kind),
+  rigid: list/List (Nat, Kind),
+  locals: list/List (Nat, Scheme),
+  memos: list/List Nat,
 }
 empty-type-scope: TypeScope
 empty-type-scope = TypeScope [] [] [] []
 -- A polytype's binders are in scope, as bound variables, over its body.
-bind-quant-scope: List Quant -> TypeScope -> TypeScope
+bind-quant-scope: list/List Quant -> TypeScope -> TypeScope
 bind-quant-scope qs scope = case qs of
   [] -> scope
   q : rest -> case bind-quant-scope rest scope of
@@ -50,13 +53,13 @@ data KindIndex = {
 
 }
 -- Declaration order gives the first name authority over later entries.
-index-kinds: List (String, Kind) -> KindIndex
+index-kinds: list/List (String, Kind) -> KindIndex
 index-kinds rows = collect-kinds rows 0 hash-map-empty
 
-extend-kind-index: KindIndex -> List (String, Kind) -> KindIndex
+extend-kind-index: KindIndex -> list/List (String, Kind) -> KindIndex
 extend-kind-index (KindIndex size table) rows = collect-kinds rows size table
 
-collect-kinds: List (String, Kind) -> Nat -> HashMap String Kind -> KindIndex
+collect-kinds: list/List (String, Kind) -> Nat -> HashMap String Kind -> KindIndex
 collect-kinds rows size table = case rows of
   [] -> KindIndex size table
   (name, kind) : rest -> (case hash-map-lookup name table of
@@ -69,16 +72,16 @@ kind-at name (KindIndex size table) = hash-map-lookup name table
 -- Keep declaration order and its first-binding index together. Remember
 -- duplicate rows so the independent closure check can still refuse them.
 data KindDeclarations = {
-  kinds: List (String, Kind),
+  kinds: list/List (String, Kind),
   kind-index: KindIndex,
 }
-kind-declarations: List (String, Kind) -> KindDeclarations
+kind-declarations: list/List (String, Kind) -> KindDeclarations
 kind-declarations rows = KindDeclarations rows (index-kinds rows)
 add-kind-declaration: String -> Kind -> KindDeclarations -> KindDeclarations
 add-kind-declaration name kind (KindDeclarations rows (KindIndex size table)) =
   let count = (case hash-map-lookup name table of None -> size + 1; Some old -> size) in
   KindDeclarations ((name, kind) : rows) (KindIndex count (hash-map-insert name kind table))
-prefix-kind-declarations: List (String, Kind) -> KindDeclarations -> KindDeclarations
+prefix-kind-declarations: list/List (String, Kind) -> KindDeclarations -> KindDeclarations
 prefix-kind-declarations prefix declarations = case prefix of
   [] -> declarations
   (name, kind) : rest -> add-kind-declaration name kind (prefix-kind-declarations rest declarations)
@@ -102,7 +105,7 @@ borrow-scope-conflict: TypeScope -> UType -> Bool
 borrow-scope-conflict scope ty = case borrow-regions ty of
   [] -> False
   loans -> borrow-local-conflict loans (scope.locals)
-borrow-local-conflict: List (Bool, UType) -> List (Nat, Scheme) -> Bool
+borrow-local-conflict: list/List (Bool, UType) -> list/List (Nat, Scheme) -> Bool
 borrow-local-conflict loans locals = case locals of
   [] -> False
   (id, scheme) : rest ->
@@ -212,7 +215,7 @@ kind-authorized kinds scope kind = case kind of
   KFun domain result -> kind-authorized kinds scope domain && kind-authorized kinds scope result
   KValue carrier -> type-authorized kinds scope carrier
   other -> True
-index-binding: UType -> Nat -> List (Nat, Kind) -> Bool
+index-binding: UType -> Nat -> list/List (Nat, Kind) -> Bool
 index-binding carrier id entries = case lookup id entries of
   Some kind -> (case value-carrier kind of Some expected -> equal-type expected carrier; None -> False)
   None -> False
@@ -236,11 +239,11 @@ binder-body kinds scope id carrier body = type-authorized kinds scope carrier &&
 -- This namespace is reserved at context closure. Only the independently
 -- supplied nominal data table can contribute a constructor signature.
 nominal-name: String -> Bool
-nominal-name name = let bytes = string-to-bytes name in bytes-len bytes > 0 && bytes-get bytes 0 /= 64
-find-quant-kind: Nat -> List Quant -> Option Kind
-find-quant-kind wanted qs = map-option (\q -> q.kind) (find (\q -> q.id == wanted) qs)
+nominal-name name = let bytes = to-bytes name in bytes/len bytes > 0 && get bytes 0 /= 64
+find-quant-kind: Nat -> list/List Quant -> Option Kind
+find-quant-kind wanted qs = map (\q -> q.kind) (find (\q -> q.id == wanted) qs)
 
-ctor-instance-matches: List Quant -> UType -> UType -> List (Nat, UType) -> Option (List (Nat, UType))
+ctor-instance-matches: list/List Quant -> UType -> UType -> list/List (Nat, UType) -> Option (list/List (Nat, UType))
 ctor-instance-matches qs pattern actual subs = case pattern of
   UBound id _ _ -> case find-quant-kind id qs of
     Some k -> (case lookup id subs of
@@ -260,7 +263,7 @@ ctor-instance-matches qs pattern actual subs = case pattern of
   other -> if same-shape pattern actual then Some subs else None
 
 constructor-index-key: String -> String
-constructor-index-key name = string-concat "@constructor:" name
+constructor-index-key name = string/concat "@constructor:" name
 
 -- `valid-type` checks the shape of the entire input before authority is
 -- visited. Repeating it at each child rescans deeply nested types.
@@ -361,13 +364,13 @@ row-labels-well-formed kinds scope labels = case labels of
 -- constructor spelling only inside a row, with at most one scoped Region.
 symbolic-effect-spelling: String -> Bool
 symbolic-effect-spelling name = case unpack name of
-  first : rest -> char-code first >= 65 && char-code first <= 90 && symbolic-effect-tail rest
+  first : rest -> code first >= 65 && code first <= 90 && symbolic-effect-tail rest
   [] -> False
 
-symbolic-effect-tail: List Char -> Bool
+symbolic-effect-tail: list/List Char -> Bool
 symbolic-effect-tail chars = case chars of
   [] -> True
-  ch : rest -> (is-ascii-alpha-numeric ch || char-code ch == 95 || char-code ch == 45 || char-code ch == 39) && symbolic-effect-tail rest
+  ch : rest -> (is-ascii-alpha-numeric ch || code ch == 95 || code ch == 45 || code ch == 39) && symbolic-effect-tail rest
 
 #[diverges]
 row-label-well-formed: KindIndex -> TypeScope -> UType -> Bool
@@ -385,13 +388,13 @@ row-label-well-formed kinds scope label = case label of
     None -> symbolic-effect-spelling name)
   other -> type-authorized kinds scope label
 #[diverges]
-scheme-type-scope-in: KindIndex -> TypeScope -> List Quant -> Option TypeScope
+scheme-type-scope-in: KindIndex -> TypeScope -> list/List Quant -> Option TypeScope
 scheme-type-scope-in kinds scope qs = case qs of
   [] -> Some scope
   q : rest -> if kind-well-formed-in kinds scope (q.kind) then
     (case add-bound-kind (q.id) (q.kind) scope of Some bound -> scheme-type-scope-in kinds bound rest; None -> None)
     else None
-requirements-well-formed: KindIndex -> TypeScope -> List Requirement -> Bool
+requirements-well-formed: KindIndex -> TypeScope -> list/List Requirement -> Bool
 requirements-well-formed kinds scope requirements = case requirements of [] -> True; r : rest -> type-well-formed-in kinds scope (r.ty) && requirements-well-formed kinds scope rest
 scheme-well-formed-in: KindIndex -> TypeScope -> Scheme -> Bool
 scheme-well-formed-in kinds scope sc = case scheme-type-scope-in kinds scope (scheme-params sc) of
@@ -410,26 +413,26 @@ argument-well-formed-in kinds scope ty = (case type-kind ty of
   KType -> proper-type ty
   KValue carrier -> typed-index-admissible ty
   other -> valid-type ty) && type-authorized kinds scope ty
-nominal-index-closed: KindIndex -> List (String, Kind) -> Bool
+nominal-index-closed: KindIndex -> list/List (String, Kind) -> Bool
 nominal-index-closed kinds entries = case kinds of
-  KindIndex size table -> size == list-length entries && nominal-entries-closed kinds entries
+  KindIndex size table -> size == length-nat entries && nominal-entries-closed kinds entries
 
-nominal-entries-closed: KindIndex -> List (String, Kind) -> Bool
+nominal-entries-closed: KindIndex -> list/List (String, Kind) -> Bool
 nominal-entries-closed kinds entries = case entries of
   [] -> True
   (name, kind) : rest -> nominal-name name
     && kind-well-formed-in kinds empty-type-scope kind && nominal-entries-closed kinds rest
 
-nominal-kinds-closed: List (String, Kind) -> Bool
+nominal-kinds-closed: list/List (String, Kind) -> Bool
 nominal-kinds-closed kinds = nominal-index-closed (index-kinds kinds) kinds
 
-type-well-formed: List (String, Kind) -> TypeScope -> UType -> Bool
+type-well-formed: list/List (String, Kind) -> TypeScope -> UType -> Bool
 type-well-formed kinds = type-well-formed-in (index-kinds kinds)
-kind-well-formed: List (String, Kind) -> TypeScope -> Kind -> Bool
+kind-well-formed: list/List (String, Kind) -> TypeScope -> Kind -> Bool
 kind-well-formed kinds = kind-well-formed-in (index-kinds kinds)
-scheme-type-scope: List (String, Kind) -> TypeScope -> List Quant -> Option TypeScope
+scheme-type-scope: list/List (String, Kind) -> TypeScope -> list/List Quant -> Option TypeScope
 scheme-type-scope kinds = scheme-type-scope-in (index-kinds kinds)
-scheme-well-formed: List (String, Kind) -> TypeScope -> Scheme -> Bool
+scheme-well-formed: list/List (String, Kind) -> TypeScope -> Scheme -> Bool
 scheme-well-formed kinds = scheme-well-formed-in (index-kinds kinds)
-argument-well-formed: List (String, Kind) -> TypeScope -> UType -> Bool
+argument-well-formed: list/List (String, Kind) -> TypeScope -> UType -> Bool
 argument-well-formed kinds = argument-well-formed-in (index-kinds kinds)

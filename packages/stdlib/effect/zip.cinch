@@ -7,10 +7,10 @@ import data/bool
 import data/bytes
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import effect/stream
 import effect/stream/section
 import text/zip
@@ -46,7 +46,7 @@ data ZipStreamWriter
 
 -- | Create a streaming zip writer targeting `writer`.
 zip-stream-writer: ByteWriter -> ZipStreamWriter
-zip-stream-writer writer = ZipStreamWriter writer 0 Nil (bytes-new 0) False
+zip-stream-writer writer = ZipStreamWriter writer 0 Nil (new 0) False
 
 -- | Recover the underlying `ByteWriter` from a `ZipStreamWriter`.
 zip-stream-writer-sink: ZipStreamWriter -> ByteWriter
@@ -67,7 +67,7 @@ zip-stream-write-file zw file = case zw of
       Ok (local-bytes, central-rec) ->
         case stream-write-all w local-bytes of
           (Err se, w1) -> (Err (ZipStreamIo se), ZipStreamWriter w1 off dir comment False)
-          (Ok _, w1) -> (Ok (), ZipStreamWriter w1 (off + bytes-len local-bytes) (Cons central-rec dir) comment False)
+          (Ok _, w1) -> (Ok (), ZipStreamWriter w1 (off + len local-bytes) (Cons central-rec dir) comment False)
 
 -- | Write the central directory and EOCD/Zip64 trailer records to finish the zip archive.
 zip-stream-close: ZipStreamWriter -> [IO] (Result ZipStreamError Unit, ZipStreamWriter)
@@ -76,12 +76,12 @@ zip-stream-close zw = case zw of
     if closed then (Ok (), zw)
     else
       let central = concat-list (reverse dir) in
-      let eocd = zip-encode-end-record (list-length dir) (bytes-len central) off comment in
+      let eocd = zip-encode-end-record (length-nat dir) (len central) off comment in
       case stream-write-all w central of
         (Err se, w1) -> (Err (ZipStreamIo se), ZipStreamWriter w1 off dir comment False)
         (Ok _, w1) -> case stream-write-all w1 eocd of
-          (Err se, w2) -> (Err (ZipStreamIo se), ZipStreamWriter w2 (off + bytes-len central) dir comment False)
-          (Ok _, w2) -> (Ok (), ZipStreamWriter w2 (off + bytes-len central + bytes-len eocd) Nil comment True)
+          (Err se, w2) -> (Err (ZipStreamIo se), ZipStreamWriter w2 (off + len central) dir comment False)
+          (Ok _, w2) -> (Ok (), ZipStreamWriter w2 (off + len central + len eocd) Nil comment True)
 
 -- ---------------------------------------------------------------------
 -- Random-access Zip Reader (over ByteReaderAt r).
@@ -103,8 +103,8 @@ zip-stream-comment zr = case zr of ZipStreamReader _ _ _ c -> c
 -- | Little-endian unsigned integer readers over `Bytes`.
 u16-at: Bytes -> Nat -> Nat
 u16-at b i =
-  let lo = if i < bytes-len b then bytes-get b i else 0 in
-  let hi = if i + 1 < bytes-len b then bytes-get b (i + 1) else 0 in
+  let lo = if i < len b then get b i else 0 in
+  let hi = if i + 1 < len b then get b (i + 1) else 0 in
   lo + 256 * hi
 
 -- | Little-endian 32-bit unsigned integer at offset `i`.
@@ -118,12 +118,12 @@ u64-at b i = u32-at b i + 4294967296 * u32-at b (i + 4)
 -- | Slice a byte buffer `[start, stop)`.
 slice-bytes: Bytes -> Nat -> Nat -> Bytes
 slice-bytes b start stop =
-  if start < stop && stop <= bytes-len b then
+  if start < stop && stop <= len b then
     let n = stop - start in
-    let out = bytes-new n in
-    let done = bytes-copy-range out b 0 start n in
+    let out = new n in
+    let done = copy-range out b 0 start n in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Read exactly `count` bytes from `source` at `offset` (retrying short positional reads).
 read-at-exact: ByteReaderAt -> Nat -> Nat -> [IO] Result ZipStreamError Bytes
@@ -131,11 +131,11 @@ read-at-exact source offset count = read-at-loop source offset count Nil
 
 -- | Convert a Nat to U64, clamping above max-bound-u64.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None ->
     let trimmed = saturating-sub n 9223372036854775808 in
-    case checked-nat-to-i64 trimmed of
+    case checked-to-i64 trimmed of
       Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
       None -> max-bound-u64
 
@@ -146,7 +146,7 @@ read-at-loop source offset rem acc =
   else case stream-read-at source (nat-to-u64-clamped offset) (nat-to-u64-clamped rem) of
     Err se -> Err (ZipStreamIo se)
     Ok chunk ->
-      let got = bytes-len chunk in
+      let got = len chunk in
       if got == 0 then Err (ZipStreamFormat (ZipTruncated offset))
       else if got > rem then Err (ZipStreamIo (StreamInvalidCount (nat-to-u64-clamped rem) (nat-to-u64-clamped got)))
       else read-at-loop source (offset + got) (rem - got) (Cons chunk acc)
@@ -154,7 +154,7 @@ read-at-loop source offset rem acc =
 -- | Scan backwards in `tail` for the EOCD signature `0x06054b50` matching comment length.
 find-eocd: Bytes -> Nat -> Option Nat
 find-eocd tail i =
-  if i + 22 <= bytes-len tail && u32-at tail i == 101010256 && i + 22 + u16-at tail (i + 20) == bytes-len tail then Some i
+  if i + 22 <= len tail && u32-at tail i == 101010256 && i + 22 + u16-at tail (i + 20) == len tail then Some i
   else if i == 0 then None
   else find-eocd tail (i - 1)
 
@@ -168,7 +168,7 @@ zip-stream-open source total-size =
     case read-at-exact source tail-off window of
       Err e -> Err e
       Ok tail ->
-        let start-scan = if bytes-len tail >= 22 then bytes-len tail - 22 else (0: Nat) in
+        let start-scan = if len tail >= 22 then len tail - 22 else (0: Nat) in
         case find-eocd tail start-scan of
           None -> Err (ZipStreamFormat ZipNotFound)
           Some rel-end ->
@@ -222,19 +222,19 @@ zip-stream-open-entry zr entry = case zr of
 concat-list: List Bytes -> Bytes
 concat-list xs =
   let total = sum-lens xs 0 in
-  let out = bytes-new total in
+  let out = new total in
   let done = copy-list out xs 0 in
   out
 
 -- | Sum lengths of a list of `Bytes`.
 sum-lens: List Bytes -> Nat -> Nat
-sum-lens xs acc = case xs of Nil -> acc; Cons b rest -> sum-lens rest (acc + bytes-len b)
+sum-lens xs acc = case xs of Nil -> acc; Cons b rest -> sum-lens rest (acc + len b)
 
 -- | Copy a list of `Bytes` sequentially into `out`.
 copy-list: Bytes -> List Bytes -> Nat -> Unit
 copy-list out xs pos = case xs of
   Nil -> ()
   Cons b rest ->
-    let n = bytes-len b in
-    let done = if pos + n <= bytes-len out && n > 0 then bytes-copy-range out b pos 0 n else () in
+    let n = len b in
+    let done = if pos + n <= len out && n > 0 then copy-range out b pos 0 n else () in
     copy-list out rest (pos + n)

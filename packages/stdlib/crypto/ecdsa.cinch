@@ -9,18 +9,21 @@
 -- (e / s) * G + (r / s) * Q matches r. Signatures are 64 (P-256) or 96 (P-384)
 -- fixed-length bytes (r || s) or a DER SEQUENCE of two INTEGERs, parsed strictly.
 
+import data/bool as bool
+import data/result as result
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
 import crypto/hmac
 import crypto/p256
 import crypto/p384
-import data/bytes
+import data/bytes hiding (set)
 import data/bytes/build
 import data/list
 import data/machine
-import data/nat
-import data/result
-import data/string
+import data/nat hiding (add)
+import data/result hiding (map)
+import data/string hiding (clear, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 import text/sha512
 
 export EcdsaError, EcdsaInvalidSignature, ecdsa-error-message
@@ -39,7 +42,7 @@ ecdsa-error-message e = case e of EcdsaInvalidSignature -> "ecdsa: invalid signa
 
 -- | Sign a digest with a deterministic RFC 6979 nonce: 64 bytes r || s.
 ecdsa-sign: P256PrivateKey -> Bytes -> Result EcdsaError Bytes
-ecdsa-sign key digest = ecdsa-sign-hedged key digest (bytes-new 0)
+ecdsa-sign key digest = ecdsa-sign-hedged key digest (new 0)
 
 -- | Sign with the RFC 6979 nonce hedged by extra entropy (section 3.6); empty entropy gives ecdsa-sign.
 ecdsa-sign-hedged: P256PrivateKey -> Bytes -> Bytes -> Result EcdsaError Bytes
@@ -58,7 +61,7 @@ ecdsa-sign-hedged key digest entropy =
 -- | Verify a 64-byte r || s signature over a digest.
 ecdsa-verify: P256PublicKey -> Bytes -> Bytes -> Bool
 ecdsa-verify key digest sig =
-  if not (bytes-len sig == 64) then False
+  if bool/not (len sig == 64) then False
   else case (p256-scalar (slice sig 0 32), p256-scalar (slice sig 32 64)) of
     (Ok r, Ok s) ->
       if p256-scalar-is-zero r || p256-scalar-is-zero s then False
@@ -73,11 +76,11 @@ ecdsa-verify key digest sig =
 
 -- | Sign and DER-encode: SEQUENCE { INTEGER r, INTEGER s }.
 ecdsa-sign-der: P256PrivateKey -> Bytes -> Result EcdsaError Bytes
-ecdsa-sign-der key digest = map-result (to-der-width 32) (ecdsa-sign key digest)
+ecdsa-sign-der key digest = result/map (to-der-width 32) (ecdsa-sign key digest)
 
 -- | Hedged signing, DER-encoded.
 ecdsa-sign-der-hedged: P256PrivateKey -> Bytes -> Bytes -> Result EcdsaError Bytes
-ecdsa-sign-der-hedged key digest entropy = map-result (to-der-width 32) (ecdsa-sign-hedged key digest entropy)
+ecdsa-sign-der-hedged key digest entropy = result/map (to-der-width 32) (ecdsa-sign-hedged key digest entropy)
 
 -- | Verify a DER signature; any encoding that is not strict DER fails.
 ecdsa-verify-der: P256PublicKey -> Bytes -> Bytes -> Bool
@@ -89,11 +92,11 @@ ecdsa-rfc6979-nonce key digest entropy =
   let
     x = p256-private-key-bytes key
     h = p256-scalar-bytes (p256-scalar-reduce digest)
-    v0 = bytes-repeat 32 (bytes-from-u8s [1])
-    k0 = bytes-new 32
-    k1 = mac k0 (bytes-concat [v0, bytes-from-u8s [0], x, h, entropy])
+    v0 = bytes-repeat 32 (from-u8s [1])
+    k0 = new 32
+    k1 = mac k0 (bytes-concat [v0, from-u8s [0], x, h, entropy])
     v1 = mac k1 v0
-    k2 = mac k1 (bytes-concat [v1, bytes-from-u8s [1], x, h, entropy])
+    k2 = mac k1 (bytes-concat [v1, from-u8s [1], x, h, entropy])
     v2 = mac k2 v1
   in draw-nonce k2 v2
 
@@ -109,7 +112,7 @@ draw-nonce k v =
 -- | Reseed after a rejected P-256 candidate.
 #[diverges]
 retry: Bytes -> Bytes -> P256Scalar
-retry k v = let k2 = mac k (bytes-concat [v, bytes-from-u8s [0]]) in draw-nonce k2 (mac k2 v)
+retry k v = let k2 = mac k (bytes-concat [v, from-u8s [0]]) in draw-nonce k2 (mac k2 v)
 
 -- | HMAC-SHA-256.
 mac: Bytes -> Bytes -> Bytes
@@ -121,7 +124,7 @@ mac key message = hmac-tag (hmac-key HmacSha256 key) message
 
 -- | Sign a digest with a P-384 key and a deterministic RFC 6979 (HMAC-SHA-384) nonce: 96 bytes r || s.
 ecdsa-p384-sign: P384PrivateKey -> Bytes -> Result EcdsaError Bytes
-ecdsa-p384-sign key digest = ecdsa-p384-sign-hedged key digest (bytes-new 0)
+ecdsa-p384-sign key digest = ecdsa-p384-sign-hedged key digest (new 0)
 
 -- | Sign with a P-384 key using the RFC 6979 nonce hedged by extra entropy; empty entropy gives ecdsa-p384-sign.
 ecdsa-p384-sign-hedged: P384PrivateKey -> Bytes -> Bytes -> Result EcdsaError Bytes
@@ -140,7 +143,7 @@ ecdsa-p384-sign-hedged key digest entropy =
 -- | Verify a 96-byte r || s P-384 signature over a digest.
 ecdsa-p384-verify: P384PublicKey -> Bytes -> Bytes -> Bool
 ecdsa-p384-verify key digest sig =
-  if not (bytes-len sig == 96) then False
+  if bool/not (len sig == 96) then False
   else case (p384-scalar (slice sig 0 48), p384-scalar (slice sig 48 96)) of
     (Ok r, Ok s) ->
       if p384-scalar-is-zero r || p384-scalar-is-zero s then False
@@ -155,11 +158,11 @@ ecdsa-p384-verify key digest sig =
 
 -- | Sign with a P-384 key and DER-encode: SEQUENCE { INTEGER r, INTEGER s }.
 ecdsa-p384-sign-der: P384PrivateKey -> Bytes -> Result EcdsaError Bytes
-ecdsa-p384-sign-der key digest = map-result (to-der-width 48) (ecdsa-p384-sign key digest)
+ecdsa-p384-sign-der key digest = result/map (to-der-width 48) (ecdsa-p384-sign key digest)
 
 -- | Hedged P-384 signing, DER-encoded.
 ecdsa-p384-sign-der-hedged: P384PrivateKey -> Bytes -> Bytes -> Result EcdsaError Bytes
-ecdsa-p384-sign-der-hedged key digest entropy = map-result (to-der-width 48) (ecdsa-p384-sign-hedged key digest entropy)
+ecdsa-p384-sign-der-hedged key digest entropy = result/map (to-der-width 48) (ecdsa-p384-sign-hedged key digest entropy)
 
 -- | Verify a DER-encoded P-384 signature; any encoding that is not strict DER fails.
 ecdsa-p384-verify-der: P384PublicKey -> Bytes -> Bytes -> Bool
@@ -171,11 +174,11 @@ ecdsa-p384-rfc6979-nonce key digest entropy =
   let
     x = p384-private-key-bytes key
     h = p384-scalar-bytes (p384-scalar-reduce digest)
-    v0 = bytes-repeat 48 (bytes-from-u8s [1])
-    k0 = bytes-new 48
-    k1 = mac384 k0 (bytes-concat [v0, bytes-from-u8s [0], x, h, entropy])
+    v0 = bytes-repeat 48 (from-u8s [1])
+    k0 = new 48
+    k1 = mac384 k0 (bytes-concat [v0, from-u8s [0], x, h, entropy])
     v1 = mac384 k1 v0
-    k2 = mac384 k1 (bytes-concat [v1, bytes-from-u8s [1], x, h, entropy])
+    k2 = mac384 k1 (bytes-concat [v1, from-u8s [1], x, h, entropy])
     v2 = mac384 k2 v1
   in draw-nonce-p384 k2 v2
 
@@ -191,27 +194,27 @@ draw-nonce-p384 k v =
 -- | Reseed after a rejected P-384 candidate.
 #[diverges]
 retry-p384: Bytes -> Bytes -> P384Scalar
-retry-p384 k v = let k2 = mac384 k (bytes-concat [v, bytes-from-u8s [0]]) in draw-nonce-p384 k2 (mac384 k2 v)
+retry-p384 k v = let k2 = mac384 k (bytes-concat [v, from-u8s [0]]) in draw-nonce-p384 k2 (mac384 k2 v)
 
 -- | HMAC-SHA-384 (128-byte block, 48-byte digest).
 mac384: Bytes -> Bytes -> Bytes
 mac384 key message =
   let
-    k = if bytes-len key > 128 then sha384-sum key else key
-    inner = bytes-new 128
-    outer = bytes-new 128
+    k = if len key > 128 then sha384-sum key else key
+    inner = new 128
+    outer = new 128
     ready = fill-hmac384-pads k inner outer 0
   in sha384-sum (bytes-concat [outer, sha384-sum (bytes-concat [inner, message])])
 
 -- | Fill 128-byte HMAC-SHA-384 inner (0x36) and outer (0x5c) key pads.
 fill-hmac384-pads: Bytes -> Bytes -> Bytes -> I64 -> Unit
 fill-hmac384-pads k inner outer i =
-  if lt-i64 i 128 && 0 <= i && i <= 127 && 128 <= bytes-len-i64 inner && 128 <= bytes-len-i64 outer then
+  if lt-i64 i 128 && 0 <= i && i <= 127 && 128 <= len-i64 inner && 128 <= len-i64 outer then
     with (add = WrappingAddI64) in
     let
-      b = if 0 <= i && i < bytes-len-i64 k then bytes-get-u8-at k i else (0: U8)
-      w1 = bytes-set-u8-at inner i (b ^ 54)
-      w2 = bytes-set-u8-at outer i (b ^ 92)
+      b = if 0 <= i && i < len-i64 k then get-u8-at k i else (0: U8)
+      w1 = set-u8-at inner i (b ^ 54)
+      w2 = set-u8-at outer i (b ^ 92)
     in fill-hmac384-pads k inner outer (i + 1)
   else ()
 
@@ -223,83 +226,83 @@ fill-hmac384-pads k inner outer i =
 to-der-width: Nat -> Bytes -> Bytes
 to-der-width w rs =
   let body = bytes-concat [der-integer (slice rs 0 w), der-integer (slice rs w (2 * w))] in
-  bytes-concat [bytes-from-u8s [48], der-length (bytes-len body), body]
+  bytes-concat [from-u8s [48], der-length (len body), body]
 
 -- | A non-negative big-endian integer as a minimal DER INTEGER.
 der-integer: Bytes -> Bytes
 der-integer value =
   let
     trimmed = trim-zeros value 0
-    content = if bytes-len trimmed == 0 then bytes-from-u8s [0] else if at trimmed 0 >= 128 then bytes-concat [bytes-from-u8s [0], trimmed] else trimmed
-  in bytes-concat [bytes-from-u8s [2], der-length (bytes-len content), content]
+    content = if len trimmed == 0 then from-u8s [0] else if at trimmed 0 >= 128 then bytes-concat [from-u8s [0], trimmed] else trimmed
+  in bytes-concat [from-u8s [2], der-length (len content), content]
 
 -- | Leading zero bytes removed.
 trim-zeros: Bytes -> Nat -> Bytes
-trim-zeros b i = if i < bytes-len b && at b i == 0 then trim-zeros b (i + 1) else slice b i (bytes-len b)
+trim-zeros b i = if i < len b && at b i == 0 then trim-zeros b (i + 1) else slice b i (len b)
 
 -- | A DER length (short form below 128, else one length byte, as signatures need).
 der-length: Nat -> Bytes
-der-length n = if n < 128 then one n else bytes-concat [bytes-from-u8s [129], one n]
+der-length n = if n < 128 then one n else bytes-concat [from-u8s [129], one n]
 
 -- | Parse strict DER back to r || s of component width w bytes.
 from-der-width: Nat -> Bytes -> Option Bytes
 from-der-width w der =
-  if bytes-len der < 8 || not (at der 0 == 48) then None
+  if len der < 8 || bool/not (at der 0 == 48) then None
   else case read-length der 1 of
     None -> None
     Some (n, start) ->
-      if not (start + n == bytes-len der) then None
+      if bool/not (start + n == len der) then None
       else case read-integer w der start of
         None -> None
         Some (r, next) -> case read-integer w der next of
           None -> None
-          Some (s, done) -> if done == bytes-len der then Some (bytes-concat [r, s]) else None
+          Some (s, done) -> if done == len der then Some (bytes-concat [r, s]) else None
 
 -- | A DER length at an offset (short form, or long form with one minimal byte): the length and the offset after it.
 read-length: Bytes -> Nat -> Option (Nat, Nat)
 read-length der i =
   let b = at der i in
-  if i >= bytes-len der then None
+  if i >= len der then None
   else if b < 128 then Some (b, i + 1)
-  else if b == 129 && at der (i + 1) >= 128 && i + 1 < bytes-len der then Some (at der (i + 1), i + 2)
+  else if b == 129 && at der (i + 1) >= 128 && i + 1 < len der then Some (at der (i + 1), i + 2)
   else None
 
 -- | A positive minimal DER INTEGER of at most w value bytes, as w big-endian bytes.
 read-integer: Nat -> Bytes -> Nat -> Option (Bytes, Nat)
 read-integer w der i =
-  if not (at der i == 2) || i >= bytes-len der then None
+  if bool/not (at der i == 2) || i >= len der then None
   else case read-length der (i + 1) of
     None -> None
     Some (n, start) ->
-      if n == 0 || start + n > bytes-len der then None
+      if n == 0 || start + n > len der then None
       else
         let first = at der start in
         if first >= 128 then None
         else if first == 0 && (n == 1 || at der (start + 1) < 128) then None
         else
           let value = trim-zeros (slice der start (start + n)) 0 in
-          if bytes-len value > w then None else Some (left-pad value w, start + n)
+          if len value > w then None else Some (left-pad value w, start + n)
 
 -- | A byte or zero past the end.
 at: Bytes -> Nat -> Nat
-at b i = if i < bytes-len b then bytes-get b i else 0
+at b i = if i < len b then get b i else 0
 
 -- | One byte.
 one: Nat -> Bytes
 one v =
   let
-    out = bytes-new 1
-    w = if v < 256 then bytes-set out 0 v else ()
+    out = new 1
+    w = if v < 256 then bytes/set out 0 v else ()
   in out
 
 -- | A fresh copy of b[x, y).
 slice: Bytes -> Nat -> Nat -> Bytes
 slice b x y = do
   let n = if x <= y then y - x else 0
-      out = bytes-new n
-  if x + n <= bytes-len b then bytes-copy-range out b 0 x n else ()
+      out = new n
+  if x + n <= len b then copy-range out b 0 x n else ()
   out
 
 -- | Left-pad with zeros to n bytes.
 left-pad: Bytes -> Nat -> Bytes
-left-pad b n = if bytes-len b >= n then b else bytes-concat [bytes-new (n - bytes-len b), b]
+left-pad b n = if len b >= n then b else bytes-concat [new (n - len b), b]

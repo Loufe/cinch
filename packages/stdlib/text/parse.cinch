@@ -52,17 +52,18 @@
 --     source first (`Text.Lex`), so a lex failure is one bundle error,
 --     not a resumable stream.
 
+import data/string as string
 import text/lex
 import text/lex/token (token-spelling)
 import data/bool
-import data/bytes
-import data/char
+import data/bytes hiding (len)
+import data/char hiding (lt)
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/string
-import text/scan (string-join as scan-string-join)
+import data/option hiding (from-list, map)
+import data/string hiding (join, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import text/scan (join as scan-string-join)
 
 export ErrorItem, ITok, ILabel, IEnd
 export ParseError, EUnexpected, EFail, error-span, error-messages
@@ -140,8 +141,8 @@ render-item it = case it of
 token-describe: Token -> String
 token-describe t = case t of
   TEOF -> "end of input"
-  TChar n -> case u32-to-char n of
-    None -> empty-string
+  TChar n -> case from-u32 n of
+    None -> empty
     Some c -> char-string c
   other -> token-spelling other
 
@@ -159,20 +160,20 @@ line-start-at b i =
     None -> i
     Some si ->
       let prev = wrapping-sub-i64 si 1 in
-      if 0 <= prev && prev < bytes-len-i64 b then
-        if eq-u8 (bytes-get-u8-at b prev) 10 then i
+      if 0 <= prev && prev < len-i64 b then
+        if eq-u8 (get-u8-at b prev) 10 then i
         else line-start-at b (wrapping-sub-u64 i 1)
       else 0
 
 #[diverges]
 line-end-at: Bytes -> U64 -> U64
 line-end-at b i =
-  let len = bytes-len-i64 b in
+  let len = len-i64 b in
   case checked-u64-to-i64 i of
     None -> wrapping-i64-to-u64 len
     Some si ->
       if 0 <= si && si < len then
-        if eq-u8 (bytes-get-u8-at b si) 10 then i
+        if eq-u8 (get-u8-at b si) 10 then i
         else line-end-at b (wrapping-add-u64 i 1)
       else wrapping-i64-to-u64 len
 
@@ -181,18 +182,18 @@ line-end-at b i =
 -- header rather than reading out of range.
 line-text-at: Bytes -> U64 -> String
 line-text-at b i =
-  if le-u64 i (wrapping-i64-to-u64 (bytes-len-i64 b)) then
-    case string-from-bytes (bytes-slice b (line-start-at b i) (line-end-at b i)) of
+  if le-u64 i (wrapping-i64-to-u64 (len-i64 b)) then
+    case from-bytes (bytes-slice b (line-start-at b i) (line-end-at b i)) of
       Some s -> s
-      None -> empty-string
-  else empty-string
+      None -> empty
+  else empty
 
 u64-dec-len: U64 -> Nat
 u64-dec-len n = if lt-u64 n 10 then 1 else 1 + u64-dec-len (div-u64 n 10)
 
 u64-to-nat-clamped: U64 -> Nat
 u64-to-nat-clamped n = case checked-u64-to-i64 n of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then from-i64 i else 0
   None -> 0
 
 -- Megaparsec's rendered error: the position header, the source line
@@ -201,43 +202,43 @@ u64-to-nat-clamped n = case checked-u64-to-i64 n of
 render-error: String -> Bytes -> ParseError -> String
 render-error name b e = case e of
   EFail s m ->
-    string-concat (header name s)
-      (string-concat m ("\n"))
+    string/concat (header name s)
+      (string/concat m ("\n"))
   EUnexpected s u xs ->
-    let ln = span-line s in
+    let ln = line s in
     let col = span-col s in
-    let gutter = string-from-u64 ln in
-    let pad = string-repeat (u64-dec-len ln) " " in
-    let caret = string-concat pad
-          (string-concat (" | ")
-            (string-concat (string-repeat (if eq-u64 col 0 then 0 else u64-to-nat-clamped (wrapping-sub-u64 col 1)) " ") ("^"))) in
-    let body = string-concat ("  |\n")
-          (string-concat gutter
-            (string-concat (" | ")
-              (string-concat (line-text-at b (span-start s))
-                (string-concat ("\n")
-                  (string-concat caret ("\n")))))) in
-    let unexp = string-concat ("unexpected: ")
-          (string-concat (case u of
+    let gutter = from-u64 ln in
+    let pad = repeat (u64-dec-len ln) " " in
+    let caret = string/concat pad
+          (string/concat (" | ")
+            (string/concat (repeat (if eq-u64 col 0 then 0 else u64-to-nat-clamped (wrapping-sub-u64 col 1)) " ") ("^"))) in
+    let body = string/concat ("  |\n")
+          (string/concat gutter
+            (string/concat (" | ")
+              (string/concat (line-text-at b (span-start s))
+                (string/concat ("\n")
+                  (string/concat caret ("\n")))))) in
+    let unexp = string/concat ("unexpected: ")
+          (string/concat (case u of
               None -> "nothing"
               Some it -> render-item it)
             ("\n")) in
     let exp-line = case xs of
-          Nil -> empty-string
-          _ -> string-concat
+          Nil -> empty
+          _ -> string/concat
             ("expecting: ")
-            (string-concat (join-items xs) ("\n")) in
-    string-concat (header name s)
-      (string-concat body (string-concat unexp exp-line))
+            (string/concat (join-items xs) ("\n")) in
+    string/concat (header name s)
+      (string/concat body (string/concat unexp exp-line))
 
 header: String -> Span -> String
 header name s =
-  string-concat name
-    (string-concat (":")
-      (string-concat (string-from-u64 (span-line s))
-        (string-concat (":")
-          (string-concat (string-from-u64 (span-col s))
-            (string-concat (":") ("\n"))))))
+  string/concat name
+    (string/concat (":")
+      (string/concat (from-u64 (line s))
+        (string/concat (":")
+          (string/concat (from-u64 (span-col s))
+            (string/concat (":") ("\n"))))))
 
 -- The bundle's rendering: every error, megaparsec-style, in order.
 render-bundle: ParseErrorBundle -> String
@@ -246,11 +247,11 @@ render-bundle b = case b of
 
 render-errors: String -> Bytes -> List ParseError -> String
 render-errors name src es = case es of
-  Nil -> empty-string
+  Nil -> empty
   Cons e rest -> case rest of
     Nil -> render-error name src e
-    _ -> string-concat (render-error name src e)
-          (string-concat ("\n") (render-errors name src rest))
+    _ -> string/concat (render-error name src e)
+          (string/concat ("\n") (render-errors name src rest))
 
 -- Merging two errors at the same position unions their expected
 -- sets (megaparsec's `TrivialError` semigroup); the later position
@@ -410,17 +411,17 @@ expect-tok t = token-p (\k -> if eq-token k t then Some t else None) (Cons (ITok
 
 expect-word: String -> Parser String
 expect-word w = token-p (\k -> case k of
-  TWord s -> if string-compare s w == 0 then Some s else None
+  TWord s -> if string/compare s w == 0 then Some s else None
   _ -> None) (Cons (ITok (TWord w)) Nil)
 
 expect-punct: String -> Parser String
 expect-punct w = token-p (\k -> case k of
-  TPunct s -> if string-compare s w == 0 then Some s else None
+  TPunct s -> if string/compare s w == 0 then Some s else None
   _ -> None) (Cons (ITok (TPunct w)) Nil)
 
 expect-op: String -> Parser String
 expect-op w = token-p (\k -> case k of
-  TOp s -> if string-compare s w == 0 then Some s else None
+  TOp s -> if string/compare s w == 0 then Some s else None
   _ -> None) (Cons (ITok (TOp w)) Nil)
 
 satisfy-var: Parser String

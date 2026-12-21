@@ -2,14 +2,15 @@
 -- Measures real wall-clock monotonic performance on core rendering, parsing,
 -- and graphics pipelines using `Effect.Clock.clock-monotonic-ns`.
 
+import data/string as string
 import algebra/arithmetic
 import data/bool
 import data/bytes
 import data/list
 import data/machine (checked-u64-to-i64, saturating-sub-u64, u32-to-nat, wrapping-shr-u64, wrapping-u64-to-u32)
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/clock
 import relation/eq
 import relation/ord
@@ -22,8 +23,8 @@ fmt-ms ns =
   let hundredths = ns / 10000 in
   let whole = hundredths / 100 in
   let frac = hundredths % 100 in
-  let frac-s = if frac < 10 then string-concat "0" (nat-to-string frac) else nat-to-string frac in
-  string-concat-all [nat-to-string whole, ".", frac-s, " ms"]
+  let frac-s = if frac < 10 then string/concat "0" (nat-to-string frac) else nat-to-string frac in
+  concat-all [nat-to-string whole, ".", frac-s, " ms"]
 
 -- Compute `ops * 1_000_000_000 / ns` safely.
 rate-per-sec: Nat -> Nat -> Nat
@@ -37,11 +38,11 @@ elapsed-ns: U64 -> U64 -> Nat
 elapsed-ns t0 t1 =
   let w = saturating-sub-u64 t1 t0 in
   case checked-u64-to-i64 w of
-    Some i -> if 0 <= i then nat-from-i64 i else 0
+    Some i -> if 0 <= i then from-i64 i else 0
     None ->
       let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
       let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-      nat-add (nat-mul hi 4294967296) lo
+      add (mul hi 4294967296) lo
 
 -- Build a realistic 200x60 dashboard buffer with borders, styled labels, and data rows.
 build-dashboard-buf: Nat -> Nat -> Buffer
@@ -57,7 +58,7 @@ fill-dash-rows: Nat -> Nat -> Nat -> Style -> Buffer -> Buffer
 fill-dash-rows y h w st b =
   if y >= h then b
   else
-    let line = string-concat-all
+    let line = concat-all
           [ "node-", nat-to-string y
           , "  cpu=42.8%  mem=61.2%  net=1.4GB/s  req=18,420/s  status=HEALTHY  region=us-west-2"
           ]
@@ -82,22 +83,22 @@ bench-sparse-diff-loop i iters prev acc-bytes =
   else
     let next = mutate-sparse 0 i prev in
     let out = buf-diff-ansi (Some prev) next in
-    bench-sparse-diff-loop (i + 1) iters next (acc-bytes + string-byte-length out)
+    bench-sparse-diff-loop (i + 1) iters next (acc-bytes + byte-length out)
 
 bench-full-redraw-loop: Nat -> Nat -> Buffer -> Nat -> Nat
 bench-full-redraw-loop i iters buf acc-bytes =
   if i >= iters then acc-bytes
   else
     let out = buf-diff-ansi None buf in
-    bench-full-redraw-loop (i + 1) iters buf (acc-bytes + string-byte-length out)
+    bench-full-redraw-loop (i + 1) iters buf (acc-bytes + byte-length out)
 
 build-ansi-payload: Nat -> List String -> String
 build-ansi-payload rows acc =
-  if rows == 0 then string-join (reverse acc) "\n"
+  if rows == 0 then join (reverse acc) "\n"
   else
     let st1 = style-new |> style-fg (color-rgb 120 200 255) |> style-bold True in
     let st2 = style-new |> style-fg (color-rgb 80 240 160) |> style-underline-style UnderlineCurly in
-    let line = string-concat-all
+    let line = concat-all
           [ style-render st1 "INFO "
           , "worker-"
           , nat-to-string rows
@@ -114,11 +115,11 @@ bench-ansi-blit-loop i iters area payload base acc =
   else
     let b1 = buf-draw-ansi area payload base in
     let c = buf-get 0 (i % 50) b1 in
-    bench-ansi-blit-loop (i + 1) iters area payload base (acc + string-byte-length c.c-symbol)
+    bench-ansi-blit-loop (i + 1) iters area payload base (acc + byte-length c.c-symbol)
 
 build-event-stream: Nat -> List String -> Bytes
 build-event-stream reps acc =
-  if reps == 0 then string-to-bytes (string-concat-all (reverse acc))
+  if reps == 0 then to-bytes (concat-all (reverse acc))
   else
     -- 10 mixed events per rep: ASCII, Kitty press/repeat/release, modifyOtherKeys, arrow, SGR mouse, UTF-8
     let chunk = "a\u{1b}[97;5u\u{1b}[97;1:2u\u{1b}[97;1:3u\u{1b}[27;2;13~\u{1b}[1;5A\u{1b}[<0;42;12M\u{1b}[<0;42;12m\u{1f680}\u{1b}[200~paste\u{1b}[201~" in
@@ -129,7 +130,7 @@ bench-input-loop i iters payload acc =
   if i >= iters then acc
   else
     case input-parser-feed payload input-parser-new of
-      (evs, _p) -> bench-input-loop (i + 1) iters payload (acc + list-length evs)
+      (evs, _p) -> bench-input-loop (i + 1) iters payload (acc + length-nat evs)
 
 build-gradient-img: Nat -> Nat -> PixelImage
 build-gradient-img w h = fill-grad-rows (image-new w h 0 0 0) w h 0
@@ -154,18 +155,18 @@ bench-bilinear-loop i iters src acc =
   else
     let scaled = image-scale-bilinear 64 32 src in
     let out = image-render-halfblocks 64 16 scaled in
-    bench-bilinear-loop (i + 1) iters src (acc + string-byte-length out)
+    bench-bilinear-loop (i + 1) iters src (acc + byte-length out)
 
 bench-sixel-dither-loop: Nat -> Nat -> PixelImage -> Nat -> Nat
 bench-sixel-dither-loop i iters src acc =
   if i >= iters then acc
   else
     let out = image-encode-sixel-dithered src in
-    bench-sixel-dither-loop (i + 1) iters src (acc + string-byte-length out)
+    bench-sixel-dither-loop (i + 1) iters src (acc + byte-length out)
 
 write-line: String -> [IO] Unit
 write-line s = do
-  _ <- ioWrite (string-to-bytes (string-concat s "\n"))
+  _ <- ioWrite (to-bytes (string/concat s "\n"))
   ()
 
 main: [IO] Int
@@ -180,7 +181,7 @@ main = do
   t1 <- clock-monotonic-ns
   let sparse-ns = elapsed-ns t0 t1
   let sparse-fps = rate-per-sec sparse-iters sparse-ns
-  _ <- write-line (string-concat-all
+  _ <- write-line (concat-all
         [ "1. 200x60 sparse diff (100 cells/frame): "
         , fmt-ms (safe-div sparse-ns sparse-iters), "/frame  ("
         , nat-to-string sparse-fps, " FPS, avg "
@@ -194,7 +195,7 @@ main = do
   t3 <- clock-monotonic-ns
   let full-ns = elapsed-ns t2 t3
   let full-fps = rate-per-sec full-iters full-ns
-  _ <- write-line (string-concat-all
+  _ <- write-line (concat-all
         [ "2. 200x60 full redraw (12,000 cells):    "
         , fmt-ms (safe-div full-ns full-iters), "/frame  ("
         , nat-to-string full-fps, " FPS, avg "
@@ -203,7 +204,7 @@ main = do
 
   -- 3. ANSI + UTF-8 buf-draw-ansi throughput
   let payload = build-ansi-payload 60 Nil
-  let payload-bytes = string-byte-length payload
+  let payload-bytes = byte-length payload
   let blit-iters = 40
   let area = rect-new 0 0 200 60
   let empty-buf = buf-new 200 60
@@ -212,7 +213,7 @@ main = do
   t5 <- clock-monotonic-ns
   let blit-ns = elapsed-ns t4 t5
   let blit-kbps = rate-per-sec (payload-bytes * blit-iters) blit-ns / 1024
-  _ <- write-line (string-concat-all
+  _ <- write-line (concat-all
         [ "3. ANSI+UTF-8 buf-draw-ansi (60 lines):  "
         , fmt-ms (safe-div blit-ns blit-iters), "/frame  ("
         , nat-to-string blit-kbps, " KiB/s, "
@@ -227,7 +228,7 @@ main = do
   t7 <- clock-monotonic-ns
   let ev-ns = elapsed-ns t6 t7
   let ev-rate = rate-per-sec ev-total ev-ns
-  _ <- write-line (string-concat-all
+  _ <- write-line (concat-all
         [ "4. Streaming InputParser (mixed proto):  "
         , nat-to-string ev-rate, " events/s  ("
         , nat-to-string ev-total, " events in ", fmt-ms ev-ns, ")"
@@ -241,7 +242,7 @@ main = do
   t9 <- clock-monotonic-ns
   let hb-ns = elapsed-ns t8 t9
   let hb-fps = rate-per-sec img-iters hb-ns
-  _ <- write-line (string-concat-all
+  _ <- write-line (concat-all
         [ "5. Bilinear 128x128->64x32 + halfblocks: "
         , fmt-ms (safe-div hb-ns img-iters), "/frame  ("
         , nat-to-string hb-fps, " FPS, "
@@ -255,7 +256,7 @@ main = do
   t11 <- clock-monotonic-ns
   let sx-ns = elapsed-ns t10 t11
   let sx-fps = rate-per-sec sx-iters sx-ns
-  _ <- write-line (string-concat-all
+  _ <- write-line (concat-all
         [ "6. Floyd-Steinberg dithered Sixel 64x48: "
         , fmt-ms (safe-div sx-ns sx-iters), "/frame  ("
         , nat-to-string sx-fps, " FPS, "

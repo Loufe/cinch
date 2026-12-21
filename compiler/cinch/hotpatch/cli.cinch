@@ -15,18 +15,18 @@ import cinch/parse (parse-program-with-index)
 import cinch/watch/engine (WatchDelta, WatchFilter, default-watch-filter, diff-snapshots, snapshot-tree)
 import data/bool (not)
 import data/hash-map (HashMap, hash-map-empty)
-import data/list (List, elem, list-length, map, reverse)
+import data/list (List, elem, length-nat, map, reverse)
 import data/machine (le-u64, wrapping-add-u64, wrapping-mul-u64)
-import data/nat (nat-to-int)
+import data/nat (to-int)
 import data/option (Option, None, Some)
 import data/path (path-dirname, path-from-string, path-join, path-stem, path-to-string)
-import data/string (string-from-bytes, string-length, string-slice, string-to-bytes)
+import data/string (from-bytes, length, slice, to-bytes)
 import effect/clock (clock-monotonic-ns)
 import effect/env (env-lookup)
 import effect/fs (fs-metadata, fs-read, fs-rename, fs-write)
 import effect/process (command, process-run)
 import text/parse (Parsed, Failed, render-bundle)
-import text/scan (string-contains, string-drop, string-join, string-lines, string-split-on, string-starts-with, string-strip)
+import text/scan (string-contains, string-drop, join, string-lines, string-split-on, string-starts-with, string-strip)
 import text/show (int-to-string, nat-to-string)
 
 export run-hotpatch-cli
@@ -56,7 +56,7 @@ data ForeignExportEntry = {
 }
 
 write-str: String -> [IO] Unit
-write-str s = case ioWrite (string-to-bytes s) of _ -> ()
+write-str s = case ioWrite (to-bytes s) of _ -> ()
 
 has-flag: String -> List String -> Bool
 has-flag fl args = case args of
@@ -161,7 +161,7 @@ extract-foreign-exports lines acc = case lines of
         sym : tail : _ ->
           let rest-s = string-strip tail
               (nm, ty) = case string-split-on ":" rest-s of
-                n : ty-s : more -> (string-strip n, string-strip (string-join ":" (ty-s : more)))
+                n : ty-s : more -> (string-strip n, string-strip (join ":" (ty-s : more)))
                 _ -> (sym, "")
           in extract-foreign-exports rest (ForeignExportEntry nm sym ty : acc)
         _ -> extract-foreign-exports rest acc
@@ -306,7 +306,7 @@ export-json e = jobj-of
   ]
 
 json-str: Json -> String
-json-str doc = case string-from-bytes (ordered-json-bytes doc) of
+json-str doc = case from-bytes (ordered-json-bytes doc) of
   Some s -> s
   None -> "{}"
 
@@ -332,7 +332,7 @@ run-inspect args =
       Err _ -> do
         _ <- write-str ("cinch hotpatch inspect: cannot read `" <> file <> "`\n")
         1
-      Ok bs -> case (string-from-bytes bs, parse-program-with-index file bs hash-map-empty) of
+      Ok bs -> case (from-bytes bs, parse-program-with-index file bs hash-map-empty) of
         (None, _) -> do
           _ <- write-str "cinch hotpatch inspect: invalid UTF-8\n"
           1
@@ -357,7 +357,7 @@ emit-inspect-result as-json file bs txt =
         , ("file", JStr file)
         , ("sha256", JStr digest)
         , ("hotpatch_registered", JBool registered)
-        , ("state_repr", JNum (nat-to-int (extract-max-state-repr lines 0)))
+        , ("state_repr", JNum (to-int (extract-max-state-repr lines 0)))
         , ("strategy", JStr (extract-strategy lines))
         , ("upgrades", jarr-of (map upgrade-json upgrades))
         , ("foreign_exports", jarr-of (map export-json exports))
@@ -402,7 +402,7 @@ run-verify args =
           _ <- write-str ("cinch hotpatch verify: cannot read `" <> new-f <> "`\n")
           1
         (Ok old-b, Ok new-b) ->
-          case (string-from-bytes old-b, string-from-bytes new-b) of
+          case (from-bytes old-b, from-bytes new-b) of
             (Some old-txt, Some new-txt) ->
               let old-lines = string-lines old-txt
                   new-lines = string-lines new-txt
@@ -415,16 +415,16 @@ run-verify args =
                   new-ups = extract-upgrades new-lines []
                   abi-issues = check-export-compat old-exps new-exps
                   mig-issues =
-                    if old-repr /= new-repr && list-length new-ups == 0 then
+                    if old-repr /= new-repr && length-nat new-ups == 0 then
                       ["state_repr changed (" <> nat-to-string old-repr <> " -> " <> nat-to-string new-repr <> ") without an Upgrade migration"]
                     else []
                   issues = abi-issues <> mig-issues
-                  ok = list-length issues == 0
+                  ok = length-nat issues == 0
                   doc = jobj-of
                     [ ("old_sha256", JStr old-h)
                     , ("new_sha256", JStr new-h)
-                    , ("old_state_repr", JNum (nat-to-int old-repr))
-                    , ("new_state_repr", JNum (nat-to-int new-repr))
+                    , ("old_state_repr", JNum (to-int old-repr))
+                    , ("new_state_repr", JNum (to-int new-repr))
                     , ("compatible", JBool ok)
                     , ("issues", jarr-of (map JStr issues))
                     ]
@@ -465,12 +465,12 @@ write-bundle-manifest as-json manifest-path tmp-path mod-name bundle-filename di
       base-fields =
         [ ("schema", JNum 1)
         , ("module", JStr mod-name)
-        , ("epoch", JNum (nat-to-int next-epoch))
-        , ("version", JNum (nat-to-int next-epoch))
+        , ("epoch", JNum (to-int next-epoch))
+        , ("version", JNum (to-int next-epoch))
         , ("bundle_path", JStr bundle-filename)
         , ("sha256", JStr digest)
-        , ("state_repr", JNum (nat-to-int state-repr))
-        , ("from_repr", JNum (nat-to-int from-repr))
+        , ("state_repr", JNum (to-int state-repr))
+        , ("from_repr", JNum (to-int from-repr))
         , ("strategy", JStr strategy)
         , ("migrate_symbol", JStr migrate-sym)
         , ("rollback_symbol", JStr rollback-sym)
@@ -547,7 +547,7 @@ resolve-link-mode: [IO] Bool
 resolve-link-mode = do
   uname-res <- process-run (command (path-from-string "uname") ["-s"]) ""
   case uname-res of
-    Ok (0, out) -> case string-from-bytes out of
+    Ok (0, out) -> case from-bytes out of
       Some s -> string-contains "Darwin" s
       None -> True
     _ -> True
@@ -574,7 +574,7 @@ link-shared-bundle ir-path bundle-path install-name = do
   case process-run (command (path-from-string clang) args) "" of
     Ok (0, _) -> 0
     Ok (_, out) ->
-      let detail = case string-from-bytes out of Some s -> string-strip s; None -> ""
+      let detail = case from-bytes out of Some s -> string-strip s; None -> ""
       in do
         _ <- write-str ("cinch hotpatch bundle: " <> clang <> " failed linking `" <> bundle-path <> "`" <> (if detail == "" then "\n" else ": " <> detail <> "\n"))
         1
@@ -597,7 +597,7 @@ finalize-staged-bundle as-json dir mod-name manifest-path epoch stage-path strat
       1
     Ok lib-bytes ->
       let digest = sha256-hex lib-bytes
-          short-hash = string-slice digest 0 12
+          short-hash = slice digest 0 12
           bundle-filename = mod-name <> ".v" <> nat-to-string epoch <> "." <> short-hash <> "." <> shared-lib-ext
           final-path = path-to-string (path-join (path-from-string dir) (path-from-string bundle-filename))
       in case fs-rename (path-from-string stage-path) (path-from-string final-path) of
@@ -626,7 +626,7 @@ run-bundle-with-paths emit-ir as-json file mod-name dir ir-path manifest-path st
 
 run-bundle-text: (String -> String -> [IO] Int) -> Bool -> String -> String -> Nat -> Nat -> String -> String -> String -> Bytes -> String -> [IO] Int
 run-bundle-text emit-ir as-json dir strategy state-repr from-repr migrate-sym rollback-sym file bs txt =
-  let _ = raw-mkdir (string-to-bytes dir) True
+  let _ = raw-mkdir (to-bytes dir) True
       lines = string-lines txt
       mod-name = module-header-name file txt
       eff-state = if state-repr > 0 then state-repr else extract-max-state-repr lines 0
@@ -642,7 +642,7 @@ run-bundle-file emit-ir as-json dir strategy state-repr from-repr migrate-sym ro
   Err _ -> do
     _ <- write-str ("cinch hotpatch bundle: cannot read `" <> file <> "`\n")
     1
-  Ok bs -> case string-from-bytes bs of
+  Ok bs -> case from-bytes bs of
     None -> do
       _ <- write-str "cinch hotpatch bundle: invalid UTF-8\n"
       1

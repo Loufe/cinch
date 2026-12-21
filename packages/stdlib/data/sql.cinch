@@ -7,14 +7,16 @@
 -- `SqlError` value. Byte buffers returned from `scan-bytes` are freshly copied
 -- so callers cannot alias or mutate an immutable `SqlRow`.
 
+import data/bytes as bytes
+import data/string as string
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/list
 import data/machine
-import data/nat (nat-from-i64)
-import data/option
-import data/result
-import data/string
+import data/nat (from-i64)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import text/show (Show)
 
@@ -124,10 +126,10 @@ data SqlRow
 -- | Copy a byte buffer into fresh unaliased storage.
 copy-bytes: Bytes -> Bytes
 copy-bytes src =
-  let ni = bytes-len-i64 src in
-  let n = bytes-len src in
-  let out = if 0 <= ni then bytes-new (nat-from-i64 ni) else bytes-new 0 in
-  let copied = if n <= bytes-len out && n <= bytes-len src then bytes-copy-range out src 0 0 n else () in
+  let ni = len-i64 src in
+  let n = bytes/len src in
+  let out = if 0 <= ni then new (from-i64 ni) else new 0 in
+  let copied = if n <= bytes/len out && n <= bytes/len src then copy-range out src 0 0 n else () in
   out
 
 -- | Convert a single nibble (0..15) into its lowercase ASCII hexadecimal byte.
@@ -140,19 +142,19 @@ hex-nibble n =
 -- | Fill a pre-allocated buffer with lowercase hexadecimal bytes for the input buffer.
 bytes-hex-into: Bytes -> Bytes -> I64 -> Nat -> Unit
 bytes-hex-into dst src i rem =
-  if rem == 0 || i < 0 || i >= bytes-len-i64 src then ()
+  if rem == 0 || i < 0 || i >= len-i64 src then ()
   else
-    let b = bytes-get-u8-at src i in
+    let b = get-u8-at src i in
     let hi = div-u8 b 16 in
     let lo = rem-u8 b 16 in
-    let dlen = bytes-len-i64 dst in
+    let dlen = len-i64 dst in
     case checked-mul-i64 i 2 of
       Some pos ->
         if 0 <= pos && pos < dlen then
           let p1 = wrapping-add-i64 pos 1 in
           if 0 <= p1 && p1 < dlen then
-            let u1 = bytes-set-u8-at dst pos (hex-nibble hi) in
-            let u2 = bytes-set-u8-at dst p1 (hex-nibble lo) in
+            let u1 = set-u8-at dst pos (hex-nibble hi) in
+            let u2 = set-u8-at dst p1 (hex-nibble lo) in
             bytes-hex-into dst src (wrapping-add-i64 i 1) (rem - 1)
           else ()
         else ()
@@ -160,26 +162,26 @@ bytes-hex-into dst src i rem =
 -- | Render a byte buffer as a lowercase `0x...` hexadecimal string.
 bytes-to-hex: Bytes -> String
 bytes-to-hex b =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   let out = case checked-mul-i64 n 2 of
-        Some cap -> if 0 <= cap then bytes-new (nat-from-i64 cap) else bytes-new 0
-        None -> bytes-new (nat-from-i64 9223372036854775807) in
-  let u = bytes-hex-into out b 0 (bytes-len b) in
-  let hex = (case string-from-bytes out of
+        Some cap -> if 0 <= cap then new (from-i64 cap) else new 0
+        None -> new (from-i64 9223372036854775807) in
+  let u = bytes-hex-into out b 0 (bytes/len b) in
+  let hex = (case from-bytes out of
     Some s -> s
     None -> "") in
-  string-concat "0x" hex
+  string/concat "0x" hex
 
 -- | Render an `I64` as decimal text.
 i64-to-text: I64 -> String
-i64-to-text n = string-from-i64 n
+i64-to-text n = string/from-i64 n
 
 -- | Render an `F64` as decimal text.
 f64-to-text: F64 -> String
 f64-to-text x =
-  if is-na-nf64 x then "NaN"
+  if is-nf64 x then "NaN"
   else if is-infinite-f64 x then (if sign-bit-f64 x then "-Inf" else "Inf")
-  else case string-from-bytes (f64-to-decimal x) of
+  else case from-bytes (f64-to-decimal x) of
     Some s -> s
     None -> "0"
 
@@ -204,7 +206,7 @@ sql-value-is-null v = case v of
 f64-eq: F64 -> F64 -> Bool
 f64-eq a b =
   if feq-f64 a b then True
-  else is-na-nf64 a && is-na-nf64 b
+  else is-nf64 a && is-nf64 b
 
 -- | Structural equality on `SqlValue`.
 sql-value-eq: SqlValue -> SqlValue -> Bool
@@ -227,7 +229,7 @@ sql-value-show v = case v of
   SqlFloat f -> f64-to-text f
   SqlString s -> s
   SqlBytes b -> bytes-to-hex b
-  SqlTimestamp ts -> string-concat "TIMESTAMP(" (string-concat (i64-to-text ts) ")")
+  SqlTimestamp ts -> string/concat "TIMESTAMP(" (string/concat (i64-to-text ts) ")")
 
 -- | Structural equality instance for `SqlValue`.
 instance Eq_SqlValue: Eq SqlValue
@@ -423,16 +425,16 @@ sql-error-message e = case e of
   SqlErrConnDone -> "sql: connection is already closed"
   SqlErrPoolClosed -> "sql: database is closed"
   SqlErrBadConn -> "driver: bad connection"
-  SqlErrDriver msg -> string-concat "sql: driver error: " msg
-  SqlErrScan msg -> string-concat "sql: scan error: " msg
+  SqlErrDriver msg -> string/concat "sql: driver error: " msg
+  SqlErrScan msg -> string/concat "sql: scan error: " msg
   SqlErrTypeMismatch expected actual ->
-    string-concat "sql: type mismatch: expected "
-      (string-concat expected (string-concat ", got " actual))
+    string/concat "sql: type mismatch: expected "
+      (string/concat expected (string/concat ", got " actual))
   SqlErrColumnOutOfRange idx count ->
-    string-concat "sql: column index "
-      (string-concat (string-from-u64 idx)
-        (string-concat " out of range for row with "
-          (string-concat (string-from-u64 count) " columns")))
+    string/concat "sql: column index "
+      (string/concat (from-u64 idx)
+        (string/concat " out of range for row with "
+          (string/concat (from-u64 count) " columns")))
   SqlErrSkip -> "driver: skip fast-path; continue as if unimplemented"
 
 -- | Structural equality on `SqlError`.
@@ -512,7 +514,7 @@ row-get row idx = case row of
 row-get-by-name: SqlRow -> String -> Result SqlError SqlValue
 row-get-by-name row name = case row-column-index row name of
   Some idx -> row-get row idx
-  None -> Err (SqlErrScan (string-concat "unknown column: " name))
+  None -> Err (SqlErrScan (string/concat "unknown column: " name))
 
 -- | Total structural equality on `List a` via `Eq a`.
 list-eq: forall a. Eq a => List a -> List a -> Bool

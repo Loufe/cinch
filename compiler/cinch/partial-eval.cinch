@@ -1,4 +1,6 @@
 
+import data/list as list
+import data/bool as bool
 import cinch/nominal (GlobalSymbol)
 import cinch/lambda-set/dispatch (split-dispatch)
 import cinch/lambda-set/lift (pe-lift-lambdas-program)
@@ -23,7 +25,7 @@ import cinch/partial-eval/spec (PeSpecState, pe-defs-max-id, pe-empty-spec-state
 import cinch/lambda-set/summary (lss-compute-export-summaries)
 import cinch/lowering-scope (LoweringScope, lowering-scope-allows-cross-def, lowering-scope-allows-cross-module)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (list-length, foldr, foldl)
+import data/list (length-nat, foldr, foldl)
 import text/scan (string-starts-with)
 import algebra/semigroup
 
@@ -31,7 +33,7 @@ export LssStats, lss-compute-export-summaries, lss-empty-stats, lss-stats-add, l
 export partial-eval-program-with-instances-and-source, partial-eval-program-with-instances-datas-and-source, partial-eval-program-with-instances-datas-stats-and-source, partial-eval-program-with-object-hints-stats-and-source, partial-eval-program-with-object-stats-and-source, partial-eval-program-with-roots, partial-eval-program-with-roots-and-source, partial-eval-program-with-scope
 export partial-eval-program-with-scope-object-hints-stats-and-source, partial-eval-program-with-source
 
-pe-devirt-closures: List CoreData -> HashMap String Bool -> List CoreDefinition -> (List CoreDefinition, Bool)
+pe-devirt-closures: list/List CoreData -> HashMap String Bool -> list/List CoreDefinition -> (list/List CoreDefinition, Bool)
 pe-devirt-closures datas opaque-set defs =
   pe-devirt-closures-with-instances datas opaque-set [] defs
 
@@ -39,7 +41,7 @@ pe-devirt-closures datas opaque-set defs =
 -- Phase 4: Web-Local Closure Representation Specialization
 -- ---------------------------------------------------------------------------
 
-lss-collect-ctor-ctors-nullary: List CoreConstructor -> HashMap String Bool -> HashMap String Bool
+lss-collect-ctor-ctors-nullary: list/List CoreConstructor -> HashMap String Bool -> HashMap String Bool
 lss-collect-ctor-ctors-nullary ctors acc = case ctors of
   [] -> acc
   c : rest ->
@@ -50,7 +52,7 @@ lss-collect-ctor-ctors-nullary ctors acc = case ctors of
     let next = if ok then hash-map-insert (c.constructor-name) True acc else acc in
     lss-collect-ctor-ctors-nullary rest next
 
-lss-collect-ctor-catalog: List CoreData -> HashMap String Bool -> HashMap String LssSingleCtor -> (HashMap String Bool, HashMap String LssSingleCtor)
+lss-collect-ctor-catalog: list/List CoreData -> HashMap String Bool -> HashMap String LssSingleCtor -> (HashMap String Bool, HashMap String LssSingleCtor)
 lss-collect-ctor-catalog datas nacc sacc = case datas of
   [] -> (nacc, sacc)
   d : rest ->
@@ -64,7 +66,7 @@ lss-collect-ctor-catalog datas nacc sacc = case datas of
                     (case (scheme-params sc, scheme-requirements sc) of
                       ([], []) ->
                         let fs = core-constructor-fields c
-                            nfields = list-length fs
+                            nfields = length-nat fs
                         in if 2 <= nfields && nfields <= 8 then
                           hash-map-insert (core-data-name d) (LssSingleCtor (c.constructor-name) fs (core-data-name d)) sacc
                         else sacc
@@ -74,7 +76,7 @@ lss-collect-ctor-catalog datas nacc sacc = case datas of
           other -> (nacc, sacc) in
     lss-collect-ctor-catalog rest n1 s1
 
-lss-count-indirect-list: HashMap String LssDefInfo -> List CoreTerm -> Nat
+lss-count-indirect-list: HashMap String LssDefInfo -> list/List CoreTerm -> Nat
 lss-count-indirect-list defs-info xs = foldr (\t acc -> lss-count-indirect-term defs-info t + acc) 0 xs
 
 lss-count-indirect-alts: HashMap String LssDefInfo -> CoreTerm -> Nat
@@ -107,7 +109,7 @@ lss-count-indirect-term defs-info term = case term of
           if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then
             lss-count-indirect-list defs-info args
           else case hash-map-lookup gname defs-info of
-            Some info | list-length args <= info.arity -> lss-count-indirect-list defs-info args
+            Some info | length-nat args <= info.arity -> lss-count-indirect-list defs-info args
             other -> 1 + lss-count-indirect-list defs-info args
         CMethod _ _ _ _ _ _ _ ->
           (case pe-method-op head of
@@ -123,7 +125,7 @@ lss-count-indirect-term defs-info term = case term of
           if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then
             lss-count-indirect-list defs-info args
           else case hash-map-lookup gname defs-info of
-            Some info | list-length args <= info.arity -> lss-count-indirect-list defs-info args
+            Some info | length-nat args <= info.arity -> lss-count-indirect-list defs-info args
             other -> 1 + lss-count-indirect-list defs-info args
         CMethod _ _ _ _ _ _ _ ->
           (case pe-method-op head of
@@ -160,27 +162,27 @@ lss-count-indirect-term defs-info term = case term of
   CErasedApply _ _ _ f w -> lss-count-indirect-term defs-info f + lss-count-indirect-term defs-info w
   other -> 0
 
-lss-count-indirect-clauses: HashMap String LssDefInfo -> List CoreClause -> Nat
+lss-count-indirect-clauses: HashMap String LssDefInfo -> list/List CoreClause -> Nat
 lss-count-indirect-clauses defs-info cls = foldr (\cl acc -> case cl of CoreClause _ _ body -> lss-count-indirect-term defs-info body + acc) 0 cls
 
-lss-count-remaining-apply: HashMap String LssDefInfo -> List CoreDefinition -> Nat
+lss-count-remaining-apply: HashMap String LssDefInfo -> list/List CoreDefinition -> Nat
 lss-count-remaining-apply defs-info defs = foldr (\d acc -> lss-count-indirect-clauses defs-info (d.clauses) + acc) 0 defs
 
-lss-add-key-list: List String -> HashMap String Bool -> HashMap String Bool
+lss-add-key-list: list/List String -> HashMap String Bool -> HashMap String Bool
 lss-add-key-list keys acc = foldl (\acc k -> hash-map-insert k True acc) acc keys
 
-lss-collect-closed-web-keys-from-comps: LssWebGraph -> List (List String) -> HashMap String Bool -> HashMap String Bool
+lss-collect-closed-web-keys-from-comps: LssWebGraph -> list/List (list/List String) -> HashMap String Bool -> HashMap String Bool
 lss-collect-closed-web-keys-from-comps wg comps acc = foldl (\acc comp ->
     case lss-comp-stats wg comp (False, False, False) of
       (tainted, has-cr, _) ->
-        if tainted || not has-cr then acc
+        if tainted || bool/not has-cr then acc
         else
-          let n = list-length comp in
+          let n = length-nat comp in
           if n > 0 && n <= 12 then lss-add-key-list comp acc else acc) acc comps
 
-lss-compute-closed-web-keys: HashMap String Bool -> HashMap String Bool -> LssCtx -> LssState -> List CoreDefinition -> HashMap String Bool
+lss-compute-closed-web-keys: HashMap String Bool -> HashMap String Bool -> LssCtx -> LssState -> list/List CoreDefinition -> HashMap String Bool
 lss-compute-closed-web-keys opaque-set inst-method-set ctx settled defs =
-  if not (lss-defs-have-closure-work defs) then hash-map-empty
+  if bool/not (lss-defs-have-closure-work defs) then hash-map-empty
   else
     let sid-limit = case lss-eval-defs ctx defs (LssState (settled.fn-params) (settled.fn-ret) (settled.ctor-tag) (settled.ctor-fields) hash-map-empty hash-map-empty False "" None) 0 of (_, n) -> n in
     let wg0 = lss-wg-seed-sites settled 0 sid-limit lss-wg-empty
@@ -189,21 +191,21 @@ lss-compute-closed-web-keys opaque-set inst-method-set ctx settled defs =
         comps = lss-all-comps wg2 (wg2.wg-keys) hash-map-empty
     in lss-collect-closed-web-keys-from-comps wg2 comps hash-map-empty
 
-pe-devirt-closures-with-instances: List CoreData -> HashMap String Bool -> List CoreInstance -> List CoreDefinition -> (List CoreDefinition, Bool)
+pe-devirt-closures-with-instances: list/List CoreData -> HashMap String Bool -> list/List CoreInstance -> list/List CoreDefinition -> (list/List CoreDefinition, Bool)
 pe-devirt-closures-with-instances datas opaque-set instances defs =
   case pe-devirt-closures-with-instances-datas-and-stats datas opaque-set instances defs of
     (_, out-defs, did-devirt, _) -> (out-defs, did-devirt)
 
-pe-devirt-closures-with-instances-and-datas: List CoreData -> HashMap String Bool -> List CoreInstance -> List CoreDefinition -> (List CoreData, List CoreDefinition, Bool)
+pe-devirt-closures-with-instances-and-datas: list/List CoreData -> HashMap String Bool -> list/List CoreInstance -> list/List CoreDefinition -> (list/List CoreData, list/List CoreDefinition, Bool)
 pe-devirt-closures-with-instances-and-datas datas opaque-set instances defs =
   case pe-devirt-closures-with-instances-datas-and-stats datas opaque-set instances defs of
     (extra-datas, out-defs, did-devirt, _) -> (extra-datas, out-defs, did-devirt)
 
-pe-devirt-closures-with-instances-datas-and-stats: List CoreData -> HashMap String Bool -> List CoreInstance -> List CoreDefinition -> (List CoreData, List CoreDefinition, Bool, LssStats)
+pe-devirt-closures-with-instances-datas-and-stats: list/List CoreData -> HashMap String Bool -> list/List CoreInstance -> list/List CoreDefinition -> (list/List CoreData, list/List CoreDefinition, Bool, LssStats)
 pe-devirt-closures-with-instances-datas-and-stats datas opaque-set instances defs =
   pe-devirt-closures-with-object-datas-and-stats None datas opaque-set instances defs
 
-lss-max-spec-depth: HashMap String Nat -> List CoreDefinition -> Nat -> Nat
+lss-max-spec-depth: HashMap String Nat -> list/List CoreDefinition -> Nat -> Nat
 lss-max-spec-depth spec-depths defs acc = case defs of
   [] -> acc
   d : rest ->
@@ -211,13 +213,13 @@ lss-max-spec-depth spec-depths defs acc = case defs of
     lss-max-spec-depth spec-depths rest (if b > acc then b else acc)
 
 #[diverges]
-lss-poly-rounds: Option RuntimeObject -> HashMap String Nat -> HashMap String Bool -> HashMap String (List (Nat, String)) -> HashMap String Bool -> HashMap String LssSingleCtor -> HashMap String Bool -> HashMap String Bool -> HashMap String LssUnitSummary -> LssState -> Nat -> Nat -> HashMap String Nat -> HashMap String LssDefInfo -> LssCtx -> LssState -> Nat -> List CoreDefinition -> Nat -> Bool -> (List CoreDefinition, HashMap String LssDefInfo, LssCtx, LssState, Nat, Bool, Nat)
+lss-poly-rounds: Option RuntimeObject -> HashMap String Nat -> HashMap String Bool -> HashMap String (list/List (Nat, String)) -> HashMap String Bool -> HashMap String LssSingleCtor -> HashMap String Bool -> HashMap String Bool -> HashMap String LssUnitSummary -> LssState -> Nat -> Nat -> HashMap String Nat -> HashMap String LssDefInfo -> LssCtx -> LssState -> Nat -> list/List CoreDefinition -> Nat -> Bool -> (list/List CoreDefinition, HashMap String LssDefInfo, LssCtx, LssState, Nat, Bool, Nat)
 lss-poly-rounds provider ctors non-words inst-methods nullary-ctors single-ctors opaque-set inst-method-set ext-lss empty-st round max-rounds budgets defs-info ctx-base settled start-nid defs total-cnt did-any =
   if settled.changed || round >= max-rounds then (defs, defs-info, ctx-base, settled, start-nid, did-any, total-cnt)
   else
     case lss-poly-specialize ctx-base opaque-set settled round start-nid budgets defs of
       (defs1, did-poly, poly-cnt, next-budgets) ->
-        if not did-poly then
+        if bool/not did-poly then
           (defs1, defs-info, ctx-base, settled, start-nid, did-any, total-cnt)
         else
           let di1 = lss-ext-defs-info provider (lss-index-defs-info non-words opaque-set inst-method-set defs1 hash-map-empty)
@@ -227,11 +229,11 @@ lss-poly-rounds provider ctors non-words inst-methods nullary-ctors single-ctors
               nid1 = pe-defs-max-id defs1 + 1
           in lss-poly-rounds provider ctors non-words inst-methods nullary-ctors single-ctors opaque-set inst-method-set ext-lss empty-st (round + 1) max-rounds next-budgets di1 cb1 st1 nid1 defs1 (total-cnt + poly-cnt) True
 
-pe-devirt-closures-with-object-datas-and-stats: Option RuntimeObject -> List CoreData -> HashMap String Bool -> List CoreInstance -> List CoreDefinition -> (List CoreData, List CoreDefinition, Bool, LssStats)
+pe-devirt-closures-with-object-datas-and-stats: Option RuntimeObject -> list/List CoreData -> HashMap String Bool -> list/List CoreInstance -> list/List CoreDefinition -> (list/List CoreData, list/List CoreDefinition, Bool, LssStats)
 pe-devirt-closures-with-object-datas-and-stats provider datas opaque-set instances defs =
   pe-devirt-closures-with-object-hints-datas-and-stats hash-map-empty provider datas opaque-set instances defs
 
-pe-devirt-closures-with-object-hints-datas-and-stats: HashMap String Nat -> Option RuntimeObject -> List CoreData -> HashMap String Bool -> List CoreInstance -> List CoreDefinition -> (List CoreData, List CoreDefinition, Bool, LssStats)
+pe-devirt-closures-with-object-hints-datas-and-stats: HashMap String Nat -> Option RuntimeObject -> list/List CoreData -> HashMap String Bool -> list/List CoreInstance -> list/List CoreDefinition -> (list/List CoreData, list/List CoreDefinition, Bool, LssStats)
 pe-devirt-closures-with-object-hints-datas-and-stats spec-depths provider datas opaque-set instances defs =
   let ctors = pe-index-ctors datas hash-map-empty in
   let non-words = pe-index-non-word-datas datas hash-map-empty in
@@ -240,7 +242,7 @@ pe-devirt-closures-with-object-hints-datas-and-stats spec-depths provider datas 
   let local-defs-info = lss-index-defs-info non-words opaque-set inst-method-set defs hash-map-empty
       defs-info = lss-ext-defs-info provider local-defs-info
       ext-lss = lss-provider-lss provider
-  in if not (lss-program-has-indirect ctors defs-info defs) then ([], defs, False, lss-empty-stats)
+  in if bool/not (lss-program-has-indirect ctors defs-info defs) then ([], defs, False, lss-empty-stats)
   else
     let ctx0 = LssCtx ctors defs-info non-words inst-methods nullary-ctors single-ctors hash-map-empty ext-lss
         empty-st = LssState hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty False "" None
@@ -287,20 +289,20 @@ pe-devirt-closures-with-object-hints-datas-and-stats spec-depths provider datas 
                             st-rw = LssStats (tally.rw-devirt) (tally.rw-guarded) (poly-cnt + splits * 2) fac-cnt (tally.rw-dicts) 0 0 0 0 0 0 0 cont-cnt rem (settled0.first-loss)
                         in (extra-datas, defs4, did-web, lss-stats-add st-rw web-stats)
 
-partial-eval-program: List CoreData -> List CoreDefinition -> List CoreDefinition
+partial-eval-program: list/List CoreData -> list/List CoreDefinition -> list/List CoreDefinition
 partial-eval-program datas definitions =
   partial-eval-program-with-roots datas [] definitions
 
-partial-eval-program-with-roots: List CoreData -> List String -> List CoreDefinition -> List CoreDefinition
+partial-eval-program-with-roots: list/List CoreData -> list/List String -> list/List CoreDefinition -> list/List CoreDefinition
 partial-eval-program-with-roots datas opaque-roots definitions =
   partial-eval-program-with-instances datas [] opaque-roots definitions
 
-partial-eval-program-with-instances: List CoreData -> List CoreInstance -> List String -> List CoreDefinition -> List CoreDefinition
+partial-eval-program-with-instances: list/List CoreData -> list/List CoreInstance -> list/List String -> list/List CoreDefinition -> list/List CoreDefinition
 partial-eval-program-with-instances datas instances opaque-roots definitions =
   case partial-eval-program-with-instances-and-datas datas instances opaque-roots definitions of
     (_, out-defs) -> out-defs
 
-partial-eval-program-with-instances-and-datas: List CoreData -> List CoreInstance -> List String -> List CoreDefinition -> (List CoreData, List CoreDefinition)
+partial-eval-program-with-instances-and-datas: list/List CoreData -> list/List CoreInstance -> list/List String -> list/List CoreDefinition -> (list/List CoreData, list/List CoreDefinition)
 partial-eval-program-with-instances-and-datas datas instances opaque-roots definitions =
   case partial-eval-program-with-instances-datas-stats-and-source None datas instances opaque-roots definitions of
     (extra-datas, out-defs, _, _) -> (extra-datas, out-defs)
@@ -311,7 +313,7 @@ pe-note-rewrite: String -> CoreDefinition -> CoreDefinition -> PeSpecState -> Pe
 pe-note-rewrite kind before after state = case state.source-request of
   None -> state
   Some request -> pe-with-source (source-emission-transform kind before after [] [] (state.source-request)) state
-pe-online-defs-with-source: PeTables -> List CoreDefinition -> Option SourceEmissionRequest -> (List CoreDefinition, Option SourceEmissionRequest)
+pe-online-defs-with-source: PeTables -> list/List CoreDefinition -> Option SourceEmissionRequest -> (list/List CoreDefinition, Option SourceEmissionRequest)
 pe-online-defs-with-source tables definitions source = case source of
   None -> (pe-online-defs tables definitions, None)
   Some request -> case definitions of
@@ -319,32 +321,32 @@ pe-online-defs-with-source tables definitions source = case source of
     first : rest -> let residual = pe-online-def tables first in
       case pe-online-defs-with-source tables rest (source-emission-transform "partial-online" first residual [] [] source) of
         (more, after) -> (residual : more, after)
-partial-eval-program-with-source: Option SourceEmissionRequest -> List CoreData -> List CoreDefinition -> (List CoreDefinition, Option SourceEmissionRequest)
+partial-eval-program-with-source: Option SourceEmissionRequest -> list/List CoreData -> list/List CoreDefinition -> (list/List CoreDefinition, Option SourceEmissionRequest)
 partial-eval-program-with-source source datas definitions =
   partial-eval-program-with-roots-and-source source datas [] definitions
-partial-eval-program-with-roots-and-source: Option SourceEmissionRequest -> List CoreData -> List String -> List CoreDefinition -> (List CoreDefinition, Option SourceEmissionRequest)
+partial-eval-program-with-roots-and-source: Option SourceEmissionRequest -> list/List CoreData -> list/List String -> list/List CoreDefinition -> (list/List CoreDefinition, Option SourceEmissionRequest)
 partial-eval-program-with-roots-and-source source datas opaque-roots definitions =
   partial-eval-program-with-instances-and-source source datas [] opaque-roots definitions
 
-partial-eval-program-with-instances-and-source: Option SourceEmissionRequest -> List CoreData -> List CoreInstance -> List String -> List CoreDefinition -> (List CoreDefinition, Option SourceEmissionRequest)
+partial-eval-program-with-instances-and-source: Option SourceEmissionRequest -> list/List CoreData -> list/List CoreInstance -> list/List String -> list/List CoreDefinition -> (list/List CoreDefinition, Option SourceEmissionRequest)
 partial-eval-program-with-instances-and-source source datas instances opaque-roots definitions =
   case partial-eval-program-with-instances-datas-and-source source datas instances opaque-roots definitions of
     (_, out-defs, next-source) -> (out-defs, next-source)
 
-partial-eval-program-with-instances-datas-and-source: Option SourceEmissionRequest -> List CoreData -> List CoreInstance -> List String -> List CoreDefinition -> (List CoreData, List CoreDefinition, Option SourceEmissionRequest)
+partial-eval-program-with-instances-datas-and-source: Option SourceEmissionRequest -> list/List CoreData -> list/List CoreInstance -> list/List String -> list/List CoreDefinition -> (list/List CoreData, list/List CoreDefinition, Option SourceEmissionRequest)
 partial-eval-program-with-instances-datas-and-source source datas instances opaque-roots definitions =
   case partial-eval-program-with-instances-datas-stats-and-source source datas instances opaque-roots definitions of
     (extra-datas, out-defs, _, next-source) -> (extra-datas, out-defs, next-source)
 
-partial-eval-program-with-instances-datas-stats-and-source: Option SourceEmissionRequest -> List CoreData -> List CoreInstance -> List String -> List CoreDefinition -> (List CoreData, List CoreDefinition, LssStats, Option SourceEmissionRequest)
+partial-eval-program-with-instances-datas-stats-and-source: Option SourceEmissionRequest -> list/List CoreData -> list/List CoreInstance -> list/List String -> list/List CoreDefinition -> (list/List CoreData, list/List CoreDefinition, LssStats, Option SourceEmissionRequest)
 partial-eval-program-with-instances-datas-stats-and-source source datas instances opaque-roots definitions =
   partial-eval-program-with-object-stats-and-source None source datas instances opaque-roots definitions
 
-partial-eval-program-with-object-stats-and-source: Option RuntimeObject -> Option SourceEmissionRequest -> List CoreData -> List CoreInstance -> List String -> List CoreDefinition -> (List CoreData, List CoreDefinition, LssStats, Option SourceEmissionRequest)
+partial-eval-program-with-object-stats-and-source: Option RuntimeObject -> Option SourceEmissionRequest -> list/List CoreData -> list/List CoreInstance -> list/List String -> list/List CoreDefinition -> (list/List CoreData, list/List CoreDefinition, LssStats, Option SourceEmissionRequest)
 partial-eval-program-with-object-stats-and-source provider source datas instances opaque-roots definitions =
   partial-eval-program-with-object-hints-stats-and-source hash-map-empty provider source datas instances opaque-roots definitions
 
-partial-eval-program-with-object-hints-stats-and-source: HashMap String Nat -> Option RuntimeObject -> Option SourceEmissionRequest -> List CoreData -> List CoreInstance -> List String -> List CoreDefinition -> (List CoreData, List CoreDefinition, LssStats, Option SourceEmissionRequest)
+partial-eval-program-with-object-hints-stats-and-source: HashMap String Nat -> Option RuntimeObject -> Option SourceEmissionRequest -> list/List CoreData -> list/List CoreInstance -> list/List String -> list/List CoreDefinition -> (list/List CoreData, list/List CoreDefinition, LssStats, Option SourceEmissionRequest)
 partial-eval-program-with-object-hints-stats-and-source spec-depths provider source datas instances opaque-roots definitions = case source of
   None ->
     let opaque-set = pe-index-string-set opaque-roots hash-map-empty
@@ -371,14 +373,14 @@ partial-eval-program-with-object-hints-stats-and-source spec-depths provider sou
 -- Respect LoweringScope:
 --   LoweringLocal  -> no cross-definition lifting/specialization/devirt (uniform ABI, body edits cut off)
 --   LoweringModule / LoweringWhole -> full PE + LSS preserving opaque roots
-partial-eval-program-with-scope: LoweringScope -> List CoreData -> List String -> List CoreDefinition -> List CoreDefinition
+partial-eval-program-with-scope: LoweringScope -> list/List CoreData -> list/List String -> list/List CoreDefinition -> list/List CoreDefinition
 partial-eval-program-with-scope scope datas opaque-roots definitions =
-  if not (lowering-scope-allows-cross-def scope) then definitions
+  if bool/not (lowering-scope-allows-cross-def scope) then definitions
   else if lowering-scope-allows-cross-module scope then partial-eval-program-with-roots datas [] definitions
   else partial-eval-program-with-roots datas opaque-roots definitions
 
-partial-eval-program-with-scope-object-hints-stats-and-source: LoweringScope -> HashMap String Nat -> Option RuntimeObject -> Option SourceEmissionRequest -> List CoreData -> List CoreInstance -> List String -> List CoreDefinition -> (List CoreData, List CoreDefinition, LssStats, Option SourceEmissionRequest)
+partial-eval-program-with-scope-object-hints-stats-and-source: LoweringScope -> HashMap String Nat -> Option RuntimeObject -> Option SourceEmissionRequest -> list/List CoreData -> list/List CoreInstance -> list/List String -> list/List CoreDefinition -> (list/List CoreData, list/List CoreDefinition, LssStats, Option SourceEmissionRequest)
 partial-eval-program-with-scope-object-hints-stats-and-source scope spec-depths provider source datas instances opaque-roots definitions =
-  if not (lowering-scope-allows-cross-def scope) then ([], definitions, lss-empty-stats, source)
+  if bool/not (lowering-scope-allows-cross-def scope) then ([], definitions, lss-empty-stats, source)
   else partial-eval-program-with-object-hints-stats-and-source spec-depths provider source datas instances opaque-roots definitions
 

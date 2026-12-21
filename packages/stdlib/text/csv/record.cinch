@@ -5,16 +5,18 @@
 -- preserve completed fields alongside parse errors.
 -- Open-prefix readers distinguish a complete row from input that may continue.
 
+import data/char as char
+import data/string as string
 import data/bool
 import data/bytes
 import data/bytes/word
-import data/char
+import data/char hiding (code)
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide
 
 export CsvFieldPolicy, CsvAnyFields, CsvInferFields, CsvExactFields
@@ -66,7 +68,7 @@ csv-config-error-message error = case error of
 
 -- | Recognize a legal scalar delimiter or comment marker.
 valid-marker: Char -> Bool
-valid-marker marker = let n = char-code marker in n /= 0 && n /= 34 && n /= 10 && n /= 13 && n /= 65533
+valid-marker marker = let n = char/code marker in n /= 0 && n /= 34 && n /= 10 && n /= 13 && n /= 65533
 
 -- | Validate delimiter/comment scalars and choose the row's field/quote policies.
 csv-options: Char -> Option Char -> CsvFieldPolicy -> Bool -> Bool -> Result CsvConfigError CsvOptions
@@ -75,7 +77,7 @@ csv-options delimiter comment fields lazy trim =
   else case comment of
     None -> Ok (Options delimiter comment fields lazy trim)
     Some marker -> if not (valid-marker marker) then Err CsvInvalidComment
-      else if char-code marker == char-code delimiter then Err CsvDelimiterCommentCollision
+      else if char/code marker == char/code delimiter then Err CsvDelimiterCommentCollision
       else Ok (Options delimiter comment fields lazy trim)
 
 -- | Comma-separated records with inferred field count, strict quotes and no space trimming or comments.
@@ -124,7 +126,7 @@ copy-field-list fields = copy-fields-from fields Nil
 copy-fields-from: List Bytes -> List Bytes -> List Bytes
 copy-fields-from fields copied = case fields of
   Nil -> reverse copied
-  Cons first rest -> copy-fields-from rest (Cons (part first 0 (bytes-len first)) copied)
+  Cons first rest -> copy-fields-from rest (Cons (part first 0 (len first)) copied)
 
 -- | Observe the starting physical line without decoding a field's bytes.
 csv-byte-record-start-line: CsvByteRecord -> Nat
@@ -198,8 +200,8 @@ csv-record-error-message error = case error of
   CsvBareQuote start line column -> "bare quote in an unquoted CSV field"
   CsvQuote start line column -> "non-escaped quote in a quoted CSV field"
   CsvUnclosedQuote start line column -> "unterminated quoted CSV field"
-  CsvFieldCount start line column expected actual -> string-concat "CSV row requires " (string-concat (nat-to-string expected) (string-concat " fields; received " (nat-to-string actual)))
-  CsvFieldEncoding start line column index -> string-concat "CSV field is not valid UTF-8 at index " (nat-to-string index)
+  CsvFieldCount start line column expected actual -> string/concat "CSV row requires " (string/concat (nat-to-string expected) (string/concat " fields; received " (nat-to-string actual)))
+  CsvFieldEncoding start line column index -> string/concat "CSV field is not valid UTF-8 at index " (nat-to-string index)
 
 -- | Convert raw fields to immutable text, preserving the valid field prefix on an encoding error.
 -- A failed conversion points at the offending field's original start and leaves the byte record unchanged.
@@ -217,7 +219,7 @@ csv-byte-record-text row = case row of
 text-fields-from: List Bytes -> Nat -> List String -> (List String, Option Nat)
 text-fields-from fields index converted = case fields of
   Nil -> (reverse converted, None)
-  Cons first rest -> case string-from-bytes first of
+  Cons first rest -> case from-bytes first of
     None -> (reverse converted, Some index)
     Some text -> text-fields-from rest (index + 1) (Cons text converted)
 
@@ -261,7 +263,7 @@ csv-byte-reader options input = csv-byte-reader-at options input 0 1 True
 
 -- | Begin reading an arbitrary byte prefix with an original byte/line origin and explicit EOF status.
 csv-byte-reader-at: CsvOptions -> Bytes -> Nat -> Nat -> Bool -> CsvByteReader
-csv-byte-reader-at options input origin line closed = RawReader (Reader options (part input 0 (bytes-len input)) 0 line origin closed)
+csv-byte-reader-at options input origin line closed = RawReader (Reader options (part input 0 (len input)) 0 line origin closed)
 
 -- | Observe the original input offset after the last consumed raw physical line.
 csv-byte-reader-input-offset: CsvByteReader -> Nat
@@ -283,7 +285,7 @@ csv-record-reader options text = csv-record-reader-at options text 0 1 True
 -- A false closed flag returns CsvNeedInput when the last row may continue.
 -- This permits stream adapters to retain one unfinished row rather than a whole source.
 csv-record-reader-at: CsvOptions -> String -> Nat -> Nat -> Bool -> CsvReader
-csv-record-reader-at options text origin line closed = Reader options (string-to-bytes text) 0 line origin closed
+csv-record-reader-at options text origin line closed = Reader options (to-bytes text) 0 line origin closed
 
 -- | Original input byte offset immediately after the last consumed physical line.
 csv-reader-input-offset: CsvReader -> Nat
@@ -313,9 +315,9 @@ data PhysicalLine
 
 -- | Snapshot an exactly bounded source interval into independent byte storage.
 part: Bytes -> Nat -> Nat -> Bytes
-part input start n = if start + n <= bytes-len input then
-  let out = bytes-new n in let copied = bytes-copy-range out input 0 start n in out
-  else bytes-new 0
+part input start n = if start + n <= len input then
+  let out = new n in let copied = copy-range out input 0 start n in out
+  else new 0
 
 -- | Test eight bytes for a requested byte using portable SIMD lanes.
 contains-byte8: U64 -> U8 -> U8
@@ -326,12 +328,12 @@ contains-byte8 word wanted =
 -- | Skip match-free sixteen-byte SIMD blocks and advance directly to the first matching byte.
 skip-match-blocks: Bytes -> I64 -> I64 -> U8 -> I64
 skip-match-blocks input start at wanted =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 16 <= n && 0 <= at then
-    let nn = nat-from-i64 n in
-    let ni = nat-from-i64 at in
+    let nn = from-i64 n in
+    let ni = from-i64 at in
     if 16 <= nn && ni <= nn - 16 then
-      let mask = simd-u8x16-movemask (simd-u8x16-cmpeq (bytes-load-u128 input ni) (simd-u8x16-splat wanted)) in
+      let mask = simd-u8x16-movemask (simd-u8x16-cmpeq (load-u128 input ni) (simd-u8x16-splat wanted)) in
       if eq-u32 mask 0 then skip-match-blocks input start (wrapping-add-i64 at 16) wanted
       else wrapping-sub-i64 (wrapping-add-i64 at (u32-to-i64 (trailing-zeros-u32 mask))) start
     else wrapping-sub-i64 at start
@@ -340,12 +342,12 @@ skip-match-blocks input start at wanted =
 -- | Skip special-byte-free sixteen-byte SIMD blocks and advance directly to the first special byte.
 skip-special-blocks: Bytes -> I64 -> I64 -> U8 -> U8 -> I64
 skip-special-blocks input start at first extra =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 16 <= n && 0 <= at then
-    let nn = nat-from-i64 n in
-    let ni = nat-from-i64 at in
+    let nn = from-i64 n in
+    let ni = from-i64 at in
     if 16 <= nn && ni <= nn - 16 then
-      let chunk = bytes-load-u128 input ni in
+      let chunk = load-u128 input ni in
       let ab = bit-or-u128 (simd-u8x16-cmpeq chunk (simd-u8x16-splat first)) (simd-u8x16-cmpeq chunk (simd-u8x16-splat 34)) in
       let cd = bit-or-u128 (simd-u8x16-cmpeq chunk (simd-u8x16-splat 10)) (simd-u8x16-cmpeq chunk (simd-u8x16-splat extra)) in
       let mask = simd-u8x16-movemask (bit-or-u128 ab cd) in
@@ -356,45 +358,45 @@ skip-special-blocks input start at first extra =
 
 -- | Establish a private match traversal's exact interval and return its checked byte distance.
 bulk-match: Bytes -> Nat -> U8 -> Nat
-bulk-match input at wanted = if at <= bytes-len input then
-  let start = nat-to-i64 at in
+bulk-match input at wanted = if at <= len input then
+  let start = to-i64 at in
   let skipped = skip-match-blocks input start start wanted in
   if 0 <= skipped then
-    let n = nat-from-i64 skipped in
-    if n <= bytes-len input - at then n else 0
+    let n = from-i64 skipped in
+    if n <= len input - at then n else 0
   else 0
   else 0
 
 -- | Establish a private delimiter/quote traversal's interval and return its checked byte distance.
 bulk-special: Bytes -> Nat -> U8 -> U8 -> Nat
-bulk-special input at first extra = if at <= bytes-len input then
-  let start = nat-to-i64 at in
+bulk-special input at first extra = if at <= len input then
+  let start = to-i64 at in
   let skipped = skip-special-blocks input start start first extra in
   if 0 <= skipped then
-    let n = nat-from-i64 skipped in
-    if n <= bytes-len input - at then n else 0
+    let n = from-i64 skipped in
+    if n <= len input - at then n else 0
   else 0
   else 0
 
 -- | Seek an exact byte, skipping eight-byte intervals proven to contain no match.
 seek-byte: Bytes -> (at: Nat) -> InRange 0 255 Nat -> { out: Nat | at <= out }
 seek-byte input at wanted =
-  if bytes-len input < 128 then seek-byte-small input at wanted else seek-byte-large input at wanted
+  if len input < 128 then seek-byte-small input at wanted else seek-byte-large input at wanted
 
 -- | Preserve the original short-buffer loop without allocating or entering bulk traversal setup.
 seek-byte-small: Bytes -> (at: Nat) -> InRange 0 255 Nat -> { out: Nat | at <= out }
 seek-byte-small input at wanted =
-  if at + 8 <= bytes-len input && eq-u8 (contains-byte8 (bytes-read-le64 input (nat-to-i64 at)) (wrapping-i64-to-u8 (nat-to-i64 wanted))) 0 then seek-byte-small input (at + 8) wanted
-  else if at < bytes-len input then if bytes-get input at == wanted then at else seek-byte-small input (at + 1) wanted
+  if at + 8 <= len input && eq-u8 (contains-byte8 (bytes-read-le64 input (to-i64 at)) (wrapping-i64-to-u8 (to-i64 wanted))) 0 then seek-byte-small input (at + 8) wanted
+  else if at < len input then if get input at == wanted then at else seek-byte-small input (at + 1) wanted
   else at
 
 
 -- | Traverse large buffers using retained owners and machine-counter SIMD spans.
 seek-byte-large: Bytes -> (at: Nat) -> InRange 0 255 Nat -> { out: Nat | at <= out }
 seek-byte-large input at wanted =
-  if at + 8 <= bytes-len input && eq-u8 (contains-byte8 (bytes-read-le64 input (nat-to-i64 at)) (wrapping-i64-to-u8 (nat-to-i64 wanted))) 0 then
+  if at + 8 <= len input && eq-u8 (contains-byte8 (bytes-read-le64 input (to-i64 at)) (wrapping-i64-to-u8 (to-i64 wanted))) 0 then
     let next = at + 8 in
-    let skipped = bulk-match input next (wrapping-i64-to-u8 (nat-to-i64 wanted)) in
+    let skipped = bulk-match input next (wrapping-i64-to-u8 (to-i64 wanted)) in
     let begin = next + skipped in
     seek-byte-fringe input begin wanted
   else seek-byte-fringe input at wanted
@@ -402,28 +404,28 @@ seek-byte-large input at wanted =
 -- | Inspect only the first potentially matching block or final short tail after a bulk traversal.
 seek-byte-fringe: Bytes -> (at: Nat) -> InRange 0 255 Nat -> { out: Nat | at <= out }
 seek-byte-fringe input at wanted =
-  if at < bytes-len input then if bytes-get input at == wanted then at else seek-byte-fringe input (at + 1) wanted
+  if at < len input then if get input at == wanted then at else seek-byte-fringe input (at + 1) wanted
   else at
 
 -- | Read one physical line, normalize CRLF, and drop a lone CR immediately before EOF.
 physical-line: Bytes -> Nat -> Nat -> Option PhysicalLine
-physical-line input start line = if start < bytes-len input then
+physical-line input start line = if start < len input then
   let found = seek-byte input start 10 in
-  if found < bytes-len input then
+  if found < len input then
     let end = found + 1 in
-    if found > start && bytes-get input (found - 1) == 13 then
-      let n = found - start in let out = bytes-new n in
-      let copied = bytes-copy-range out input 0 start (n - 1) in
-      let newline = bytes-set out (n - 1) 10 in Some (Line out end line)
+    if found > start && get input (found - 1) == 13 then
+      let n = found - start in let out = new n in
+      let copied = copy-range out input 0 start (n - 1) in
+      let newline = set out (n - 1) 10 in Some (Line out end line)
     else Some (Line (part input start (end - start)) end line)
-  else let n = bytes-len input - start in
-    if n > 0 && bytes-get input (bytes-len input - 1) == 13 then Some (Line (part input start (n - 1)) (bytes-len input) line)
-    else Some (Line (part input start n) (bytes-len input) line)
+  else let n = len input - start in
+    if n > 0 && get input (len input - 1) == 13 then Some (Line (part input start (n - 1)) (len input) line)
+    else Some (Line (part input start n) (len input) line)
   else None
 
 -- | Whether a normalized line has a complete physical LF terminator.
 line-terminated: Bytes -> Bool
-line-terminated input = let n = bytes-len input in n > 0 && bytes-get input (n - 1) == 10
+line-terminated input = let n = len input in n > 0 && get input (n - 1) == 10
 
 -- | Recognize Unicode White_Space scalars used by the optional leading-space policy.
 space-scalar: Nat -> Bool
@@ -432,24 +434,24 @@ space-scalar n = (n >= 9 && n <= 13) || n == 32 || n == 133 || n == 160 || n == 
 -- | Skip leading Unicode whitespace while leaving the physical newline as the empty field's position.
 #[diverges]
 trim-start: Bytes -> Nat -> Nat
-trim-start input at = if at < bytes-len input then
-  if bytes-get input at == 10 then at
+trim-start input at = if at < len input then
+  if get input at == 10 then at
   else case utf8-at input at of
     None -> at
-    Some pair -> case pair of (scalar, width) -> if space-scalar (char-code scalar) then trim-start input (at + width) else at
+    Some pair -> case pair of (scalar, width) -> if space-scalar (char/code scalar) then trim-start input (at + width) else at
   else at
 
 -- | Test the complete delimiter scalar at a known source byte position.
 at-delimiter: Bytes -> Nat -> Char -> Bool
 at-delimiter input at delimiter = case utf8-at input at of
   None -> False
-  Some pair -> case pair of (scalar, width) -> char-code scalar == char-code delimiter
+  Some pair -> case pair of (scalar, width) -> char/code scalar == char/code delimiter
 
 -- | First UTF-8 byte of a validated delimiter, used only to skip impossible ASCII blocks.
 delimiter-first: Char -> InRange 0 255 Nat
 delimiter-first delimiter =
-  let code = char-code delimiter in
-  u8-to-nat (scalar-first (wrapping-i64-to-u32 (nat-to-i64 code)))
+  let code = char/code delimiter in
+  u8-to-nat (scalar-first (wrapping-i64-to-u32 (to-i64 code)))
 
 -- | Derive a scalar's leading UTF-8 byte without allocating a temporary string and byte buffer.
 scalar-first: U32 -> U8
@@ -482,14 +484,14 @@ data FieldEnd
 #[diverges]
 plain-end: Bytes -> Nat -> Char -> InRange 0 255 Nat -> Bool -> FieldEnd
 plain-end input at delimiter first lazy =
-  if bytes-len input < 128 then plain-end-small input at delimiter first lazy else plain-end-large input at delimiter first lazy
+  if len input < 128 then plain-end-small input at delimiter first lazy else plain-end-large input at delimiter first lazy
 
 -- | Preserve the original short-buffer loop without allocating or entering bulk traversal setup.
 plain-end-small: Bytes -> Nat -> Char -> InRange 0 255 Nat -> Bool -> FieldEnd
 plain-end-small input at delimiter first lazy =
-  if at + 8 <= bytes-len input && eq-u8 (special8 (bytes-read-le64 input (nat-to-i64 at)) (wrapping-i64-to-u8 (nat-to-i64 first))) 0 then plain-end-small input (at + 8) delimiter first lazy
-  else if at >= bytes-len input then RecordEnd at
-  else let byte = bytes-get input at in
+  if at + 8 <= len input && eq-u8 (special8 (bytes-read-le64 input (to-i64 at)) (wrapping-i64-to-u8 (to-i64 first))) 0 then plain-end-small input (at + 8) delimiter first lazy
+  else if at >= len input then RecordEnd at
+  else let byte = get input at in
     if byte == 10 then RecordEnd at
     else if not lazy && byte == 34 then BareEnd at
     else if byte == first && at-delimiter input at delimiter then DelimiterEnd at
@@ -500,18 +502,18 @@ plain-end-small input at delimiter first lazy =
 #[diverges]
 plain-end-large: Bytes -> Nat -> Char -> InRange 0 255 Nat -> Bool -> FieldEnd
 plain-end-large input at delimiter first lazy =
-  if at + 8 <= bytes-len input && eq-u8 (special8 (bytes-read-le64 input (nat-to-i64 at)) (wrapping-i64-to-u8 (nat-to-i64 first))) 0 then
+  if at + 8 <= len input && eq-u8 (special8 (bytes-read-le64 input (to-i64 at)) (wrapping-i64-to-u8 (to-i64 first))) 0 then
     let next = at + 8 in
-    plain-fringe input (next + bulk-special input next (wrapping-i64-to-u8 (nat-to-i64 first)) 34) 16 delimiter first lazy
+    plain-fringe input (next + bulk-special input next (wrapping-i64-to-u8 (to-i64 first)) 34) 16 delimiter first lazy
   else plain-fringe input at 8 delimiter first lazy
 
 -- | Inspect one potentially special block, restarting bulk traversal only after a false delimiter lead or lazy quote.
 #[diverges]
 plain-fringe: Bytes -> Nat -> Nat -> Char -> InRange 0 255 Nat -> Bool -> FieldEnd
 plain-fringe input at remaining delimiter first lazy =
-  if at >= bytes-len input then RecordEnd at
+  if at >= len input then RecordEnd at
   else if remaining == 0 then plain-end input at delimiter first lazy
-  else let byte = bytes-get input at in
+  else let byte = get input at in
     if byte == 10 then RecordEnd at
     else if not lazy && byte == 34 then BareEnd at
     else if byte == first && at-delimiter input at delimiter then DelimiterEnd at
@@ -523,19 +525,19 @@ pieces-length pieces = pieces-total pieces 0
 
 -- | Tail-recursively sum byte sizes without retaining a call frame for each fragment.
 pieces-total: List Bytes -> Nat -> Nat
-pieces-total pieces total = case pieces of Nil -> total; Cons first rest -> pieces-total rest (total + bytes-len first)
+pieces-total pieces total = case pieces of Nil -> total; Cons first rest -> pieces-total rest (total + len first)
 
 -- | Copy ordered field pieces into one exact final buffer.
 copy-pieces: List Bytes -> Bytes -> Nat -> Unit
 copy-pieces pieces out at = case pieces of
   Nil -> ()
-  Cons first rest -> if at + bytes-len first <= bytes-len out then
-    let copied = bytes-copy-range out first at 0 (bytes-len first) in copy-pieces rest out (at + bytes-len first)
+  Cons first rest -> if at + len first <= len out then
+    let copied = copy-range out first at 0 (len first) in copy-pieces rest out (at + len first)
     else ()
 
 -- | Join reversed quoted-field pieces once, preserving normalized newlines and escaped quotes.
 pieces-buffer: List Bytes -> Bytes
-pieces-buffer reversed = let ordered = reverse reversed in let out = bytes-new (pieces-length ordered) in
+pieces-buffer reversed = let ordered = reverse reversed in let out = new (pieces-length ordered) in
   let copied = copy-pieces ordered out 0 in out
 
 -- | Private parse result retaining the final physical line and completed-field metadata.
@@ -552,12 +554,12 @@ parse-fields options input closed start current at fields positions = case optio
   Options delimiter comment policy lazy trim -> case current of
     Line bytes next line ->
       let begin = if trim then trim-start bytes at else at in
-      if begin < bytes-len bytes && bytes-get bytes begin == 34 then
+      if begin < len bytes && get bytes begin == 34 then
         parse-quoted options input closed start current (begin + 1) (line, begin + 1) Nil fields positions
       else case plain-end bytes begin delimiter (delimiter-first delimiter) lazy of
         BareEnd bad -> ParsedRecord (reverse fields) (reverse positions) (Some (CsvBareQuote start line (bad + 1))) current
         RecordEnd end -> ParsedRecord (reverse (Cons (part bytes begin (saturating-sub end begin)) fields)) (reverse (Cons (line, begin + 1) positions)) None current
-        DelimiterEnd end -> parse-fields options input closed start current (end + utf8-encode-width (char-code delimiter)) (Cons (part bytes begin (saturating-sub end begin)) fields) (Cons (line, begin + 1) positions)
+        DelimiterEnd end -> parse-fields options input closed start current (end + utf8-encode-width (char/code delimiter)) (Cons (part bytes begin (saturating-sub end begin)) fields) (Cons (line, begin + 1) positions)
 
 -- | Parse a quoted field across normalized lines, recognizing escaped quotes and lazy literal quotes.
 #[diverges]
@@ -567,15 +569,15 @@ parse-quoted options input closed start current at field-position pieces fields 
     Line bytes next line ->
       let quote = seek-byte bytes at 34 in
       let before = part bytes at (quote - at) in let accumulated = Cons before pieces in
-      if quote < bytes-len bytes then
+      if quote < len bytes then
         let after = quote + 1 in
-        if after < bytes-len bytes && bytes-get bytes after == 34 then
-          parse-quoted options input closed start current (after + 1) field-position (Cons (bytes-from-list [34]) accumulated) fields positions
+        if after < len bytes && get bytes after == 34 then
+          parse-quoted options input closed start current (after + 1) field-position (Cons (from-list [34]) accumulated) fields positions
         else if at-delimiter bytes after delimiter then
-          parse-fields options input closed start current (after + utf8-encode-width (char-code delimiter)) (Cons (pieces-buffer accumulated) fields) (Cons field-position positions)
-        else if after == bytes-len bytes || (after + 1 == bytes-len bytes && bytes-get bytes after == 10) then
+          parse-fields options input closed start current (after + utf8-encode-width (char/code delimiter)) (Cons (pieces-buffer accumulated) fields) (Cons field-position positions)
+        else if after == len bytes || (after + 1 == len bytes && get bytes after == 10) then
           ParsedRecord (reverse (Cons (pieces-buffer accumulated) fields)) (reverse (Cons field-position positions)) None current
-        else if lazy then parse-quoted options input closed start current after field-position (Cons (bytes-from-list [34]) accumulated) fields positions
+        else if lazy then parse-quoted options input closed start current after field-position (Cons (from-list [34]) accumulated) fields positions
         else ParsedRecord (reverse fields) (reverse positions) (Some (CsvQuote start line (quote + 1))) current
       else case physical-line input next (line + 1) of
         Some following -> case following of
@@ -584,7 +586,7 @@ parse-quoted options input closed start current at field-position pieces fields 
             else parse-quoted options input closed start following 0 field-position accumulated fields positions
         None -> if not closed then ParsedNeedInput
           else if lazy then ParsedRecord (reverse (Cons (pieces-buffer accumulated) fields)) (reverse (Cons field-position positions)) None current
-          else ParsedRecord (reverse fields) (reverse positions) (Some (CsvUnclosedQuote start line (bytes-len bytes + 1))) current
+          else ParsedRecord (reverse fields) (reverse positions) (Some (CsvUnclosedQuote start line (len bytes + 1))) current
 
 -- | Skip a physical comment only when its marker is the very first scalar, before whitespace trimming.
 comment-line: CsvOptions -> Bytes -> Bool
@@ -597,7 +599,7 @@ comment-line options input = case options of
 finish-row: CsvOptions -> Nat -> List Bytes -> List (Nat, Nat) -> Option CsvRecordError -> PhysicalLine -> (CsvByteRead, CsvOptions)
 finish-row options start fields positions error current = case options of
   Options delimiter comment policy lazy trim ->
-    let actual = list-length fields in
+    let actual = length-nat fields in
     case policy of
       CsvAnyFields -> (CsvReadByteRecord (ByteRecord fields start positions) error, options)
       CsvInferFields -> (CsvReadByteRecord (ByteRecord fields start positions) error, if actual > 0 then Options delimiter comment (CsvExactFields actual) lazy trim else options)
@@ -615,7 +617,7 @@ reader-read-bytes reader = case reader of
     Some current -> case current of
       Line bytes next number ->
         if not closed && not (line-terminated bytes) then (CsvByteNeedInput, reader)
-        else if bytes-len bytes == 0 || (bytes-len bytes == 1 && bytes-get bytes 0 == 10) || comment-line options bytes then
+        else if len bytes == 0 || (len bytes == 1 && get bytes 0 == 10) || comment-line options bytes then
           reader-read-bytes (Reader options input next (line + 1) origin closed)
         else case parse-fields options input closed line current 0 Nil Nil of
           ParsedNeedInput -> (CsvByteNeedInput, reader)
@@ -670,14 +672,14 @@ read-all-from reader records = case csv-reader-read reader of
 #[diverges]
 field-special: Bytes -> Nat -> Char -> InRange 0 255 Nat -> Bool
 field-special input at delimiter first =
-  if bytes-len input < 128 then field-special-small input at delimiter first else field-special-large input at delimiter first
+  if len input < 128 then field-special-small input at delimiter first else field-special-large input at delimiter first
 
 -- | Preserve the original short-buffer loop without allocating or entering bulk traversal setup.
 field-special-small: Bytes -> Nat -> Char -> InRange 0 255 Nat -> Bool
 field-special-small input at delimiter first =
-  if at + 8 <= bytes-len input && eq-u8 (special8 (bytes-read-le64 input (nat-to-i64 at)) (wrapping-i64-to-u8 (nat-to-i64 first))) 0 && eq-u8 (contains-byte8 (bytes-read-le64 input (nat-to-i64 at)) 13) 0 then field-special-small input (at + 8) delimiter first
-  else if at < bytes-len input then
-    let byte = bytes-get input at in
+  if at + 8 <= len input && eq-u8 (special8 (bytes-read-le64 input (to-i64 at)) (wrapping-i64-to-u8 (to-i64 first))) 0 && eq-u8 (contains-byte8 (bytes-read-le64 input (to-i64 at)) 13) 0 then field-special-small input (at + 8) delimiter first
+  else if at < len input then
+    let byte = get input at in
     byte == 34 || byte == 13 || byte == 10 || (byte == first && at-delimiter input at delimiter) || field-special-small input (at + 1) delimiter first
   else False
 
@@ -686,8 +688,8 @@ field-special-small input at delimiter first =
 #[diverges]
 field-special-large: Bytes -> Nat -> Char -> InRange 0 255 Nat -> Bool
 field-special-large input at delimiter first =
-  if at + 8 <= bytes-len input && eq-u8 (special8 (bytes-read-le64 input (nat-to-i64 at)) (wrapping-i64-to-u8 (nat-to-i64 first))) 0 && eq-u8 (contains-byte8 (bytes-read-le64 input (nat-to-i64 at)) 13) 0 then
-    let next = at + 8 in field-special-fringe input (next + bulk-special input next (wrapping-i64-to-u8 (nat-to-i64 first)) 13) 16 delimiter first
+  if at + 8 <= len input && eq-u8 (special8 (bytes-read-le64 input (to-i64 at)) (wrapping-i64-to-u8 (to-i64 first))) 0 && eq-u8 (contains-byte8 (bytes-read-le64 input (to-i64 at)) 13) 0 then
+    let next = at + 8 in field-special-fringe input (next + bulk-special input next (wrapping-i64-to-u8 (to-i64 first)) 13) 16 delimiter first
   else field-special-fringe input at 8 delimiter first
 
 -- | Confirm exact Unicode delimiters and special bytes only in the first potentially matching block.
@@ -695,18 +697,18 @@ field-special-large input at delimiter first =
 field-special-fringe: Bytes -> Nat -> Nat -> Char -> InRange 0 255 Nat -> Bool
 field-special-fringe input at remaining delimiter first =
   if remaining == 0 then field-special input at delimiter first
-  else if at < bytes-len input then
-    let byte = bytes-get input at in
+  else if at < len input then
+    let byte = get input at in
     byte == 34 || byte == 13 || byte == 10 || (byte == first && at-delimiter input at delimiter) || field-special-fringe input (at + 1) (remaining - 1) delimiter first
   else False
 
 -- | Test raw field quoting without requiring the field to be valid UTF-8.
 raw-needs-quotes: Char -> InRange 0 255 Nat -> Bytes -> Bool
 raw-needs-quotes delimiter first field =
-  let n = bytes-len field in
+  let n = len field in
   if n == 0 then False
-  else if n == 2 && bytes-get field 0 == 92 && bytes-get field 1 == 46 then True
-  else let leading = case utf8-at field 0 of None -> False; Some pair -> case pair of (scalar, width) -> space-scalar (char-code scalar) in
+  else if n == 2 && get field 0 == 92 && get field 1 == 46 then True
+  else let leading = case utf8-at field 0 of None -> False; Some pair -> case pair of (scalar, width) -> space-scalar (char/code scalar) in
     leading || field-special field 0 delimiter first
 
 -- | Detect bytes needing escaped output; ordinary complete spans can be copied unchanged.
@@ -716,14 +718,14 @@ quoted-ordinary8 word = eq-u8 (contains-byte8 word 34) 0 && eq-u8 (contains-byte
 -- | Compute the exact escaped byte count with SIMD skips and defined CR/LF transformations.
 quoted-size: Bytes -> Nat -> Bool -> Nat -> Nat
 quoted-size field at crlf total =
-  if bytes-len field < 128 then quoted-size-small field at crlf total else quoted-size-large field at crlf total
+  if len field < 128 then quoted-size-small field at crlf total else quoted-size-large field at crlf total
 
 -- | Preserve the original short-buffer loop without allocating or entering bulk traversal setup.
 quoted-size-small: Bytes -> Nat -> Bool -> Nat -> Nat
 quoted-size-small field at crlf total =
-  if at + 8 <= bytes-len field && quoted-ordinary8 (bytes-read-le64 field (nat-to-i64 at)) then quoted-size-small field (at + 8) crlf (total + 8)
-  else if at < bytes-len field then
-    let byte = bytes-get field at in
+  if at + 8 <= len field && quoted-ordinary8 (bytes-read-le64 field (to-i64 at)) then quoted-size-small field (at + 8) crlf (total + 8)
+  else if at < len field then
+    let byte = get field at in
     let extra = if byte == 34 || (byte == 10 && crlf) then (2: Nat) else if byte == 13 && crlf then 0 else 1 in
     quoted-size-small field (at + 1) crlf (total + extra)
   else total
@@ -733,10 +735,10 @@ quoted-size-small field at crlf total =
 #[diverges]
 quoted-size-large: Bytes -> Nat -> Bool -> Nat -> Nat
 quoted-size-large field at crlf total =
-  if at + 8 <= bytes-len field && quoted-ordinary8 (bytes-read-le64 field (nat-to-i64 at)) then
+  if at + 8 <= len field && quoted-ordinary8 (bytes-read-le64 field (to-i64 at)) then
     let n = 8 + bulk-special field (at + 8) 34 13 in quoted-size-large field (at + n) crlf (total + n)
-  else if at < bytes-len field then
-    let byte = bytes-get field at in
+  else if at < len field then
+    let byte = get field at in
     let extra = if byte == 34 || (byte == 10 && crlf) then (2: Nat) else if byte == 13 && crlf then 0 else 1 in
     quoted-size-large field (at + 1) crlf (total + extra)
   else total
@@ -744,24 +746,24 @@ quoted-size-large field at crlf total =
 -- | Write an exactly sized quoted payload, copying complete ordinary spans and escaping only special bytes.
 write-quoted: Bytes -> Nat -> Bytes -> Nat -> Bool -> Unit
 write-quoted field at out oi crlf =
-  if bytes-len field < 128 then write-quoted-small field at out oi crlf else write-quoted-large field at out oi crlf
+  if len field < 128 then write-quoted-small field at out oi crlf else write-quoted-large field at out oi crlf
 
 -- | Preserve the original short-buffer loop without allocating or entering bulk traversal setup.
 write-quoted-small: Bytes -> Nat -> Bytes -> Nat -> Bool -> Unit
 write-quoted-small field at out oi crlf =
-  if at + 8 <= bytes-len field && oi + 8 <= bytes-len out && quoted-ordinary8 (bytes-read-le64 field (nat-to-i64 at)) then
-    let copied = bytes-copy-range out field oi at 8 in write-quoted-small field (at + 8) out (oi + 8) crlf
-  else if at < bytes-len field then
-    let byte = bytes-get field at in
+  if at + 8 <= len field && oi + 8 <= len out && quoted-ordinary8 (bytes-read-le64 field (to-i64 at)) then
+    let copied = copy-range out field oi at 8 in write-quoted-small field (at + 8) out (oi + 8) crlf
+  else if at < len field then
+    let byte = get field at in
     if byte == 13 && crlf then write-quoted-small field (at + 1) out oi crlf
     else if byte == 34 || (byte == 10 && crlf) then
-      if oi + 2 <= bytes-len out then
-        let first = bytes-set out oi (if byte == 34 then 34 else 13) in
-        let last = bytes-set out (oi + 1) (if byte == 34 then 34 else 10) in
+      if oi + 2 <= len out then
+        let first = set out oi (if byte == 34 then 34 else 13) in
+        let last = set out (oi + 1) (if byte == 34 then 34 else 10) in
         write-quoted-small field (at + 1) out (oi + 2) crlf
       else ()
-    else if oi < bytes-len out then
-      let copied = bytes-set out oi byte in write-quoted-small field (at + 1) out (oi + 1) crlf
+    else if oi < len out then
+      let copied = set out oi byte in write-quoted-small field (at + 1) out (oi + 1) crlf
     else ()
   else ()
 
@@ -770,32 +772,32 @@ write-quoted-small field at out oi crlf =
 #[diverges]
 write-quoted-large: Bytes -> Nat -> Bytes -> Nat -> Bool -> Unit
 write-quoted-large field at out oi crlf =
-  if at + 8 <= bytes-len field && oi + 8 <= bytes-len out && quoted-ordinary8 (bytes-read-le64 field (nat-to-i64 at)) then
+  if at + 8 <= len field && oi + 8 <= len out && quoted-ordinary8 (bytes-read-le64 field (to-i64 at)) then
     let n = 8 + bulk-special field (at + 8) 34 13 in
-    if oi + n <= bytes-len out && at + n <= bytes-len field then
-      let copied = bytes-copy-range out field oi at n in write-quoted-large field (at + n) out (oi + n) crlf
+    if oi + n <= len out && at + n <= len field then
+      let copied = copy-range out field oi at n in write-quoted-large field (at + n) out (oi + n) crlf
     else ()
-  else if at < bytes-len field then
-    let byte = bytes-get field at in
+  else if at < len field then
+    let byte = get field at in
     if byte == 13 && crlf then write-quoted-large field (at + 1) out oi crlf
     else if byte == 34 || (byte == 10 && crlf) then
-      if oi + 2 <= bytes-len out then
-        let first = bytes-set out oi (if byte == 34 then 34 else 13) in
-        let last = bytes-set out (oi + 1) (if byte == 34 then 34 else 10) in
+      if oi + 2 <= len out then
+        let first = set out oi (if byte == 34 then 34 else 13) in
+        let last = set out (oi + 1) (if byte == 34 then 34 else 10) in
         write-quoted-large field (at + 1) out (oi + 2) crlf
       else ()
-    else if oi < bytes-len out then
-      let copied = bytes-set out oi byte in write-quoted-large field (at + 1) out (oi + 1) crlf
+    else if oi < len out then
+      let copied = set out oi byte in write-quoted-large field (at + 1) out (oi + 1) crlf
     else ()
   else ()
 
 -- | Produce one encoded field piece; unchanged fields are borrowed read-only until final assembly.
 raw-field-piece: Char -> InRange 0 255 Nat -> Bool -> Bytes -> Bytes
 raw-field-piece delimiter first crlf field = if raw-needs-quotes delimiter first field then
-  let size = quoted-size field 0 crlf 0 in let out = bytes-new (size + 2) in
-  let opening = bytes-set out 0 34 in
+  let size = quoted-size field 0 crlf 0 in let out = new (size + 2) in
+  let opening = set out 0 34 in
   let content = write-quoted field 0 out 1 crlf in
-  let closing = bytes-set out (size + 1) 34 in out
+  let closing = set out (size + 1) 34 in out
   else field
 
 -- | Build record pieces in a tail loop, preserving raw field bytes and delimiter order.
@@ -811,10 +813,10 @@ raw-record-pieces delimiter first crlf separator newline fields initial pieces =
 csv-render-byte-record: CsvOptions -> Bool -> List Bytes -> Bytes
 csv-render-byte-record options crlf fields =
   let delimiter = csv-options-delimiter options in
-  let separator = string-to-bytes (pack [delimiter]) in
-  let newline = string-to-bytes (if crlf then "\r\n" else "\n") in
+  let separator = to-bytes (pack [delimiter]) in
+  let newline = to-bytes (if crlf then "\r\n" else "\n") in
   let pieces = raw-record-pieces delimiter (delimiter-first delimiter) crlf separator newline fields True Nil in
-  let out = bytes-new (pieces-length pieces) in let copied = copy-pieces pieces out 0 in out
+  let out = new (pieces-length pieces) in let copied = copy-pieces pieces out 0 in out
 
 -- | Render independent raw records before one final exact concatenation.
 raw-rendered-rows: CsvOptions -> Bool -> List (List Bytes) -> List Bytes -> List Bytes
@@ -826,19 +828,19 @@ raw-rendered-rows options crlf rows rendered = case rows of
 csv-render-byte-records: CsvOptions -> Bool -> List (List Bytes) -> Bytes
 csv-render-byte-records options crlf rows =
   let pieces = raw-rendered-rows options crlf rows Nil in
-  let out = bytes-new (pieces-length pieces) in let copied = copy-pieces pieces out 0 in out
+  let out = new (pieces-length pieces) in let copied = copy-pieces pieces out 0 in out
 
 -- | Copy immutable text fields to private byte pieces before common CSV rendering.
 text-field-bytes: List String -> List Bytes -> List Bytes
 text-field-bytes fields pieces = case fields of
   Nil -> reverse pieces
-  Cons first rest -> text-field-bytes rest (Cons (string-to-bytes first) pieces)
+  Cons first rest -> text-field-bytes rest (Cons (to-bytes first) pieces)
 
 -- | Render one immutable text record with the same minimal quoting and newline policy as byte records.
 csv-render-record: CsvOptions -> Bool -> List String -> String
-csv-render-record options crlf fields = case string-from-bytes (csv-render-byte-record options crlf (text-field-bytes fields Nil)) of
+csv-render-record options crlf fields = case from-bytes (csv-render-byte-record options crlf (text-field-bytes fields Nil)) of
   Some text -> text
-  None -> empty-string
+  None -> empty
 
 -- | Render complete UTF-8 text records before concatenating their immutable output pieces.
 text-rendered-rows: CsvOptions -> Bool -> List (List String) -> List String -> List String
@@ -848,5 +850,5 @@ text-rendered-rows options crlf rows rendered = case rows of
 
 -- | Render text records in order with a consistent delimiter and LF/CRLF policy.
 csv-render-records: CsvOptions -> Bool -> List (List String) -> String
-csv-render-records options crlf rows = string-concat-all (text-rendered-rows options crlf rows Nil)
+csv-render-records options crlf rows = concat-all (text-rendered-rows options crlf rows Nil)
 

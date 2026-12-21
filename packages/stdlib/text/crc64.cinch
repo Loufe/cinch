@@ -5,15 +5,16 @@
 -- and SIMD lane generation. Digest and checkpoint words use network order.
 -- Retaining a state branches the computation. This checksum does not authenticate data.
 
+import data/list as list
 import algebra/arithmetic
 import algebra/bits
-import data/bytes
+import data/bytes hiding (set)
 import data/bytes/word
-import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/machine hiding (BigEndian, LittleEndian)
+import data/nat hiding (add)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
 import data/wide (ArmAes, u64-to-u128, wrapping-u128-to-u64, simd-u64x2-splat, simd-u64x2-pack, simd-u64x2-sub, simd-u64x2-shr)
 import prim/wide (cpu-has-clmul, cpu-has-sha3, cpu-has-avx512, clmul-u64, clmul-u64-hi, clmul-u64-lo-hi, simd-eor3-u128)
 import text/binary
@@ -461,11 +462,11 @@ prim crc64-clmul: U64 -> U64 -> U128
 -- | Private raw 64-bit store returning its storage buffer.
 store-le64-raw: Bytes -> I64 -> U64 -> Bytes
 store-le64-raw b pos v =
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 8 <= n && 0 <= pos then
-    let nn = nat-from-i64 n in
-    if 8 <= nn && nat-from-i64 pos <= nn - 8 then do
-      bytes-store-le64-at b pos v
+    let nn = from-i64 n in
+    if 8 <= nn && from-i64 pos <= nn - 8 then do
+      store-le64-at b pos v
       b
     else b
   else b
@@ -477,14 +478,14 @@ store-le64-lin b pos v = store-le64-raw b pos v
 -- | Private raw pair of 64-bit stores returning the storage buffer.
 store-pair64-raw: Bytes -> I64 -> U64 -> U64 -> Bytes
 store-pair64-raw b pos lo hi = with (add = WrappingAddI64) in
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 16 <= n && 0 <= pos then
-    let nn = nat-from-i64 n in
-    if 16 <= nn && nat-from-i64 pos <= nn - 16 then do
-      bytes-store-le64-at b pos lo
+    let nn = from-i64 n in
+    if 16 <= nn && from-i64 pos <= nn - 16 then do
+      store-le64-at b pos lo
       let p8 = pos + 8
-      if 0 <= p8 && nat-from-i64 p8 <= nn - 8 then do
-          bytes-store-le64-at b p8 hi
+      if 0 <= p8 && from-i64 p8 <= nn - 8 then do
+          store-le64-at b p8 hi
           b
         else b
     else b
@@ -497,18 +498,18 @@ store-pair64-lin b pos lo hi = store-pair64-raw b pos lo hi
 -- | Private raw slice step reading the prior row and base row and writing the derived entry.
 slice-step-raw: Bytes -> I64 -> Bytes
 slice-step-raw b pos = with (sub = WrappingSubI64) in
-  let n = bytes-len-i64 b in
+  let n = len-i64 b in
   if 8 <= n && 2048 <= pos then
     let
-      nn = nat-from-i64 n
+      nn = from-i64 n
       prev-pos = pos - 2048
-    in if 8 <= nn && 0 <= prev-pos && nat-from-i64 pos <= nn - 8 && nat-from-i64 prev-pos <= nn - 8 then do
+    in if 8 <= nn && 0 <= prev-pos && from-i64 pos <= nn - 8 && from-i64 prev-pos <= nn - 8 then do
       let
-        prev = bytes-load-le64-at b prev-pos
+        prev = load-le64-at b prev-pos
         idx = u8-to-i64 (wrapping-u64-to-u8 prev) << 3
-        base-word = if 0 <= idx && nat-from-i64 idx <= nn - 8 then bytes-load-le64-at b idx else 0
+        base-word = if 0 <= idx && from-i64 idx <= nn - 8 then load-le64-at b idx else 0
         val = base-word ^ (prev >> 8)
-      bytes-store-le64-at b pos val
+      store-le64-at b pos val
       b
     else b
   else b
@@ -520,8 +521,8 @@ slice-step-lin b pos = slice-step-raw b pos
 -- | Private raw copy range returning the destination buffer.
 copy-range-raw: Bytes -> Bytes -> Nat -> Nat -> Nat -> Bytes
 copy-range-raw dst src di si n =
-  if di + n <= bytes-len dst && si + n <= bytes-len src then do
-    bytes-copy-range dst src di si n
+  if di + n <= len dst && si + n <= len src then do
+    copy-range dst src di si n
     dst
   else dst
 
@@ -540,10 +541,10 @@ data Crc64Table
 crc64-table: U64 -> Crc64Table
 crc64-table poly =
   let
-    storage0 = bytes-new 16384
+    storage0 = new 16384
     storage1 = fill-base storage0 poly 0 0
     storage2 = fill-slices storage1 2048
-  in CrcTable storage2 (bit-not (fingerprint storage2 0 (bit-not 0))) poly
+  in CrcTable storage2 (not (fingerprint storage2 0 (not 0))) poly
 
 -- | Linearly write pairs of independent base entries into the owned table interval.
 fill-base: Bytes %1 -> U64 -> I64 -> U64 -> Bytes
@@ -558,7 +559,7 @@ fill-base storage poly pos index =
 
 -- | Read one private table word only after checking its complete byte interval.
 table-word: Bytes -> Nat -> U64
-table-word storage pos = if pos + 8 <= bytes-len storage then bytes-load-le64 storage pos else 0
+table-word storage pos = if pos + 8 <= len storage then load-le64 storage pos else 0
 
 -- | Linearly derive successive byte-shift slices from the previous row and the base row.
 fill-slices: Bytes %1 -> I64 -> Bytes
@@ -571,8 +572,8 @@ fill-slices storage pos = with (add = WrappingAddI64) in
 -- | Checksum the base entries as 2048 network-order bytes using the fixed ISO polynomial.
 fingerprint: Bytes -> Nat -> U64 -> U64
 fingerprint storage pos acc =
-  if pos + 8 <= 2048 && pos + 8 <= bytes-len storage then
-    fingerprint storage (pos + 8) (crc64-word acc (network-word (bytes-load-le64 storage pos)) crc64-iso)
+  if pos + 8 <= 2048 && pos + 8 <= len storage then
+    fingerprint storage (pos + 8) (crc64-word acc (network-word (load-le64 storage pos)) crc64-iso)
   else acc
 
 -- | Put a numeric network-order entry into the packed little-endian input word.
@@ -587,16 +588,16 @@ crc64-table-entry table index =
   else None
 
 -- | Return all 256 base entries in index order without exposing the owned backing bytes.
-crc64-table-entries: Crc64Table -> List U64
+crc64-table-entries: Crc64Table -> list/List U64
 crc64-table-entries table = entries table 0
 
 -- | Collect the bounded base-table view; scalar values cannot alias mutable storage.
-entries: Crc64Table -> Nat -> List U64
+entries: Crc64Table -> Nat -> list/List U64
 entries table index =
   if index < 256 then case crc64-table-entry table index of
-    Some word -> Cons word (entries table (index + 1))
-    None -> Nil
-  else Nil
+    Some word -> list/Cons word (entries table (index + 1))
+    None -> list/Nil
+  else list/Nil
 
 -- | Checksum all bytes from the initial zero state with a reusable prepared table.
 crc64-table-sum: Crc64Table -> Bytes -> U64
@@ -609,43 +610,43 @@ crc64-table-sum table input = crc64-table-update table 0 input
 crc64-table-update: Crc64Table -> U64 -> Bytes -> U64
 crc64-table-update table previous input = case table of
   CrcTable storage sum poly ->
-    if cpu-has-clmul 0 /= 0 && 16 <= bytes-len-i64 input then
+    if cpu-has-clmul 0 /= 0 && 16 <= len-i64 input then
       if poly == crc64-ecma then crc64-clmul-ecma previous input
       else if poly == crc64-iso then crc64-clmul-iso previous input
-      else if 16384 <= bytes-len-i64 storage then
-        bit-not (word-from-blocks storage input 0 (bit-not previous))
+      else if 16384 <= len-i64 storage then
+        not (word-from-blocks storage input 0 (not previous))
       else previous
-    else if 16384 <= bytes-len-i64 storage then
-      bit-not (word-from-blocks storage input 0 (bit-not previous))
+    else if 16384 <= len-i64 storage then
+      not (word-from-blocks storage input 0 (not previous))
     else previous
 
 -- | Traverse complete 8-byte blocks using slicing-by-eight with unboxed I64 indices.
 word-from-blocks: Bytes -> Bytes -> I64 -> U64 -> U64
 word-from-blocks storage input pos acc =
-  if 16384 <= bytes-len-i64 storage then
-    let nn = bytes-len input in
+  if 16384 <= len-i64 storage then
+    let nn = len input in
     if 8 <= nn then
       let
         lim8-n = nn - 8
-        lim8 = nat-to-i64 lim8-n
+        lim8 = to-i64 lim8-n
       in word-from-blocks-loop storage input lim8-n lim8 pos acc
     else word-from-tail storage input pos acc
   else acc
 
 -- | Inner slicing-by-eight loop with hoisted unboxed I64 upper bound and zero Nat boxing.
 #[diverges]
-word-from-blocks-loop: (16384 <= bytes-len storage, lim8-n + 8 <= bytes-len input) => (storage: Bytes) -> (input: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> U64 -> U64
+word-from-blocks-loop: (16384 <= len storage, lim8-n + 8 <= len input) => (storage: Bytes) -> (input: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> U64 -> U64
 word-from-blocks-loop storage input lim8-n lim8 pos acc = with (add = WrappingAddI64) in
   if 0 <= pos && pos <= lim8 then
-    let w = bytes-load-le64-at input pos in
+    let w = load-le64-at input pos in
     word-from-blocks-loop storage input lim8-n lim8 (pos + 8) (slice-eight storage (acc ^ w))
   else word-from-tail storage input pos acc
 
 -- | Finish remaining tail bytes after the final complete 8-byte block.
 word-from-tail: Bytes -> Bytes -> I64 -> U64 -> U64
 word-from-tail storage input pos acc = with (add = WrappingAddI64) in
-  if 16384 <= bytes-len-i64 storage && 0 <= pos && pos < bytes-len-i64 input then
-    let b = bytes-get-u8-at input pos in
+  if 16384 <= len-i64 storage && 0 <= pos && pos < len-i64 input then
+    let b = get-u8-at input pos in
     word-from-tail storage input (pos + 1) (slice-one storage acc b)
   else acc
 
@@ -686,10 +687,10 @@ crc64-state-sum state = binary-u64 BigEndian (crc64-state-word state)
 join: Bytes -> Bytes -> Bytes
 join first last =
   let
-    n = bytes-len first
-    out0 = bytes-new (n + bytes-len last)
+    n = len first
+    out0 = new (n + len last)
     out1 = copy-range-lin out0 first 0 0 n
-  in copy-range-lin out1 last n 0 (bytes-len last)
+  in copy-range-lin out1 last n 0 (len last)
 
 -- | Append the network-order digest to a copied prefix without changing either argument.
 crc64-state-append: Bytes -> Crc64State -> Bytes
@@ -700,7 +701,7 @@ crc64-state-append prefix state = join prefix (crc64-state-sum state)
 crc64-state-save: Crc64State -> Bytes
 crc64-state-save state = case state of
   CrcState table word -> case table of
-    CrcTable storage sum poly -> join (bytes-from-u8s [99, 114, 99, 2]) (join (binary-u64 BigEndian sum) (binary-u64 BigEndian word))
+    CrcTable storage sum poly -> join (from-u8s [99, 114, 99, 2]) (join (binary-u64 BigEndian sum) (binary-u64 BigEndian word))
 
 -- | Append a complete checkpoint to a copied prefix, preserving the state.
 crc64-state-append-save: Bytes -> Crc64State -> Bytes
@@ -719,24 +720,24 @@ data Crc64StateError
 crc64-state-error-message: Crc64StateError -> String
 crc64-state-error-message error = case error of
   InvalidCrc64StateIdentifier -> "CRC-64 state identifier is invalid"
-  InvalidCrc64StateSize expected actual -> string-concat "CRC-64 state requires " (string-concat (nat-to-string expected) (string-concat " bytes; received " (nat-to-string actual)))
+  InvalidCrc64StateSize expected actual -> concat "CRC-64 state requires " (concat (nat-to-string expected) (concat " bytes; received " (nat-to-string actual)))
   Crc64StateTableMismatch expected actual -> "CRC-64 state table does not match"
 
 -- | Restore a checkpoint against the supplied immutable table without retaining input bytes.
 -- Identifier checks precede exact-size checks, which precede table matching. Every checksum word is accepted.
 crc64-state-load: Crc64Table -> Bytes -> Result Crc64StateError Crc64State
 crc64-state-load table input =
-  if 4 <= bytes-len input then
-    if bytes-get input 0 == 99 && bytes-get input 1 == 114 && bytes-get input 2 == 99 && bytes-get input 3 == 2 then
-      if bytes-len input == 20 then case binary-read-u64 BigEndian input 4 of
+  if 4 <= len input then
+    if get input 0 == 99 && get input 1 == 114 && get input 2 == 99 && get input 3 == 2 then
+      if len input == 20 then case binary-read-u64 BigEndian input 4 of
         Ok actual -> case table of
           CrcTable storage expected poly ->
             if actual == expected then case binary-read-u64 BigEndian input 12 of
               Ok word -> Ok (CrcState table word)
-              Err error -> Err (InvalidCrc64StateSize 20 (bytes-len input))
+              Err error -> Err (InvalidCrc64StateSize 20 (len input))
             else Err (Crc64StateTableMismatch expected actual)
-        Err error -> Err (InvalidCrc64StateSize 20 (bytes-len input))
-      else Err (InvalidCrc64StateSize 20 (bytes-len input))
+        Err error -> Err (InvalidCrc64StateSize 20 (len input))
+      else Err (InvalidCrc64StateSize 20 (len input))
     else Err InvalidCrc64StateIdentifier
   else Err InvalidCrc64StateIdentifier
 
@@ -758,13 +759,13 @@ crc64-sum poly b = crc64-update poly 0 b
 #[multiversion]
 crc64-update: U64 -> U64 -> Bytes -> U64
 crc64-update poly previous b =
-  if cpu-has-clmul 0 /= 0 && 16 <= bytes-len-i64 b then
+  if cpu-has-clmul 0 /= 0 && 16 <= len-i64 b then
     if poly == crc64-ecma then crc64-clmul-ecma previous b
     else if poly == crc64-iso then crc64-clmul-iso previous b
-    else if 16384 <= bytes-len b then crc64-table-update (crc64-table poly) previous b
-    else bit-not (crc64-blocks poly b 0 (bit-not previous))
-  else if 16384 <= bytes-len b then crc64-table-update (crc64-table poly) previous b
-  else bit-not (crc64-blocks poly b 0 (bit-not previous))
+    else if 16384 <= len b then crc64-table-update (crc64-table poly) previous b
+    else not (crc64-blocks poly b 0 (not previous))
+  else if 16384 <= len b then crc64-table-update (crc64-table poly) previous b
+  else not (crc64-blocks poly b 0 (not previous))
 
 -- -----------------------------------------------------------------
 -- 8-way hardware CLMUL + EOR3 folding for reflected CRC-64 (ISO and ECMA).
@@ -803,7 +804,7 @@ clmul-reduce128 lane k64 mu-lo poly =
 
 -- | Eight-way 128-byte hardware CLMUL + EOR3 loop with unboxed U128 lanes and pure I64 hoisted bound.
 #[diverges]
-clmul-loop128: (lim16-n + 16 <= bytes-len b) => (b: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64
+clmul-loop128: (lim16-n + 16 <= len b) => (b: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64
 clmul-loop128 b lim16-n lim16 pos x0 x1 x2 x3 x4 x5 x6 x7 k1024l-v k1024h-v k512l k512h k128l k128h mu-lo poly =
   with (add = WrappingAddI64) in
   let
@@ -816,24 +817,24 @@ clmul-loop128 b lim16-n lim16 pos x0 x1 x2 x3 x4 x5 x6 x7 k1024l-v k1024h-v k512
     p7 = pos + 112
   in if 0 <= pos && pos <= lim16 && 0 <= p1 && p1 <= lim16 && 0 <= p2 && p2 <= lim16 && 0 <= p3 && p3 <= lim16 then
     let
-      m0 = bytes-load-u128-at b pos
-      m1 = bytes-load-u128-at b p1
-      m2 = bytes-load-u128-at b p2
-      m3 = bytes-load-u128-at b p3
+      m0 = load-u128-at b pos
+      m1 = load-u128-at b p1
+      m2 = load-u128-at b p2
+      m3 = load-u128-at b p3
     in clmul-loop128-hi b lim16-n lim16 pos p4 p5 p6 p7 x0 x1 x2 x3 x4 x5 x6 x7 m0 m1 m2 m3 k1024l-v k1024h-v k512l k512h k128l k128h mu-lo poly
   else clmul-loop128-finish b lim16-n lim16 pos x0 x1 x2 x3 x4 x5 x6 x7 k512l k512h k128l k128h mu-lo poly
 
 -- | Second half of the 128-byte CLMUL + EOR3 loop bounds check and fold step.
 #[diverges]
-clmul-loop128-hi: (lim16-n + 16 <= bytes-len b) => (b: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> I64 -> I64 -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64
+clmul-loop128-hi: (lim16-n + 16 <= len b) => (b: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> I64 -> I64 -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64
 clmul-loop128-hi b lim16-n lim16 pos p4 p5 p6 p7 x0 x1 x2 x3 x4 x5 x6 x7 m0 m1 m2 m3 k1024l-v k1024h-v k512l k512h k128l k128h mu-lo poly =
   with (add = WrappingAddI64) in
   if 0 <= p4 && p4 <= lim16 && 0 <= p5 && p5 <= lim16 && 0 <= p6 && p6 <= lim16 && 0 <= p7 && p7 <= lim16 then
     let
-      m4 = bytes-load-u128-at b p4
-      m5 = bytes-load-u128-at b p5
-      m6 = bytes-load-u128-at b p6
-      m7 = bytes-load-u128-at b p7
+      m4 = load-u128-at b p4
+      m5 = load-u128-at b p5
+      m6 = load-u128-at b p6
+      m7 = load-u128-at b p7
       d0 = clmul-fold-xor x0 k1024l-v k1024h-v m0
       d1 = clmul-fold-xor x1 k1024l-v k1024h-v m1
       d2 = clmul-fold-xor x2 k1024l-v k1024h-v m2
@@ -846,7 +847,7 @@ clmul-loop128-hi b lim16-n lim16 pos p4 p5 p6 p7 x0 x1 x2 x3 x4 x5 x6 x7 m0 m1 m
   else clmul-loop128-finish b lim16-n lim16 pos x0 x1 x2 x3 x4 x5 x6 x7 k512l k512h k128l k128h mu-lo poly
 
 -- | Fold the 8-lane CLMUL accumulators down to 4 lanes and hand off to the 64-byte loop.
-clmul-loop128-finish: (lim16-n + 16 <= bytes-len b) => (b: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64
+clmul-loop128-finish: (lim16-n + 16 <= len b) => (b: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64
 clmul-loop128-finish b lim16-n lim16 pos x0 x1 x2 x3 x4 x5 x6 x7 k512l k512h k128l k128h mu-lo poly =
   let
     k512l-v = simd-u64x2-splat k512l
@@ -859,7 +860,7 @@ clmul-loop128-finish b lim16-n lim16 pos x0 x1 x2 x3 x4 x5 x6 x7 k512l k512h k12
 
 -- | Four-way 64-byte hardware CLMUL + EOR3 loop with unboxed U128 lanes and pure I64 hoisted bound.
 #[diverges]
-clmul-loop64: (lim16-n + 16 <= bytes-len b) => (b: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U64 -> U64 -> U64 -> U64
+clmul-loop64: (lim16-n + 16 <= len b) => (b: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U64 -> U64 -> U64 -> U64
 clmul-loop64 b lim16-n lim16 pos x0 x1 x2 x3 k512l-v k512h-v k128l-v k128h-v k128h mu-lo poly =
   with (add = WrappingAddI64) in
   let
@@ -868,10 +869,10 @@ clmul-loop64 b lim16-n lim16 pos x0 x1 x2 x3 k512l-v k512h-v k128l-v k128h-v k12
     p3 = pos + 48
   in if 0 <= pos && pos <= lim16 && 0 <= p1 && p1 <= lim16 && 0 <= p2 && p2 <= lim16 && 0 <= p3 && p3 <= lim16 then
     let
-      m0 = bytes-load-u128-at b pos
-      m1 = bytes-load-u128-at b p1
-      m2 = bytes-load-u128-at b p2
-      m3 = bytes-load-u128-at b p3
+      m0 = load-u128-at b pos
+      m1 = load-u128-at b p1
+      m2 = load-u128-at b p2
+      m3 = load-u128-at b p3
       d0 = clmul-fold-xor x0 k512l-v k512h-v m0
       d1 = clmul-fold-xor x1 k512l-v k512h-v m1
       d2 = clmul-fold-xor x2 k512l-v k512h-v m2
@@ -886,11 +887,11 @@ clmul-loop64 b lim16-n lim16 pos x0 x1 x2 x3 k512l-v k512h-v k128l-v k128h-v k12
 
 -- | Single-lane 16-byte CLMUL + EOR3 fold loop followed by Barrett reduction and byte tail.
 #[diverges]
-clmul-loop16: (lim16-n + 16 <= bytes-len b) => (b: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U64 -> U64 -> U64 -> U64
+clmul-loop16: (lim16-n + 16 <= len b) => (b: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> U128 -> U128 -> U128 -> U64 -> U64 -> U64 -> U64
 clmul-loop16 b lim16-n lim16 pos lane k128l-v k128h-v k128h mu-lo poly =
   with (add = WrappingAddI64) in
   if 0 <= pos && pos <= lim16 then
-    let next = clmul-fold-xor lane k128l-v k128h-v (bytes-load-u128-at b pos) in
+    let next = clmul-fold-xor lane k128l-v k128h-v (load-u128-at b pos) in
     clmul-loop16 b lim16-n lim16 (pos + 16) next k128l-v k128h-v k128h mu-lo poly
   else
     clmul-reduce-tail b pos lane k128h mu-lo poly
@@ -900,45 +901,45 @@ clmul-loop16 b lim16-n lim16 pos lane k128l-v k128h-v k128h mu-lo poly =
 clmul-reduce-tail: Bytes -> I64 -> U128 -> U64 -> U64 -> U64 -> U64
 clmul-reduce-tail b pos lane k128h mu-lo poly =
   let reduced = clmul-reduce128 lane k128h mu-lo poly in
-  bit-not (crc64-tail poly b pos reduced)
+  not (crc64-tail poly b pos reduced)
 
 -- | Run 8-way/4-way CLMUL + EOR3 folding with caller-supplied GF(2) constants for inputs >= 16 bytes.
 #[multiversion]
 crc64-clmul-run: U64 -> Bytes -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64
 crc64-clmul-run previous b k1024l k1024h k512l k512h k128l k128h mu-lo poly =
   let
-    nn = bytes-len b
-    acc = bit-not previous
+    nn = len b
+    acc = not previous
   in if 128 <= nn then
     let
       lim16-n = nn - 16
-      lim16 = nat-to-i64 lim16-n
-      x0 = bytes-load-u128-at b 0 ^ u64-to-u128 acc
-      x1 = bytes-load-u128-at b 16
-      x2 = bytes-load-u128-at b 32
-      x3 = bytes-load-u128-at b 48
-      x4 = bytes-load-u128-at b 64
-      x5 = bytes-load-u128-at b 80
-      x6 = bytes-load-u128-at b 96
-      x7 = bytes-load-u128-at b 112
+      lim16 = to-i64 lim16-n
+      x0 = load-u128-at b 0 ^ u64-to-u128 acc
+      x1 = load-u128-at b 16
+      x2 = load-u128-at b 32
+      x3 = load-u128-at b 48
+      x4 = load-u128-at b 64
+      x5 = load-u128-at b 80
+      x6 = load-u128-at b 96
+      x7 = load-u128-at b 112
     in clmul-loop128 b lim16-n lim16 128 x0 x1 x2 x3 x4 x5 x6 x7 (simd-u64x2-splat k1024l) (simd-u64x2-splat k1024h) k512l k512h k128l k128h mu-lo poly
   else if 64 <= nn then
     let
       lim16-n = nn - 16
-      lim16 = nat-to-i64 lim16-n
-      x0 = bytes-load-u128-at b 0 ^ u64-to-u128 acc
-      x1 = bytes-load-u128-at b 16
-      x2 = bytes-load-u128-at b 32
-      x3 = bytes-load-u128-at b 48
+      lim16 = to-i64 lim16-n
+      x0 = load-u128-at b 0 ^ u64-to-u128 acc
+      x1 = load-u128-at b 16
+      x2 = load-u128-at b 32
+      x3 = load-u128-at b 48
     in clmul-loop64 b lim16-n lim16 64 x0 x1 x2 x3 (simd-u64x2-splat k512l) (simd-u64x2-splat k512h) (simd-u64x2-splat k128l) (simd-u64x2-splat k128h) k128h mu-lo poly
   else if 16 <= nn then
     let
       lim16-n = nn - 16
-      lim16 = nat-to-i64 lim16-n
-      lane = bytes-load-u128-at b 0 ^ u64-to-u128 acc
+      lim16 = to-i64 lim16-n
+      lane = load-u128-at b 0 ^ u64-to-u128 acc
     in clmul-loop16 b lim16-n lim16 16 lane (simd-u64x2-splat k128l) (simd-u64x2-splat k128h) k128h mu-lo poly
   else
-    bit-not (crc64-tail poly b 0 acc)
+    not (crc64-tail poly b 0 acc)
 
 -- | Hardware CLMUL CRC-64 for the reflected ECMA polynomial (0xC96C5795D7870F42).
 crc64-clmul-ecma: U64 -> Bytes -> U64
@@ -957,28 +958,28 @@ crc64-clmul-iso previous b =
 -- | Consume complete eight-byte shift-register blocks without per-iteration Nat boxing.
 crc64-blocks: U64 -> Bytes -> I64 -> U64 -> U64
 crc64-blocks poly b pos acc =
-  let nn = bytes-len b in
+  let nn = len b in
   if 8 <= nn then
     let
       lim8-n = nn - 8
-      lim8 = nat-to-i64 lim8-n
+      lim8 = to-i64 lim8-n
     in crc64-blocks-loop poly b lim8-n lim8 pos acc
   else crc64-tail poly b pos acc
 
 -- | Inner eight-byte shift-register loop with hoisted unboxed I64 upper bound.
 #[diverges]
-crc64-blocks-loop: (lim8-n + 8 <= bytes-len b) => U64 -> (b: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> U64 -> U64
+crc64-blocks-loop: (lim8-n + 8 <= len b) => U64 -> (b: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> U64 -> U64
 crc64-blocks-loop poly b lim8-n lim8 pos acc = with (add = WrappingAddI64) in
   if 0 <= pos && pos <= lim8 then
-    let w = bytes-load-le64-at b pos in
+    let w = load-le64-at b pos in
     crc64-blocks-loop poly b lim8-n lim8 (pos + 8) (crc64-word acc w poly)
   else crc64-tail poly b pos acc
 
 -- | Consume remaining tail bytes after the final complete eight-byte block.
 crc64-tail: U64 -> Bytes -> I64 -> U64 -> U64
 crc64-tail poly b pos acc = with (add = WrappingAddI64) in
-  if 0 <= pos && pos < bytes-len-i64 b then
-    let v = u8-to-u64 (bytes-get-u8-at b pos) in
+  if 0 <= pos && pos < len-i64 b then
+    let v = u8-to-u64 (get-u8-at b pos) in
     crc64-tail poly b (pos + 1) (crc64-byte (acc ^ v) poly)
   else acc
 
@@ -1014,18 +1015,18 @@ pair-high pair = wrapping-u128-to-u64 (pair >> 64)
 
 -- | Load one 64-bit slicing-table word at slice base plus byte * 8 with zero bounds checks at -O2.
 #[inline(always)]
-load-slice: (16384 <= bytes-len storage) => (storage: Bytes) -> I64 -> U8 -> U64
+load-slice: (16384 <= len storage) => (storage: Bytes) -> I64 -> U8 -> U64
 load-slice storage base byte = with (add = WrappingAddI64) in
   let
     idx = u8-to-i64 byte
     pos = base + (idx << 3)
   in if 0 <= pos && pos <= 16376 then
-    bytes-load-le64-at storage pos
+    load-le64-at storage pos
   else 0
 
 -- | Combine eight masked table indices with balanced XORs over the owned 16384-byte table.
 #[inline(always)]
-slice-eight: (16384 <= bytes-len storage) => (storage: Bytes) -> U64 -> U64
+slice-eight: (16384 <= len storage) => (storage: Bytes) -> U64 -> U64
 slice-eight storage word =
   let
     w0 = load-slice storage 14336 (wrapping-u64-to-u8 word)
@@ -1079,7 +1080,7 @@ crc64-word acc word poly =
 
 -- | Advance one exact tail byte using a masked index in the retained 16384-byte table.
 #[inline(always)]
-slice-one: (16384 <= bytes-len storage) => (storage: Bytes) -> U64 -> U8 -> U64
+slice-one: (16384 <= len storage) => (storage: Bytes) -> U64 -> U8 -> U64
 slice-one storage acc byte =
   let idx = wrapping-u64-to-u8 acc ^ byte in
   load-slice storage 0 idx ^ (acc >> 8)

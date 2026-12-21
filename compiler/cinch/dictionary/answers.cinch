@@ -1,10 +1,11 @@
 -- A query-local table for open dictionaries. An answer is a
 -- substitution (the instantiated head), never permission to bypass the
 -- ordinary evidence checker. The caller rechecks the unique joint answer.
+import data/list as list
 import cinch/type/syntax (KType, ReplaceMeta, Store, UType, carrier-tree, merge-ids, store-error-count)
 import cinch/type/subst (fresh-meta, normalize, normalized-free-metas, same-shape, transform-type, unify)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-values, hash-map-size)
-import data/list (map, all, elem, list-length, foldl, split-at)
+import data/list (map, all, elem, length-nat, foldl, split-at)
 import cinch/parallel (chunk-list)
 import text/lex/token (Span)
 import cinch/document (canonical-json)
@@ -15,18 +16,18 @@ export unique-substitution
 -- which asks for its own variant can see a later base answer.
 data Consumer = {
   publish: Option String,
-  outputs: List UType,
-  goals: List UType,
+  outputs: list/List UType,
+  goals: list/List UType,
   snapshot: Store,
 }
 data Answer = {
   head: UType,
-  slots: List Nat,
+  slots: list/List Nat,
 }
 data Generator = {
-  answers: List Answer,
+  answers: list/List Answer,
   seen: HashMap String Bool,
-  waiting: List Consumer,
+  waiting: list/List Consumer,
 }
 data Job
   | Run: Consumer -> Job
@@ -34,36 +35,36 @@ data Job
 
 data Search = {
   identify: Store -> UType -> Option String,
-  expand: Store -> UType -> Option (List (List UType, Store)),
+  expand: Store -> UType -> Option (list/List (list/List UType, Store)),
   generators: HashMap String Generator,
-  winner: Option (List UType, Store),
+  winner: Option (list/List UType, Store),
 }
 
 -- Residual slots belong to a producer, even when the numeric IDs happen
 -- to coincide with the caller's. Rename each distinct slot exactly once.
-rename-slots: List Nat -> Store -> List (Nat, UType) -> (List (Nat, UType), Store)
+rename-slots: list/List Nat -> Store -> list/List (Nat, UType) -> (list/List (Nat, UType), Store)
 rename-slots slots st acc = case slots of
   [] -> (acc, st)
   id : rest -> case fresh-meta KType st of
     (ty, next) -> rename-slots rest next ((id, ty) : acc)
 
-equal-results: List UType -> List UType -> Bool
+equal-results: list/List UType -> list/List UType -> Bool
 equal-results xs ys = case (xs, ys) of
   ([], []) -> True
   (x : more, y : rest) -> same-shape x y && equal-results more rest
   other -> False
 
-send-known: Consumer -> List Answer -> List Job -> List Job
+send-known: Consumer -> list/List Answer -> list/List Job -> list/List Job
 send-known waiter answers jobs = case answers of
   [] -> jobs
   answer : rest -> send-known waiter rest (Deliver waiter answer : jobs)
 
-notify-all: Answer -> List Consumer -> List Job -> List Job
+notify-all: Answer -> list/List Consumer -> list/List Job -> list/List Job
 notify-all answer waiters jobs = case waiters of
   [] -> jobs
   waiter : rest -> notify-all answer rest (Deliver waiter answer : jobs)
 
-branches: String -> UType -> List (List UType, Store) -> List Job -> List Job
+branches: String -> UType -> list/List (list/List UType, Store) -> list/List Job -> list/List Job
 branches key head trials jobs = case trials of
   [] -> jobs
   (goals, trial) : rest ->
@@ -76,7 +77,7 @@ save-generator key gen state =
 
 -- A consumer/answer pair enters the queue exactly once. A repeated demand
 -- subscribes to an existing generator and drains its earlier answers.
-subscribe: Consumer -> UType -> Search -> List Job -> Option (Search, List Job)
+subscribe: Consumer -> UType -> Search -> list/List Job -> Option (Search, list/List Job)
 subscribe waiter goal state jobs =
   let st = waiter.snapshot in
   case (state.identify) st goal of
@@ -91,7 +92,7 @@ subscribe waiter goal state jobs =
           let gen = Generator [] hash-map-empty [waiter] in
           Some (save-generator key gen state, branches key goal trials jobs)
 
-complete: Consumer -> Search -> List Job -> Option (Search, List Job)
+complete: Consumer -> Search -> list/List Job -> Option (Search, list/List Job)
 complete waiter state jobs =
   let st = waiter.snapshot
       results = map (normalize st) (waiter.outputs) in
@@ -111,7 +112,7 @@ complete waiter state jobs =
       other -> None
     other -> None
 
-step: Span -> Job -> Search -> List Job -> Option (Search, List Job)
+step: Span -> Job -> Search -> list/List Job -> Option (Search, list/List Job)
 step sp job state jobs = case job of
   Run waiter -> case waiter.goals of
     [] -> complete waiter state jobs
@@ -132,7 +133,7 @@ step sp job state jobs = case job of
 -- of proof height. A growing term rejected by identify aborts the entire
 -- search, even if a candidate was already found.
 #[diverges]
-drain: Span -> Search -> List Job -> Option Store
+drain: Span -> Search -> list/List Job -> Option Store
 drain sp state jobs = case jobs of
   [] -> case state.winner of None -> None; Some (_, st) -> Some st
   job : rest -> case step sp job state rest of
@@ -147,10 +148,10 @@ data Domain = {
 data Probe = {
   goal: UType,
   index: Domain,
-  slots: List Nat,
+  slots: list/List Nat,
 }
 
-fact-domain: Search -> UType -> List (List UType, Store) -> HashMap String UType -> Option Domain
+fact-domain: Search -> UType -> list/List (list/List UType, Store) -> HashMap String UType -> Option Domain
 fact-domain state goal trials acc = case trials of
   [] -> Some (Domain acc)
   ([], st) : rest ->
@@ -176,7 +177,7 @@ domain-for state st goal seen = case (state.identify) st goal of
 -- A covering goal binds every variable in the conjunction. Starting with
 -- Permit a b lets us check Choose a and Choose b by lookup, without ever
 -- enumerating the Cartesian product of their domains.
-covering: List Nat -> List Probe -> Option Probe
+covering: list/List Nat -> list/List Probe -> Option Probe
 covering slots probes = case probes of
   [] -> None
   p : rest ->
@@ -185,7 +186,7 @@ covering slots probes = case probes of
       None -> Some p
       Some q -> if hash-map-size (p.index.rows) < hash-map-size (q.index.rows) then Some p else best
 
-prepare: Search -> Store -> List UType -> HashMap String Domain -> List Nat -> List Probe -> Option (Probe, List Probe)
+prepare: Search -> Store -> list/List UType -> HashMap String Domain -> list/List Nat -> list/List Probe -> Option (Probe, list/List Probe)
 prepare state st goals seen slots probes = case goals of
   [] -> case covering slots probes of
     None -> None
@@ -197,7 +198,7 @@ prepare state st goals seen slots probes = case goals of
       None -> None
       Some (domain, next) -> prepare state st rest next (merge-ids ids slots) (Probe goal domain ids : probes)
 
-accepts: Store -> List Probe -> Option Bool
+accepts: Store -> list/List Probe -> Option Bool
 accepts st probes = case probes of
   [] -> Some True
   p : rest ->
@@ -227,7 +228,7 @@ combine x y = case (x, y) of
   (_, NoRows) -> x
   other -> SeveralRows
 
-probe-rows: Span -> Store -> UType -> List Probe -> List UType -> Matches -> Matches
+probe-rows: Span -> Store -> UType -> list/List Probe -> list/List UType -> Matches -> Matches
 probe-rows sp st source probes rows winner = case rows of
   [] -> winner
   row : rest ->
@@ -241,9 +242,9 @@ probe-rows sp st source probes rows winner = case rows of
 
 -- None requests general resolution. Some None is a completed join with
 -- no unique answer. Preserve short-circuiting on small sets and dense ties.
-join-facts: Span -> Store -> UType -> List Probe -> List UType -> Option (Option Store)
+join-facts: Span -> Store -> UType -> list/List Probe -> list/List UType -> Option (Option Store)
 join-facts sp st source probes rows =
-  let matches = if list-length rows < 1024 then probe-rows sp st source probes rows NoRows
+  let matches = if length-nat rows < 1024 then probe-rows sp st source probes rows NoRows
                 else case split-at 32 rows of
                   (prefix, rest) -> case probe-rows sp st source probes prefix NoRows of
                     Unsupported -> Unsupported
@@ -258,7 +259,7 @@ join-facts sp st source probes rows =
     SeveralRows -> Some None
     OneRow row -> Some (Some (unify sp source row st))
 
-unique-substitution: Span -> (Store -> UType -> Option String) -> (Store -> UType -> Option (List (List UType, Store))) -> Store -> List UType -> Option Store
+unique-substitution: Span -> (Store -> UType -> Option String) -> (Store -> UType -> Option (list/List (list/List UType, Store))) -> Store -> list/List UType -> Option Store
 unique-substitution sp identify expand st goals =
   let state = Search identify expand hash-map-empty None
       joined = case goals of

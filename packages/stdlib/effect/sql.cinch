@@ -13,16 +13,17 @@
 -- `SqlMemoryStore` contain only shareable representations and may be captured
 -- across tasks alongside `sql-open-with-gate`.
 
+import data/string as string
 import algebra/semigroup
 import data/bool
 import data/bytes
 import data/list
 import data/machine
-import data/nat (nat-from-i64)
-import data/option hiding (or-else)
-import data/result
+import data/nat (from-i64)
+import data/option hiding (or-else, from-list, map)
+import data/result hiding (from, map)
 import data/sql
-import data/string
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/stm
 import effect/dispose (bracket)
 import effect/throw (Throw, throw)
@@ -1123,21 +1124,21 @@ bytes-to-u8s-go b i rem acc =
   if rem == 0 || le-i64 i 0 then acc
   else
     let idx = wrapping-sub-i64 i 1 in
-    if 0 <= idx && idx < bytes-len-i64 b then
-      bytes-to-u8s-go b idx (rem - 1) (Cons (bytes-get-u8-at b idx) acc)
+    if 0 <= idx && idx < len-i64 b then
+      bytes-to-u8s-go b idx (rem - 1) (Cons (get-u8-at b idx) acc)
     else acc
 
 -- | Convert a byte buffer into a shareable byte list.
 bytes-to-u8s: Bytes -> List U8
-bytes-to-u8s b = bytes-to-u8s-go b (bytes-len-i64 b) (bytes-len b) Nil
+bytes-to-u8s b = bytes-to-u8s-go b (len-i64 b) (len b) Nil
 
 -- | Convert a `String` into a shareable UTF-8 byte list.
 str-to-u8s: String -> List U8
-str-to-u8s s = bytes-to-u8s (string-to-bytes s)
+str-to-u8s s = bytes-to-u8s (to-bytes s)
 
 -- | Convert a UTF-8 byte list back into a `String`.
 u8s-to-str: List U8 -> String
-u8s-to-str xs = case string-from-bytes (bytes-from-u8s xs) of
+u8s-to-str xs = case from-bytes (from-u8s xs) of
   Some s -> s
   None -> ""
 
@@ -1170,7 +1171,7 @@ mem-to-sql v = case v of
   MemInt n -> SqlInt n
   MemFloat f -> SqlFloat f
   MemString xs -> SqlString (u8s-to-str xs)
-  MemBytes xs -> SqlBytes (bytes-from-u8s xs)
+  MemBytes xs -> SqlBytes (from-u8s xs)
   MemTimestamp ts -> SqlTimestamp ts
 
 -- | Structural equality on `MemVal` for WHERE predicate matching.
@@ -1179,7 +1180,7 @@ mem-val-eq a b = case (a, b) of
   (MemNull, MemNull) -> True
   (MemBool x, MemBool y) -> x == y
   (MemInt x, MemInt y) -> x == y
-  (MemFloat x, MemFloat y) -> feq-f64 x y || (is-na-nf64 x && is-na-nf64 y)
+  (MemFloat x, MemFloat y) -> feq-f64 x y || (is-nf64 x && is-nf64 y)
   (MemString x, MemString y) -> u8-list-eq x y
   (MemBytes x, MemBytes y) -> u8-list-eq x y
   (MemTimestamp x, MemTimestamp y) -> x == y
@@ -1202,19 +1203,19 @@ ascii-upper-byte b =
 -- | Convert an ASCII string to uppercase for keyword matching.
 ascii-upper-into: Bytes -> Bytes -> I64 -> Nat -> Unit
 ascii-upper-into dst src i rem =
-  if rem > 0 && 0 <= i && i < bytes-len-i64 src && i < bytes-len-i64 dst then
-    let u = bytes-set-u8-at dst i (ascii-upper-byte (bytes-get-u8-at src i)) in
+  if rem > 0 && 0 <= i && i < len-i64 src && i < len-i64 dst then
+    let u = set-u8-at dst i (ascii-upper-byte (get-u8-at src i)) in
     ascii-upper-into dst src (wrapping-add-i64 i 1) (rem - 1)
   else ()
 
 -- | Return an uppercase ASCII copy of a string.
 ascii-upper: String -> String
 ascii-upper s =
-  let src = string-to-bytes s in
-  let n = bytes-len-i64 src in
-  let dst = bytes-new (nat-from-i64 n) in
-  let u = ascii-upper-into dst src 0 (bytes-len src) in
-  case string-from-bytes dst of
+  let src = to-bytes s in
+  let n = len-i64 src in
+  let dst = new (from-i64 n) in
+  let u = ascii-upper-into dst src 0 (len src) in
+  case from-bytes dst of
     Some t -> t
     None -> ""
 
@@ -1229,14 +1230,14 @@ is-punct-byte b = eq-u8 b 40 || eq-u8 b 41 || eq-u8 b 44 || eq-u8 b 61
 -- | Slice `[start, end)` from a byte buffer as UTF-8 text.
 slice-text: Bytes -> I64 -> I64 -> String
 slice-text b start end =
-  if 0 <= start && start <= end && end <= bytes-len-i64 b then
-    let ns = nat-from-i64 start in
-    let ne = nat-from-i64 end in
-    if ne <= bytes-len b && ns <= ne then
+  if 0 <= start && start <= end && end <= len-i64 b then
+    let ns = from-i64 start in
+    let ne = from-i64 end in
+    if ne <= len b && ns <= ne then
       let n = ne - ns in
-      let out = bytes-new n in
-      let copied = bytes-copy-range out b 0 ns n in
-      case string-from-bytes out of
+      let out = new n in
+      let copied = copy-range out b 0 ns n in
+      case from-bytes out of
         Some s -> s
         None -> ""
     else ""
@@ -1245,8 +1246,8 @@ slice-text b start end =
 -- | Scan a non-separator, non-punctuation token starting at `i`.
 scan-word-end: Bytes -> I64 -> Nat -> I64
 scan-word-end b i rem =
-  if rem > 0 && 0 <= i && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if rem > 0 && 0 <= i && i < len-i64 b then
+    let c = get-u8-at b i in
     if is-sep-byte c || is-punct-byte c then i
     else scan-word-end b (wrapping-add-i64 i 1) (rem - 1)
   else i
@@ -1254,8 +1255,8 @@ scan-word-end b i rem =
 -- | Tokenize a SQL statement into words and punctuation tokens `(`, `)`, `,`, `=`.
 tokenize-go: Bytes -> I64 -> Nat -> List String -> List String
 tokenize-go b i rem acc =
-  if rem > 0 && 0 <= i && i < bytes-len-i64 b then
-    let c = bytes-get-u8-at b i in
+  if rem > 0 && 0 <= i && i < len-i64 b then
+    let c = get-u8-at b i in
     let i1 = wrapping-add-i64 i 1 in
     if is-sep-byte c then tokenize-go b i1 (rem - 1) acc
     else if is-punct-byte c then
@@ -1268,28 +1269,28 @@ tokenize-go b i rem acc =
 -- | Tokenize a mini-SQL query string.
 tokenize-sql: String -> List String
 tokenize-sql q =
-  let b = string-to-bytes q in
-  tokenize-go b 0 (bytes-len b) Nil
+  let b = to-bytes q in
+  tokenize-go b 0 (len b) Nil
 -- | Check whether a token begins with a specific ASCII byte.
 starts-with-byte: String -> U8 -> Bool
 starts-with-byte s code =
-  let b = string-to-bytes s in
-  if 0 < bytes-len-i64 b then eq-u8 (bytes-get-u8-at b 0) code else False
+  let b = to-bytes s in
+  if 0 < len-i64 b then eq-u8 (get-u8-at b 0) code else False
 
 -- | Drop the first byte of a string.
 drop-first-byte: String -> String
 drop-first-byte s =
-  let b = string-to-bytes s in
-  let n = bytes-len-i64 b in
+  let b = to-bytes s in
+  let n = len-i64 b in
   if 0 < n then slice-text b 1 n else ""
 
 -- | Parse a positive 1-based decimal index after `$` (e.g. `$1` -> `Some 0`).
 parse-pos-digits: Bytes -> I64 -> Nat -> U64 -> Option U64
 parse-pos-digits b i rem acc =
-  if 0 <= i && i < bytes-len-i64 b then
+  if 0 <= i && i < len-i64 b then
     if rem == 0 then None
     else
-      let c = bytes-get-u8-at b i in
+      let c = get-u8-at b i in
       if ge-u8 c 48 && le-u8 c 57 then
         let d = u8-to-u64 (wrapping-sub-u8 c 48) in
         case checked-mul-u64 acc 10 of
@@ -1326,18 +1327,18 @@ resolve-placeholder tok args pos =
     let name = drop-first-byte tok in
     case find-named-arg args name of
       Some v -> Ok (v, pos)
-      None -> Err (SqlErrDriver (string-concat "missing named parameter: " name))
+      None -> Err (SqlErrDriver (string/concat "missing named parameter: " name))
   else if starts-with-byte tok 36 then
-    let rest = string-to-bytes (drop-first-byte tok) in
-    case parse-pos-digits rest 0 (bytes-len rest) 0 of
+    let rest = to-bytes (drop-first-byte tok) in
+    case parse-pos-digits rest 0 (len rest) 0 of
       Some idx -> case nth-arg-value args idx of
         Some v -> Ok (v, pos)
-        None -> Err (SqlErrDriver (string-concat "missing positional parameter: " tok))
-      None -> Err (SqlErrDriver (string-concat "invalid placeholder: " tok))
+        None -> Err (SqlErrDriver (string/concat "missing positional parameter: " tok))
+      None -> Err (SqlErrDriver (string/concat "invalid placeholder: " tok))
   else if ascii-upper tok == "NULL" then
     Ok (SqlNull, pos)
   else
-    Err (SqlErrDriver (string-concat "unsupported literal or placeholder: " tok))
+    Err (SqlErrDriver (string/concat "unsupported literal or placeholder: " tok))
 
 -- | Parse a comma-separated list inside parentheses `(...)` up to `)`.
 parse-paren-items: List String -> List String -> Result SqlError (List String, List String)
@@ -1482,7 +1483,7 @@ parse-mem-cmd query =
                 Ok wh -> Ok (CmdDelete tbl wh)
             else Err (SqlErrDriver "expected DELETE FROM <table> [WHERE ...]")
           _ -> Err (SqlErrDriver "expected DELETE FROM <table> [WHERE ...]"))
-      else Err (SqlErrDriver (string-concat "unsupported SQL statement: " query))
+      else Err (SqlErrDriver (string/concat "unsupported SQL statement: " query))
 
 -- | Count placeholder tokens in a parsed command for `driver-stmt-num-input`.
 cmd-num-input: MemCmd -> I64
@@ -1589,7 +1590,7 @@ resolve-col-idxs table-cols req acc = case req of
   Nil -> Ok (reverse acc)
   Cons name rest -> case find-mem-col-idx table-cols (str-to-u8s name) 0 of
     Some idx -> resolve-col-idxs table-cols rest (Cons idx acc)
-    None -> Err (SqlErrDriver (string-concat "unknown column: " name))
+    None -> Err (SqlErrDriver (string/concat "unknown column: " name))
 
 -- | Update matching rows in a table, returning updated rows and affected row count.
 update-mem-rows: List (List MemVal) -> U64 -> MemVal -> Option (U64, MemVal) -> List (List MemVal) -> I64 -> (List (List MemVal), I64)
@@ -1627,7 +1628,7 @@ resolve-where-pred cols wh args pos = case wh of
   None -> Ok None
   Some pair -> case pair of
     (col-name, ph) -> case find-mem-col-idx cols (str-to-u8s col-name) 0 of
-      None -> Err (SqlErrDriver (string-concat "unknown WHERE column: " col-name))
+      None -> Err (SqlErrDriver (string/concat "unknown WHERE column: " col-name))
       Some idx -> case resolve-placeholder ph args pos of
         Err e -> Err e
         Ok vp -> case vp of
@@ -1640,19 +1641,19 @@ apply-mem-exec tables cmd args = case cmd of
   CmdCreateTable name cols ->
     let tname = str-to-u8s name in
     case find-table tables tname of
-      Some _ -> Err (SqlErrDriver (string-concat "table already exists: " name))
+      Some _ -> Err (SqlErrDriver (string/concat "table already exists: " name))
       None ->
         let u8cols = map str-to-u8s cols in
         let tbl = MkMemTable tname u8cols Nil 1 in
         Ok (Cons tbl tables, sql-exec-result None (Some 0))
   CmdDropTable name ->
     case remove-table tables (str-to-u8s name) Nil of
-      None -> Err (SqlErrDriver (string-concat "no such table: " name))
+      None -> Err (SqlErrDriver (string/concat "no such table: " name))
       Some next -> Ok (next, sql-exec-result None (Some 0))
   CmdInsert name phs ->
     let tname = str-to-u8s name in
     case find-table tables tname of
-      None -> Err (SqlErrDriver (string-concat "no such table: " name))
+      None -> Err (SqlErrDriver (string/concat "no such table: " name))
       Some tbl -> case tbl of
         MkMemTable tn cols rows next-id ->
           let resolved = (if is-empty phs then Ok (map (\a -> sql-to-mem (sql-arg-value a)) args)
@@ -1668,11 +1669,11 @@ apply-mem-exec tables cmd args = case cmd of
   CmdUpdate name set-col set-ph wh ->
     let tname = str-to-u8s name in
     case find-table tables tname of
-      None -> Err (SqlErrDriver (string-concat "no such table: " name))
+      None -> Err (SqlErrDriver (string/concat "no such table: " name))
       Some tbl -> case tbl of
         MkMemTable tn cols rows next-id ->
           case find-mem-col-idx cols (str-to-u8s set-col) 0 of
-            None -> Err (SqlErrDriver (string-concat "unknown column: " set-col))
+            None -> Err (SqlErrDriver (string/concat "unknown column: " set-col))
             Some set-idx ->
               case resolve-placeholder set-ph args 0 of
                 Err e -> Err e
@@ -1688,7 +1689,7 @@ apply-mem-exec tables cmd args = case cmd of
   CmdDelete name wh ->
     let tname = str-to-u8s name in
     case find-table tables tname of
-      None -> Err (SqlErrDriver (string-concat "no such table: " name))
+      None -> Err (SqlErrDriver (string/concat "no such table: " name))
       Some tbl -> case tbl of
         MkMemTable tn cols rows next-id ->
           case resolve-where-pred cols wh args 0 of
@@ -1730,7 +1731,7 @@ apply-mem-query tables cmd args = case cmd of
   CmdFail -> Err (SqlErrDriver "forced failure")
   CmdCount name wh ->
     case find-table tables (str-to-u8s name) of
-      None -> Err (SqlErrDriver (string-concat "no such table: " name))
+      None -> Err (SqlErrDriver (string/concat "no such table: " name))
       Some tbl -> case tbl of
         MkMemTable _ cols rows _ ->
           case resolve-where-pred cols wh args 0 of
@@ -1742,7 +1743,7 @@ apply-mem-query tables cmd args = case cmd of
               Ok (["count"], [ct], [[SqlInt cnt]])
   CmdSelect name req-cols wh ->
     case find-table tables (str-to-u8s name) of
-      None -> Err (SqlErrDriver (string-concat "no such table: " name))
+      None -> Err (SqlErrDriver (string/concat "no such table: " name))
       Some tbl -> case tbl of
         MkMemTable _ cols rows _ ->
           case resolve-where-pred cols wh args 0 of

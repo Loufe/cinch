@@ -38,12 +38,14 @@
 -- Module scheme (design/base-library.md): `Text.*` is conversion to and from
 -- String/Bytes, so the builder lives here.
 
+import data/string as string
+import data/list as list
 import data/bool
 import data/bytes
 import data/machine
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, Builder)
 import text/show
 
 export Builder, builder-new, builder-is-empty, builder-add-string, builder-add-bytes, builder-add-line, builder-add-nat, builder-add-int, builder-add-u64, builder-add-i64, builder-run, builder-bytes, builder-chunks, builder-size
@@ -94,11 +96,11 @@ builder-add-int x b = BString (int-to-string x) b
 
 -- Append a decimal `U64`.
 builder-add-u64: U64 -> Builder -> Builder
-builder-add-u64 n b = BString (string-from-u64 n) b
+builder-add-u64 n b = BString (from-u64 n) b
 
 -- Append a decimal `I64`.
 builder-add-i64: I64 -> Builder -> Builder
-builder-add-i64 x b = BString (string-from-i64 x) b
+builder-add-i64 x b = BString (string/from-i64 x) b
 
 -- How many pieces are pending: one per append, so a test can assert that
 -- appends do not re-copy. O(number of pieces).
@@ -124,9 +126,9 @@ builder-size b = builder-size-from 0 b
 builder-size-from: U64 -> Builder -> U64
 builder-size-from count b = case b of
   BEnd -> count
-  BString s rest -> builder-size-from (add-bounded-u64 count (wrapping-i64-to-u64 (string-byte-length-i64 s))) rest
-  BLine s rest -> builder-size-from (add-bounded-u64 (add-bounded-u64 count (wrapping-i64-to-u64 (string-byte-length-i64 s))) 1) rest
-  BBytes x rest -> builder-size-from (add-bounded-u64 count (wrapping-i64-to-u64 (bytes-len-i64 x))) rest
+  BString s rest -> builder-size-from (add-bounded-u64 count (wrapping-i64-to-u64 (byte-length-i64 s))) rest
+  BLine s rest -> builder-size-from (add-bounded-u64 (add-bounded-u64 count (wrapping-i64-to-u64 (byte-length-i64 s))) 1) rest
+  BBytes x rest -> builder-size-from (add-bounded-u64 count (wrapping-i64-to-u64 (len-i64 x))) rest
 
 -- One pass over the spine that makes the output at the far end and fills
 -- it on the way back. The spine holds the pieces most-recent-first (an
@@ -136,59 +138,59 @@ builder-size-from count b = case b of
 -- the document out in APPEND order. The result refinement is the room
 -- still owed to the newer pieces, so every copy is in range by
 -- construction. Private: callers go through `builder-bytes`.
-builder-fill: (extra: Nat) -> Builder -> { out: Bytes | extra <= bytes-len out }
+builder-fill: (extra: Nat) -> Builder -> { out: Bytes | extra <= len out }
 builder-fill extra b = case b of
-  BEnd -> bytes-new extra
+  BEnd -> new extra
   BString s rest ->
-    let x = string-to-bytes s in
-    let out = builder-fill (extra + bytes-len x) rest in
-    let u = copy-bytes-into out x (bytes-len out - (extra + bytes-len x)) 0 (bytes-len x) in
+    let x = to-bytes s in
+    let out = builder-fill (extra + len x) rest in
+    let u = copy-bytes-into out x (len out - (extra + len x)) 0 (len x) in
     out
   BLine s rest ->
-    let x = string-to-bytes s in
-    let out = builder-fill (extra + bytes-len x + 1) rest in
-    let u = copy-bytes-into out x (bytes-len out - (extra + bytes-len x + 1)) 0 (bytes-len x) in
-    let v = bytes-set out (bytes-len out - (extra + 1)) 10 in
+    let x = to-bytes s in
+    let out = builder-fill (extra + len x + 1) rest in
+    let u = copy-bytes-into out x (len out - (extra + len x + 1)) 0 (len x) in
+    let v = set out (len out - (extra + 1)) 10 in
     out
   BBytes x rest ->
-    let out = builder-fill (extra + bytes-len x) rest in
-    let u = copy-bytes-into out x (bytes-len out - (extra + bytes-len x)) 0 (bytes-len x) in
+    let out = builder-fill (extra + len x) rest in
+    let u = copy-bytes-into out x (len out - (extra + len x)) 0 (len x) in
     out
 
 -- Fill newest pieces backward into the preallocated buffer. Both passes
 -- are tail-recursive: a large generated module must not keep one native
 -- stack frame per emitted line. Guards establish each physical copy bound.
 builder-copy: Nat -> Builder -> Bytes -> Option Bytes
-builder-copy remaining b out = if remaining <= bytes-len out then
+builder-copy remaining b out = if remaining <= len out then
   (case b of
     BEnd -> if remaining == 0 then Some out else None
-    BString s rest -> let x = string-to-bytes s in let count = bytes-len x in
+    BString s rest -> let x = to-bytes s in let count = len x in
       if count <= remaining then
         let start = remaining - count in
-        if start + count <= bytes-len out && 0 + count <= bytes-len x then
-          let written = bytes-copy-range out x start 0 count in
+        if start + count <= len out && 0 + count <= len x then
+          let written = copy-range out x start 0 count in
           builder-copy start rest out
         else None
       else None
-    BLine s rest -> let x = string-to-bytes s in let count = bytes-len x in
+    BLine s rest -> let x = to-bytes s in let count = len x in
       if count + 1 <= remaining then
         let start = remaining - (count + 1) in
-        if start + count <= bytes-len out && 0 + count <= bytes-len x then
+        if start + count <= len out && 0 + count <= len x then
           if 1 <= remaining then
             let last = remaining - 1 in
-            if last < bytes-len out then
-              let written = bytes-copy-range out x start 0 count in
-              let newline = bytes-set out last 10 in
+            if last < len out then
+              let written = copy-range out x start 0 count in
+              let newline = set out last 10 in
               builder-copy start rest out
             else None
           else None
         else None
       else None
-    BBytes x rest -> let count = bytes-len x in
+    BBytes x rest -> let count = len x in
       if count <= remaining then
         let start = remaining - count in
-        if start + count <= bytes-len out && 0 + count <= bytes-len x then
-          let written = bytes-copy-range out x start 0 count in
+        if start + count <= len out && 0 + count <= len x then
+          let written = copy-range out x start 0 count in
           builder-copy start rest out
         else None
       else None)
@@ -201,15 +203,15 @@ builder-bytes: Builder -> Bytes
 builder-bytes b =
   let size = builder-size b in
   case checked-u64-to-i64 size of
-    None -> bytes-new (nat-from-i64 9223372036854775807)
+    None -> new (from-i64 9223372036854775807)
     Some sz ->
       if 0 <= sz then
-        let n = nat-from-i64 sz in
-        let out = bytes-new n in
+        let n = from-i64 sz in
+        let out = new n in
         case builder-copy n b out of
           Some written -> written
           None -> builder-fill 0 b
-      else bytes-new 0
+      else new 0
 
 -- Reverse a pure-text builder spine so `StringBuilder` can emit pieces in
 -- append order with zero `string-to-bytes` copies and zero UTF-8 rescan.
@@ -217,33 +219,33 @@ data TextPiece
   | TPStr: String -> TextPiece
   | TPLine: String -> TextPiece
 
-builder-collect-text: Builder -> List TextPiece -> Option (List TextPiece)
+builder-collect-text: Builder -> list/List TextPiece -> Option (list/List TextPiece)
 builder-collect-text b acc = case b of
   BEnd -> Some acc
-  BString s rest -> builder-collect-text rest (Cons (TPStr s) acc)
-  BLine s rest -> builder-collect-text rest (Cons (TPLine s) acc)
+  BString s rest -> builder-collect-text rest (list/Cons (TPStr s) acc)
+  BLine s rest -> builder-collect-text rest (list/Cons (TPLine s) acc)
   BBytes _ _ -> None
 
-builder-emit-text: List TextPiece -> StringBuilder %1 -> StringBuilder
+builder-emit-text: list/List TextPiece -> string/Builder %1 -> string/Builder
 builder-emit-text ps sb = case ps of
-  Nil -> sb
-  Cons p rest -> case p of
-    TPStr s -> builder-emit-text rest (sb-push-str sb s)
-    TPLine s -> builder-emit-text rest (sb-push-line sb s)
+  list/Nil -> sb
+  list/Cons p rest -> case p of
+    TPStr s -> builder-emit-text rest (push-str sb s)
+    TPLine s -> builder-emit-text rest (push-line sb s)
 
 -- The flattened string: pure-text builders emit straight into a pre-sized
 -- linear `StringBuilder` (zero `string-to-bytes` copies, zero UTF-8 rescan);
 -- builders with raw `BBytes` chunks fall back to full UTF-8 validation.
 builder-run: Builder -> String
-builder-run b = case builder-collect-text b Nil of
+builder-run b = case builder-collect-text b list/Nil of
   Some pieces ->
     let size = builder-size b in
     let init = (
       case checked-u64-to-i64 size of
-        Some sz -> if 0 <= sz then sb-with-capacity sz else sb-with-capacity 64
-        None -> sb-with-capacity 64
+        Some sz -> if 0 <= sz then with-capacity sz else with-capacity 64
+        None -> with-capacity 64
     ) in
-    sb-finish (builder-emit-text pieces init)
-  None -> case string-from-bytes (builder-bytes b) of
+    finish (builder-emit-text pieces init)
+  None -> case from-bytes (builder-bytes b) of
     Some s -> s
-    None -> empty-string
+    None -> empty

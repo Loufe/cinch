@@ -11,15 +11,18 @@
 -- bodies with portable LLVM fallbacks so zero Win32 symbols are ever emitted
 -- into Linux, macOS, or Wasm object files.
 
+import data/bytes as bytes
+import data/nat as nat
+import data/string as string
 import algebra/arithmetic
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/int
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import relation/ord
 
@@ -197,20 +200,20 @@ prim w-close-handle: I64 -> I32
   llvm { ret i32 0 }
 
 hold-bytes: forall a. Bytes -> a -> a
-hold-bytes b x = case bytes-len b of _ -> x
+hold-bytes b x = case bytes/len b of _ -> x
 
 to-cstr: String -> Bytes
 to-cstr s =
-  let src = string-to-bytes s in
-  let n = bytes-len src in
-  let out = bytes-new (n + 1) in
-  let _u = bytes-copy-range out src 0 0 n in
-  case bytes-set out n 0 of _ -> out
+  let src = to-bytes s in
+  let n = bytes/len src in
+  let out = new (n + 1) in
+  let _u = copy-range out src 0 0 n in
+  case set out n 0 of _ -> out
 
 read-u16-le: Bytes -> Nat -> Nat
 read-u16-le b off =
-  if off + 1 < bytes-len b then
-    bytes-get b off + bytes-get b (off + 1) * 256
+  if off + 1 < bytes/len b then
+    get b off + get b (off + 1) * 256
   else 0
 
 std-handle-for: I32 -> I32
@@ -223,21 +226,21 @@ win-isatty fd =
   let h = w-get-std-handle (std-handle-for fd) in
   if eq-i64 h 0 || eq-i64 h (-1) then False
   else
-    let mode = bytes-new 4 in
+    let mode = new 4 in
     let ok = hold-bytes mode (w-get-console-mode h (bytes-data mode)) in
     ne-i32 ok 0
 
 win-getenv: String -> [IO] Option String
 win-getenv name =
   let cname = to-cstr name in
-  let buf = bytes-new 4096 in
+  let buf = new 4096 in
   let n = hold-bytes cname (hold-bytes buf (w-get-env-a (bytes-data cname) (bytes-data buf) 4096)) in
-  let got = case checked-nat-from-i64 (u32-to-i64 n) of Some v -> v; None -> 0 in
+  let got = case checked-from-i64 (u32-to-i64 n) of Some v -> v; None -> 0 in
   if got == 0 || got >= 4096 then None
-  else if got <= bytes-len buf then
-    let out = bytes-new got in
-    let _cp = bytes-copy-range out buf 0 0 got in
-    string-from-bytes out
+  else if got <= bytes/len buf then
+    let out = new got in
+    let _cp = copy-range out buf 0 0 got in
+    from-bytes out
   else None
 
 win-winsize: [IO] Option (Nat, Nat)
@@ -245,7 +248,7 @@ win-winsize =
   let h = w-get-std-handle (wrapping-i64-to-i32 (-11)) in
   if eq-i64 h 0 || eq-i64 h (-1) then None
   else
-    let info = bytes-new 24 in
+    let info = new 24 in
     let ok = hold-bytes info (w-get-csbi h (bytes-data info)) in
     if eq-i32 ok 0 then None
     else
@@ -265,7 +268,7 @@ win-enter-raw: [IO] WinRawState
 win-enter-raw =
   let hin = w-get-std-handle (wrapping-i64-to-i32 (-10)) in
   let hout = w-get-std-handle (wrapping-i64-to-i32 (-11)) in
-  let saved = bytes-new 8 in
+  let saved = new 8 in
   let ok-in = hold-bytes saved (w-get-console-mode hin (bytes-data saved)) in
   let ok-out = hold-bytes saved (w-get-console-mode hout (wrapping-add-i64 (bytes-data saved) 4)) in
   if eq-i32 ok-in 0 || eq-i32 ok-out 0 then WinRawNotTty
@@ -287,8 +290,8 @@ win-exit-raw st = case st of
   WinRawSaved saved old-in-cp old-out-cp ->
     let hin = w-get-std-handle (wrapping-i64-to-i32 (-10)) in
     let hout = w-get-std-handle (wrapping-i64-to-i32 (-11)) in
-    let m-in = if 3 < bytes-len saved then bytes-load-le32 saved 0 else 0 in
-    let m-out = if 7 < bytes-len saved then bytes-load-le32 saved 4 else 0 in
+    let m-in = if 3 < bytes/len saved then load-le32 saved 0 else 0 in
+    let m-out = if 7 < bytes/len saved then load-le32 saved 4 else 0 in
     let _r1 = w-set-console-mode hin m-in in
     let _r2 = w-set-console-mode hout m-out in
     let _c1 = if ne-u32 old-in-cp 0 then w-set-console-cp old-in-cp else 0 in
@@ -298,8 +301,8 @@ win-exit-raw st = case st of
 win-write-bytes: Bytes -> [IO] Unit
 win-write-bytes b =
   let hout = w-get-std-handle (wrapping-i64-to-i32 (-11)) in
-  let written = bytes-new 4 in
-  let n-u32 = case checked-nat-to-i64 (bytes-len b) of Some v -> wrapping-i64-to-u32 v; None -> 0 in
+  let written = new 4 in
+  let n-u32 = case nat/checked-to-i64 (bytes/len b) of Some v -> wrapping-i64-to-u32 v; None -> 0 in
   let _ok = hold-bytes b (hold-bytes written (w-write-file hout (bytes-data b) n-u32 (bytes-data written) 0)) in
   ()
 
@@ -307,19 +310,19 @@ win-read-stdin: Nat -> [IO] Bytes
 win-read-stdin max-bytes =
   let hin = w-get-std-handle (wrapping-i64-to-i32 (-10)) in
   let cap = if max-bytes == 0 then 256 else max-bytes in
-  let buf = bytes-new cap in
-  let got-buf = bytes-new 4 in
-  let cap-u32 = case checked-nat-to-i64 cap of Some v -> wrapping-i64-to-u32 v; None -> 256 in
+  let buf = new cap in
+  let got-buf = new 4 in
+  let cap-u32 = case nat/checked-to-i64 cap of Some v -> wrapping-i64-to-u32 v; None -> 256 in
   let ok = hold-bytes buf (hold-bytes got-buf (w-read-file hin (bytes-data buf) cap-u32 (bytes-data got-buf) 0)) in
-  if eq-i32 ok 0 then bytes-new 0
+  if eq-i32 ok 0 then new 0
   else
-    let n32 = if 3 < bytes-len got-buf then bytes-load-le32 got-buf 0 else 0 in
-    let got = case checked-nat-from-i64 (u32-to-i64 n32) of Some v -> v; None -> 0 in
-    if got <= bytes-len buf then
-      let out = bytes-new got in
-      let _cp = bytes-copy-range out buf 0 0 got in
+    let n32 = if 3 < bytes/len got-buf then load-le32 got-buf 0 else 0 in
+    let got = case checked-from-i64 (u32-to-i64 n32) of Some v -> v; None -> 0 in
+    if got <= bytes/len buf then
+      let out = new got in
+      let _cp = copy-range out buf 0 0 got in
       out
-    else bytes-new 0
+    else new 0
 
 win-winch-open: [IO] I32
 win-winch-open = wrapping-i64-to-i32 (-1)
@@ -336,7 +339,7 @@ win-suspend-self = ()
 win-poll-fds: I32 -> Nat -> [IO] Nat
 win-poll-fds _winch timeout-ms =
   let hin = w-get-std-handle (wrapping-i64-to-i32 (-10)) in
-  let ms = case checked-nat-to-i64 timeout-ms of Some v -> wrapping-i64-to-u32 v; None -> 100 in
+  let ms = case nat/checked-to-i64 timeout-ms of Some v -> wrapping-i64-to-u32 v; None -> 100 in
   let r = w-wait-obj hin ms in
   if eq-u32 r 0 then 1 else 0
 
@@ -345,46 +348,46 @@ win-poll-fds _winch timeout-ms =
 escape-win-loop: Bytes -> Nat -> Nat -> Nat -> List String -> String
 escape-win-loop bs i len bs-run acc =
   if i >= len then
-    let trail = if bs-run > 0 then string-repeat (bs-run * 2) "\\" else "" in
-    string-concat-all (Cons "\"" (reverse (Cons "\"" (Cons trail acc))))
-  else if i < bytes-len bs then
-    let b = bytes-get bs i in
+    let trail = if bs-run > 0 then repeat (bs-run * 2) "\\" else "" in
+    concat-all (Cons "\"" (reverse (Cons "\"" (Cons trail acc))))
+  else if i < bytes/len bs then
+    let b = get bs i in
     if b == 92 then
       escape-win-loop bs (i + 1) len (bs-run + 1) acc
     else if b == 34 then
-      let esc = string-concat (string-repeat (bs-run * 2 + 1) "\\") "\"" in
+      let esc = string/concat (repeat (bs-run * 2 + 1) "\\") "\"" in
       escape-win-loop bs (i + 1) len 0 (Cons esc acc)
     else
-      let pre = if bs-run > 0 then string-repeat bs-run "\\" else "" in
-      let ch-b = bytes-new 1 in
-      let _u = bytes-set ch-b 0 b in
-      let ch-s = case string-from-bytes ch-b of Some s -> s; None -> "" in
-      escape-win-loop bs (i + 1) len 0 (Cons (string-concat pre ch-s) acc)
-  else string-concat-all (Cons "\"" (reverse (Cons "\"" acc)))
+      let pre = if bs-run > 0 then repeat bs-run "\\" else "" in
+      let ch-b = new 1 in
+      let _u = set ch-b 0 b in
+      let ch-s = case from-bytes ch-b of Some s -> s; None -> "" in
+      escape-win-loop bs (i + 1) len 0 (Cons (string/concat pre ch-s) acc)
+  else concat-all (Cons "\"" (reverse (Cons "\"" acc)))
 
 quote-win-arg: String -> String
 quote-win-arg s =
-  let bs = string-to-bytes s in
-  escape-win-loop bs 0 (bytes-len bs) 0 Nil
+  let bs = to-bytes s in
+  escape-win-loop bs 0 (bytes/len bs) 0 Nil
 
 read-i64-le: Bytes -> Nat -> I64
 read-i64-le b off =
-  if off + 7 < bytes-len b then
-    let lo = bytes-load-le32 b off in
-    let hi = bytes-load-le32 b (off + 4) in
+  if off + 7 < bytes/len b then
+    let lo = load-le32 b off in
+    let hi = load-le32 b (off + 4) in
     wrapping-add-i64 (u32-to-i64 lo) (wrapping-mul-i64 (u32-to-i64 hi) 4294967296)
   else 0
 
 -- Spawn foreground child directly via CreateProcessA (no cmd.exe shell injection!)
 win-exec-foreground: String -> List String -> [IO] Int
 win-exec-foreground prog args =
-  let cmdline = string-join (Cons (quote-win-arg prog) (map quote-win-arg args)) " " in
+  let cmdline = join (Cons (quote-win-arg prog) (map quote-win-arg args)) " " in
   let cstr = to-cstr cmdline in
   -- STARTUPINFOA is 104 bytes on 64-bit Windows (`cb = 104` at offset 0)
-  let si = bytes-new 104 in
-  let _s0 = bytes-set si 0 104 in
+  let si = new 104 in
+  let _s0 = set si 0 104 in
   -- PROCESS_INFORMATION is 24 bytes: hProcess(0..7), hThread(8..15), dwProcessId(16..19), dwThreadId(20..23)
-  let pi = bytes-new 24 in
+  let pi = new 24 in
   let ok = hold-bytes cstr (hold-bytes si (hold-bytes pi (w-create-process-simple (bytes-data cstr) (bytes-data si) (bytes-data pi)))) in
   if eq-i32 ok 0 then (-1)
   else
@@ -392,9 +395,9 @@ win-exec-foreground prog args =
     let hthr = read-i64-le pi 8 in
     -- INFINITE = 0xFFFFFFFF (4294967295)
     let _w = w-wait-obj hproc (wrapping-i64-to-u32 (-1)) in
-    let code-buf = bytes-new 4 in
+    let code-buf = new 4 in
     let _ec = hold-bytes code-buf (w-get-exit-code hproc (bytes-data code-buf)) in
     let _c1 = w-close-handle hthr in
     let _c2 = w-close-handle hproc in
-    let code32 = if 3 < bytes-len code-buf then bytes-load-le32 code-buf 0 else 0 in
-    int-from-i64 (u32-to-i64 code32)
+    let code32 = if 3 < bytes/len code-buf then load-le32 code-buf 0 else 0 in
+    from-i64 (u32-to-i64 code32)

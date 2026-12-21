@@ -9,15 +9,16 @@
 -- `X-Forwarded-*` headers, applying optional request rewrites and response modifiers, and
 -- plugging directly into `Effect.Http.Server` handlers and `ServeMux`.
 
+import data/string as string
 import crypto/tls
 import data/bool
 import data/bytes
 import data/bytes/build
 import data/list
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/http
 import effect/http/server
 import effect/tls
@@ -39,7 +40,7 @@ export reverse-proxy-forward, reverse-proxy-forward-tls, reverse-proxy-handler
 
 -- | Read the byte at index `i`, or `0` when out of bounds.
 byte-at: Bytes -> Nat -> Nat
-byte-at b i = if i < bytes-len b then bytes-get b i else 0
+byte-at b i = if i < len b then get b i else 0
 
 -- | Saturating natural subtraction.
 sat-sub: Nat -> Nat -> Nat
@@ -48,49 +49,49 @@ sat-sub a b = if b <= a then a - b else 0
 -- | Copy slice `[start, stop)` into a fresh byte buffer.
 slice-range: Bytes -> Nat -> Nat -> Bytes
 slice-range b start stop =
-  if start <= stop && stop <= bytes-len b then
-    let out = bytes-new (stop - start) in
-    let copied = bytes-copy-range out b 0 start (stop - start) in
+  if start <= stop && stop <= len b then
+    let out = new (stop - start) in
+    let copied = copy-range out b 0 start (stop - start) in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Decode UTF-8 bytes to text, defaulting to empty text on invalid UTF-8.
 bytes-text: Bytes -> String
-bytes-text b = case string-from-bytes b of
+bytes-text b = case from-bytes b of
   Some s -> s
   None -> ""
 
 -- | ASCII lowercase conversion for a string.
 ascii-lower: String -> String
 ascii-lower s =
-  let b = string-to-bytes s in
-  let n = bytes-len b in
-  let out = bytes-new n in
+  let b = to-bytes s in
+  let n = len b in
+  let out = new n in
   let done = ascii-lower-loop b out 0 in
   bytes-text out
 
 -- | Lowercase ASCII bytes into a destination buffer.
 ascii-lower-loop: Bytes -> Bytes -> Nat -> Unit
 ascii-lower-loop src dst i =
-  if i >= bytes-len src || i >= bytes-len dst then ()
+  if i >= len src || i >= len dst then ()
   else
-    let c = bytes-get src i in
+    let c = get src i in
     let lc = if c >= 65 && c <= 90 then c + 32 else c in
-    let w = if lc < 256 then bytes-set dst i lc else () in
+    let w = if lc < 256 then set dst i lc else () in
     ascii-lower-loop src dst (i + 1)
 
 -- | Trim leading and trailing ASCII optional whitespace (SP and HTAB).
 trim-ows: String -> String
 trim-ows s =
-  let b = string-to-bytes s in
+  let b = to-bytes s in
   let start = skip-ows b 0 in
-  let end = back-ows b (bytes-len b) start in
+  let end = back-ows b (len b) start in
   bytes-text (slice-range b start end)
 
 -- | Advance past leading SP and HTAB bytes.
 skip-ows: Bytes -> Nat -> Nat
 skip-ows b i =
-  if i < bytes-len b && (bytes-get b i == 32 || bytes-get b i == 9) then skip-ows b (i + 1)
+  if i < len b && (get b i == 32 || get b i == 9) then skip-ows b (i + 1)
   else i
 
 -- | Retreat past trailing SP and HTAB bytes not before `start`.
@@ -102,48 +103,48 @@ back-ows b end start =
 
 -- | Split a string on a single byte delimiter.
 split-on-byte: String -> Nat -> List String
-split-on-byte s sep = split-bytes-loop (string-to-bytes s) sep 0 0 Nil
+split-on-byte s sep = split-bytes-loop (to-bytes s) sep 0 0 Nil
 
 -- | Tail-recursive byte splitter.
 split-bytes-loop: Bytes -> Nat -> Nat -> Nat -> List String -> List String
 split-bytes-loop b sep start i acc =
-  if i >= bytes-len b then reverse (Cons (bytes-text (slice-range b start i)) acc)
+  if i >= len b then reverse (Cons (bytes-text (slice-range b start i)) acc)
   else if byte-at b i == sep then split-bytes-loop b sep (i + 1) (i + 1) (Cons (bytes-text (slice-range b start i)) acc)
   else split-bytes-loop b sep start (i + 1) acc
 
 -- | Test whether `s` starts with ASCII byte `v`.
 starts-with-byte: String -> Nat -> Bool
 starts-with-byte s v =
-  let b = string-to-bytes s in
-  bytes-len b > 0 && bytes-get b 0 == v
+  let b = to-bytes s in
+  len b > 0 && get b 0 == v
 
 -- | Test whether `s` ends with ASCII byte `v`.
 ends-with-byte: String -> Nat -> Bool
 ends-with-byte s v =
-  let b = string-to-bytes s in
-  let n = bytes-len b in
+  let b = to-bytes s in
+  let n = len b in
   n > 0 && byte-at b (sat-sub n 1) == v
 
 -- | Drop the first byte from an ASCII-prefixed string.
 drop-first-byte: String -> String
 drop-first-byte s =
-  let b = string-to-bytes s in
-  if bytes-len b == 0 then ""
-  else bytes-text (slice-range b 1 (bytes-len b))
+  let b = to-bytes s in
+  if len b == 0 then ""
+  else bytes-text (slice-range b 1 (len b))
 
 -- | Test whether `s` starts with ASCII prefix `pre`.
 starts-with-text: String -> String -> Bool
 starts-with-text s pre =
-  let sb = string-to-bytes s in
-  let pb = string-to-bytes pre in
-  let pn = bytes-len pb in
-  bytes-len sb >= pn && bytes-content-eq (slice-range sb 0 pn) pb
+  let sb = to-bytes s in
+  let pb = to-bytes pre in
+  let pn = len pb in
+  len sb >= pn && content-eq (slice-range sb 0 pn) pb
 
 -- | Find the first occurrence of byte `v` at or after index `i`.
 find-byte: Bytes -> Nat -> Nat -> Option Nat
 find-byte b v i =
-  if i >= bytes-len b then None
-  else if bytes-get b i == v then Some i
+  if i >= len b then None
+  else if get b i == v then Some i
   else find-byte b v (i + 1)
 
 -- | Find the last occurrence of byte `v` strictly before `end`.
@@ -166,7 +167,7 @@ dump-request-target req =
     let p0 = req-path req in
     let p = if p0 == "" then "/" else p0 in
     let q = req-raw-query req in
-    if q == "" then p else string-concat-all [p, "?", q]
+    if q == "" then p else concat-all [p, "?", q]
 
 -- | Check whether a header map carries a `Transfer-Encoding` header.
 has-transfer-encoding: HttpHeader -> Bool
@@ -180,20 +181,20 @@ dump-request req include-body =
   let m = req-method req in
   let req-uri = dump-request-target req in
   let ver = req-proto req in
-  let line = string-concat-all [m, " ", req-uri, " ", ver, "\r\n"] in
+  let line = concat-all [m, " ", req-uri, " ", ver, "\r\n"] in
   let body = req-body req in
   let h0 = req-headers req in
   let h1 = (if req-host req == "" then h0
     else case http-header-get h0 "Host" of
       Some _ -> h0
       None -> http-header-set h0 "Host" (req-host req)) in
-  let h2 = (if bytes-len body > 0 && not (has-transfer-encoding h1) then
+  let h2 = (if len body > 0 && not (has-transfer-encoding h1) then
       case http-header-get h1 "Content-Length" of
         Some _ -> h1
-        None -> http-header-set h1 "Content-Length" (nat-to-string (bytes-len body))
+        None -> http-header-set h1 "Content-Length" (nat-to-string (len body))
     else h1) in
-  let head-bytes = bytes-concat [string-to-bytes line, http-header-render h2] in
-  if include-body && bytes-len body > 0 then bytes-concat [head-bytes, body]
+  let head-bytes = bytes-concat [to-bytes line, http-header-render h2] in
+  if include-body && len body > 0 then bytes-concat [head-bytes, body]
   else head-bytes
 
 -- | Render an `HttpWireResponse` in RFC 7230 HTTP/1.1 wire format, including body bytes when `include-body` is `True`.
@@ -203,17 +204,17 @@ dump-response resp include-body =
   let rs0 = resp-reason resp in
   let rs = if rs0 == "" then http-status-text code else rs0 in
   let ver = http-version-string (HttpVersion (resp-proto-major resp) (resp-proto-minor resp)) in
-  let status-line = (if rs == "" then string-concat-all [ver, " ", nat-to-string code, "\r\n"]
-    else string-concat-all [ver, " ", nat-to-string code, " ", rs, "\r\n"]) in
+  let status-line = (if rs == "" then concat-all [ver, " ", nat-to-string code, "\r\n"]
+    else concat-all [ver, " ", nat-to-string code, " ", rs, "\r\n"]) in
   let body = resp-body resp in
   let bodyless = (code >= 100 && code <= 199) || code == 204 || code == 304 in
   let h0 = resp-headers resp in
   let h1 = (if bodyless || has-transfer-encoding h0 then h0
     else case http-header-get h0 "Content-Length" of
       Some _ -> h0
-      None -> http-header-set h0 "Content-Length" (nat-to-string (bytes-len body))) in
-  let head-bytes = bytes-concat [string-to-bytes status-line, http-header-render h1] in
-  if include-body && not bodyless && bytes-len body > 0 then bytes-concat [head-bytes, body]
+      None -> http-header-set h0 "Content-Length" (nat-to-string (len body))) in
+  let head-bytes = bytes-concat [to-bytes status-line, http-header-render h1] in
+  if include-body && not bodyless && len body > 0 then bytes-concat [head-bytes, body]
   else head-bytes
 
 -- ---------------------------------------------------------------------
@@ -228,23 +229,23 @@ chunked-encode payload chunk-size = http-chunk-encode payload chunk-size
 -- | Find the index of the next `\r\n` sequence at or after `i`.
 find-crlf: Bytes -> Nat -> Option Nat
 find-crlf b i =
-  let n = bytes-len b in
+  let n = len b in
   if i + 1 >= n then None
-  else if bytes-get b i == 13 && bytes-get b (i + 1) == 10 then Some i
+  else if get b i == 13 && get b (i + 1) == 10 then Some i
   else find-crlf b (i + 1)
 
 -- | Parse a non-empty strict hexadecimal natural number from bytes, rejecting any non-hex byte.
 parse-hex-strict: Bytes -> Option Nat
 parse-hex-strict b =
-  if bytes-len b == 0 then None
+  if len b == 0 then None
   else parse-hex-strict-loop b 0 0
 
 -- | Tail-recursive strict hex accumulator.
 parse-hex-strict-loop: Bytes -> Nat -> Nat -> Option Nat
 parse-hex-strict-loop b i acc =
-  if i >= bytes-len b then Some acc
+  if i >= len b then Some acc
   else
-    let c = bytes-get b i in
+    let c = get b i in
     if c >= 48 && c <= 57 then parse-hex-strict-loop b (i + 1) (acc * 16 + sat-sub c 48)
     else if c >= 65 && c <= 70 then parse-hex-strict-loop b (i + 1) (acc * 16 + sat-sub c 55)
     else if c >= 97 && c <= 102 then parse-hex-strict-loop b (i + 1) (acc * 16 + sat-sub c 87)
@@ -266,7 +267,7 @@ chunked-decode input = chunked-decode-loop input 0 Nil
 #[diverges]
 chunked-decode-loop: Bytes -> Nat -> List Bytes -> Result HttpProtoError Bytes
 chunked-decode-loop input pos acc =
-  let n = bytes-len input in
+  let n = len input in
   if pos >= n then Err HttpProtoIncomplete
   else case find-crlf input pos of
     None ->
@@ -291,7 +292,7 @@ chunked-decode-loop input pos acc =
 #[diverges]
 decode-trailers-strict: Bytes -> Nat -> Bytes -> Result HttpProtoError Bytes
 decode-trailers-strict input pos body =
-  let n = bytes-len input in
+  let n = len input in
   if pos >= n then Err HttpProtoIncomplete
   else if byte-at input pos == 13 && pos + 1 < n && byte-at input (pos + 1) == 10 then
     if pos + 2 == n then Ok body
@@ -301,7 +302,7 @@ decode-trailers-strict input pos body =
     Some crlf-pos ->
       let line = slice-range input pos crlf-pos in
       case find-byte line 58 0 of
-        None -> Err (HttpProtoBadChunk (string-concat "malformed chunk trailer: " (bytes-text line)))
+        None -> Err (HttpProtoBadChunk (string/concat "malformed chunk trailer: " (bytes-text line)))
         Some colon ->
           if colon == 0 then Err (HttpProtoBadChunk "empty chunk trailer field name")
           else decode-trailers-strict input (crlf-pos + 2) body
@@ -435,23 +436,23 @@ reverse-proxy-with-client-ip p ip = case p of
 -- | Join a target base path and incoming request path with a single separating slash.
 join-proxy-paths: String -> String -> String
 join-proxy-paths base req-p =
-  let p = if req-p == "" then "/" else if starts-with-byte req-p 47 then req-p else string-concat "/" req-p in
+  let p = if req-p == "" then "/" else if starts-with-byte req-p 47 then req-p else string/concat "/" req-p in
   if base == "" || base == "/" then p
   else
-    let b0 = if starts-with-byte base 47 then base else string-concat "/" base in
+    let b0 = if starts-with-byte base 47 then base else string/concat "/" base in
     let b-slash = ends-with-byte b0 47 in
     let p-slash = starts-with-byte p 47 in
-    if b-slash && p-slash then string-concat b0 (drop-first-byte p)
-    else if not b-slash && not p-slash then string-concat-all [b0, "/", p]
-    else string-concat b0 p
+    if b-slash && p-slash then string/concat b0 (drop-first-byte p)
+    else if not b-slash && not p-slash then concat-all [b0, "/", p]
+    else string/concat b0 p
 
 -- | Extract the host/IP portion from a `host:port` or `[ipv6]:port` remote address string.
 extract-remote-ip: String -> String
 extract-remote-ip addr =
-  let b = string-to-bytes addr in
-  let n = bytes-len b in
+  let b = to-bytes addr in
+  let n = len b in
   if n == 0 then ""
-  else if bytes-get b 0 == 91 then
+  else if get b 0 == 91 then
     case find-byte b 93 1 of
       Some close -> bytes-text (slice-range b 1 close)
       None -> addr
@@ -463,15 +464,15 @@ extract-remote-ip addr =
 format-target-host: String -> String -> Nat -> String
 format-target-host scheme host port =
   if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) then host
-  else string-concat-all [host, ":", nat-to-string port]
+  else concat-all [host, ":", nat-to-string port]
 
 -- | Build the `X-Forwarded-For` header value by preserving existing entries and appending `client-ip`.
 build-xff-value: List String -> String -> String
 build-xff-value prior client-ip =
-  let joined = string-join prior ", " in
+  let joined = join prior ", " in
   if client-ip == "" then joined
   else if joined == "" then client-ip
-  else string-concat-all [joined, ", ", client-ip]
+  else concat-all [joined, ", ", client-ip]
 
 -- | Filter out transport-level headers managed by `Effect.Http` (`Connection`, `Content-Length`)
 -- while retaining `Host` and all end-to-end headers.
@@ -505,12 +506,12 @@ outbound-request-target req =
   if raw == "" then
     let p = if req-path req == "" then "/" else req-path req in
     let q = req-raw-query req in
-    if q == "" then p else string-concat-all [p, "?", q]
+    if q == "" then p else concat-all [p, "?", q]
   else if starts-with-byte raw 47 then raw
   else
     let p = if req-path req == "" then "/" else req-path req in
     let q = req-raw-query req in
-    if q == "" then p else string-concat-all [p, "?", q]
+    if q == "" then p else concat-all [p, "?", q]
 
 -- | Prepare the outbound `HttpWireRequest` by stripping hop-by-hop headers, joining the target path,
 -- populating `Host` and `X-Forwarded-*` headers, and running any configured request rewriter.
@@ -523,7 +524,7 @@ prepare-proxy-request proxy req = case proxy of
     let base-path = proxy-target-base-path dest in
     let joined-path = join-proxy-paths base-path (req-path req) in
     let rq = req-raw-query req in
-    let full-target = if rq == "" then joined-path else string-concat-all [joined-path, "?", rq] in
+    let full-target = if rq == "" then joined-path else concat-all [joined-path, "?", rq] in
     let orig-host = (if req-host req /= "" then req-host req
       else case req-header req "Host" of
         Some h -> h
@@ -586,7 +587,7 @@ reverse-proxy-forward-tls proxy req = case proxy of
     let send-target = outbound-request-target out-req in
     let raw-pairs = filter-proxy-send-headers (http-header-to-pairs (req-headers out-req)) Nil in
     let send-pairs = ensure-host-header (req-host out-req) raw-pairs in
-    let body-opt = if bytes-len (req-body out-req) == 0 then None else Some (req-body out-req) in
+    let body-opt = if len (req-body out-req) == 0 then None else Some (req-body out-req) in
     let eff-req = MkHttpRequest (req-method out-req) host port send-target send-pairs body-opt in
     if scheme == "http" then
       case http-request eff-req of
@@ -597,7 +598,7 @@ reverse-proxy-forward-tls proxy req = case proxy of
       case http-request-tls cfg eff-req of
         Err he -> proxy-error-response proxy (render-http-error he)
         Ok eff-resp -> finalize-proxy-response proxy eff-resp
-    else proxy-error-response proxy (string-concat "reverse proxy: unsupported target scheme: " scheme)
+    else proxy-error-response proxy (string/concat "reverse proxy: unsupported target scheme: " scheme)
 
 -- | Adapt a `ReverseProxy` into an `HttpHandler` that plugs directly into `Effect.Http.Server` and `ServeMux`.
 reverse-proxy-handler: forall r. ReverseProxy r -> HttpHandler

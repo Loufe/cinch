@@ -8,11 +8,11 @@ import data/bytes
 import data/bytes/word
 import data/char
 import data/list
-import data/machine
+import data/machine hiding (BigEndian, LittleEndian, is-big-endian)
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/binary
 
 export utf16-is-surrogate, utf16-rune-length, utf16-encode-rune, utf16-decode-rune
@@ -72,7 +72,7 @@ utf16-append-rune units r = case units of
 
 -- | Construct a scalar after surrogate validation; the replacement is also a valid scalar.
 scalar: I64 -> Char
-scalar r = case u32-to-char (wrapping-i64-to-u32 r) of Some c -> c; None -> '\u{FFFD}'
+scalar r = case from-u32 (wrapping-i64-to-u32 r) of Some c -> c; None -> '\u{FFFD}'
 
 -- | Decode code units in order, replacing each unpaired surrogate independently.
 utf16-decode: List U16 -> List Char
@@ -89,9 +89,9 @@ utf16-decode units = case units of
 
 -- | Copy the initialized output prefix into a separately owned exact-sized buffer.
 prefix: Bytes -> Nat -> Bytes
-prefix b n = if n <= bytes-len b then
-  let out = bytes-new n in let copied = bytes-copy-range out b 0 0 n in out
-  else bytes-new 0
+prefix b n = if n <= len b then
+  let out = new n in let copied = copy-range out b 0 0 n in out
+  else new 0
 
 -- | Swap the two bytes within each packed code unit; applying this twice is the identity.
 swap-units: U64 -> U64
@@ -122,35 +122,35 @@ ordered: Bool -> U64 -> U64
 ordered big word = if big then swap-units word else word
 
 -- | Store exactly one unit within a proved two-byte range.
-put-unit: (i + 2 <= bytes-len out) => Bool -> (out: Bytes) -> (i: Nat) -> U16 -> Unit
+put-unit: (i + 2 <= len out) => Bool -> (out: Bytes) -> (i: Nat) -> U16 -> Unit
 put-unit big out i value =
   let low = u8-to-nat (wrapping-u16-to-u8 value) in
   let high = u8-to-nat (wrapping-u16-to-u8 (wrapping-shr-u16 value 8)) in
-  if big then let written = bytes-set out i high in bytes-set out (i + 1) low
-  else let written = bytes-set out i low in bytes-set out (i + 1) high
+  if big then let written = set out i high in set out (i + 1) low
+  else let written = set out i low in set out (i + 1) high
 
 -- | Read exactly one unit within a proved two-byte range, without speculative tail loads.
-get-unit: (i + 2 <= bytes-len b) => Bool -> (b: Bytes) -> (i: Nat) -> I64
+get-unit: (i + 2 <= len b) => Bool -> (b: Bytes) -> (i: Nat) -> I64
 get-unit big b i =
-  let first = nat-to-i64 (bytes-get b i) in let second = nat-to-i64 (bytes-get b (i + 1)) in
+  let first = to-i64 (get b i) in let second = to-i64 (get b (i + 1)) in
   if big then wrapping-add-i64 (wrapping-mul-i64 first 256) second
   else wrapping-add-i64 first (wrapping-mul-i64 second 256)
 
 -- | Encode valid UTF-8 text to explicit-order UTF-16 bytes, with no added byte-order mark.
 utf16-encode-bytes: ByteOrder -> String -> Bytes
 utf16-encode-bytes order text =
-  let input = string-to-bytes text in
-  let out = bytes-new (bytes-len input * 2) in
+  let input = to-bytes text in
+  let out = new (len input * 2) in
   prefix out (encode-from (is-big-endian order) input 0 out 0)
 
 -- | Widen complete ASCII words, otherwise encode one validated source scalar.
 #[diverges]
 encode-from: Bool -> Bytes -> Nat -> Bytes -> Nat -> Nat
 encode-from big input i out oi =
-  if i + 4 <= bytes-len input && oi + 8 <= bytes-len out then
-    let word = bytes-read-le32 input (nat-to-i64 i) in
+  if i + 4 <= len input && oi + 8 <= len out then
+    let word = bytes-read-le32 input (to-i64 i) in
     if eq-u32 (bit-and-u32 word 2155905152) 0 then
-      let written = bytes-write-le64 out (nat-to-i64 oi) (ordered big (widen-ascii word)) in
+      let written = bytes-write-le64 out (to-i64 oi) (ordered big (widen-ascii word)) in
       encode-from big input (i + 4) out (oi + 8)
     else encode-scalar big input i out oi
   else encode-scalar big input i out oi
@@ -160,11 +160,11 @@ encode-scalar: Bool -> Bytes -> Nat -> Bytes -> Nat -> Nat
 encode-scalar big input i out oi = case utf8-at input i of
   None -> oi
   Some pair -> case pair of
-    (c, width) -> let r = nat-to-i64 (char-code c) in
-      if lt-i64 r 65536 && oi + 2 <= bytes-len out then
+    (c, width) -> let r = to-i64 (code c) in
+      if lt-i64 r 65536 && oi + 2 <= len out then
         let written = put-unit big out oi (wrapping-i64-to-u16 r) in
         encode-from big input (i + width) out (oi + 2)
-      else if oi + 4 <= bytes-len out then case utf16-encode-rune r of
+      else if oi + 4 <= len out then case utf16-encode-rune r of
         (high, low) -> let a = put-unit big out oi high in
           let b = put-unit big out (oi + 2) low in encode-from big input (i + width) out (oi + 4)
       else oi
@@ -173,19 +173,19 @@ encode-scalar big input i out oi = case utf8-at input i of
 -- Unpaired surrogates become U+FFFD; byte-order marks remain in the resulting text.
 utf16-decode-bytes: ByteOrder -> Bytes -> Result Utf16Error String
 utf16-decode-bytes order input =
-  if 0 < bytes-len input && nat-rem (bytes-len input) 2 == 1 then Err (OddUtf16ByteCount (bytes-len input - 1)) else
-  let out = bytes-new (bytes-len input * 2) in
+  if 0 < len input && rem (len input) 2 == 1 then Err (OddUtf16ByteCount (len input - 1)) else
+  let out = new (len input * 2) in
   let count = decode-from (is-big-endian order) input 0 out 0 in
-  case string-from-bytes (prefix out count) of Some text -> Ok text; None -> Ok empty-string
+  case from-bytes (prefix out count) of Some text -> Ok text; None -> Ok empty
 
 -- | Narrow complete four-unit ASCII blocks, with scalar surrogate handling elsewhere.
 #[diverges]
 decode-from: Bool -> Bytes -> Nat -> Bytes -> Nat -> Nat
 decode-from big input i out oi =
-  if i + 8 <= bytes-len input && oi + 4 <= bytes-len out then
-    let word = ordered big (bytes-read-le64 input (nat-to-i64 i)) in
+  if i + 8 <= len input && oi + 4 <= len out then
+    let word = ordered big (bytes-read-le64 input (to-i64 i)) in
     if eq-u64 (bit-and-u64 word 18410996206198128512) 0 then
-      let written = bytes-write-le32 out (nat-to-i64 oi) (narrow-ascii word) in
+      let written = bytes-write-le32 out (to-i64 oi) (narrow-ascii word) in
       decode-from big input (i + 8) out (oi + 4)
     else decode-scalar big input i out oi
   else decode-scalar big input i out oi
@@ -193,17 +193,17 @@ decode-from big input i out oi =
 -- | Emit one valid scalar and resume at its already determined input boundary.
 emit-scalar: Bool -> Bytes -> Nat -> Bytes -> Nat -> I64 -> Nat
 emit-scalar big input next out oi r =
-  let cp = char-code (scalar r) in
-  if oi + utf8-encode-width cp <= bytes-len out then
+  let cp = code (scalar r) in
+  if oi + utf8-encode-width cp <= len out then
     let written = utf8-encode-into out oi cp in decode-from big input next out (oi + utf8-encode-width cp)
   else oi
 
 -- | Consume a valid pair together; an unpaired surrogate consumes only its own unit.
 decode-scalar: Bool -> Bytes -> Nat -> Bytes -> Nat -> Nat
 decode-scalar big input i out oi =
-  if i + 2 <= bytes-len input then
+  if i + 2 <= len input then
     let first = get-unit big input i in
-    if ge-i64 first 55296 && lt-i64 first 56320 && i + 4 <= bytes-len input then
+    if ge-i64 first 55296 && lt-i64 first 56320 && i + 4 <= len input then
       let second = get-unit big input (i + 2) in
       if ge-i64 second 56320 && lt-i64 second 57344 then emit-scalar big input (i + 4) out oi (utf16-decode-rune first second)
       else emit-scalar big input (i + 2) out oi 65533

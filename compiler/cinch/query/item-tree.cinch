@@ -20,9 +20,11 @@
 --   * Signature edits (`DSig`) or edits to any `VisTransparent` item change
 --     `ItemTree`, invalidating downstream dependents cleanly.
 
+import data/list as list
+import cinch/ast as ast
 import algebra/semigroup
 import category/foldable (foldr)
-import cinch/ast
+import cinch/ast hiding (Expr)
 import cinch/ast/codec (source-law-parameters, source-identity-type, source-clauses-document, source-identity-expr, source-law-document)
 import cinch/ast/soa (AstArena, ast-arena-empty, ast-flatten-expr, ast-flatten-type, ast-arena-content-hash, ast-expr-content-hash, ast-type-content-hash)
 import cinch/document (Json, JObj, JObjEnd, JArr, JArrEnd, JStr, JNum, JBool, JNull)
@@ -30,9 +32,9 @@ import cinch/interface (fnv-json-value, u64-decimal)
 import cinch/query/types (ItemVisibility, VisOpaque, VisTransparent)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/machine (wrapping-mul-u64)
-import data/nat (nat-to-int)
+import data/nat (to-int)
 import data/option (Option, Some, None)
-import data/string (string-to-bytes)
+import data/string (to-bytes)
 import text/fnv (fnv64a, fnv64a-update)
 import text/lex/token (Span)
 
@@ -55,7 +57,7 @@ data BodyEntry = {
 data ItemTree = {
   tree-module: String,
   tree-hash: String,
-  tree-items: List ItemHeader,
+  tree-items: list/List ItemHeader,
 
 }
 data BodyMap = {
@@ -75,13 +77,13 @@ data ModuleProjection = {
   proj-source-map: SourceMap,
 
 }
-encode-named-types: List (String, TypeExpr) -> Json
+encode-named-types: list/List (String, ast/Expr) -> Json
 encode-named-types = foldr (\(n, ty) acc -> JArr (JObj "name" (JStr n) (JObj "type" (source-identity-type ty) JObjEnd)) acc) JArrEnd
 
-encode-type-family-eqs: List TypeFamilyEq -> Json
+encode-type-family-eqs: list/List TypeFamilyEq -> Json
 encode-type-family-eqs = foldr (\eq acc -> JArr (JObj "lhs" (source-identity-type (eq: TypeFamilyEq).field2) (JObj "rhs" (source-identity-type (eq: TypeFamilyEq).field3) JObjEnd)) acc) JArrEnd
 
-encode-export-items: List ExportItem -> Json
+encode-export-items: list/List ExportItem -> Json
 encode-export-items = foldr (\item acc ->
   let tag = case item of
         ExportName _ n -> JObj "name" (encode-string-list n) JObjEnd
@@ -90,12 +92,12 @@ encode-export-items = foldr (\item acc ->
         _ -> JStr "other"
   in JArr tag acc) JArrEnd
 
-encode-import-members: List (String, Option String) -> Json
+encode-import-members: list/List (String, Option String) -> Json
 encode-import-members = foldr (\(n, alias) acc ->
   let a = case alias of Some s -> JStr s; None -> JNull
   in JArr (JObj "name" (JStr n) (JObj "as" a JObjEnd)) acc) JArrEnd
 
-encode-string-list: List String -> Json
+encode-string-list: list/List String -> Json
 encode-string-list = foldr (\x acc -> JArr (JStr x) acc) JArrEnd
 
 encode-opt-expr: Option Expr -> Json
@@ -109,7 +111,7 @@ encode-opt-str os = case os of
   Some s -> JStr s
   None -> JNull
 
-encode-contract-clauses: List ContractClause -> Json
+encode-contract-clauses: list/List ContractClause -> Json
 encode-contract-clauses cs = foldr (\c acc ->
   let j = case c of
         ContractFormula _ op body -> JObj "op" (JStr op) (JObj "body" (source-identity-expr body) JObjEnd)
@@ -120,7 +122,7 @@ encode-contract-clauses cs = foldr (\c acc ->
         ContractAssumeFair _ strong actions -> JObj "fair" (JBool strong) (JObj "actions" (encode-string-list actions) JObjEnd) in
   JArr j acc) JArrEnd cs
 
-encode-expr-list: List Expr -> Json
+encode-expr-list: list/List Expr -> Json
 encode-expr-list = foldr (\e acc -> JArr (source-identity-expr e) acc) JArrEnd
 
 -- | Canonical span-free JSON of a declaration's full content (used for
@@ -166,7 +168,7 @@ decl-content-json d = case d of
   DInstance _ impl name _ head body ->
     JObj "kind" (JStr "instance") (JObj "implicit" (JBool impl) (JObj "name" (JStr name) (JObj "head" (source-identity-type head) (JObj "body" (decl-content-json body) JObjEnd))))
   DFixity _ assoc prec ops ->
-    JObj "kind" (JStr "fixity") (JObj "assoc" (JStr assoc) (JObj "prec" (JNum (nat-to-int prec)) (JObj "ops" (encode-string-list ops) JObjEnd)))
+    JObj "kind" (JStr "fixity") (JObj "assoc" (JStr assoc) (JObj "prec" (JNum (to-int prec)) (JObj "ops" (encode-string-list ops) JObjEnd)))
   DProof _ inner ->
     JObj "kind" (JStr "proof") (JObj "inner" (decl-content-json inner) JObjEnd)
   DSpec _ inner ->
@@ -267,13 +269,13 @@ decl-meta d = case d of
 fnv-mix-u64: U64 -> U64 -> U64
 fnv-mix-u64 acc h = wrapping-mul-u64 (acc ^ h) 0x00000100000001B3
 
-project-decls: List Decl
+project-decls: list/List Decl
   -> U64
   -> U64
-  -> List ItemHeader
+  -> list/List ItemHeader
   -> HashMap String String
   -> HashMap String Span
-  -> (U64, U64, List ItemHeader, HashMap String String, HashMap String Span)
+  -> (U64, U64, list/List ItemHeader, HashMap String String, HashMap String Span)
 project-decls ds tree-acc body-acc headers bodies spans = case ds of
   [] -> (tree-acc, body-acc, headers, bodies, spans)
   d : rest ->
@@ -285,7 +287,7 @@ project-decls ds tree-acc body-acc headers bodies spans = case ds of
       DFun _ _ _ ->
         -- Opaque function body: hashed ONLY into BodyMap, NEVER into ItemTree!
         let bodies1 = hash-map-insert name h bodies
-            body-acc1 = fnv-mix-u64 (fnv64a-update body-acc (string-to-bytes name)) h-u64
+            body-acc1 = fnv-mix-u64 (fnv64a-update body-acc (to-bytes name)) h-u64
         in project-decls rest tree-acc body-acc1 headers bodies1 spans1
       _ ->
         let hdr = ItemHeader name kind vis h
@@ -297,7 +299,7 @@ project-decls ds tree-acc body-acc headers bodies spans = case ds of
 project-module: Module -> ModuleProjection
 project-module m =
   let mod-name = m.name in
-  let seed = fnv64a (string-to-bytes mod-name) in
+  let seed = fnv64a (to-bytes mod-name) in
   let (tree-u64, body-u64, headers, bodies, spans) =
         project-decls (module-decls m) seed seed [] hash-map-empty hash-map-empty in
   ModuleProjection

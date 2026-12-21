@@ -8,9 +8,9 @@ import data/bytes
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import effect/stream
 
 export IoTestError, IoTestStreamError, IoTestContentMismatch, IoTestShortRead, IoTestExtraData, IoTestZeroReadNonEmpty
@@ -54,13 +54,13 @@ is-timeout-error err = case err of
 
 -- | Byte buffer length as an unsigned 64-bit word.
 bytes-len-u64: Bytes -> U64
-bytes-len-u64 b = wrapping-i64-to-u64 (bytes-len-i64 b)
+bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
 
 -- | Allocate an independent byte buffer from a checked unsigned length.
 alloc-bytes-u64: U64 -> Bytes
 alloc-bytes-u64 n = case checked-u64-to-i64 n of
-  Some ni -> if 0 <= ni then bytes-new (nat-from-i64 ni) else bytes-new 0
-  None -> bytes-new 9223372036854775807
+  Some ni -> if 0 <= ni then new (from-i64 ni) else new 0
+  None -> new 9223372036854775807
 
 -- | Copy a checked half-open byte slice using unsigned machine offsets and counts.
 copy-range-u64: Bytes -> Bytes -> U64 -> U64 -> U64 -> Unit
@@ -69,11 +69,11 @@ copy-range-u64 dst src di si n =
     case (checked-u64-to-i64 di, checked-u64-to-i64 si, checked-u64-to-i64 n) of
       (Some di-i, Some si-i, Some n-i) ->
         if 0 <= di-i && 0 <= si-i && 0 < n-i then
-          let ndi = nat-from-i64 di-i in
-          let nsi = nat-from-i64 si-i in
-          let nn = nat-from-i64 n-i in
-          if ndi + nn <= bytes-len dst && nsi + nn <= bytes-len src then
-            bytes-copy-range dst src ndi nsi nn
+          let ndi = from-i64 di-i in
+          let nsi = from-i64 si-i in
+          let nn = from-i64 n-i in
+          if ndi + nn <= len dst && nsi + nn <= len src then
+            copy-range dst src ndi nsi nn
           else ()
         else ()
       _ -> ()
@@ -87,8 +87,8 @@ slice-bytes input start count = case checked-add-u64 start count of
       let out = alloc-bytes-u64 count in
       let copied = copy-range-u64 out input 0 start count in
       out
-    else bytes-new 0
-  None -> bytes-new 0
+    else new 0
+  None -> new 0
 
 -- | Join a list of byte chunks into one contiguous buffer.
 concat-chunks: U64 -> List Bytes -> Bytes
@@ -120,7 +120,7 @@ one-byte-reader source = stream-reader (\n -> one-byte-step source n)
 #[diverges]
 one-byte-step: ByteReader -> U64 -> [IO] (Result StreamError Bytes, ByteReader)
 one-byte-step source n =
-  if eq-u64 n 0 then (Ok (bytes-new 0), one-byte-reader source)
+  if eq-u64 n 0 then (Ok (new 0), one-byte-reader source)
   else case stream-read source 1 of
     (res, next) -> (res, one-byte-reader next)
 
@@ -133,7 +133,7 @@ half-reader source = stream-reader (\n -> half-step source n)
 #[diverges]
 half-step: ByteReader -> U64 -> [IO] (Result StreamError Bytes, ByteReader)
 half-step source n =
-  if eq-u64 n 0 then (Ok (bytes-new 0), half-reader source)
+  if eq-u64 n 0 then (Ok (new 0), half-reader source)
   else
     let req = wrapping-add-u64 (div-u64 n 2) (rem-u64 n 2) in
     case stream-read source req of
@@ -141,7 +141,7 @@ half-step source n =
 
 -- | Buffer ahead so trailing EOF or errors are observed immediately alongside the final data chunk.
 data-err-reader: ByteReader -> ByteReader
-data-err-reader source = data-err-state source (bytes-new 0) None False
+data-err-reader source = data-err-state source (new 0) None False
 
 -- | Build a lookahead reader continuation carrying buffered bytes, a pending error, and an EOF flag.
 #[diverges]
@@ -154,9 +154,9 @@ data-err-state source unread pending eof =
 data-err-probe: ByteReader -> Bytes -> [IO] (Result StreamError Bytes, ByteReader)
 data-err-probe source chunk =
   case stream-read source 1024 of
-    (Err e, next) -> (Ok chunk, data-err-state next (bytes-new 0) (Some e) True)
+    (Err e, next) -> (Ok chunk, data-err-state next (new 0) (Some e) True)
     (Ok ahead, next) ->
-      if eq-u64 (bytes-len-u64 ahead) 0 then (Ok chunk, data-err-state next (bytes-new 0) None True)
+      if eq-u64 (bytes-len-u64 ahead) 0 then (Ok chunk, data-err-state next (new 0) None True)
       else (Ok chunk, data-err-state next ahead None False)
 
 -- | Serve up to n bytes from buffered lookahead data, probing ahead when emptied.
@@ -169,29 +169,29 @@ data-err-serve source buf pending eof n =
     let rest = slice-bytes buf n (wrapping-sub-u64 avail n) in
     (Ok chunk, data-err-state source rest pending eof)
   else if eof then
-    (Ok buf, data-err-state source (bytes-new 0) pending True)
+    (Ok buf, data-err-state source (new 0) pending True)
   else
     case pending of
-      Some e -> (Ok buf, data-err-state source (bytes-new 0) (Some e) True)
+      Some e -> (Ok buf, data-err-state source (new 0) (Some e) True)
       None -> data-err-probe source buf
 
 -- | Advance the lookahead reader state for one requested byte count.
 #[diverges]
 data-err-step: ByteReader -> Bytes -> Option StreamError -> Bool -> U64 -> [IO] (Result StreamError Bytes, ByteReader)
 data-err-step source unread pending eof n =
-  if eq-u64 n 0 then (Ok (bytes-new 0), data-err-state source unread pending eof)
+  if eq-u64 n 0 then (Ok (new 0), data-err-state source unread pending eof)
   else if gt-u64 (bytes-len-u64 unread) 0 then
     data-err-serve source unread pending eof n
   else case pending of
-    Some e -> (Err e, data-err-state source (bytes-new 0) None True)
+    Some e -> (Err e, data-err-state source (new 0) None True)
     None ->
-      if eof then (Ok (bytes-new 0), data-err-state source (bytes-new 0) None True)
+      if eof then (Ok (new 0), data-err-state source (new 0) None True)
       else
         let req = if gt-u64 n 1024 then n else 1024 in
         case stream-read source req of
-          (Err e, next) -> (Err e, data-err-state next (bytes-new 0) None True)
+          (Err e, next) -> (Err e, data-err-state next (new 0) None True)
           (Ok got, next) ->
-            if eq-u64 (bytes-len-u64 got) 0 then (Ok (bytes-new 0), data-err-state next (bytes-new 0) None True)
+            if eq-u64 (bytes-len-u64 got) 0 then (Ok (new 0), data-err-state next (new 0) None True)
             else data-err-serve next got None False n
 
 -- | Return err-timeout with no data on the second positive read, then delegate all subsequent reads normally.
@@ -207,7 +207,7 @@ timeout-state source count = stream-reader (\n -> timeout-step source count n)
 #[diverges]
 timeout-step: ByteReader -> U64 -> U64 -> [IO] (Result StreamError Bytes, ByteReader)
 timeout-step source count n =
-  if eq-u64 n 0 then (Ok (bytes-new 0), timeout-state source count)
+  if eq-u64 n 0 then (Ok (new 0), timeout-state source count)
   else if eq-u64 count 1 then (Err err-timeout, timeout-state source 2)
   else
     case stream-read source n of
@@ -222,7 +222,7 @@ err-reader err = stream-reader (\n -> err-step err n)
 #[diverges]
 err-step: StreamError -> U64 -> [IO] (Result StreamError Bytes, ByteReader)
 err-step err n =
-  if eq-u64 n 0 then (Ok (bytes-new 0), err-reader err)
+  if eq-u64 n 0 then (Ok (new 0), err-reader err)
   else (Err err, err-reader err)
 
 -- | Forward at most limit bytes to the underlying writer, then silently accept subsequent writes.
@@ -257,7 +257,7 @@ read-logger-step: String -> (String -> Bytes -> [IO] Unit) -> ByteReader -> U64 
 read-logger-step prefix logger source n =
   case stream-read source n of
     (Err e, next) -> do
-      _ <- logger prefix (bytes-new 0)
+      _ <- logger prefix (new 0)
       (Err e, read-logger prefix logger next)
     (Ok got, next) -> do
       _ <- logger prefix got
@@ -274,7 +274,7 @@ write-logger-step: String -> (String -> Bytes -> [IO] Unit) -> ByteWriter -> Byt
 write-logger-step prefix logger sink chunk =
   case stream-write sink chunk of
     (Err e, next) -> do
-      _ <- logger prefix (bytes-new 0)
+      _ <- logger prefix (new 0)
       (Err e, write-logger prefix logger next)
     (Ok wrote, next) -> do
       let accepted = slice-bytes chunk 0 wrote
@@ -329,7 +329,7 @@ test-reader-read source expected total acc step =
         let actual = concat-chunks total (reverse acc) in
         let want-len = bytes-len-u64 expected in
         if lt-u64 total want-len then Err (IoTestShortRead want-len total)
-        else if bytes-content-eq actual expected then check-eof-idempotent next 2
+        else if content-eq actual expected then check-eof-idempotent next 2
         else Err (IoTestContentMismatch expected actual)
       else
         case checked-add-u64 total got of

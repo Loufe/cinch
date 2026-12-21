@@ -17,6 +17,7 @@
 --   5. Dependent `min_ver: Nat` version gating and `PgReadable` / `PgWritable`
 --      connection capability enforcement on query execution.
 
+import data/nat as nat
 import algebra/semigroup ((<>))
 import category/applicative (Applicative, pure, (<*>), lift-a2)
 import category/functor (Functor, (<$>))
@@ -27,11 +28,11 @@ import data/bytes-builder (bb-finish, bb-new)
 import data/int
 import data/list
 import data/machine (checked-u64-to-i64, wrapping-add-u64)
-import data/nat (checked-nat-to-i64, nat-from-i64, saturating-sub)
-import data/option hiding (or-else)
+import data/nat (checked-to-i64, from-i64, saturating-sub)
+import data/option hiding (or-else, from-list, map)
 import data/result (Result, Ok, Err)
 import data/sql/dialect
-import data/string
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/io
 import effect/sql/backend (
   BackendError, BinaryFormat, RowDecoder, SqlCodec, TextFormat,
@@ -174,7 +175,7 @@ pg-bind reg val =
     fmt = codec-wire-format Postgres val
     raw = bb-finish (codec-encode Postgres val (bb-new ()))
   in Expr {
-    node = ParamNode (StaticType oid (format-tag-of fmt)) (DynBytes raw)
+    node = ParamNode (StaticType oid (format-tag-of fmt)) (Bytes raw)
   }
 
 -- | Bind an optional Cinch value `Option a` as a nullable binary Extended-Query parameter `$k`.
@@ -822,8 +823,8 @@ param-from-node ti dv =
     payload = case dv of
       DynNull -> None
       DynCustom _ _ bs -> Some bs
-      DynText s -> Some (string-to-bytes s)
-      DynBytes bs -> Some bs
+      DynText s -> Some (to-bytes s)
+      Bytes bs -> Some bs
       _ -> None
   in PgParam { oid = oid, format = fmt, payload = payload }
 
@@ -837,34 +838,34 @@ split-window-null-tag fn-name =
 
 bytes-slice-prefix: Bytes -> Nat -> Nat -> List U8 -> String
 bytes-slice-prefix bs idx lim rev-acc =
-  if idx >= lim || idx >= bytes-len bs then
-    case string-from-bytes (bytes-from-u8s (reverse rev-acc)) of
+  if idx >= lim || idx >= len bs then
+    case from-bytes (from-u8s (reverse rev-acc)) of
       Some s -> s
       None -> ""
-  else bytes-slice-prefix bs (idx + 1) lim (bytes-get-u8 bs idx : rev-acc)
+  else bytes-slice-prefix bs (idx + 1) lim (get-u8 bs idx : rev-acc)
 
 bytes-tail-eq: Bytes -> Bytes -> Nat -> Nat -> Bool
 bytes-tail-eq hay suf hi si =
-  if si >= bytes-len suf then True
-  else if hi >= bytes-len hay then False
-  else bytes-get-u8 hay hi == bytes-get-u8 suf si && bytes-tail-eq hay suf (hi + 1) (si + 1)
+  if si >= len suf then True
+  else if hi >= len hay then False
+  else get-u8 hay hi == get-u8 suf si && bytes-tail-eq hay suf (hi + 1) (si + 1)
 
 ends-with-ascii: String -> String -> Bool
 ends-with-ascii s suffix =
   let
-    hb = string-to-bytes s
-    sb = string-to-bytes suffix
-  in if bytes-len hb < bytes-len sb then False
-  else bytes-tail-eq hb sb (saturating-sub (bytes-len hb) (bytes-len sb)) 0
+    hb = to-bytes s
+    sb = to-bytes suffix
+  in if len hb < len sb then False
+  else bytes-tail-eq hb sb (saturating-sub (len hb) (len sb)) 0
 
 strip-suffix-ascii: String -> Nat -> String
 strip-suffix-ascii s drop-n =
-  let hb = string-to-bytes s in
-  bytes-slice-prefix hb 0 (saturating-sub (bytes-len hb) drop-n) Nil
+  let hb = to-bytes s in
+  bytes-slice-prefix hb 0 (saturating-sub (len hb) drop-n) Nil
 
 u64-str: U64 -> String
 u64-str u = case checked-u64-to-i64 u of
-  Some i -> if 0 <= i then nat-to-string (nat-from-i64 i) else "0"
+  Some i -> if 0 <= i then nat-to-string (nat/from-i64 i) else "0"
   None -> "0"
 
 render-frame-bound: FrameBound -> String
@@ -1280,7 +1281,7 @@ build-insert-base tbl col-vals conflict-opt =
     (conf-s, acc2) = render-on-conflict conflict-opt acc1
     head = "INSERT INTO " <> pg-qual-table tbl.schema-name tbl.table-name
     body =
-      if list-length col-names == 0 then " DEFAULT VALUES"
+      if length-nat col-names == 0 then " DEFAULT VALUES"
       else " (" <> join-quoted-cols col-names <> ") VALUES (" <> vals-s <> ")"
   in (head <> body <> conf-s, acc2)
 

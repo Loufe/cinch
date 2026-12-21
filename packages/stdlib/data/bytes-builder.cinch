@@ -13,14 +13,15 @@
 --   * `BytesSink` streams bounded chunks straight to a handle/callback (or
 --     zero-copy `(buf, off, len)` span callback) reusing one staging buffer.
 
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/semigroup
 import algebra/monoid
-import data/bytes
+import data/bytes hiding (len)
 import data/char
-import data/list
-import data/nat
-import data/option
+import data/list hiding (sum)
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
 import prim/machine (
   eq-i64, ne-i64, lt-i64, le-i64, gt-i64, ge-i64,
   ov-add-i64, ov-mul-i64,
@@ -77,24 +78,24 @@ data BytesDoc
 
 alloc-bytes-i64: I64 -> Bytes
 alloc-bytes-i64 n =
-  if 0 <= n then bytes-new (nat-from-i64 n)
-  else bytes-new 0
+  if 0 <= n then new (from-i64 n)
+  else new 0
 
 copy-slice-i64: Bytes -> Bytes -> I64 -> I64 -> I64 -> Unit
 copy-slice-i64 dst src di si n =
   if 0 < n && 0 <= di && 0 <= si then
-    let ndi = nat-from-i64 di in
-    let nsi = nat-from-i64 si in
-    let nn = nat-from-i64 n in
-    if ndi + nn <= bytes-len dst && nsi + nn <= bytes-len src then
-      bytes-copy-range dst src ndi nsi nn
+    let ndi = from-i64 di in
+    let nsi = from-i64 si in
+    let nn = from-i64 n in
+    if ndi + nn <= bytes/len dst && nsi + nn <= bytes/len src then
+      copy-range dst src ndi nsi nn
     else ()
   else ()
 
 set-byte-safe: Bytes -> I64 -> U8 -> Unit
 set-byte-safe buf pos b =
-  if 0 <= pos && pos < bytes-len-i64 buf then
-    bytes-set-u8-at buf pos b
+  if 0 <= pos && pos < len-i64 buf then
+    set-u8-at buf pos b
   else ()
 
 clamp-cap: I64 -> I64
@@ -251,10 +252,10 @@ bb-push-u32-le: BytesBuilder %1 -> U32 -> BytesBuilder
 bb-push-u32-le bb v =
   case bb-reserve bb 4 of
     MkBytesBuilder buf start end cap ->
-      let n = bytes-len buf in
+      let n = bytes/len buf in
       let _ =
-            if 4 <= n && 0 <= end && nat-from-i64 end <= n - 4 then
-              bytes-store-le32-at buf end v
+            if 4 <= n && 0 <= end && from-i64 end <= n - 4 then
+              store-le32-at buf end v
             else () in
       MkBytesBuilder buf start (wrapping-add-i64 end 4) cap
 
@@ -272,10 +273,10 @@ bb-push-u64-le: BytesBuilder %1 -> U64 -> BytesBuilder
 bb-push-u64-le bb v =
   case bb-reserve bb 8 of
     MkBytesBuilder buf start end cap ->
-      let n = bytes-len buf in
+      let n = bytes/len buf in
       let _ =
-            if 8 <= n && 0 <= end && nat-from-i64 end <= n - 8 then
-              bytes-store-le64-at buf end v
+            if 8 <= n && 0 <= end && from-i64 end <= n - 8 then
+              store-le64-at buf end v
             else () in
       MkBytesBuilder buf start (wrapping-add-i64 end 8) cap
 
@@ -295,7 +296,7 @@ bb-push-u64-be bb v =
 
 bb-push-bytes: BytesBuilder %1 -> Bytes -> BytesBuilder
 bb-push-bytes bb src =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if le-i64 n 0 then bb
   else case bb-reserve bb n of
     MkBytesBuilder buf start end cap ->
@@ -304,7 +305,7 @@ bb-push-bytes bb src =
 
 bb-push-bytes-slice: BytesBuilder %1 -> Bytes -> I64 -> I64 -> BytesBuilder
 bb-push-bytes-slice bb src off len =
-  let slen = bytes-len-i64 src in
+  let slen = len-i64 src in
   if le-i64 len 0 || lt-i64 off 0 || gt-i64 off slen || gt-i64 len (wrapping-sub-i64 slen off) then bb
   else case bb-reserve bb len of
     MkBytesBuilder buf start end cap ->
@@ -321,7 +322,7 @@ bb-prepend-u8 bb b =
 
 bb-prepend-bytes: BytesBuilder %1 -> Bytes -> BytesBuilder
 bb-prepend-bytes bb src =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if le-i64 n 0 then bb
   else case bb-reserve-front bb n of
     MkBytesBuilder buf start end cap ->
@@ -413,9 +414,9 @@ u64-dec-len v =
 -- | Checked 4-byte little-endian store at `pos`.
 store-le32-safe: Bytes -> I64 -> U32 -> Unit
 store-le32-safe buf pos w =
-  let n = bytes-len buf in
-  if 4 <= n && 0 <= pos && nat-from-i64 pos <= n - 4 then
-    bytes-store-le32-at buf pos w
+  let n = bytes/len buf in
+  if 4 <= n && 0 <= pos && from-i64 pos <= n - 4 then
+    store-le32-at buf pos w
   else ()
 
 -- | Pack a 4-digit integer `r` (0..9999) into four little-endian ASCII digit
@@ -439,42 +440,42 @@ write-u32-tail-end: Bytes -> I64 -> U32 -> Unit
 write-u32-tail-end buf end-pos r =
   if lt-u32 r 10 then
     let p0 = wrapping-sub-i64 end-pos 1 in
-    if 0 <= p0 && p0 < bytes-len-i64 buf then
-      bytes-set-u8-at buf p0 (wrapping-add-u8 (wrapping-u32-to-u8 r) 48)
+    if 0 <= p0 && p0 < len-i64 buf then
+      set-u8-at buf p0 (wrapping-add-u8 (wrapping-u32-to-u8 r) 48)
     else ()
   else if lt-u32 r 100 then
     let d0 = wrapping-shr-u32 (wrapping-mul-u32 r 205) 11 in
     let d1 = wrapping-sub-u32 r (wrapping-mul-u32 d0 10) in
-    let len = bytes-len-i64 buf in
+    let len = len-i64 buf in
     let p0 = wrapping-sub-i64 end-pos 2 in
     let p1 = wrapping-sub-i64 end-pos 1 in
-    let _ = if 0 <= p0 && p0 < len then bytes-set-u8-at buf p0 (wrapping-add-u8 (wrapping-u32-to-u8 d0) 48) else () in
-    if 0 <= p1 && p1 < len then bytes-set-u8-at buf p1 (wrapping-add-u8 (wrapping-u32-to-u8 d1) 48) else ()
+    let _ = if 0 <= p0 && p0 < len then set-u8-at buf p0 (wrapping-add-u8 (wrapping-u32-to-u8 d0) 48) else () in
+    if 0 <= p1 && p1 < len then set-u8-at buf p1 (wrapping-add-u8 (wrapping-u32-to-u8 d1) 48) else ()
   else if lt-u32 r 1000 then
     let d0 = wrapping-shr-u32 (wrapping-mul-u32 r 5243) 19 in
     let rem = wrapping-sub-u32 r (wrapping-mul-u32 d0 100) in
     let d1 = wrapping-shr-u32 (wrapping-mul-u32 rem 205) 11 in
     let d2 = wrapping-sub-u32 rem (wrapping-mul-u32 d1 10) in
-    let len = bytes-len-i64 buf in
+    let len = len-i64 buf in
     let p0 = wrapping-sub-i64 end-pos 3 in
     let p1 = wrapping-sub-i64 end-pos 2 in
     let p2 = wrapping-sub-i64 end-pos 1 in
-    let _ = if 0 <= p0 && p0 < len then bytes-set-u8-at buf p0 (wrapping-add-u8 (wrapping-u32-to-u8 d0) 48) else () in
-    let _ = if 0 <= p1 && p1 < len then bytes-set-u8-at buf p1 (wrapping-add-u8 (wrapping-u32-to-u8 d1) 48) else () in
-    if 0 <= p2 && p2 < len then bytes-set-u8-at buf p2 (wrapping-add-u8 (wrapping-u32-to-u8 d2) 48) else ()
+    let _ = if 0 <= p0 && p0 < len then set-u8-at buf p0 (wrapping-add-u8 (wrapping-u32-to-u8 d0) 48) else () in
+    let _ = if 0 <= p1 && p1 < len then set-u8-at buf p1 (wrapping-add-u8 (wrapping-u32-to-u8 d1) 48) else () in
+    if 0 <= p2 && p2 < len then set-u8-at buf p2 (wrapping-add-u8 (wrapping-u32-to-u8 d2) 48) else ()
   else
     store-le32-safe buf (wrapping-sub-i64 end-pos 4) (pack-four-digits-le32 r)
 
 -- | Inner 4-digit SWAR loop with pre-hoisted `lim4 = bytes-len buf - 4`.
-write-u64-dec-loop: (lim4 + 4 <= bytes-len buf) => (buf: Bytes) -> (lim4: Nat) -> I64 -> U64 -> Unit
+write-u64-dec-loop: (lim4 + 4 <= bytes/len buf) => (buf: Bytes) -> (lim4: Nat) -> I64 -> U64 -> Unit
 write-u64-dec-loop buf lim4 end-pos v =
   if ge-u64 v 10000 then
     let q = raw-div-u64 v 10000 in
     let r = wrapping-u64-to-u32 (wrapping-sub-u64 v (wrapping-mul-u64 q 10000)) in
     let next-end = wrapping-sub-i64 end-pos 4 in
     let _ =
-          if 0 <= next-end && nat-from-i64 next-end <= lim4 then
-            bytes-store-le32-at buf next-end (pack-four-digits-le32 r)
+          if 0 <= next-end && from-i64 next-end <= lim4 then
+            store-le32-at buf next-end (pack-four-digits-le32 r)
           else () in
     write-u64-dec-loop buf lim4 next-end q
   else
@@ -485,22 +486,22 @@ write-u64-dec-loop buf lim4 end-pos v =
 write-u64-dec-end: Bytes -> I64 -> U64 -> Unit
 write-u64-dec-end buf end-pos v =
   if ge-u64 v 10000 then
-    let n = bytes-len buf in
+    let n = bytes/len buf in
     if 4 <= n then write-u64-dec-loop buf (n - 4) end-pos v
     else ()
   else
     write-u32-tail-end buf end-pos (wrapping-u64-to-u32 v)
 
 -- | Inner padded 4-digit loop with pre-hoisted `lim4 = bytes-len buf - 4`.
-write-u64-dec-padded-loop: (lim4 + 4 <= bytes-len buf) => (buf: Bytes) -> (lim4: Nat) -> I64 -> I64 -> U64 -> Unit
+write-u64-dec-padded-loop: (lim4 + 4 <= bytes/len buf) => (buf: Bytes) -> (lim4: Nat) -> I64 -> I64 -> U64 -> Unit
 write-u64-dec-padded-loop buf lim4 end-pos count v =
   if ge-i64 count 4 then
     let q = raw-div-u64 v 10000 in
     let r = wrapping-u64-to-u32 (wrapping-sub-u64 v (wrapping-mul-u64 q 10000)) in
     let next-end = wrapping-sub-i64 end-pos 4 in
     let _ =
-          if 0 <= next-end && nat-from-i64 next-end <= lim4 then
-            bytes-store-le32-at buf next-end (pack-four-digits-le32 r)
+          if 0 <= next-end && from-i64 next-end <= lim4 then
+            store-le32-at buf next-end (pack-four-digits-le32 r)
           else () in
     write-u64-dec-padded-loop buf lim4 next-end (wrapping-sub-i64 count 4) q
   else
@@ -514,8 +515,8 @@ write-u64-dec-padded-tail buf end-pos count v =
     let q = raw-div-u64 v 10 in
     let r = wrapping-sub-u64 v (wrapping-mul-u64 q 10) in
     let next-end = wrapping-sub-i64 end-pos 1 in
-    let _ = if 0 <= next-end && next-end < bytes-len-i64 buf then
-              bytes-set-u8-at buf next-end (wrapping-add-u8 (wrapping-u64-to-u8 r) 48)
+    let _ = if 0 <= next-end && next-end < len-i64 buf then
+              set-u8-at buf next-end (wrapping-add-u8 (wrapping-u64-to-u8 r) 48)
             else () in
     write-u64-dec-padded-tail buf next-end (wrapping-sub-i64 count 1) q
 
@@ -525,7 +526,7 @@ write-u64-dec-padded: Bytes -> I64 -> I64 -> U64 -> Unit
 write-u64-dec-padded buf end-pos count v =
   if le-i64 count 0 then ()
   else if ge-i64 count 4 then
-    let n = bytes-len buf in
+    let n = bytes/len buf in
     if 4 <= n then write-u64-dec-padded-loop buf (n - 4) end-pos count v
     else ()
   else
@@ -620,7 +621,7 @@ bb-push-hex-u64 bb v =
 
 bb-push-utf8-char: BytesBuilder %1 -> Char -> BytesBuilder
 bb-push-utf8-char bb c =
-  let cp = u32-to-i64 (char-to-u32 c) in
+  let cp = u32-to-i64 (to-u32 c) in
   if lt-i64 cp 128 then
     bb-push-u8 bb (wrapping-i64-to-u8 cp)
   else if lt-i64 cp 2048 then
@@ -740,7 +741,7 @@ bb-sink-push-u8 sink b =
 
 bb-sink-push-bytes-slice: BytesSink %1 -> Bytes -> I64 -> I64 -> [IO] BytesSink
 bb-sink-push-bytes-slice sink src off len =
-  let slen = bytes-len-i64 src in
+  let slen = len-i64 src in
   if le-i64 len 0 || lt-i64 off 0 || gt-i64 off slen || gt-i64 len (wrapping-sub-i64 slen off) then sink
   else case sink of
     MkBytesSink bb chunk emit ->
@@ -755,7 +756,7 @@ bb-sink-push-bytes-slice sink src off len =
 
 bb-sink-push-bytes: BytesSink %1 -> Bytes -> [IO] BytesSink
 bb-sink-push-bytes sink src =
-  bb-sink-push-bytes-slice sink src 0 (bytes-len-i64 src)
+  bb-sink-push-bytes-slice sink src 0 (len-i64 src)
 
 bb-sink-push-repeat: BytesSink %1 -> U8 -> I64 -> [IO] BytesSink
 bb-sink-push-repeat sink b count =

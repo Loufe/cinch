@@ -3,14 +3,16 @@
 -- (Segment, Segment64, Symtab, Dysymtab, Dylib, Dylinker, Uuid, Rpath), sections,
 -- symbol tables, imported libraries and symbols, and multi-architecture fat archives.
 
+import data/string as string
+import data/bytes as bytes
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/list
-import data/machine
-import data/nat (checked-nat-from-i64, nat-from-i64)
-import data/option
-import data/result
-import data/string
+import data/machine hiding (BigEndian, LittleEndian)
+import data/nat (checked-from-i64, from-i64)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 import text/binary (ByteOrder, LittleEndian, BigEndian, binary-read-u16, binary-read-u32, binary-read-u64)
 
 export MachOError, MachOTruncated, MachOBadMagic, MachONotFat, MachOInvalidCommand, MachOInvalidSection, MachOInvalidFatArch, MachONoSymtab, macho-error-message
@@ -56,12 +58,12 @@ data MachOError
 -- | Render a human-readable diagnostic for a Mach-O error.
 macho-error-message: MachOError -> String
 macho-error-message err = case err of
-  MachOTruncated off detail -> string-concat "truncated Mach-O data at offset " (string-concat (string-from-u64 off) (string-concat ": " detail))
-  MachOBadMagic m -> string-concat "invalid Mach-O magic " (string-from-u64 (u32-to-u64 m))
-  MachONotFat m -> string-concat "not a Mach-O fat binary, magic " (string-from-u64 (u32-to-u64 m))
-  MachOInvalidCommand idx detail -> string-concat "invalid Mach-O load command " (string-concat (string-from-u64 idx) (string-concat ": " detail))
-  MachOInvalidSection name detail -> string-concat "invalid Mach-O section " (string-concat name (string-concat ": " detail))
-  MachOInvalidFatArch idx detail -> string-concat "invalid Mach-O fat arch " (string-concat (string-from-u64 idx) (string-concat ": " detail))
+  MachOTruncated off detail -> string/concat "truncated Mach-O data at offset " (string/concat (from-u64 off) (string/concat ": " detail))
+  MachOBadMagic m -> string/concat "invalid Mach-O magic " (from-u64 (u32-to-u64 m))
+  MachONotFat m -> string/concat "not a Mach-O fat binary, magic " (from-u64 (u32-to-u64 m))
+  MachOInvalidCommand idx detail -> string/concat "invalid Mach-O load command " (string/concat (from-u64 idx) (string/concat ": " detail))
+  MachOInvalidSection name detail -> string/concat "invalid Mach-O section " (string/concat name (string/concat ": " detail))
+  MachOInvalidFatArch idx detail -> string/concat "invalid Mach-O fat arch " (string/concat (from-u64 idx) (string/concat ": " detail))
   MachONoSymtab -> "missing Mach-O symbol table"
 
 -- ---------------------------------------------------------------------
@@ -562,13 +564,13 @@ macho-fat-arches f = case f of MachOFatFile _ arches -> arches
 
 -- | Length of a Bytes buffer as U64.
 bytes-len-u64: Bytes -> U64
-bytes-len-u64 b = wrapping-i64-to-u64 (bytes-len-i64 b)
+bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
 
 -- | Convert a U64 to Nat when it fits in signed 64-bit buffer index bounds.
 u64-to-nat-checked: U64 -> Option Nat
 u64-to-nat-checked x = case checked-u64-to-i64 x of
   None -> None
-  Some v -> checked-nat-from-i64 v
+  Some v -> checked-from-i64 v
 
 -- | Length of a list as U64.
 list-len-u64: forall a. List a -> U64 -> U64
@@ -591,7 +593,7 @@ take-u64 n xs = if eq-u64 n 0 then Nil else case xs of
 -- | Read one byte as a U8 at a checked offset.
 read-u8: Bytes -> U64 -> String -> Result MachOError U8
 read-u8 buf pos label = case checked-u64-to-i64 pos of
-  Some pi -> if 0 <= pi && pi < bytes-len-i64 buf then Ok (bytes-get-u8-at buf pi) else Err (MachOTruncated pos label)
+  Some pi -> if 0 <= pi && pi < len-i64 buf then Ok (get-u8-at buf pi) else Err (MachOTruncated pos label)
   None -> Err (MachOTruncated pos label)
 
 -- | Read a 16-bit unsigned integer with the given byte order.
@@ -625,8 +627,8 @@ slice-checked buf off len label =
   if le-u64 len bl && le-u64 off (wrapping-sub-u64 bl len) then
     case (u64-to-nat-checked off, u64-to-nat-checked len) of
       (Some on, Some ln) ->
-        let out = bytes-new ln in
-        let copied = (if on + ln <= bytes-len buf && ln <= bytes-len out then bytes-copy-range out buf 0 on ln else ()) in
+        let out = new ln in
+        let copied = (if on + ln <= bytes/len buf && ln <= bytes/len out then copy-range out buf 0 on ln else ()) in
         Ok out
       _ -> Err (MachOTruncated off label)
   else Err (MachOTruncated off label)
@@ -634,24 +636,24 @@ slice-checked buf off len label =
 -- | Replace any non-ASCII bytes with '?' for safe decoding of non-UTF-8 strings.
 sanitize-ascii: Bytes -> Bytes -> I64 -> Unit
 sanitize-ascii src dst i =
-  if 0 <= i && i < bytes-len-i64 src && i < bytes-len-i64 dst then
-    let b = bytes-get-u8-at src i in
+  if 0 <= i && i < len-i64 src && i < len-i64 dst then
+    let b = get-u8-at src i in
     let v = if lt-u8 b 128 then b else 63 in
-    let w = bytes-set-u8-at dst i v in
+    let w = set-u8-at dst i v in
     sanitize-ascii src dst (wrapping-add-i64 i 1)
   else ()
 
 -- | Convert a byte slice to a String, sanitizing non-UTF-8 bytes if needed.
 bytes-to-text: Bytes -> String
-bytes-to-text buf = case string-from-bytes buf of
+bytes-to-text buf = case from-bytes buf of
   Some s -> s
   None ->
-    let n = bytes-len-i64 buf in
-    let clean = if 0 <= n then bytes-new (nat-from-i64 n) else bytes-new 0 in
+    let n = len-i64 buf in
+    let clean = if 0 <= n then new (from-i64 n) else new 0 in
     let filled = sanitize-ascii buf clean 0 in
-    case string-from-bytes clean of
+    case from-bytes clean of
       Some s -> s
-      None -> empty-string
+      None -> empty
 
 -- | Measure a NUL-terminated string starting at pos up to at most limit bytes.
 cstr-len-bounded: Bytes -> U64 -> U64 -> U64 -> U64
@@ -659,8 +661,8 @@ cstr-len-bounded buf pos limit acc =
   if ge-u64 acc limit then acc
   else case checked-u64-to-i64 pos of
     Some pi ->
-      if 0 <= pi && pi < bytes-len-i64 buf then
-        if eq-u8 (bytes-get-u8-at buf pi) 0 then acc
+      if 0 <= pi && pi < len-i64 buf then
+        if eq-u8 (get-u8-at buf pi) 0 then acc
         else cstr-len-bounded buf (wrapping-add-u64 pos 1) limit (wrapping-add-u64 acc 1)
       else acc
     None -> acc
@@ -673,11 +675,11 @@ read-cstr-bounded buf off limit =
   if le-u64 len bl && le-u64 off (wrapping-sub-u64 bl len) then
     case (u64-to-nat-checked off, u64-to-nat-checked len) of
       (Some on, Some ln) ->
-        let out = bytes-new ln in
-        let copied = (if on + ln <= bytes-len buf && ln <= bytes-len out then bytes-copy-range out buf 0 on ln else ()) in
+        let out = new ln in
+        let copied = (if on + ln <= bytes/len buf && ln <= bytes/len out then copy-range out buf 0 on ln else ()) in
         bytes-to-text out
-      _ -> empty-string
-  else empty-string
+      _ -> empty
+  else empty
 
 -- | Append list ys onto the reverse of xs, returning reversed combined accumulator.
 push-all-rev: forall a. List a -> List a -> List a

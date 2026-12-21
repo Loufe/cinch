@@ -14,7 +14,7 @@
 --   * Uses `algebra/bits` (`&`, `|`, `<<`, `>>`, `test-bit`) for endianness and
 --     binary range flag decoding.
 
-import algebra/bits ((&), (|), (<<), (>>), test-bit)
+import algebra/bits ((&), (|), (<<), (>>), test)
 import algebra/semigroup ((<>))
 import category/functor ((<$>))
 import data/array
@@ -26,11 +26,11 @@ import data/bytes-builder (
 )
 import data/list (List, Nil, (:), reverse)
 import data/machine
-import data/nat
-import data/option hiding (or-else)
+import data/nat hiding (rem)
+import data/option hiding (or-else, from-list)
 import data/result (Result, Ok, Err)
 import data/sql/dialect
-import data/string
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import data/uuid (Uuid, uuid-from-words, uuid-from-bytes, uuid-to-bytes, uuid-parse, uuid-format)
 import effect/sql/backend (
   WireFormat, BinaryFormat, TextFormat, ByteView, bytes-view, byte-view-slice,
@@ -228,9 +228,9 @@ instance SqlCodec Postgres F64
 instance SqlCodec Postgres String
   codec-type-ident _ _ = StaticType oid-text "text"
   codec-wire-format _ _ = BinaryFormat
-  codec-encode _ s bb = bb-push-bytes bb (string-to-bytes s)
+  codec-encode _ s bb = bb-push-bytes bb (to-bytes s)
   codec-decode _ col cell =
-    case string-from-bytes (byte-view-to-bytes cell.view) of
+    case from-bytes (byte-view-to-bytes cell.view) of
       Some s -> Ok s
       None -> Err (MalformedPayload col "pg text payload is not valid UTF-8")
 
@@ -361,9 +361,9 @@ data PgJson = {
 instance SqlCodec Postgres PgJson
   codec-type-ident _ _ = StaticType oid-json "json"
   codec-wire-format _ _ = BinaryFormat
-  codec-encode _ j bb = bb-push-bytes bb (string-to-bytes j.raw-json)
+  codec-encode _ j bb = bb-push-bytes bb (to-bytes j.raw-json)
   codec-decode _ col cell =
-    case string-from-bytes (byte-view-to-bytes cell.view) of
+    case from-bytes (byte-view-to-bytes cell.view) of
       Some s -> Ok (PgJson { raw-json = s })
       None -> Err (MalformedPayload col "invalid UTF-8 in json payload")
 
@@ -377,10 +377,10 @@ instance SqlCodec Postgres PgJsonb
   codec-type-ident _ _ = StaticType oid-jsonb "jsonb"
   codec-wire-format _ _ = BinaryFormat
   codec-encode _ jb bb =
-    bb-push-bytes (bb-push-u8 bb 1) (string-to-bytes jb.raw-json)
+    bb-push-bytes (bb-push-u8 bb 1) (to-bytes jb.raw-json)
   codec-decode _ col cell =
     if cell.format == TextFormat then
-      case string-from-bytes (byte-view-to-bytes cell.view) of
+      case from-bytes (byte-view-to-bytes cell.view) of
         Some s -> Ok (PgJsonb { raw-json = s })
         None -> Err (MalformedPayload col "invalid UTF-8 in text jsonb")
     else if cell.view.len < 1 then
@@ -389,7 +389,7 @@ instance SqlCodec Postgres PgJsonb
       case byte-view-u8 cell.view 0 of
         Some 1 ->
           let body = byte-view-slice cell.view.buf (wrapping-add-i64 cell.view.offset 1) (wrapping-sub-i64 cell.view.len 1) in
-          case string-from-bytes (byte-view-to-bytes body) of
+          case from-bytes (byte-view-to-bytes body) of
             Some s -> Ok (PgJsonb { raw-json = s })
             None -> Err (MalformedPayload col "invalid UTF-8 in binary jsonb")
         _ -> Err (MalformedPayload col "unsupported pg jsonb binary format version")
@@ -427,7 +427,7 @@ instance SqlCodec Postgres PgNumeric
   codec-wire-format _ _ = BinaryFormat
   codec-encode _ num bb =
     let
-      nd = wrapping-i64-to-u16 (case checked-nat-to-i64 (array-length num.base10000-digits) of { Some i -> i; None -> 0 })
+      nd = wrapping-i64-to-u16 (case checked-to-i64 (array-length num.base10000-digits) of { Some i -> i; None -> 0 })
       sign-u16 = (case num.sign of
         NumPos -> 0
         NumNeg -> 0x4000
@@ -520,7 +520,7 @@ push-one-array-elem bb opt = case opt of
   Some v ->
     let
       ebytes = bb-finish (codec-encode Postgres v (bb-new ()))
-      elen = wrapping-i64-to-u32 (bytes-len-i64 ebytes)
+      elen = wrapping-i64-to-u32 (len-i64 ebytes)
     in bb-push-bytes (bb-push-u32-be bb elen) ebytes
 
 -- | Decode `rem` elements from a 1-D PostgreSQL binary `ARRAY` payload into `Array (Option a)`.
@@ -566,7 +566,7 @@ instance SqlCodec Postgres a => SqlCodec Postgres (PgArray a)
   codec-wire-format _ _ = BinaryFormat
   codec-encode _ arr bb =
     let
-      cnt = wrapping-i64-to-u32 (case checked-nat-to-i64 (array-length arr.elements) of { Some i -> i; None -> 0 })
+      cnt = wrapping-i64-to-u32 (case checked-to-i64 (array-length arr.elements) of { Some i -> i; None -> 0 })
       has-null = array-any is-none arr.elements
     in if cnt == 0 then
       bb-push-u32-be (bb-push-u32-be (bb-push-u32-be bb 0) 0) arr.elem-oid
@@ -611,10 +611,10 @@ push-range-bound bb bnd = case bnd of
   Unbounded -> bb
   Inclusive v ->
     let b = bb-finish (codec-encode Postgres v (bb-new ())) in
-    bb-push-bytes (bb-push-u32-be bb (wrapping-i64-to-u32 (bytes-len-i64 b))) b
+    bb-push-bytes (bb-push-u32-be bb (wrapping-i64-to-u32 (len-i64 b))) b
   Exclusive v ->
     let b = bb-finish (codec-encode Postgres v (bb-new ())) in
-    bb-push-bytes (bb-push-u32-be bb (wrapping-i64-to-u32 (bytes-len-i64 b))) b
+    bb-push-bytes (bb-push-u32-be bb (wrapping-i64-to-u32 (len-i64 b))) b
 
 -- | Encode any `PgRange a` in PostgreSQL's binary range format (`flags_u8 + [lower] + [upper]`).
 encode-pg-range: forall a. SqlCodec Postgres a => PgRange a -> BytesBuilder %1 -> BytesBuilder
@@ -667,13 +667,13 @@ decode-pg-range sub-oid col cell =
   case byte-view-u8 cell.view 0 of
     None -> Err (MalformedPayload col "empty pg range payload")
     Some flags ->
-      if test-bit flags 0 then Ok EmptyRange
+      if test flags 0 then Ok EmptyRange
       else
         let
-          lo-inc = test-bit flags 1
-          hi-inc = test-bit flags 2
-          lo-inf = test-bit flags 3
-          hi-inf = test-bit flags 4
+          lo-inc = test flags 1
+          hi-inc = test flags 2
+          lo-inf = test flags 3
+          hi-inf = test flags 4
         in case decode-one-bound sub-oid lo-inf lo-inc cell.view 1 col of
           Err e -> Err e
           Ok (lo-b, next-p) ->
@@ -744,11 +744,11 @@ signature PgEnum e
   enum-from-label: String -> Option e
 
 encode-pg-enum: forall e. PgEnum e => e -> BytesBuilder %1 -> BytesBuilder
-encode-pg-enum v bb = bb-push-bytes bb (string-to-bytes (enum-to-label v))
+encode-pg-enum v bb = bb-push-bytes bb (to-bytes (enum-to-label v))
 
 decode-pg-enum: forall e. PgEnum e => U64 -> WireCell -> Result DecodeError e
 decode-pg-enum col cell =
-  case string-from-bytes (byte-view-to-bytes cell.view) of
+  case from-bytes (byte-view-to-bytes cell.view) of
     None -> Err (MalformedPayload col "pg enum label is not valid UTF-8")
     Some lbl ->
       case enum-from-label lbl of
@@ -774,14 +774,14 @@ push-one-comp-field bb f =
   let bb1 = bb-push-u32-be bb f.field-oid in
   case f.payload of
     None -> bb-push-u32-be bb1 0xFFFFFFFF
-    Some b -> bb-push-bytes (bb-push-u32-be bb1 (wrapping-i64-to-u32 (bytes-len-i64 b))) b
+    Some b -> bb-push-bytes (bb-push-u32-be bb1 (wrapping-i64-to-u32 (len-i64 b))) b
 
 -- | Encode a `PgComposite` value in PostgreSQL's binary `record_send` format (`nfields: I32` + `(oid, len, data)...`).
 encode-pg-composite: forall rec. PgComposite rec => rec -> BytesBuilder %1 -> BytesBuilder
 encode-pg-composite rec bb =
   let
     fs = composite-encode-fields rec
-    nf = wrapping-i64-to-u32 (case checked-nat-to-i64 (array-length fs) of { Some i -> i; None -> 0 })
+    nf = wrapping-i64-to-u32 (case checked-to-i64 (array-length fs) of { Some i -> i; None -> 0 })
   in array-foldl push-one-comp-field (bb-push-u32-be bb nf) fs
 
 -- | Parse `rem` `(field_oid: U32, len: I32, data)` cells from a PostgreSQL binary `record_send` payload into `Array WireCell`.

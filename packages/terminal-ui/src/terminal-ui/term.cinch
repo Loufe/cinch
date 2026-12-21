@@ -11,16 +11,18 @@
 -- (Kitty keyboard, DEC 2026 sync, OSC 52, OSC 8 hyperlinks, Sixel, Kitty
 -- graphics), instant `SIGWINCH` wakeup polling, and foreground TTY exec.
 
+import data/bytes as bytes
+import data/string as string
 import algebra/arithmetic
 import data/bool
-import data/bytes
-import data/char
+import data/bytes hiding (len)
+import data/char hiding (code)
 import data/int
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import relation/ord
 import terminal-ui/ansi
@@ -126,7 +128,7 @@ capabilities-default = TermCapabilities
 opt-contains-ci: String -> Option String -> Bool
 opt-contains-ci needle opt = case opt of
   None -> False
-  Some hay -> bytes-contains-ci (string-to-bytes needle) (string-to-bytes hay)
+  Some hay -> bytes-contains-ci (to-bytes needle) (to-bytes hay)
 
 ascii-lower-byte: Nat -> Nat
 ascii-lower-byte b = if b >= 65 && b <= 90 then b + 32 else b
@@ -134,8 +136,8 @@ ascii-lower-byte b = if b >= 65 && b <= 90 then b + 32 else b
 bytes-match-ci: Bytes -> Bytes -> Nat -> Nat -> Nat -> Bool
 bytes-match-ci nb hb ni hi nlen =
   if ni >= nlen then True
-  else if ni < bytes-len nb && hi < bytes-len hb then
-    if ascii-lower-byte (bytes-get nb ni) == ascii-lower-byte (bytes-get hb hi) then
+  else if ni < bytes/len nb && hi < bytes/len hb then
+    if ascii-lower-byte (get nb ni) == ascii-lower-byte (get hb hi) then
       bytes-match-ci nb hb (ni + 1) (hi + 1) nlen
     else False
   else False
@@ -149,11 +151,11 @@ bytes-contains-ci-at nb hb i hlen nlen =
   else bytes-contains-ci-at nb hb (i + 1) hlen nlen
 
 bytes-contains-ci: Bytes -> Bytes -> Bool
-bytes-contains-ci nb hb = bytes-contains-ci-at nb hb 0 (bytes-len hb) (bytes-len nb)
+bytes-contains-ci nb hb = bytes-contains-ci-at nb hb 0 (bytes/len hb) (bytes/len nb)
 
 is-some-nonempty: Option String -> Bool
 is-some-nonempty o = case o of
-  Some s -> string-byte-length s > 0
+  Some s -> byte-length s > 0
   None -> False
 
 -- | Pure environment-based capability classifier (unit-testable without a TTY).
@@ -325,7 +327,7 @@ border-for-capabilities caps b =
 -- ------------------------------------------------------------------
 
 probe-byte: Bytes -> Nat -> Nat
-probe-byte bs i = if i < bytes-len bs then bytes-get bs i else 0
+probe-byte bs i = if i < bytes/len bs then get bs i else 0
 
 -- Parse `;`-separated Nats starting after `ESC[?` up to a final byte in [64..126] (or `$y`).
 parse-da1-params: Bytes -> Nat -> Nat -> Nat -> Bool -> Bool -> Bool -> Bool
@@ -355,8 +357,8 @@ scan-da1-sixel bs i len =
 -- | Parse Primary Device Attributes (DA1, `CSI ? <class>;... c`) for Sixel support (feature `4`).
 parse-da1-has-sixel: String -> Bool
 parse-da1-has-sixel reply =
-  let bs = string-to-bytes reply in
-  scan-da1-sixel bs 0 (bytes-len bs)
+  let bs = to-bytes reply in
+  scan-da1-sixel bs 0 (bytes/len bs)
 
 #[decreases(len - i)]
 has-da1-reply-at: Bytes -> Nat -> Nat -> Bool
@@ -413,8 +415,8 @@ scan-decrqm bs i len want-mode =
 -- | Parse a DECRQM reply (`CSI ? <mode>;<pm>$y`) for `mode` (e.g. `2026` for sync output).
 parse-decrqm-supported: Nat -> String -> Option Bool
 parse-decrqm-supported mode reply =
-  let bs = string-to-bytes reply in
-  scan-decrqm bs 0 (bytes-len bs) mode
+  let bs = to-bytes reply in
+  scan-decrqm bs 0 (bytes/len bs) mode
 
 #[decreases(len - i)]
 scan-kitty-kbd: Bytes -> Nat -> Nat -> Bool
@@ -431,14 +433,14 @@ scan-kitty-kbd bs i len =
 -- | Check whether a terminal replied to the Kitty keyboard query (`CSI ? <flags> u`).
 parse-kitty-kbd-reply: String -> Bool
 parse-kitty-kbd-reply reply =
-  let bs = string-to-bytes reply in
-  scan-kitty-kbd bs 0 (bytes-len bs)
+  let bs = to-bytes reply in
+  scan-kitty-kbd bs 0 (bytes/len bs)
 
 -- | Check whether a terminal replied `OK` to the Kitty graphics query (`APC G ...;OK ST`).
 parse-kitty-gfx-reply: String -> Bool
 parse-kitty-gfx-reply reply =
-  let bs = string-to-bytes reply in
-  bytes-contains-ci (string-to-bytes "\u{1b}_G") bs && bytes-contains-ci (string-to-bytes ";OK") bs
+  let bs = to-bytes reply in
+  bytes-contains-ci (to-bytes "\u{1b}_G") bs && bytes-contains-ci (to-bytes ";OK") bs
 
 -- | Merge ground-truth replies from active terminal probes (DA1, DECRQM 2026,
 -- Kitty keyboard, Kitty graphics, OSC 11) into environment-detected capabilities.
@@ -472,18 +474,18 @@ merge-probed-capabilities base reply =
 probe-read-loop: Nat -> String -> [IO] String
 probe-read-loop iters acc =
   if iters == 0 then acc
-  else if has-da1-reply-at (string-to-bytes acc) 0 (string-byte-length acc) then acc
+  else if has-da1-reply-at (to-bytes acc) 0 (byte-length acc) then acc
   else do
     ready <- term-poll-stdin 20
     case ready of
       False -> acc
       True -> do
         bs <- term-read-stdin 512
-        case bytes-len bs == 0 of
+        case bytes/len bs == 0 of
           True -> acc
           False ->
-            let chunk = case string-from-bytes bs of Some s -> s; None -> "" in
-            probe-read-loop (iters - 1) (string-concat acc chunk)
+            let chunk = case from-bytes bs of Some s -> s; None -> "" in
+            probe-read-loop (iters - 1) (string/concat acc chunk)
 
 -- | Actively probe the live TTY for ground-truth capabilities (Kitty graphics,
 -- Kitty keyboard, DECRQM 2026 sync output, OSC 11 background theme, and DA1 Sixel).
@@ -500,10 +502,10 @@ term-probe-capabilities = do
       let kitty-q = term-wrap-passthrough base "\u{1b}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\"
       let kbd-q = "\u{1b}[?u"
       let sync-q = "\u{1b}[?2026$p"
-      let bg-q = term-wrap-passthrough base (string-concat-all [osc, "11;?", bel])
+      let bg-q = term-wrap-passthrough base (concat-all [osc, "11;?", bel])
       let da1-q = "\u{1b}[c"
       raw <- term-enter-raw
-      _ <- term-write-str (string-concat-all [kitty-q, kbd-q, sync-q, bg-q, da1-q])
+      _ <- term-write-str (concat-all [kitty-q, kbd-q, sync-q, bg-q, da1-q])
       reply <- probe-read-loop 4 ""
       _ <- term-exit-raw raw
       merge-probed-capabilities base reply
@@ -528,8 +530,8 @@ parse-osc-hex-comp: Bytes -> Nat -> Nat -> Nat -> Nat -> Option (Nat, Nat)
 parse-osc-hex-comp bs i len acc digits =
   if i >= len || digits >= 4 then
     normalize-hex-comp acc digits i
-  else if i < bytes-len bs then
-    case hex-byte-val (bytes-get bs i) of
+  else if i < bytes/len bs then
+    case hex-byte-val (get bs i) of
       Some d -> parse-osc-hex-comp bs (i + 1) len (acc * 16 + d) (digits + 1)
       None -> normalize-hex-comp acc digits i
   else normalize-hex-comp acc digits i
@@ -546,11 +548,11 @@ normalize-hex-comp acc digits next-i =
 find-rgb-prefix: Bytes -> Nat -> Nat -> Option Nat
 find-rgb-prefix bs i len =
   if i + 4 > len then None
-  else if i + 3 < bytes-len bs
-          && bytes-get bs i == 114      -- 'r'
-          && bytes-get bs (i + 1) == 103 -- 'g'
-          && bytes-get bs (i + 2) == 98  -- 'b'
-          && bytes-get bs (i + 3) == 58  -- ':'
+  else if i + 3 < bytes/len bs
+          && get bs i == 114      -- 'r'
+          && get bs (i + 1) == 103 -- 'g'
+          && get bs (i + 2) == 98  -- 'b'
+          && get bs (i + 3) == 58  -- ':'
   then Some (i + 4)
   else find-rgb-prefix bs (i + 1) len
 
@@ -558,19 +560,19 @@ find-rgb-prefix bs i len =
 -- `"rgb:ff/fa/f0"` into 8-bit `(r, g, b)`.
 parse-osc11-rgb: String -> Option (Nat, Nat, Nat)
 parse-osc11-rgb reply =
-  let bs = string-to-bytes reply in
-  let len = bytes-len bs in
+  let bs = to-bytes reply in
+  let len = bytes/len bs in
   case find-rgb-prefix bs 0 len of
     None -> None
     Some start ->
       case parse-osc-hex-comp bs start len 0 0 of
         None -> None
         Some (r, after-r) ->
-          if after-r < len && after-r < bytes-len bs && bytes-get bs after-r == 47 then
+          if after-r < len && after-r < bytes/len bs && get bs after-r == 47 then
             case parse-osc-hex-comp bs (after-r + 1) len 0 0 of
               None -> None
               Some (g, after-g) ->
-                if after-g < len && after-g < bytes-len bs && bytes-get bs after-g == 47 then
+                if after-g < len && after-g < bytes/len bs && get bs after-g == 47 then
                   case parse-osc-hex-comp bs (after-g + 1) len 0 0 of
                     None -> None
                     Some (b, _after-b) -> Some (r, g, b)
@@ -580,16 +582,16 @@ parse-osc11-rgb reply =
 -- Parse last integer after `;` in `COLORFGBG` (e.g. `"15;0"` -> dark, `"0;15"` -> light).
 find-last-semi: Bytes -> Nat -> Nat -> Option Nat
 find-last-semi bs i best =
-  if i >= bytes-len bs then
+  if i >= bytes/len bs then
     if best == 999999 then None else Some best
-  else if bytes-get bs i == 59 then find-last-semi bs (i + 1) i
+  else if get bs i == 59 then find-last-semi bs (i + 1) i
   else find-last-semi bs (i + 1) best
 
 parse-bytes-nat: Bytes -> Nat -> Nat -> Nat -> Bool -> Option Nat
 parse-bytes-nat bs i len acc seen =
   if i >= len then (if seen then Some acc else None)
-  else if i < bytes-len bs then
-    let b = bytes-get bs i in
+  else if i < bytes/len bs then
+    let b = get bs i in
     if b >= 48 && b <= 57 then parse-bytes-nat bs (i + 1) len (acc * 10 + (b - 48)) True
     else if seen then Some acc else None
   else if seen then Some acc else None
@@ -599,10 +601,10 @@ theme-from-colorfgbg: Option String -> Option ColorTheme
 theme-from-colorfgbg opt = case opt of
   None -> None
   Some s ->
-    let bs = string-to-bytes s in
+    let bs = to-bytes s in
     case find-last-semi bs 0 999999 of
       None -> None
-      Some pos -> case parse-bytes-nat bs (pos + 1) (bytes-len bs) 0 False of
+      Some pos -> case parse-bytes-nat bs (pos + 1) (bytes/len bs) 0 False of
         None -> None
         Some bg ->
           -- Standard convention: 0..6 and 8 are dark; 7 and 9..15 are light
@@ -619,7 +621,7 @@ term-query-bg = do
   case not in-tty || not out-tty of
     True -> None
     False -> do
-      let raw-q = string-concat-all [osc, "11;?", bel]
+      let raw-q = concat-all [osc, "11;?", bel]
       tmux-env <- term-env "TMUX"
       sty-env <- term-env "STY"
       let q =
@@ -633,7 +635,7 @@ term-query-bg = do
         False -> None
         True -> do
           bs <- term-read-stdin 128
-          case string-from-bytes bs of
+          case from-bytes bs of
             Some reply -> parse-osc11-rgb reply
             None -> None
       _ <- term-exit-raw raw
@@ -663,8 +665,8 @@ term-size-default = TermSize { ts-width = 80, ts-height = 24 }
 
 parse-nat-str: String -> Option Nat
 parse-nat-str s =
-  let bs = string-to-bytes s in
-  parse-bytes-nat bs 0 (bytes-len bs) 0 False
+  let bs = to-bytes s in
+  parse-bytes-nat bs 0 (bytes/len bs) 0 False
 
 -- | Query terminal `(width, height)` in columns and rows.
 term-size: [IO] TermSize
@@ -764,7 +766,7 @@ term-write-bytes: Bytes -> [IO] Unit
 term-write-bytes b = os-write-bytes b
 
 term-write-str: String -> [IO] Unit
-term-write-str s = os-write-bytes (string-to-bytes s)
+term-write-str s = os-write-bytes (to-bytes s)
 
 term-poll-stdin: Nat -> [IO] Bool
 term-poll-stdin timeout-ms = do
@@ -780,7 +782,7 @@ term-read-events timeout-ms = do
   case ready of
     True -> do
       bs <- term-read-stdin 1024
-      if bytes-len bs == 0 then None else Some (parse-events bs)
+      if bytes/len bs == 0 then None else Some (parse-events bs)
     False -> Some Nil
 
 -- | Wait up to `timeout-ms` for either stdin input or an instant `SIGWINCH`.
@@ -792,10 +794,10 @@ term-wait-events watcher timeout-ms =
     PollWinch -> (True, Some Nil)
     PollStdin -> do
       bs <- term-read-stdin 1024
-      if bytes-len bs == 0 then (False, None) else (False, Some (parse-events bs))
+      if bytes/len bs == 0 then (False, None) else (False, Some (parse-events bs))
     PollBoth -> do
       bs <- term-read-stdin 1024
-      if bytes-len bs == 0 then (True, None) else (True, Some (parse-events bs))
+      if bytes/len bs == 0 then (True, None) else (True, Some (parse-events bs))
 
 -- | Streaming wait for stdin bytes or OS signals (`SIGWINCH`/`SIGTERM`/`SIGTSTP`/`SIGCONT`),
 -- feeding raw stdin chunks through `InputParser` so cross-chunk UTF-8, CSI/mouse sequences,
@@ -816,7 +818,7 @@ term-wait-stream w parser timeout-ms = case w of
     case mask == 1 || mask == 3 of
       True -> do
         bs <- term-read-stdin 4096
-        case bytes-len bs == 0 of
+        case bytes/len bs == 0 of
           True ->
             case input-parser-flush-esc parser of
               (evs, p1) ->

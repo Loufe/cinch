@@ -14,18 +14,21 @@
 --     copies (`bytes-load-le64-at` / `bytes-store-le64-at`, with 8-byte RLE
 --     splat for `offset == 1`) for matches.
 
+import data/string as string
+import data/bytes as bytes
+import data/list as list
 import algebra/arithmetic
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/bytes/build
 import data/bytes-builder
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/xx-hash
 
 export Lz4Error, Lz4InvalidMagic, Lz4UnsupportedVersion, Lz4HeaderChecksumMismatch
@@ -60,7 +63,7 @@ lz4-error-message e = case e of
   Lz4BlockChecksumMismatch -> "lz4: block XXH32 checksum mismatch"
   Lz4ContentChecksumMismatch -> "lz4: content XXH32 checksum mismatch"
   Lz4ContentSizeMismatch -> "lz4: decoded content size mismatch"
-  Lz4CorruptBlock msg -> string-concat "lz4: corrupt block: " msg
+  Lz4CorruptBlock msg -> string/concat "lz4: corrupt block: " msg
   Lz4Truncated -> "lz4: unexpected end of input"
   Lz4OutputLimitExceeded -> "lz4: decompressed output exceeds limit"
   Lz4InvalidOffset -> "lz4: invalid match offset"
@@ -111,31 +114,31 @@ lz4-default-options = Lz4FrameOptions {
 #[inline(always)]
 get-u8-safe: Bytes -> I64 -> U8
 get-u8-safe b i =
-  if 0 <= i && i < bytes-len-i64 b then bytes-get-u8-at b i else 0
+  if 0 <= i && i < len-i64 b then get-u8-at b i else 0
 
 #[inline(always)]
 set-u8-safe: Bytes -> I64 -> U8 -> Unit
 set-u8-safe b i v =
-  if 0 <= i && i < bytes-len-i64 b then bytes-set-u8-at b i v else ()
+  if 0 <= i && i < len-i64 b then set-u8-at b i v else ()
 
 #[inline(always)]
 load-le32-safe: Bytes -> I64 -> U32
 load-le32-safe b i =
-  let n = bytes-len b in
+  let n = bytes/len b in
   if 0 <= i && 4 <= n then
     let lim-n = n - 4 in
-    let lim = nat-to-i64 lim-n in
-    if i <= lim then bytes-load-le32-at b i else 0
+    let lim = to-i64 lim-n in
+    if i <= lim then load-le32-at b i else 0
   else 0
 
 #[inline(always)]
 load-le64-safe: Bytes -> I64 -> U64
 load-le64-safe b i =
-  let n = bytes-len b in
+  let n = bytes/len b in
   if 0 <= i && 8 <= n then
     let lim-n = n - 8 in
-    let lim = nat-to-i64 lim-n in
-    if i <= lim then bytes-load-le64-at b i else 0
+    let lim = to-i64 lim-n in
+    if i <= lim then load-le64-at b i else 0
   else 0
 
 #[inline(always)]
@@ -155,24 +158,24 @@ load-le16-safe b i =
 copy-range-i64: Bytes -> I64 -> Bytes -> I64 -> I64 -> Unit
 copy-range-i64 dst di src si cnt =
   if 0 <= di && 0 <= si && 0 <= cnt then
-    let din = nat-from-i64 di in
-    let sin = nat-from-i64 si in
-    let cn = nat-from-i64 cnt in
-    if din + cn <= bytes-len dst && sin + cn <= bytes-len src then
-      bytes-copy-range dst src din sin cn
+    let din = from-i64 di in
+    let sin = from-i64 si in
+    let cn = from-i64 cnt in
+    if din + cn <= bytes/len dst && sin + cn <= bytes/len src then
+      copy-range dst src din sin cn
     else ()
   else ()
 
 slice-i64: Bytes -> I64 -> I64 -> Bytes
 slice-i64 src pos len =
   if 0 <= len then
-    let b = bytes-new (nat-from-i64 len) in
+    let b = new (from-i64 len) in
     let _ = copy-range-i64 b 0 src pos len in b
-  else bytes-new 0
+  else new 0
 
 -- | Maximum worst-case raw LZ4 block compressed size for `n` bytes.
 lz4-compress-bound: Nat -> Nat
-lz4-compress-bound n = n + nat-div n 255 + 16
+lz4-compress-bound n = n + div n 255 + 16
 
 -- ---------------------------------------------------------------------------
 -- Fast LZ4 Block Compressor (16 KiB flat hash table + 64-bit word matching)
@@ -184,23 +187,23 @@ lz4-hash4 v =
   u32-to-i64 (wrapping-shr-u32 (wrapping-mul-u32 v 2654435761) 20)
 
 #[inline(always)]
-ht-load-u32: (bytes-len-i64 ht == 16384) => (ht: Bytes) -> I64 -> I64
+ht-load-u32: (len-i64 ht == 16384) => (ht: Bytes) -> I64 -> I64
 ht-load-u32 ht h =
   let off = bit-and-i64 (wrapping-shl-i64 h 2) 16380 in
-  if 0 <= off && off <= 16380 then u32-to-i64 (bytes-load-le32-at ht off) else 0
+  if 0 <= off && off <= 16380 then u32-to-i64 (load-le32-at ht off) else 0
 
 #[inline(always)]
-ht-store-u32: (bytes-len-i64 ht == 16384) => (ht: Bytes) -> I64 -> I64 -> Unit
+ht-store-u32: (len-i64 ht == 16384) => (ht: Bytes) -> I64 -> I64 -> Unit
 ht-store-u32 ht h val =
   let off = bit-and-i64 (wrapping-shl-i64 h 2) 16380 in
-  if 0 <= off && off <= 16380 then bytes-store-le32-at ht off (wrapping-i64-to-u32 val) else ()
+  if 0 <= off && off <= 16380 then store-le32-at ht off (wrapping-i64-to-u32 val) else ()
 
 -- | 64-bit word match-length extension (`bit-xor-u64` + `trailing-zeros-u64 >> 3`).
 #[diverges]
-match-len-fast: (lim8-n + 8 <= bytes-len src) => (src: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> I64 -> I64 -> I64 -> I64
+match-len-fast: (lim8-n + 8 <= bytes/len src) => (src: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> I64 -> I64 -> I64 -> I64
 match-len-fast src lim8-n lim8 p1 p2 match-limit acc =
   if 0 <= p1 && p1 <= lim8 && 0 <= p2 && p2 <= lim8 && le-i64 (wrapping-add-i64 p2 8) match-limit then
-    let diff = bit-xor-u64 (bytes-load-le64-at src p1) (bytes-load-le64-at src p2) in
+    let diff = bit-xor-u64 (load-le64-at src p1) (load-le64-at src p2) in
     if eq-u64 diff 0 then
       match-len-fast src lim8-n lim8 (wrapping-add-i64 p1 8) (wrapping-add-i64 p2 8) match-limit (wrapping-add-i64 acc 8)
     else
@@ -254,7 +257,7 @@ emit-sequence out op src anchor lit-len offset match-len =
   if ge-i64 ml-base 15 then write-extra-len out op4 (wrapping-sub-i64 ml-base 15) else op4
 
 #[diverges]
-lz4-fast-loop: (bytes-len-i64 ht == 16384, lim8-n + 8 <= bytes-len src) => (src: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> (ht: Bytes) -> Bytes -> I64 -> I64
+lz4-fast-loop: (len-i64 ht == 16384, lim8-n + 8 <= bytes/len src) => (src: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> (ht: Bytes) -> Bytes -> I64 -> I64
 lz4-fast-loop src lim8-n lim8 n mflimit match-limit accel anchor ip ht out op =
   if ge-i64 ip mflimit then
     emit-last-literals out op src anchor n
@@ -284,21 +287,21 @@ lz4-fast-loop src lim8-n lim8 n mflimit match-limit accel anchor ip ht out op =
 -- | Compress a raw LZ4 block with configurable acceleration (`1` = default).
 lz4-block-compress-accel: Nat -> Bytes -> Bytes
 lz4-block-compress-accel accel-nat src =
-  let n-nat = bytes-len src in
-  let n = bytes-len-i64 src in
+  let n-nat = bytes/len src in
+  let n = len-i64 src in
   let accel = (
-    case checked-nat-to-i64 accel-nat of
+    case checked-to-i64 accel-nat of
       Some a -> if lt-i64 a 1 then 1 else if gt-i64 a 65537 then 65537 else a
       None -> 1
   ) in
-  let out = bytes-new (lz4-compress-bound n-nat) in
+  let out = new (lz4-compress-bound n-nat) in
   let op-end = (
     if lt-i64 n 13 || n-nat < 8 then
       emit-last-literals out 0 src 0 n
     else
-      let ht = bytes-new 16384 in
+      let ht = new 16384 in
       let lim8-n = n-nat - 8 in
-      let lim8 = nat-to-i64 lim8-n in
+      let lim8 = to-i64 lim8-n in
       let _ = ht-store-u32 ht (lz4-hash4 (load-le32-safe src 0)) 1 in
       lz4-fast-loop src lim8-n lim8 n (wrapping-sub-i64 n 12) (wrapping-sub-i64 n 5) accel 0 1 ht out 0
   ) in
@@ -313,35 +316,35 @@ lz4-block-compress src = lz4-block-compress-accel 1 src
 -- ---------------------------------------------------------------------------
 
 #[inline(always)]
-hc-head-load: (bytes-len-i64 head == 32768) => (head: Bytes) -> I64 -> I64
+hc-head-load: (len-i64 head == 32768) => (head: Bytes) -> I64 -> I64
 hc-head-load head h =
   let off = bit-and-i64 (wrapping-shl-i64 h 2) 32764 in
-  if 0 <= off && off <= 32764 then u32-to-i64 (bytes-load-le32-at head off) else 0
+  if 0 <= off && off <= 32764 then u32-to-i64 (load-le32-at head off) else 0
 
 #[inline(always)]
-hc-head-store: (bytes-len-i64 head == 32768) => (head: Bytes) -> I64 -> I64 -> Unit
+hc-head-store: (len-i64 head == 32768) => (head: Bytes) -> I64 -> I64 -> Unit
 hc-head-store head h val =
   let off = bit-and-i64 (wrapping-shl-i64 h 2) 32764 in
-  if 0 <= off && off <= 32764 then bytes-store-le32-at head off (wrapping-i64-to-u32 val) else ()
+  if 0 <= off && off <= 32764 then store-le32-at head off (wrapping-i64-to-u32 val) else ()
 
 #[inline(always)]
-hc-prev-load: (bytes-len-i64 prev == 262144) => (prev: Bytes) -> I64 -> I64
+hc-prev-load: (len-i64 prev == 262144) => (prev: Bytes) -> I64 -> I64
 hc-prev-load prev pos =
   let off = bit-and-i64 (wrapping-shl-i64 (bit-and-i64 pos 65535) 2) 262140 in
-  if 0 <= off && off <= 262140 then u32-to-i64 (bytes-load-le32-at prev off) else 0
+  if 0 <= off && off <= 262140 then u32-to-i64 (load-le32-at prev off) else 0
 
 #[inline(always)]
-hc-prev-store: (bytes-len-i64 prev == 262144) => (prev: Bytes) -> I64 -> I64 -> Unit
+hc-prev-store: (len-i64 prev == 262144) => (prev: Bytes) -> I64 -> I64 -> Unit
 hc-prev-store prev pos delta =
   let off = bit-and-i64 (wrapping-shl-i64 (bit-and-i64 pos 65535) 2) 262140 in
-  if 0 <= off && off <= 262140 then bytes-store-le32-at prev off (wrapping-i64-to-u32 delta) else ()
+  if 0 <= off && off <= 262140 then store-le32-at prev off (wrapping-i64-to-u32 delta) else ()
 
 #[inline(always)]
 hc-hash4: U32 -> I64
 hc-hash4 v =
   u32-to-i64 (wrapping-shr-u32 (wrapping-mul-u32 v 2654435761) 19)
 
-hc-insert: (bytes-len-i64 head == 32768, bytes-len-i64 prev == 262144) => Bytes -> (head: Bytes) -> (prev: Bytes) -> I64 -> I64 -> I64
+hc-insert: (len-i64 head == 32768, len-i64 prev == 262144) => Bytes -> (head: Bytes) -> (prev: Bytes) -> I64 -> I64 -> I64
 hc-insert src head prev pos limit =
   if lt-i64 pos limit then
     let h = hc-hash4 (load-le32-safe src pos) in
@@ -358,7 +361,7 @@ hc-insert src head prev pos limit =
   else pos
 
 #[diverges]
-hc-find-best: (bytes-len-i64 prev == 262144, lim8-n + 8 <= bytes-len src) => (src: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> (prev: Bytes) -> I64 -> I64 -> U32 -> I64 -> I64 -> I64 -> I64 -> (I64, I64)
+hc-find-best: (len-i64 prev == 262144, lim8-n + 8 <= bytes/len src) => (src: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> (prev: Bytes) -> I64 -> I64 -> U32 -> I64 -> I64 -> I64 -> I64 -> (I64, I64)
 hc-find-best src lim8-n lim8 prev ip match-limit cur4 cand steps best-len best-off =
   if le-i64 steps 0 || lt-i64 cand 0 then (best-len, best-off)
   else
@@ -376,7 +379,7 @@ hc-find-best src lim8-n lim8 prev ip match-limit cur4 cand steps best-len best-o
       else hc-find-best src lim8-n lim8 prev ip match-limit cur4 (wrapping-sub-i64 cand delta) (wrapping-sub-i64 steps 1) nb-len nb-off
 
 #[diverges]
-hc-loop: (bytes-len-i64 head == 32768, bytes-len-i64 prev == 262144, lim8-n + 8 <= bytes-len src) => (src: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> (head: Bytes) -> (prev: Bytes) -> Bytes -> I64 -> I64
+hc-loop: (len-i64 head == 32768, len-i64 prev == 262144, lim8-n + 8 <= bytes/len src) => (src: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> (head: Bytes) -> (prev: Bytes) -> Bytes -> I64 -> I64
 hc-loop src lim8-n lim8 n mflimit match-limit max-steps anchor ip inserted head prev out op =
   if ge-i64 ip mflimit then
     emit-last-literals out op src anchor n
@@ -412,8 +415,8 @@ hc-loop src lim8-n lim8 n mflimit match-limit max-steps anchor ip inserted head 
 -- | High-compression LZ4-HC raw block compressor (`level` 3..12).
 lz4-block-compress-hc: Nat -> Bytes -> Bytes
 lz4-block-compress-hc level src =
-  let n-nat = bytes-len src in
-  let n = bytes-len-i64 src in
+  let n-nat = bytes/len src in
+  let n = len-i64 src in
   let steps = (
     if level <= 3 then 8
     else if level <= 5 then 16
@@ -421,15 +424,15 @@ lz4-block-compress-hc level src =
     else if level <= 9 then 64
     else 128
   ) in
-  let out = bytes-new (lz4-compress-bound n-nat) in
+  let out = new (lz4-compress-bound n-nat) in
   let op-end = (
     if lt-i64 n 13 || n-nat < 8 then
       emit-last-literals out 0 src 0 n
     else
-      let head = bytes-new 32768 in
-      let prev = bytes-new 262144 in
+      let head = new 32768 in
+      let prev = new 262144 in
       let lim8-n = n-nat - 8 in
-      let lim8 = nat-to-i64 lim8-n in
+      let lim8 = to-i64 lim8-n in
       hc-loop src lim8-n lim8 n (wrapping-sub-i64 n 12) (wrapping-sub-i64 n 5) steps 0 0 0 head prev out 0
   ) in
   slice-i64 out 0 op-end
@@ -438,19 +441,19 @@ lz4-block-compress-hc level src =
 -- Fast LZ4 Block Decompressor (supports 64 KiB prefix dictionary + 8-byte copies)
 -- ---------------------------------------------------------------------------
 
-copy-match-word-loop: (lim8-n + 8 <= bytes-len out) => (out: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> I64 -> I64 -> Unit
+copy-match-word-loop: (lim8-n + 8 <= bytes/len out) => (out: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> I64 -> I64 -> Unit
 copy-match-word-loop out lim8-n lim8 dst src rem =
   if ge-i64 rem 8 && 0 <= src && src <= lim8 && 0 <= dst && dst <= lim8 then
-    let w = bytes-load-le64-at out src in
-    let _ = bytes-store-le64-at out dst w in
+    let w = load-le64-at out src in
+    let _ = store-le64-at out dst w in
     copy-match-word-loop out lim8-n lim8 (wrapping-add-i64 dst 8) (wrapping-add-i64 src 8) (wrapping-sub-i64 rem 8)
   else
     copy-match-byte-loop out dst src rem
 
-copy-match-splat-loop: (lim8-n + 8 <= bytes-len out) => (out: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> U64 -> U8 -> I64 -> Unit
+copy-match-splat-loop: (lim8-n + 8 <= bytes/len out) => (out: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> U64 -> U8 -> I64 -> Unit
 copy-match-splat-loop out lim8-n lim8 dst w8 b rem =
   if ge-i64 rem 8 && 0 <= dst && dst <= lim8 then
-    let _ = bytes-store-le64-at out dst w8 in
+    let _ = store-le64-at out dst w8 in
     copy-match-splat-loop out lim8-n lim8 (wrapping-add-i64 dst 8) w8 b (wrapping-sub-i64 rem 8)
   else
     copy-match-splat-tail out dst b rem
@@ -473,10 +476,10 @@ copy-match-byte-loop out dst src rem =
 copy-match-fast: Bytes -> I64 -> I64 -> I64 -> Unit
 copy-match-fast out op offset len =
   let src = wrapping-sub-i64 op offset in
-  let on = bytes-len out in
+  let on = bytes/len out in
   if 8 <= on && ge-i64 len 8 then
     let lim8-n = on - 8 in
-    let lim8 = nat-to-i64 lim8-n in
+    let lim8 = to-i64 lim8-n in
     if eq-i64 offset 1 then
       let b = get-u8-safe out src in
       let w8 = wrapping-mul-u64 (u8-to-u64 b) 0x0101010101010101 in
@@ -536,22 +539,22 @@ lz4-decode-loop src ip in-end out op out-limit dict-base =
 -- | Decompress a raw LZ4 block with an optional prefix dictionary (last <= 64 KiB used).
 lz4-block-decompress-with-dict: Bytes -> Bytes -> Nat -> Result Lz4Error Bytes
 lz4-block-decompress-with-dict dict src max-out =
-  let dlen = bytes-len-i64 dict in
+  let dlen = len-i64 dict in
   let use-dict = if gt-i64 dlen 65536 then 65536 else dlen in
   let dstart = wrapping-sub-i64 dlen use-dict in
-  let use-dict-n = if 0 <= use-dict then (nat-from-i64 use-dict: Nat) else 0 in
-  let work = bytes-new (use-dict-n + max-out) in
+  let use-dict-n = if 0 <= use-dict then (from-i64 use-dict: Nat) else 0 in
+  let work = new (use-dict-n + max-out) in
   let _ = copy-range-i64 work 0 dict dstart use-dict in
-  let out-limit = bytes-len-i64 work in
-  case lz4-decode-loop src 0 (bytes-len-i64 src) work use-dict out-limit 0 of
+  let out-limit = len-i64 work in
+  case lz4-decode-loop src 0 (len-i64 src) work use-dict out-limit 0 of
     Err e -> Err e
     Ok end-op -> Ok (slice-i64 work use-dict (wrapping-sub-i64 end-op use-dict))
 
 -- | Decompress a raw LZ4 block into at most `max-out` bytes.
 lz4-block-decompress: Bytes -> Nat -> Result Lz4Error Bytes
 lz4-block-decompress src max-out =
-  let out = bytes-new max-out in
-  case lz4-decode-loop src 0 (bytes-len-i64 src) out 0 (bytes-len-i64 out) 0 of
+  let out = new max-out in
+  case lz4-decode-loop src 0 (len-i64 src) out 0 (len-i64 out) 0 of
     Err e -> Err e
     Ok end-op -> Ok (slice-i64 out 0 end-op)
 
@@ -691,7 +694,7 @@ encode-lz4-blocks bb opts src pos total =
       if opts.hc-level >= 3 then lz4-block-compress-hc opts.hc-level block
       else lz4-block-compress block
     ) in
-    let comp-len = bytes-len-i64 comp in
+    let comp-len = len-i64 comp in
     let bb-next = (
       if lt-i64 comp-len blen then
         let b1 = bb-push-u32-le bb (wrapping-i64-to-u32 comp-len) in
@@ -708,7 +711,7 @@ encode-lz4-blocks bb opts src pos total =
 -- | Compress `src` into an LZ4 Frame v1.6.4 with explicit `Lz4FrameOptions`.
 lz4-frame-compress-with: Lz4FrameOptions -> Bytes -> Bytes
 lz4-frame-compress-with opts src =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   let flg = lz4-pack-flg opts.block-independent opts.block-checksum opts.write-content-size opts.content-checksum in
   let bd = wrapping-shl-u8 (block-size-id opts.block-max-size) 4 in
   -- Build descriptor for header checksum
@@ -735,15 +738,15 @@ lz4-frame-compress src = lz4-frame-compress-with lz4-default-options src
 -- | Maintain last 64 KiB dictionary prefix for linked LZ4 blocks.
 update-dict-window: Bytes -> Bytes -> Bytes
 update-dict-window prev-dict block =
-  let blen = bytes-len-i64 block in
+  let blen = len-i64 block in
   if ge-i64 blen 65536 then slice-i64 block (wrapping-sub-i64 blen 65536) 65536
   else
     let comb = bytes-concat [prev-dict, block] in
-    let clen = bytes-len-i64 comb in
+    let clen = len-i64 comb in
     if gt-i64 clen 65536 then slice-i64 comb (wrapping-sub-i64 clen 65536) 65536 else comb
 
 #[diverges]
-decode-frame-blocks: Bytes -> I64 -> I64 -> Nat -> Bool -> Bool -> Nat -> Nat -> Bytes -> List Bytes -> Result Lz4Error (Bytes, I64)
+decode-frame-blocks: Bytes -> I64 -> I64 -> Nat -> Bool -> Bool -> Nat -> Nat -> Bytes -> list/List Bytes -> Result Lz4Error (Bytes, I64)
 decode-frame-blocks src pos total block-max indep has-bck max-out acc-len dict chunks =
   if gt-i64 (wrapping-add-i64 pos 4) total then Err Lz4Truncated
   else
@@ -767,7 +770,7 @@ decode-frame-blocks src pos total block-max indep has-bck max-out acc-len dict c
           let max-this = if block-max < rem-lim then block-max else rem-lim in
           let plain-res = (
             if is-uncomp then
-              if bytes-len block-bytes > rem-lim then Err Lz4OutputLimitExceeded
+              if bytes/len block-bytes > rem-lim then Err Lz4OutputLimitExceeded
               else Ok block-bytes
             else if indep then
               lz4-block-decompress block-bytes max-this
@@ -778,7 +781,7 @@ decode-frame-blocks src pos total block-max indep has-bck max-out acc-len dict c
             Err e -> Err e
             Ok plain ->
               let next-dict = if indep then dict else update-dict-window dict plain in
-              decode-frame-blocks src after-bck total block-max indep has-bck max-out (acc-len + bytes-len plain) next-dict (Cons plain chunks)
+              decode-frame-blocks src after-bck total block-max indep has-bck max-out (acc-len + bytes/len plain) next-dict (list/Cons plain chunks)
 
 decode-one-frame: Bytes -> I64 -> I64 -> Nat -> Result Lz4Error (Bytes, I64)
 decode-one-frame src pos total max-out =
@@ -792,7 +795,7 @@ decode-one-frame src pos total max-out =
         let sk-len = u32-to-i64 (load-le32-safe src (wrapping-add-i64 pos 4)) in
         let next-pos = wrapping-add-i64 (wrapping-add-i64 pos 8) sk-len in
         if gt-i64 next-pos total then Err Lz4Truncated
-        else Ok (bytes-new 0, next-pos)
+        else Ok (new 0, next-pos)
     else if ne-u32 magic lz4-frame-magic then Err Lz4InvalidMagic
     else if gt-i64 (wrapping-add-i64 pos 7) total then Err Lz4Truncated
     else
@@ -826,12 +829,12 @@ decode-one-frame src pos total max-out =
               if ne-u8 got-hc want-hc then Err Lz4HeaderChecksumMismatch
               else
                 let blocks-start = wrapping-add-i64 p3 1 in
-                case decode-frame-blocks src blocks-start total block-max indep has-bck max-out 0 (bytes-new 0) Nil of
+                case decode-frame-blocks src blocks-start total block-max indep has-bck max-out 0 (new 0) list/Nil of
                   Err e -> Err e
                   Ok (plain, after-blocks) ->
                     let size-ok = (case csize-opt of
                       None -> True
-                      Some want-sz -> eq-u64 (wrapping-i64-to-u64 (bytes-len-i64 plain)) want-sz) in
+                      Some want-sz -> eq-u64 (wrapping-i64-to-u64 (len-i64 plain)) want-sz) in
                     if not size-ok then Err Lz4ContentSizeMismatch
                     else if has-cck then
                       if gt-i64 (wrapping-add-i64 after-blocks 4) total then Err Lz4Truncated
@@ -840,7 +843,7 @@ decode-one-frame src pos total max-out =
                     else Ok (plain, after-blocks)
 
 #[diverges]
-decode-frames-loop: Bytes -> I64 -> I64 -> Nat -> Nat -> List Bytes -> Result Lz4Error Bytes
+decode-frames-loop: Bytes -> I64 -> I64 -> Nat -> Nat -> list/List Bytes -> Result Lz4Error Bytes
 decode-frames-loop src pos total max-out acc-len frames =
   if ge-i64 pos total then Ok (bytes-concat (reverse frames))
   else
@@ -848,15 +851,15 @@ decode-frames-loop src pos total max-out acc-len frames =
     case decode-one-frame src pos total rem-lim of
       Err e -> Err e
       Ok (plain, next-pos) ->
-        decode-frames-loop src next-pos total max-out (acc-len + bytes-len plain) (Cons plain frames)
+        decode-frames-loop src next-pos total max-out (acc-len + bytes/len plain) (list/Cons plain frames)
 
 -- | Decompress an LZ4 Frame stream (including concatenated and skippable frames)
 -- with an output size limit.
 lz4-frame-decompress-limit: Nat -> Bytes -> Result Lz4Error Bytes
 lz4-frame-decompress-limit max-out src =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if eq-i64 n 0 then Err Lz4Truncated
-  else decode-frames-loop src 0 n max-out 0 Nil
+  else decode-frames-loop src 0 n max-out 0 list/Nil
 
 -- | Decompress an LZ4 Frame stream (default 256 MiB limit).
 lz4-frame-decompress: Bytes -> Result Lz4Error Bytes

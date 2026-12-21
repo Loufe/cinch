@@ -11,10 +11,10 @@ import algebra/semigroup
 import data/bytes
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import prim/sys
 
 export ByteReader, ByteWriter, StreamError (..)
@@ -55,7 +55,7 @@ data WriterChain
 -- | Named stream failures. Short operations carry their actual progress.
 data StreamError
   -- | A borrowed operating-system descriptor reported a named system error.
-  | StreamSystemError: SysError -> StreamError
+  | StreamSystemError: Error -> StreamError
   -- | Input ended before the requested minimum; carries required and received counts.
   | StreamUnexpectedEnd: U64 -> U64 -> StreamError
   -- | A sink stopped accepting bytes; carries expected and accepted counts.
@@ -71,7 +71,7 @@ data StreamError
 
 -- | Byte buffer length as an unsigned 64-bit word.
 bytes-len-u64: Bytes -> U64
-bytes-len-u64 b = wrapping-i64-to-u64 (bytes-len-i64 b)
+bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
 
 -- | Wrap a custom effectful reader. stream-read validates its result length.
 stream-reader: (U64 -> [IO] (Result StreamError Bytes, ByteReader)) -> ByteReader
@@ -104,14 +104,14 @@ stream-read-positive reader n = case reader of
 -- successful positive read means EOF. A zero request leaves the reader alone.
 stream-read: ByteReader -> U64 -> [IO] (Result StreamError Bytes, ByteReader)
 stream-read reader n =
-  if eq-u64 n 0 then (Ok (bytes-new 0), reader)
+  if eq-u64 n 0 then (Ok (new 0), reader)
   else stream-read-positive reader n
 
 -- | Copy an entire buffer into fresh storage with a single bulk copy.
 snap-bytes: Bytes -> Bytes
 snap-bytes input =
-  let out = bytes-new (bytes-len input) in
-  let copied = bytes-copy-range out input 0 0 (bytes-len input) in
+  let out = new (len input) in
+  let copied = copy-range out input 0 0 (len input) in
   out
 
 -- | Snapshot a byte buffer and start reading at its beginning.
@@ -120,7 +120,7 @@ reader-from-bytes b = memory-reader (snap-bytes b) 0
 
 -- | Read UTF-8 bytes of text, starting at its beginning.
 reader-from-string: String -> ByteReader
-reader-from-string text = memory-reader (string-to-bytes text) 0
+reader-from-string text = memory-reader (to-bytes text) 0
 
 -- | Build a memory-source continuation whose cursor stays within the buffer.
 #[diverges]
@@ -132,22 +132,22 @@ memory-reader b pos = ReaderStep (\n -> memory-read b pos n)
 memory-read: Bytes -> Nat -> U64 -> [IO] (Result StreamError Bytes, ByteReader)
 memory-read b pos n = case checked-u64-to-i64 n of
   None ->
-    if pos < bytes-len b then memory-span b pos (bytes-len b - pos)
-    else (Ok (bytes-new 0), memory-reader b pos)
+    if pos < len b then memory-span b pos (len b - pos)
+    else (Ok (new 0), memory-reader b pos)
   Some n64 ->
     if 0 <= n64 then
-      let n-nat = nat-from-i64 n64 in
-      if pos + n-nat <= bytes-len b then memory-span b pos n-nat
-      else if pos < bytes-len b then memory-span b pos (bytes-len b - pos)
-      else (Ok (bytes-new 0), memory-reader b pos)
-    else (Ok (bytes-new 0), memory-reader b pos)
+      let n-nat = from-i64 n64 in
+      if pos + n-nat <= len b then memory-span b pos n-nat
+      else if pos < len b then memory-span b pos (len b - pos)
+      else (Ok (new 0), memory-reader b pos)
+    else (Ok (new 0), memory-reader b pos)
 
 -- | Copy a proved source range and retain the exact advanced cursor.
 #[diverges]
-memory-span: (pos + count <= bytes-len b) => (b: Bytes) -> (pos: Nat) -> (count: Nat) -> [IO] (Result StreamError Bytes, ByteReader)
+memory-span: (pos + count <= len b) => (b: Bytes) -> (pos: Nat) -> (count: Nat) -> [IO] (Result StreamError Bytes, ByteReader)
 memory-span b pos count =
-  let out = bytes-new count in
-  let copied = bytes-copy-range out b 0 pos count in
+  let out = new count in
+  let copied = copy-range out b 0 pos count in
   (Ok out, memory-reader b (pos + count))
 
 -- | Borrow a descriptor at its current position. Reads advance its OS cursor;
@@ -161,19 +161,19 @@ reader-from-fd fd = ReaderStep (\n -> descriptor-read fd n)
 descriptor-read: I64 -> U64 -> [IO] (Result StreamError Bytes, ByteReader)
 descriptor-read fd n =
   let count = bounded-chunk n in
-  let count-u64 = wrapping-i64-to-u64 (nat-to-i64 count) in
-  let out = bytes-new count in
-  case sys-read fd out 0 (nat-to-i64 count) of
+  let count-u64 = wrapping-i64-to-u64 (to-i64 count) in
+  let out = new count in
+  case read fd out 0 (to-i64 count) of
     Err e -> (Err (StreamSystemError e), reader-from-fd fd)
     Ok actual ->
       if actual < 0 then (Err (StreamInvalidCount count-u64 0), reader-from-fd fd)
       else
-        let got = nat-from-i64 actual in
+        let got = from-i64 actual in
         if got > count then (Err (StreamInvalidCount count-u64 (wrapping-i64-to-u64 actual)), reader-from-fd fd)
         else if got == count then (Ok out, reader-from-fd fd)
         else
-          let trimmed = bytes-new got in
-          let copied = bytes-copy-range trimmed out 0 0 got in
+          let trimmed = new got in
+          let copied = copy-range trimmed out 0 0 got in
           (Ok trimmed, reader-from-fd fd)
 
 -- | Expose at most limit more bytes without reading beyond that limit.
@@ -185,7 +185,7 @@ reader-limit limit source = ReaderStep (\n -> limited-read limit source n)
 #[diverges]
 limited-read: U64 -> ByteReader -> U64 -> [IO] (Result StreamError Bytes, ByteReader)
 limited-read limit source n =
-  if eq-u64 limit 0 then (Ok (bytes-new 0), reader-limit 0 source)
+  if eq-u64 limit 0 then (Ok (new 0), reader-limit 0 source)
   else case stream-read source (if lt-u64 n limit then n else limit) of
     (Err e, next) -> (Err e, reader-limit limit next)
     (Ok b, next) ->
@@ -202,7 +202,7 @@ reader-concat sources = ReaderStep (\n -> concatenated-read sources n)
 #[diverges]
 concatenated-read: List ByteReader -> U64 -> [IO] (Result StreamError Bytes, ByteReader)
 concatenated-read sources n = case sources of
-  Nil -> (Ok (bytes-new 0), reader-concat Nil)
+  Nil -> (Ok (new 0), reader-concat Nil)
   Cons source rest -> case stream-read source n of
     (Err e, next) -> (Err e, reader-concat (Cons next rest))
     (Ok b, next) ->
@@ -227,8 +227,8 @@ writer-from-fd fd = WriterStep (\b -> descriptor-write fd b)
 descriptor-write: I64 -> Bytes -> [IO] (Result StreamError U64, ByteWriter)
 descriptor-write fd b =
   let count = bounded-chunk (bytes-len-u64 b) in
-  let count-u64 = wrapping-i64-to-u64 (nat-to-i64 count) in
-  case sys-write fd b 0 (nat-to-i64 count) of
+  let count-u64 = wrapping-i64-to-u64 (to-i64 count) in
+  case write fd b 0 (to-i64 count) of
     Err e -> (Err (StreamSystemError e), writer-from-fd fd)
     Ok actual ->
       if actual < 0 then (Err (StreamInvalidCount count-u64 0), writer-from-fd fd)
@@ -240,7 +240,7 @@ bounded-chunk n = case checked-u64-to-i64 n of
   None -> 1048576
   Some n64 ->
     if n64 > 1048576 then 1048576
-    else if 0 <= n64 then nat-from-i64 n64
+    else if 0 <= n64 then from-i64 n64
     else 0
 
 -- | Attempt one write and return the advanced sink. Empty input does not invoke
@@ -271,28 +271,28 @@ writer-bytes sink = case sink of
 -- | Allocate the exact aggregate size and copy each chunk once.
 join-chunks: U64 -> List Bytes -> Bytes
 join-chunks total chunks = case checked-u64-to-i64 total of
-  None -> bytes-new 0
+  None -> new 0
   Some t64 ->
     if 0 <= t64 then
-      let out = bytes-new (nat-from-i64 t64) in
+      let out = new (from-i64 t64) in
       let copied = copy-chunks out 0 chunks in
       out
-    else bytes-new 0
+    else new 0
 
 -- | Copy validated chunk ranges; the defensive guard protects custom callers.
 copy-chunks: Bytes -> U64 -> List Bytes -> Unit
 copy-chunks out pos chunks = case chunks of
   Nil -> ()
   Cons b rest ->
-    let blen-i64 = bytes-len-i64 b in
-    let blen-nat = nat-from-i64 blen-i64 in
+    let blen-i64 = len-i64 b in
+    let blen-nat = from-i64 blen-i64 in
     case checked-u64-to-i64 pos of
       None -> ()
       Some pos64 ->
         if 0 <= pos64 then
-          let pos-nat = nat-from-i64 pos64 in
-          if pos-nat + blen-nat <= bytes-len out then
-            let copied = bytes-copy-range out b pos-nat 0 blen-nat in
+          let pos-nat = from-i64 pos64 in
+          if pos-nat + blen-nat <= len out then
+            let copied = copy-range out b pos-nat 0 blen-nat in
             let next-pos = wrapping-add-u64 pos (wrapping-i64-to-u64 blen-i64) in
             copy-chunks out next-pos rest
           else ()
@@ -310,15 +310,15 @@ write-window-copy: Bytes -> U64 -> U64 -> Bytes
 write-window-copy input at size = case (checked-u64-to-i64 at, checked-u64-to-i64 size) of
   (Some at64, Some sz64) ->
     if 0 <= at64 && 0 <= sz64 then
-      let at-nat = nat-from-i64 at64 in
-      let sz-nat = nat-from-i64 sz64 in
-      if at-nat + sz-nat <= bytes-len input then
-        let out = bytes-new sz-nat in
-        let copied = bytes-copy-range out input 0 at-nat sz-nat in
+      let at-nat = from-i64 at64 in
+      let sz-nat = from-i64 sz64 in
+      if at-nat + sz-nat <= len input then
+        let out = new sz-nat in
+        let copied = copy-range out input 0 at-nat sz-nat in
         out
-      else bytes-new 0
-    else bytes-new 0
-  _ -> bytes-new 0
+      else new 0
+    else new 0
+  _ -> new 0
 
 -- | Bound a positive write window without changing the number acknowledged by its sink.
 write-window-limit: U64 -> U64
@@ -369,7 +369,7 @@ write-windows sink backing total sent at window =
 
 -- | Encode text as UTF-8 and completely write the resulting bytes.
 stream-write-string: ByteWriter -> String -> [IO] (Result StreamError U64, ByteWriter)
-stream-write-string sink text = stream-write-all sink (string-to-bytes text)
+stream-write-string sink text = stream-write-all sink (to-bytes text)
 
 -- | Broadcast each chunk in list order. Empty lists accept and discard it.
 -- An error stops before subsequent sinks, retaining already advanced sinks.

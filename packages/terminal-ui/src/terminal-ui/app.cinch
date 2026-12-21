@@ -14,17 +14,19 @@
 --   * Optional OSC 11 dark/light background detection (`config-detect-bg`) and
 --     Kitty keyboard protocol (`config-kitty-keyboard`)
 
+import data/nat as nat
+import data/string as string
 import algebra/arithmetic
 import data/bool
 import data/bytes
-import data/int
+import data/int hiding (rem)
 import data/list
 import data/machine
-import data/nat
-import data/option
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
 import data/path
-import data/result
-import data/string
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/clock (clock-monotonic-ns)
 import effect/fs (FsError, NotFound, PermissionDenied, AlreadyExists, NotADirectory, IsADirectory, InvalidName, IoError, fs-read)
 import effect/process (ProcessError, ProcessNotFound, ProcessPermissionDenied, ProcessInvalidArgument, ProcessIoError, command, process-run)
@@ -622,7 +624,7 @@ rt-push-msg m st = RuntimeState
 
 now-ms: [IO] Nat
 now-ms = case checked-u64-to-i64 (div-u64 (clock-monotonic-ns) 1000000) of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then nat/from-i64 i else 0
   None -> 0
 
 append-list: forall a. List a -> List a -> List a
@@ -652,16 +654,16 @@ run-shell-io prog args =
   case process-run (command (path-from-string prog) args) "" of
     Err e -> Err (format-proc-err e)
     Ok (code, bs) ->
-      let txt = case string-from-bytes bs of
+      let txt = case from-bytes bs of
             Some s -> s
             None -> ""
-      in Ok (int-from-i64 (wrapping-u64-to-i64 code), txt)
+      in Ok (from-i64 (wrapping-u64-to-i64 code), txt)
 
 run-read-file-io: String -> [IO] Result String String
 run-read-file-io path =
   case fs-read (path-from-string path) of
     Err e -> Err (format-fs-err e)
-    Ok bs -> case string-from-bytes bs of
+    Ok bs -> case from-bytes bs of
       Some s -> Ok s
       None -> Err "invalid UTF-8"
 
@@ -670,14 +672,14 @@ default-request-handler tag payload =
   if tag == "env" then
     case term-env payload of
       Some v -> Ok v
-      None -> Err (string-concat "unset env var: " payload)
+      None -> Err (string/concat "unset env var: " payload)
   else if tag == "fs-read" then
     run-read-file-io payload
   else if tag == "sh" then
     case run-shell-io "/bin/sh" ["-c", payload] of
       Err e -> Err e
       Ok (_code, out) -> Ok out
-  else Err (string-concat "unhandled request tag: " tag)
+  else Err (string/concat "unhandled request tag: " tag)
 
 -- Physical terminal rows occupied by one ANSI-styled logical line at terminal `width`.
 -- Matches VT100/xterm deferred-wrap (`xenl`): width == w fits on 1 row, w + 1 wraps to 2 rows.
@@ -715,19 +717,19 @@ inline-erase-seq st =
   if st.rs-inline-lines == 0 then ""
   else
     let rewind = if st.rs-inline-cursor-row > 0 then cursor-up st.rs-inline-cursor-row else "" in
-    string-concat-all [rewind, "\u{d}", clear-screen-below]
+    concat-all [rewind, "\u{d}", clear-screen-below]
 
 -- Format one or more scrollback lines for raw-mode primary screen emission
 -- (normalizes embedded newlines to `\r\n` and resets SGR at every line boundary).
 format-scroll-one: String -> String
 format-scroll-one line =
   let parts = split-lines line in
-  let sep = string-concat sgr-reset "\u{d}\n" in
-  string-concat (string-join parts sep) sep
+  let sep = string/concat sgr-reset "\u{d}\n" in
+  string/concat (join parts sep) sep
 
 format-scroll-loop: List String -> List String -> String
 format-scroll-loop ls acc = case ls of
-  Nil -> string-concat-all (reverse acc)
+  Nil -> concat-all (reverse acc)
   Cons l rest -> format-scroll-loop rest (Cons (format-scroll-one l) acc)
 
 format-scroll-lines: List String -> String
@@ -749,7 +751,7 @@ mouse-disable-seq cfg =
 -- Mouse capture is mode-scoped: active in fullscreen framebuffer mode (`use-alt == True`),
 -- off in inline scrolling mode so native scrollback wheel & click-drag text selection work.
 term-enter-seq: ProgramConfig -> Bool -> String
-term-enter-seq cfg use-alt = string-concat-all
+term-enter-seq cfg use-alt = concat-all
   [ if use-alt then alt-screen-enter else ""
   , if cfg.pc-hide-cursor then cursor-hide else ""
   , if use-alt then mouse-enable-seq cfg else ""
@@ -761,7 +763,7 @@ term-enter-seq cfg use-alt = string-concat-all
   ]
 
 term-leave-seq: ProgramConfig -> Bool -> Bool -> String
-term-leave-seq cfg use-alt final-newline = string-concat-all
+term-leave-seq cfg use-alt final-newline = concat-all
   [ sgr-reset
   , if cfg.pc-kitty-keyboard || cfg.pc-kitty-events then kitty-keyboard-pop else ""
   , if cfg.pc-focus-reporting then focus-reporting-disable else ""
@@ -778,11 +780,11 @@ term-teardown-final: forall model msg. ProgramConfig -> RuntimeState model msg -
 term-teardown-final cfg st =
   if st.rs-alt-screen then
     let flushed = format-scroll-lines st.rs-pending-scroll in
-    term-write-str (string-concat (term-leave-seq cfg True False) flushed)
+    term-write-str (string/concat (term-leave-seq cfg True False) flushed)
   else if cfg.pc-clear-on-exit then
     let erase = inline-erase-seq st in
     let leave = term-leave-seq cfg False False in
-    term-write-str (string-concat erase leave)
+    term-write-str (string/concat erase leave)
   else
     let below = if st.rs-inline-lines > 0 then
                   let last-row = saturating-sub st.rs-inline-lines 1 in
@@ -790,7 +792,7 @@ term-teardown-final cfg st =
                 else ""
     in
     let leave = term-leave-seq cfg False (st.rs-inline-lines > 0) in
-    term-write-str (string-concat below leave)
+    term-write-str (string/concat below leave)
 
 -- Atomically transition from inline scrolling mode into the fullscreen 2D framebuffer.
 -- Erases inline chrome on the primary screen BEFORE switching buffers, then enters
@@ -815,7 +817,7 @@ enter-framebuffer st =
     let se = if st.rs-caps.tc-sync-output then sync-output-end else ""
     let erase = inline-erase-seq st
     let hide = if st.rs-cfg.pc-hide-cursor then cursor-hide else ""
-    let seq = string-concat-all
+    let seq = concat-all
           [ sb, erase, sgr-reset, alt-screen-enter
           , mouse-enable-seq st.rs-cfg
           , cursor-home, clear-screen, hide, se
@@ -843,7 +845,7 @@ exit-framebuffer st =
     let se = if st.rs-caps.tc-sync-output then sync-output-end else ""
     let cur = if st.rs-cfg.pc-hide-cursor then cursor-hide else cursor-show
     let flushed = format-scroll-lines st.rs-pending-scroll
-    let seq = string-concat-all
+    let seq = concat-all
           [ sb, sgr-reset
           , mouse-disable-seq st.rs-cfg
           , cursor-shape CursorBlock, cur
@@ -885,7 +887,7 @@ commit-scroll-lines ls st = case ls of
       let se = if st.rs-caps.tc-sync-output then sync-output-end else ""
       let erase = inline-erase-seq st
       let payload = format-scroll-lines ls
-      _ <- term-write-str (string-concat-all [sb, erase, payload, se])
+      _ <- term-write-str (concat-all [sb, erase, payload, se])
       RuntimeState
         { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
         , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
@@ -901,7 +903,7 @@ commit-scroll-lines ls st = case ls of
 run-exec-foreground: forall model msg. String -> List String -> (Int -> msg) -> RuntimeState model msg -> [IO] RuntimeState model msg
 run-exec-foreground prog args on-done st = do
   let pre-erase = if st.rs-alt-screen then "" else inline-erase-seq st
-  _ <- term-write-str (string-concat pre-erase (term-leave-seq st.rs-cfg st.rs-alt-screen False))
+  _ <- term-write-str (string/concat pre-erase (term-leave-seq st.rs-cfg st.rs-alt-screen False))
   _ <- term-exit-raw st.rs-raw
   -- Release signal watcher before spawning child so vim/less/etc. get normal signals.
   _ <- term-unwatch-winch st.rs-winch
@@ -926,7 +928,7 @@ run-exec-foreground prog args on-done st = do
 run-suspend-self: forall model msg. App model msg -> RuntimeState model msg -> [IO] RuntimeState model msg
 run-suspend-self app st = do
   let pre-erase = if st.rs-alt-screen then "" else inline-erase-seq st
-  _ <- term-write-str (string-concat pre-erase (term-leave-seq st.rs-cfg st.rs-alt-screen False))
+  _ <- term-write-str (string/concat pre-erase (term-leave-seq st.rs-cfg st.rs-alt-screen False))
   _ <- term-exit-raw st.rs-raw
   _ <- term-unwatch-winch st.rs-winch
   _ <- term-suspend-self
@@ -978,7 +980,7 @@ exec-cmd app cmd cur-ms st = case cmd of
   CmdToggleAltScreen ->
     if st.rs-alt-screen then exit-framebuffer st else enter-framebuffer st
   CmdClearScreen -> do
-    _ <- term-write-str (string-concat cursor-home clear-screen)
+    _ <- term-write-str (string/concat cursor-home clear-screen)
     RuntimeState
       { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
       , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
@@ -1089,7 +1091,7 @@ dispatch-events app evs st = case evs of
 
 render-cursor-seq: Bool -> Option CursorSpec -> String
 render-cursor-seq hide-when-none cur = case cur of
-  Some cs -> string-concat-all [cursor-to cs.cs-x cs.cs-y, cursor-shape cs.cs-shape, cursor-show]
+  Some cs -> concat-all [cursor-to cs.cs-x cs.cs-y, cursor-shape cs.cs-shape, cursor-show]
   None -> if hide-when-none then cursor-hide else ""
 
 -- Render one frame to stdout (diffed buffer in alt-screen, in-place rewrite in inline mode),
@@ -1104,7 +1106,7 @@ render-frame app st =
           let buf = view-to-buffer st.rs-size.ts-width st.rs-size.ts-height base-vw
           let diff = buf-diff-ansi-caps st.rs-profile st.rs-theme st.rs-caps.tc-sync-output st.rs-caps.tc-hyperlinks st.rs-caps.tc-styled-underline st.rs-prev-buf buf
           let cur-seq = render-cursor-seq st.rs-cfg.pc-hide-cursor cur-opt
-          _ <- term-write-str (string-concat diff cur-seq)
+          _ <- term-write-str (string/concat diff cur-seq)
           RuntimeState
             { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
             , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
@@ -1124,18 +1126,18 @@ render-frame app st =
                 ViewWithCursor _ _ -> ""
           in
           let lines = split-lines rendered in
-          let n-lines = list-length lines in
+          let n-lines = length-nat lines in
           let total-rows = lines-visual-rows st.rs-size.ts-width lines in
           let bottom-row = saturating-sub total-rows 1 in
           let max-vis = if st.rs-size.ts-height > 0 then saturating-sub st.rs-size.ts-height 1 else bottom-row in
           let erase = inline-erase-seq st in
-          let body = string-join lines "\u{d}\n" in
+          let body = join lines "\u{d}\n" in
           let sb = if st.rs-caps.tc-sync-output then sync-output-begin else "" in
           let se = if st.rs-caps.tc-sync-output then sync-output-end else "" in
           case cur-opt of
             None -> do
               let hide-seq = if st.rs-cfg.pc-hide-cursor then cursor-hide else ""
-              let frame = string-concat-all [sb, erase, body, sgr-reset, hide-seq, se]
+              let frame = concat-all [sb, erase, body, sgr-reset, hide-seq, se]
               _ <- term-write-str frame
               let cur-row = if bottom-row > max-vis then max-vis else bottom-row
               RuntimeState
@@ -1154,8 +1156,8 @@ render-frame app st =
               let raw-vrow = logical-to-visual-row st.rs-size.ts-width lines target-logical
               let clamped-vrow = if raw-vrow > bottom-row then bottom-row else raw-vrow
               let up-n = saturating-sub bottom-row clamped-vrow
-              let cur-move = string-concat-all [cursor-up up-n, "\u{d}", cursor-forward cs.cs-x, cursor-shape cs.cs-shape, cursor-show]
-              let frame = string-concat-all [sb, erase, body, sgr-reset, cur-move, se]
+              let cur-move = concat-all [cursor-up up-n, "\u{d}", cursor-forward cs.cs-x, cursor-shape cs.cs-shape, cursor-show]
+              let frame = concat-all [sb, erase, body, sgr-reset, cur-move, se]
               _ <- term-write-str frame
               let cur-row = if clamped-vrow > max-vis then max-vis else clamped-vrow
               RuntimeState

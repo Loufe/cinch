@@ -1,17 +1,20 @@
 -- Native wire-level exercise of the shipped shared connection/routing code.
 -- The two loopback endpoints model broker advertisements, not a remote proof.
 
+import kafka as kafka
+import data/list as list
+import data/string as string
 import data/bool
-import data/bytes
+import data/bytes hiding (get-u8)
 import data/core
 import data/bytes/build
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/mutable/var
-import data/option
-import data/result
-import data/string
-import kafka
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import kafka hiding (MockPartitionLog, MockTopicState, MockGroupState, MockFault, MockClusterState, MockCluster, mock-cluster-state-new, mock-cluster-add-topic, mock-cluster-inject-fault, mock-cluster-clear-faults, mock-cluster-new, mock-cluster-transport, mock-cluster-read-state, mock-cluster-modify-state, mock-handle-frame, mock-cluster-drop-produce-acks, mock-cluster-drop-end-txn-acks, mock-cluster-set-topic-config, mock-cluster-relocate-broker)
 import kafka/client/mock/cluster
 import kafka/protocol/api-versions
 import kafka/protocol/primitives
@@ -23,13 +26,13 @@ import kafka/protocol/generated/metadata-response as MResp
 import kafka/protocol/generated/find-coordinator-response as FcResp
 
 data RoutingFixture (r: Region) = {
-  cluster: MockCluster r,
+  cluster: kafka/MockCluster r,
   moved: Var r Bool,
   coordinator: Var r I32,
   expected-producer: Var r I32,
   disconnect: Var r Bool,
   connects: Var r I32,
-  trace: Var r (List (I16, I32)),
+  trace: Var r (list/List (I16, I32)),
   stale-leaders: Var r I32,
   stale-coordinators: Var r I32,
   retry-body: Var r (Option Bytes),
@@ -38,7 +41,7 @@ data RoutingFixture (r: Region) = {
 }
 println: String -> [IO] Unit
 println message = do
-  _ <- ioWrite (string-to-bytes (string-concat message "\n"))
+  _ <- ioWrite (to-bytes (string/concat message "\n"))
   ()
 
 and-then: forall e a b. Result KafkaError a -> (a -> [..e] Result KafkaError b) -> [..e] Result KafkaError b
@@ -47,10 +50,10 @@ and-then result next = case result of Err e -> Err e; Ok value -> next value
 ensure: Bool -> String -> Result KafkaError Unit
 ensure condition message = if condition then Ok () else Err (mk-kafka-error UnknownError message)
 
-seen: I16 -> I32 -> List (I16, I32) -> Bool
+seen: I16 -> I32 -> list/List (I16, I32) -> Bool
 seen api port events = case events of
-  Nil -> False
-  Cons (key, endpoint) rest -> (eq-i16 api key && eq-i32 port endpoint) || seen api port rest
+  list/Nil -> False
+  list/Cons (key, endpoint) rest -> (eq-i16 api key && eq-i32 port endpoint) || seen api port rest
 
 metadata-partition: I32 -> I32 -> MResp/MetadataResponsePartition
 metadata-partition partition leader = MResp/MetadataResponsePartition {
@@ -92,7 +95,7 @@ wrap-response msg-meta version correlation encoded = case encoded of
 
 decode-request: Bytes -> Result KafkaError (MessageMeta, ReqHdr/RequestHeader, Bytes)
 decode-request framed =
-  let end = bytes-len-i64 framed in
+  let end = len-i64 framed in
   case get-i16-be framed 4 end of
     Err e -> Err (mk-kafka-error NetworkError (wire-error-message e))
     Ok (key, offset) -> case get-i16-be framed offset end of
@@ -107,8 +110,8 @@ decode-request framed =
 
 delegate: forall (r: Region). RoutingFixture r -> Bytes -> [Mut r] Result KafkaError Bytes
 delegate fixture frame = do
-  state <- mock-cluster-read-state fixture.cluster
-  case mock-handle-frame state frame of
+  state <- kafka/mock-cluster-read-state fixture.cluster
+  case kafka/mock-handle-frame state frame of
     (next, response) -> do
       _ <- mock-cluster-modify-state fixture.cluster (\_ -> next)
       response
@@ -119,7 +122,7 @@ route-frame fixture address frame = case decode-request frame of
   Ok (msg-meta, header, body) -> do
     let api = header.request-api-key
     prev-trace <- var-read fixture.trace
-    _ <- var-write fixture.trace (Cons (api, address.port) prev-trace)
+    _ <- var-write fixture.trace (list/Cons (api, address.port) prev-trace)
     if eq-i16 api 3 then
         wrap-response msg-meta header.request-api-version header.correlation-id (MResp/encode-metadata-response header.request-api-version (metadata-response (var-read fixture.moved)))
       else if eq-i16 api 10 then
@@ -138,7 +141,7 @@ route-frame fixture address frame = case decode-request frame of
           _ <- case var-read fixture.retry-body of
             None -> ()
             Some previous -> do
-              _ <- var-write fixture.immutable-retry (eq-i64 (bytes-compare previous body) 0)
+              _ <- var-write fixture.immutable-retry (eq-i64 (compare previous body) 0)
               var-write fixture.retry-body None
           delegate fixture frame
       else if eq-i16 api 11 || eq-i16 api 12 || eq-i16 api 13 || eq-i16 api 14 then
@@ -158,16 +161,16 @@ connect-endpoint fixture address = do
 run-routing: forall (r: Region). RoutingFixture r -> BrokerPool r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
 run-routing fixture pool =
   and-then (producer-from-pool default-producer-config pool) (\producer ->
-  and-then (producer-send producer "routing" None (Some (string-to-bytes "partition-zero")) Nil) (\first ->
+  and-then (producer-send producer "routing" None (Some (to-bytes "partition-zero")) list/Nil) (\first ->
   and-then (ensure (eq-i32 first.partition 0 && seen 0 9093 (var-read fixture.trace)) "round-robin partition zero must use broker one") (\_ -> do
     _ <- var-write fixture.expected-producer 9092
-    and-then (producer-send producer "routing" None (Some (string-to-bytes "partition-one")) Nil) (\second ->
+    and-then (producer-send producer "routing" None (Some (to-bytes "partition-one")) list/Nil) (\second ->
     and-then (ensure (eq-i32 second.partition 1 && seen 0 9092 (var-read fixture.trace)) "round-robin partition one must use broker zero") (\_ -> do
       _ <- var-write fixture.moved True
-      and-then (producer-send-to-partition producer "routing" 0 None (Some (string-to-bytes "new-leader")) Nil) (\_ ->
+      and-then (producer-send-to-partition producer "routing" 0 None (Some (to-bytes "new-leader")) list/Nil) (\_ ->
       and-then (ensure (eq-i32 (var-read fixture.stale-leaders) 1 && var-read fixture.immutable-retry) "stale leader must refresh metadata and retry identical body") (\_ -> do
         _ <- var-write fixture.disconnect True
-        and-then (producer-send-to-partition producer "routing" 0 None (Some (string-to-bytes "reconnected")) Nil) (\_ ->
+        and-then (producer-send-to-partition producer "routing" 0 None (Some (to-bytes "reconnected")) list/Nil) (\_ ->
         and-then (ensure (eq-i32 (var-read fixture.connects) 3 && var-read fixture.immutable-retry) "network failure must replace only the failed connection") (\_ ->
         and-then (consumer-from-pool (default-consumer-config "routing-reader") pool) (\consumer ->
         let assigned = [TopicPartition { topic = "routing", partition = 0 }, TopicPartition { topic = "routing", partition = 1 }] in
@@ -184,18 +187,18 @@ run-routing fixture pool =
             and-then (group-heartbeat pool membership) (\_ ->
             group-leave pool membership))))))))))))))))))
 
-record-count: List ConsumerRecord -> I64
-record-count records = case records of Nil -> 0; Cons _ rest -> wrapping-add-i64 1 (record-count rest)
+record-count: list/List ConsumerRecord -> I64
+record-count records = case records of list/Nil -> 0; list/Cons _ rest -> wrapping-add-i64 1 (record-count rest)
 
 main: forall (r: Region). [Async r, IO, Mut r, Cancel r, MVar] Int
 main = do
-  cluster <- mock-cluster-new (mock-cluster-add-topic "routing" 2 (mock-cluster-state-new "native-routing"))
+  cluster <- kafka/mock-cluster-new (kafka/mock-cluster-add-topic "routing" 2 (kafka/mock-cluster-state-new "native-routing"))
   moved-var <- var-new False
   coord-var <- var-new 9093
   exp-var <- var-new 9093
   disc-var <- var-new False
   conn-var <- var-new 0
-  trace-var <- var-new Nil
+  trace-var <- var-new list/Nil
   sl-var <- var-new 0
   sc-var <- var-new 0
   rb-var <- var-new None

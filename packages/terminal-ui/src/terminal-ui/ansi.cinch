@@ -2,14 +2,16 @@
 -- ANSI-aware string measurement, stripping, truncation, padding, and wrapping
 -- (Charm `x/ansi` + `termenv` + `crossterm` escape vocabulary).
 
+import data/bytes as bytes
+import data/string as string
 import algebra/arithmetic
 import data/bool
-import data/bytes
-import data/char
+import data/bytes hiding (len)
+import data/char hiding (code)
 import data/list
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list, map)
+import data/string hiding (Builder, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import relation/ord
 import text/base64 (base64-encode)
@@ -66,7 +68,7 @@ st = "\u{1b}\\"
 -- ------------------------------------------------------------------
 
 sgr: String -> String
-sgr params = string-concat-all [csi, params, "m"]
+sgr params = concat-all [csi, params, "m"]
 
 sgr-reset: String
 sgr-reset = "\u{1b}[0m"
@@ -107,19 +109,19 @@ cursor-home = "\u{1b}[H"
 -- | Move cursor to 0-based `(col, row)` (emits 1-based `CSI row;col H`).
 cursor-to: Nat -> Nat -> String
 cursor-to col row =
-  string-concat-all [csi, nat-to-string (row + 1), ";", nat-to-string (col + 1), "H"]
+  concat-all [csi, nat-to-string (row + 1), ";", nat-to-string (col + 1), "H"]
 
 cursor-up: Nat -> String
-cursor-up n = if n == 0 then "" else string-concat-all [csi, nat-to-string n, "A"]
+cursor-up n = if n == 0 then "" else concat-all [csi, nat-to-string n, "A"]
 
 cursor-down: Nat -> String
-cursor-down n = if n == 0 then "" else string-concat-all [csi, nat-to-string n, "B"]
+cursor-down n = if n == 0 then "" else concat-all [csi, nat-to-string n, "B"]
 
 cursor-forward: Nat -> String
-cursor-forward n = if n == 0 then "" else string-concat-all [csi, nat-to-string n, "C"]
+cursor-forward n = if n == 0 then "" else concat-all [csi, nat-to-string n, "C"]
 
 cursor-back: Nat -> String
-cursor-back n = if n == 0 then "" else string-concat-all [csi, nat-to-string n, "D"]
+cursor-back n = if n == 0 then "" else concat-all [csi, nat-to-string n, "D"]
 
 cursor-save: String
 cursor-save = "\u{1b}7"
@@ -205,33 +207,33 @@ focus-reporting-disable: String
 focus-reporting-disable = "\u{1b}[?1004l"
 
 kitty-keyboard-push: Nat -> String
-kitty-keyboard-push flags = string-concat-all [csi, ">", nat-to-string flags, "u"]
+kitty-keyboard-push flags = concat-all [csi, ">", nat-to-string flags, "u"]
 
 kitty-keyboard-pop: String
 kitty-keyboard-pop = "\u{1b}[<u"
 
 -- | OSC 2 terminal window title.
 set-window-title: String -> String
-set-window-title title = string-concat-all [osc, "2;", title, bel]
+set-window-title title = concat-all [osc, "2;", title, bel]
 
 -- | OSC 8 hyperlink open/close sequences.
 osc8-open: String -> String
-osc8-open url = string-concat-all [osc, "8;;", url, st]
+osc8-open url = concat-all [osc, "8;;", url, st]
 
 osc8-close: String
-osc8-close = string-concat-all [osc, "8;;", st]
+osc8-close = concat-all [osc, "8;;", st]
 
 -- | OSC 8 clickable terminal hyperlink.
 hyperlink: String -> String -> String
-hyperlink url label = string-concat-all [osc8-open url, label, osc8-close]
+hyperlink url label = concat-all [osc8-open url, label, osc8-close]
 
 -- | OSC 52 clipboard write (expects already base64-encoded payload).
 osc52-clipboard: String -> String
-osc52-clipboard b64 = string-concat-all [osc, "52;c;", b64, bel]
+osc52-clipboard b64 = concat-all [osc, "52;c;", b64, bel]
 
 -- | OSC 52 clipboard write encoding plain UTF-8 `text` via SIMD Base64.
 osc52-copy: String -> String
-osc52-copy text = osc52-clipboard (base64-encode (string-to-bytes text))
+osc52-copy text = osc52-clipboard (base64-encode (to-bytes text))
 
 -- Double every ESC (0x1b) byte for `tmux` DCS passthrough.
 double-esc-loop: Bytes -> Nat -> Nat -> Nat -> Builder -> Builder
@@ -250,13 +252,13 @@ double-esc-loop bs seg i len acc =
 -- DCS passthrough envelope (`\x1bPtmux;...\x1b\\`), doubling embedded ESCs.
 tmux-passthrough: String -> String
 tmux-passthrough seq =
-  let bs = string-to-bytes seq in
-  let escaped = builder-run (double-esc-loop bs 0 0 (bytes-len bs) builder-new) in
-  string-concat-all ["\u{1b}Ptmux;", escaped, st]
+  let bs = to-bytes seq in
+  let escaped = builder-run (double-esc-loop bs 0 0 (bytes/len bs) builder-new) in
+  concat-all ["\u{1b}Ptmux;", escaped, st]
 
 -- | Wrap an escape sequence in a GNU `screen` DCS passthrough envelope.
 screen-passthrough: String -> String
-screen-passthrough seq = string-concat-all ["\u{1b}P", seq, st]
+screen-passthrough seq = concat-all ["\u{1b}P", seq, st]
 
 -- ------------------------------------------------------------------
 -- O(1) byte & UTF-8 helpers + O(N) escape sequence scanner
@@ -264,21 +266,21 @@ screen-passthrough seq = string-concat-all ["\u{1b}P", seq, st]
 
 byte-at: Bytes -> Nat -> Option Nat
 byte-at bs i =
-  if i < bytes-len bs then Some (bytes-get bs i) else None
+  if i < bytes/len bs then Some (get bs i) else None
 
 bytes-slice-str: Bytes -> Nat -> Nat -> String
 bytes-slice-str bs start end =
-  let blen = bytes-len bs in
+  let blen = bytes/len bs in
   let s = if start > blen then blen else start in
   let e = if end > blen then blen else end in
   if e <= s then ""
   else
     let n = e - s in
-    if s + n <= bytes-len bs then
-      let out = bytes-new n in
-      if n <= bytes-len out then
+    if s + n <= bytes/len bs then
+      let out = new n in
+      if n <= bytes/len out then
         let _u = copy-bytes-into out bs 0 s n in
-        case string-from-bytes out of
+        case from-bytes out of
           Some str -> str
           None -> ""
       else ""
@@ -289,7 +291,7 @@ bytes-slice-str bs start end =
 skip-escape-at: Bytes -> Nat -> Nat
 skip-escape-at bs i =
   case byte-at bs (i + 1) of
-    None -> bytes-len bs
+    None -> bytes/len bs
     Some code ->
       if code == 91 then skip-csi bs (i + 2)        -- '[' CSI
       else if code == 93 then skip-osc bs (i + 2)   -- ']' OSC
@@ -300,9 +302,9 @@ skip-escape-at bs i =
 #[decreases(bytes-len bs - i)]
 skip-csi: Bytes -> Nat -> Nat
 skip-csi bs i =
-  if i >= bytes-len bs then bytes-len bs
+  if i >= bytes/len bs then bytes/len bs
   else case byte-at bs i of
-    None -> bytes-len bs
+    None -> bytes/len bs
     Some code ->
       if code >= 64 && code <= 126 then i + 1
       else skip-csi bs (i + 1)
@@ -310,23 +312,23 @@ skip-csi bs i =
 #[decreases(bytes-len bs - i)]
 skip-osc: Bytes -> Nat -> Nat
 skip-osc bs i =
-  if i >= bytes-len bs then bytes-len bs
+  if i >= bytes/len bs then bytes/len bs
   else case byte-at bs i of
-    None -> bytes-len bs
+    None -> bytes/len bs
     Some code ->
       if code == 7 then i + 1
       else if code == 27 then
         case byte-at bs (i + 1) of
           Some c2 -> if c2 == 92 then i + 2 else skip-osc bs (i + 1)
-          None -> bytes-len bs
+          None -> bytes/len bs
       else skip-osc bs (i + 1)
 
 #[decreases(bytes-len bs - i)]
 skip-esc-intermediate: Bytes -> Nat -> Nat
 skip-esc-intermediate bs i =
-  if i >= bytes-len bs then bytes-len bs
+  if i >= bytes/len bs then bytes/len bs
   else case byte-at bs i of
-    None -> bytes-len bs
+    None -> bytes/len bs
     Some code ->
       if code >= 48 && code <= 126 then i + 1
       else skip-esc-intermediate bs (i + 1)
@@ -354,8 +356,8 @@ strip-ansi-loop bs i len acc =
 -- | Remove all ANSI CSI/OSC/ESC sequences from `s`.
 strip-ansi: String -> String
 strip-ansi s =
-  let bs = string-to-bytes s in
-  builder-run (strip-ansi-loop bs 0 (bytes-len bs) builder-new)
+  let bs = to-bytes s in
+  builder-run (strip-ansi-loop bs 0 (bytes/len bs) builder-new)
 
 #[decreases(len - i)]
 visible-width-loop: Bytes -> Nat -> Nat -> Nat -> Nat
@@ -377,8 +379,8 @@ visible-width-loop bs i len acc =
 -- accounts for UAX #29 grapheme clusters, CJK wide chars, emoji, and marks).
 visible-width: String -> Nat
 visible-width s =
-  let bs = string-to-bytes s in
-  visible-width-loop bs 0 (bytes-len bs) 0
+  let bs = to-bytes s in
+  visible-width-loop bs 0 (bytes/len bs) 0
 
 -- ------------------------------------------------------------------
 -- Line splitting / joining
@@ -407,11 +409,11 @@ split-lines-loop bs start i len acc =
 -- | Split text into lines on `\n` (stripping trailing `\r`). Always returns at least one line.
 split-lines: String -> List String
 split-lines s =
-  let bs = string-to-bytes s in
-  split-lines-loop bs 0 0 (bytes-len bs) Nil
+  let bs = to-bytes s in
+  split-lines-loop bs 0 0 (bytes/len bs) Nil
 
 join-lines: List String -> String
-join-lines xs = string-join xs "\n"
+join-lines xs = join xs "\n"
 
 max-line-width-loop: List String -> Nat -> Nat
 max-line-width-loop xs best = case xs of
@@ -456,13 +458,13 @@ ansi-truncate max-cols tail-str s =
   else
     let tw = visible-width tail-str in
     if max-cols <= tw then
-      let tbs = string-to-bytes tail-str in
-      case trunc-loop tbs 0 (bytes-len tbs) 0 max-cols False builder-new of
+      let tbs = to-bytes tail-str in
+      case trunc-loop tbs 0 (bytes/len tbs) 0 max-cols False builder-new of
         (b, _) -> builder-run b
     else
       let keep = max-cols - tw in
-      let bs = string-to-bytes s in
-      case trunc-loop bs 0 (bytes-len bs) 0 keep False builder-new of
+      let bs = to-bytes s in
+      case trunc-loop bs 0 (bytes/len bs) 0 keep False builder-new of
         (b, had-ansi) ->
           let with-tail = builder-add-string tail-str b in
           let closed = if had-ansi then builder-add-string sgr-reset with-tail else with-tail in
@@ -472,8 +474,8 @@ ansi-truncate max-cols tail-str s =
 -- leading ANSI state and appending a reset when ANSI sequences were seen.
 ansi-slice-cols: Nat -> Nat -> String -> String
 ansi-slice-cols start-col width-cols s =
-  let bs = string-to-bytes s in
-  slice-cols-loop bs 0 (bytes-len bs) 0 start-col (start-col + width-cols) False builder-new
+  let bs = to-bytes s in
+  slice-cols-loop bs 0 (bytes/len bs) 0 start-col (start-col + width-cols) False builder-new
 
 #[decreases(len - i)]
 slice-cols-loop: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> Bool -> Builder -> String
@@ -510,13 +512,13 @@ ansi-pad-right: Nat -> String -> String
 ansi-pad-right target-w s =
   let w = visible-width s in
   if w >= target-w then s
-  else string-concat s (string-repeat (target-w - w) " ")
+  else string/concat s (repeat (target-w - w) " ")
 
 ansi-pad-left: Nat -> String -> String
 ansi-pad-left target-w s =
   let w = visible-width s in
   if w >= target-w then s
-  else string-concat (string-repeat (target-w - w) " ") s
+  else string/concat (repeat (target-w - w) " ") s
 
 ansi-pad-center: Nat -> String -> String
 ansi-pad-center target-w s =
@@ -526,7 +528,7 @@ ansi-pad-center target-w s =
     let diff = target-w - w in
     let left = diff / 2 in
     let right = saturating-sub diff left in
-    string-concat-all [string-repeat left " ", s, string-repeat right " "]
+    concat-all [repeat left " ", s, repeat right " "]
 
 -- | Hard-wrap a single line at `max-cols` visible columns, preserving ANSI sequences.
 ansi-hard-wrap-line: Nat -> String -> List String
@@ -534,8 +536,8 @@ ansi-hard-wrap-line max-cols line =
   if max-cols == 0 then [line]
   else if visible-width line <= max-cols then [line]
   else
-    let bs = string-to-bytes line in
-    hard-wrap-loop bs 0 (bytes-len bs) 0 max-cols builder-new Nil
+    let bs = to-bytes line in
+    hard-wrap-loop bs 0 (bytes/len bs) 0 max-cols builder-new Nil
 
 #[decreases(len - i)]
 hard-wrap-loop: Bytes -> Nat -> Nat -> Nat -> Nat -> Builder -> List String -> List String
@@ -578,8 +580,8 @@ ansi-hard-wrap max-cols text =
 -- | Split a single line on ASCII spaces into words (preserving non-space runs with ANSI).
 split-words: String -> List String
 split-words s =
-  let bs = string-to-bytes s in
-  split-words-loop bs 0 0 (bytes-len bs) Nil
+  let bs = to-bytes s in
+  split-words-loop bs 0 0 (bytes/len bs) Nil
 
 #[decreases(len - i)]
 split-words-loop: Bytes -> Nat -> Nat -> Nat -> List String -> List String
@@ -606,7 +608,7 @@ split-words-loop bs start i len acc =
 pack-words: Nat -> List String -> String -> Nat -> List String -> List String
 pack-words max-cols words cur cur-w acc = case words of
   Nil ->
-    if string-byte-length cur == 0 && is-empty acc then [""]
+    if byte-length cur == 0 && is-empty acc then [""]
     else reverse (Cons cur acc)
   Cons w rest ->
     let ww = visible-width w in
@@ -621,7 +623,7 @@ pack-words max-cols words cur cur-w acc = case words of
       else
         pack-words max-cols rest w ww acc
     else if cur-w + 1 + ww <= max-cols then
-      pack-words max-cols rest (string-concat-all [cur, " ", w]) (cur-w + 1 + ww) acc
+      pack-words max-cols rest (concat-all [cur, " ", w]) (cur-w + 1 + ww) acc
     else
       pack-words max-cols (Cons w rest) "" 0 (Cons cur acc)
 

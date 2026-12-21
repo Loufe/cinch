@@ -88,6 +88,8 @@
 -- D308's constructor privacy): the surface is `YamlError` plus the two
 -- functions.
 
+import data/string as string
+import data/nat as nat
 import data/bool
 import data/bytes
 import data/char
@@ -95,10 +97,10 @@ import data/int
 import data/json
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/show
 
 export YamlError (..), YamlErrorKind
@@ -167,10 +169,10 @@ yaml-error-label k = case k of
 render-yaml-error: YamlError -> String
 render-yaml-error e = case e of
   YamlError k l c m ->
-    string-concat "yaml: line " (string-concat (nat-to-string l)
-      (string-concat ", column " (string-concat (nat-to-string c)
-        (string-concat ": " (string-concat (yaml-error-label k)
-          (string-concat ": " m))))))
+    string/concat "yaml: line " (string/concat (nat-to-string l)
+      (string/concat ", column " (string/concat (nat-to-string c)
+        (string/concat ": " (string/concat (yaml-error-label k)
+          (string/concat ": " m))))))
 
 -- Equality by the kind's index (the message and position are not part
 -- of the identity a caller compares kinds with).
@@ -221,7 +223,7 @@ y-col s = case s of
 
 -- The byte at an absolute offset, when it exists.
 y-at: YState -> Nat -> Option Nat
-y-at s i = if i >= bytes-len (y-src s) then None else Some (bytes-get (y-src s) i)
+y-at s i = if i >= len (y-src s) then None else Some (get (y-src s) i)
 
 y-peek: YState -> Option Nat
 y-peek s = y-at s (y-off s)
@@ -230,7 +232,7 @@ y-peek-n: YState -> Nat -> Option Nat
 y-peek-n s n = y-at s (y-off s + n)
 
 y-at-eof: YState -> Bool
-y-at-eof s = y-off s >= bytes-len (y-src s)
+y-at-eof s = y-off s >= len (y-src s)
 
 -- Moving one scalar forward, position included. Every caller has just
 -- peeked a byte at the offset, so the end-of-input row is the state
@@ -238,8 +240,8 @@ y-at-eof s = y-off s >= bytes-len (y-src s)
 y-advance1: YState -> YState
 y-advance1 s = case s of
   YState b o l c ->
-    if o < bytes-len b then
-      let byte = bytes-get b o in
+    if o < len b then
+      let byte = get b o in
       if byte == 10 then YState b (o + 1) (l + 1) 1
       else if byte >= 128 && byte < 192 then YState b (o + 1) l c
       else YState b (o + 1) l (c + 1)
@@ -251,30 +253,30 @@ y-advance-to s goal =
   if y-off s >= goal || y-at-eof s then s else y-advance-to (y-advance1 s) goal
 
 -- The offset of the current line's '\n' (or the buffer's end).
-y-line-end: (s: YState) -> { r: Nat | r <= bytes-len (y-src s) }
+y-line-end: (s: YState) -> { r: Nat | r <= len (y-src s) }
 y-line-end s = scan-eol (y-src s) (y-off s)
 
 -- A scan past the end answers the buffer's end. A state's offset never
 -- passes the end (`y-advance1` and `y-advance-to` stop there), so a scan
 -- that starts at one reaches its end exactly at `bytes-len b`: the
 -- same offset as answering `i`, now one the range helpers can read.
-scan-eol: (b: Bytes) -> Nat -> { r: Nat | r <= bytes-len b }
+scan-eol: (b: Bytes) -> Nat -> { r: Nat | r <= len b }
 scan-eol b i =
-  if i >= bytes-len b then bytes-len b
-  else if bytes-get b i == 10 then i
+  if i >= len b then len b
+  else if get b i == 10 then i
   else scan-eol b (i + 1)
 
 -- A scalar scanner's end, read as an offset inside the buffer. The
 -- scanners answer either their start (a state's offset, never past the
 -- end) or one past a byte they read, so `k` is already inside and this
 -- answers `k` itself; the comparison is what lets the checker read it.
-end-in: (b: Bytes) -> Nat -> { r: Nat | r <= bytes-len b }
-end-in b k = if k <= bytes-len b then k else bytes-len b
+end-in: (b: Bytes) -> Nat -> { r: Nat | r <= len b }
+end-in b k = if k <= len b then k else len b
 
 y-next-line: YState -> YState
 y-next-line s =
   let e = y-line-end s in
-  if e >= bytes-len (y-src s) then y-advance-to s (bytes-len (y-src s)) else y-advance-to s (e + 1)
+  if e >= len (y-src s) then y-advance-to s (len (y-src s)) else y-advance-to s (e + 1)
 
 y-at-line-start: YState -> Bool
 y-at-line-start s =
@@ -382,24 +384,24 @@ y-err s k m = Err (YamlError k (y-line s) (y-col s) m)
 -- whole module imports the embedded homes only.
 -- A reversed range (`j < i`) holds no bytes: the empty copy. The range
 -- must lie inside the buffer, which every scanner end offset does.
-byte-range: (j <= bytes-len b) => (b: Bytes) -> (i: Nat) -> (j: Nat) -> Bytes
+byte-range: (j <= len b) => (b: Bytes) -> (i: Nat) -> (j: Nat) -> Bytes
 byte-range b i j =
-  if j <= i then bytes-new 0
+  if j <= i then new 0
   else
-    let out = bytes-new (j - i) in
+    let out = new (j - i) in
     let u = copy-bytes-into out b 0 i (j - i) in
     out
 
-text-range: (j <= bytes-len b) => (b: Bytes) -> (i: Nat) -> (j: Nat) -> String
-text-range b i j = case string-from-bytes (byte-range b i j) of
+text-range: (j <= len b) => (b: Bytes) -> (i: Nat) -> (j: Nat) -> String
+text-range b i j = case from-bytes (byte-range b i j) of
   Some t -> t
-  None -> empty-string
+  None -> empty
 
-trim-trailing-space: (j <= bytes-len b) => (b: Bytes) -> (i: Nat) -> (j: Nat) -> Nat
+trim-trailing-space: (j <= len b) => (b: Bytes) -> (i: Nat) -> (j: Nat) -> Nat
 trim-trailing-space b i j =
   if j <= i then i
   else
-    let c = bytes-get b (j - 1) in
+    let c = get b (j - 1) in
     if c == 32 || c == 9 then trim-trailing-space b i (j - 1) else j
 
 -- `#` at a position where a comment may begin: not the scalar's first
@@ -408,50 +410,50 @@ trim-trailing-space b i j =
 -- and would read the byte before the buffer's start.
 -- `i` never precedes `start`, so `i <= start` is the line-start test
 -- (the same answer), and past it the byte before `i` exists.
-comment-begins: (i <= bytes-len b) => (b: Bytes) -> (start: Nat) -> (i: Nat) -> Bool
+comment-begins: (i <= len b) => (b: Bytes) -> (start: Nat) -> (i: Nat) -> Bool
 comment-begins b start i =
   if i <= start then False
-  else if bytes-get b (i - 1) == 32 then True
-  else bytes-get b (i - 1) == 9
+  else if get b (i - 1) == 32 then True
+  else get b (i - 1) == 9
 
 -- The end of a run of non-space bytes (the tag, anchor and directive
 -- token scanners). Past the end it answers the end, as `scan-eol` does:
 -- every start is a state's offset or one past a peeked byte, never
 -- beyond the end, so this is the offset the scan reached.
-token-end: (b: Bytes) -> Nat -> { r: Nat | r <= bytes-len b }
+token-end: (b: Bytes) -> Nat -> { r: Nat | r <= len b }
 token-end b i =
-  if i >= bytes-len b then bytes-len b
+  if i >= len b then len b
   else
-    let c = bytes-get b i in
+    let c = get b i in
     if c == 32 || c == 9 || c == 10 || c == 13 || c == 44 || c == 91 || c == 93 || c == 123 || c == 125 || c == 35 then i
     else token-end b (i + 1)
 
 -- The end of a token that stops at a flow indicator as well.
-name-end: (b: Bytes) -> Nat -> { r: Nat | r <= bytes-len b }
+name-end: (b: Bytes) -> Nat -> { r: Nat | r <= len b }
 name-end b i =
-  if i >= bytes-len b then bytes-len b
+  if i >= len b then len b
   else
-    let c = bytes-get b i in
+    let c = get b i in
     if c == 32 || c == 9 || c == 10 || c == 13 || c == 44 || c == 91 || c == 93 || c == 123 || c == 125 || c == 35 then i
     else name-end b (i + 1)
 
 starts-with-text: String -> String -> Bool
 starts-with-text s p =
-  if string-length s < string-length p then False
-  else eq-i64 (string-compare (string-slice s 0 (string-length p)) p) 0
+  if string/length s < string/length p then False
+  else eq-i64 (string/compare (slice s 0 (string/length p)) p) 0
 
 #[diverges]
 contains-text: String -> String -> Bool
 contains-text s pat =
-  if string-length pat == 0 then True
-  else if string-length s < string-length pat then False
-  else if eq-i64 (string-compare (string-slice s 0 (string-length pat)) pat) 0 then True
-  else contains-text (string-slice s 1 (string-length s)) pat
+  if string/length pat == 0 then True
+  else if string/length s < string/length pat then False
+  else if eq-i64 (string/compare (slice s 0 (string/length pat)) pat) 0 then True
+  else contains-text (slice s 1 (string/length s)) pat
 
 member-text: List String -> String -> Bool
 member-text xs t = case xs of
   Nil -> False
-  Cons y ys -> if eq-i64 (string-compare y t) 0 then True else member-text ys t
+  Cons y ys -> if eq-i64 (string/compare y t) 0 then True else member-text ys t
 
 
 -- ---------------------------------------------------------------------------
@@ -520,8 +522,8 @@ y-refuse-tag: forall a. YState -> Result YamlError a
 y-refuse-tag s =
   let stop = token-end (y-src s) (y-off s + 1) in
   let text = text-range (y-src s) (y-off s) stop in
-  if tag-constructs-object text then y-err s YamlObjectTag (string-concat "object-constructing tag " text)
-  else y-err s YamlUnsupportedTag (string-concat "tag " text)
+  if tag-constructs-object text then y-err s YamlObjectTag (string/concat "object-constructing tag " text)
+  else y-err s YamlUnsupportedTag (string/concat "tag " text)
 
 -- The runtime namespaces whose loaders instantiate types: exactly the
 -- tags the safe subset exists to refuse.
@@ -533,8 +535,8 @@ tag-constructs-object t = case strip-bangs t of
 
 #[diverges]
 strip-bangs: String -> String
-strip-bangs t = case string-char-at t 0 of
-  Some c -> if c == '!' then strip-bangs (string-slice t 1 (string-length t)) else t
+strip-bangs t = case char-at t 0 of
+  Some c -> if c == '!' then strip-bangs (slice t 1 (string/length t)) else t
   None -> t
 
 
@@ -612,7 +614,7 @@ scan-hex-escape: YState -> Nat -> List Char -> Result YamlError (String, YState)
 scan-hex-escape s k acc = case scan-hex-digits s k 0 of
   Err e -> Err e
   Ok p -> case p of
-    (cp, s1) -> case char-from-code cp of
+    (cp, s1) -> case from-code cp of
       Some c -> scan-double-body s1 (Cons c acc)
       None -> y-err s YamlSyntaxError "an escape is not a Unicode scalar value"
 
@@ -713,12 +715,12 @@ bs-collect s bind acc pending =
       else Ok (BsBody (reverse acc) pending, s)
 
 flush-blanks: Nat -> List BsLine -> List BsLine
-flush-blanks n acc = if n == 0 then acc else flush-blanks (n - 1) (Cons (BsLine empty-string False) acc)
+flush-blanks n acc = if n == 0 then acc else flush-blanks (n - 1) (Cons (BsLine empty False) acc)
 
-bs-line-text: (j <= bytes-len b) => (b: Bytes) -> (i: Nat) -> (j: Nat) -> String
+bs-line-text: (j <= len b) => (b: Bytes) -> (i: Nat) -> (j: Nat) -> String
 bs-line-text b i j =
   if j > i then
-    let c = bytes-get b (j - 1) in
+    let c = get b (j - 1) in
     if c == 13 then text-range b i (j - 1) else text-range b i j
   else text-range b i j
 
@@ -735,7 +737,7 @@ bs-render folded chomp lines pending =
 -- accumulating `string-concat` would re-copy the text built so far at
 -- every line.
 bs-literal: List BsLine -> String
-bs-literal lines = string-concat-all (literal-pieces lines)
+bs-literal lines = concat-all (literal-pieces lines)
 
 literal-pieces: List BsLine -> List String
 literal-pieces lines = case lines of
@@ -754,20 +756,20 @@ bs-fold lines = fold-go lines Nil False 0 True
 -- `acc` holds the pieces so far, most recent first.
 fold-go: List BsLine -> List String -> Bool -> Nat -> Bool -> String
 fold-go lines acc started pending prev-normal = case lines of
-  Nil -> string-concat-all (reverse acc)
+  Nil -> concat-all (reverse acc)
   Cons l rest -> case l of
     BsLine text more ->
-      if string-length text == 0 then fold-go rest acc started (pending + 1) prev-normal
+      if string/length text == 0 then fold-go rest acc started (pending + 1) prev-normal
       else if started then
-        let sep = if pending == 0 then (if prev-normal && not more then " " else "\n") else string-repeat pending "\n" in
+        let sep = if pending == 0 then (if prev-normal && not more then " " else "\n") else repeat pending "\n" in
         fold-go rest (Cons text (Cons sep acc)) True 0 (not more)
-      else fold-go rest (Cons text (Cons (string-repeat pending "\n") Nil)) True 0 (not more)
+      else fold-go rest (Cons text (Cons (repeat pending "\n") Nil)) True 0 (not more)
 
 apply-chomp: BsChomp -> String -> Nat -> String
 apply-chomp chomp body trailing = case chomp of
   ChompStrip -> body
-  ChompClip -> if trailing == 0 then body else string-concat body "\n"
-  ChompKeep -> string-concat body (string-repeat trailing "\n")
+  ChompClip -> if trailing == 0 then body else string/concat body "\n"
+  ChompKeep -> string/concat body (repeat trailing "\n")
 
 
 -- ---------------------------------------------------------------------------
@@ -858,7 +860,7 @@ parse-flow-map-items s acc keys = case parse-flow-entry s of
     (entry, s1) -> case entry of
       (key, value) ->
         if member-text keys key then
-          Err (YamlError YamlDuplicateKey (y-line s) (y-col s) (string-concat "duplicate mapping key " key))
+          Err (YamlError YamlDuplicateKey (y-line s) (y-col s) (string/concat "duplicate mapping key " key))
         else flow-map-rest (y-skip-flow-ws s1) (Cons (key, value) acc) (Cons key keys)
 
 #[diverges]
@@ -886,13 +888,13 @@ flow-entry-value: String -> YState -> Result YamlError ((String, YNode), YState)
 flow-entry-value key s = case y-peek s of
   None -> y-err s YamlSyntaxError "an unterminated flow mapping"
   Some b -> if b == 58 then flow-entry-colon key (y-skip-flow-ws (y-advance1 s))
-    else if b == 44 || b == 125 then Ok ((key, YPlain empty-string), s)
+    else if b == 44 || b == 125 then Ok ((key, YPlain empty), s)
     else y-err s YamlSyntaxError "expected ':' after a flow mapping key"
 
 flow-entry-colon: String -> YState -> Result YamlError ((String, YNode), YState)
 flow-entry-colon key s = case y-peek s of
   None -> y-err s YamlSyntaxError "an unterminated flow mapping"
-  Some b -> if b == 44 || b == 125 then Ok ((key, YPlain empty-string), s)
+  Some b -> if b == 44 || b == 125 then Ok ((key, YPlain empty), s)
     else case parse-flow-node s of
       Err e -> Err e
       Ok p -> case p of
@@ -917,9 +919,9 @@ scan-flow-key-plain s =
 
 flow-key-end: Bytes -> Nat -> Nat -> Nat -> Nat
 flow-key-end b start i last =
-  if i >= bytes-len b then last
+  if i >= len b then last
   else
-    let c = bytes-get b i in
+    let c = get b i in
     if c == 10 || c == 13 then last
     else if c == 44 || c == 91 || c == 93 || c == 123 || c == 125 || c == 58 then last
     else if c == 35 then (if comment-begins b start i then last else flow-key-end b start (i + 1) (i + 1))
@@ -938,14 +940,14 @@ scan-flow-plain s =
   if stop == y-off s then y-err s YamlSyntaxError "expected a scalar"
   else
     let text = text-range (y-src s) (y-off s) stop in
-    if non-finite-text text then y-err s YamlUnsupportedScalar (string-concat "scalar " text)
+    if non-finite-text text then y-err s YamlUnsupportedScalar (string/concat "scalar " text)
     else Ok (text, y-advance-to s stop)
 
 flow-plain-end: Bytes -> Nat -> Nat -> Nat -> Nat
 flow-plain-end b start i last =
-  if i >= bytes-len b then last
+  if i >= len b then last
   else
-    let c = bytes-get b i in
+    let c = get b i in
     if c == 10 || c == 13 then last
     else if c == 44 || c == 91 || c == 93 || c == 123 || c == 125 then last
     else if c == 35 then (if comment-begins b start i then last else flow-plain-end b start (i + 1) (i + 1))
@@ -955,9 +957,9 @@ flow-plain-end b start i last =
 
 flow-colon-ends: Bytes -> Nat -> Bool
 flow-colon-ends b i =
-  if i + 1 >= bytes-len b then True
+  if i + 1 >= len b then True
   else
-    let c = bytes-get b (i + 1) in
+    let c = get b (i + 1) in
     c == 32 || c == 9 || c == 10 || c == 13 || c == 44 || c == 93 || c == 125
 
 
@@ -1041,11 +1043,11 @@ parse-block-node: YState -> Nat -> Result YamlError (YNode, YState)
 parse-block-node s0 min-ind = case y-skip-blank-lines s0 of
   Err e -> Err e
   Ok s ->
-    if y-at-eof s then Ok (YPlain empty-string, s)
+    if y-at-eof s then Ok (YPlain empty, s)
     else case y-line-indent s of
       Err e -> Err e
       Ok p -> case p of
-        (ind, s1) -> if ind < min-ind then Ok (YPlain empty-string, s)
+        (ind, s1) -> if ind < min-ind then Ok (YPlain empty, s)
           else if y-at-seq-start s1 then parse-seq s1 ind
           else case y-find-colon s1 of
             Some i -> parse-map s1 ind
@@ -1064,7 +1066,7 @@ y-at-seq-start s = case y-peek s of
 -- collection may not start on this line.
 parse-inline-value: YState -> Nat -> Result YamlError (YNode, YState)
 parse-inline-value s ind = case y-peek s of
-  None -> Ok (YPlain empty-string, s)
+  None -> Ok (YPlain empty, s)
   Some b -> if y-at-seq-start s then y-err s YamlSyntaxError "a block sequence cannot start on the mapping key's line"
     else case y-find-colon s of
       Some i -> y-err s YamlSyntaxError "a block mapping cannot start on the mapping key's line"
@@ -1075,7 +1077,7 @@ parse-inline-value s ind = case y-peek s of
 #[diverges]
 parse-item-node: YState -> Nat -> Result YamlError (YNode, YState)
 parse-item-node s ind = case y-peek s of
-  None -> Ok (YPlain empty-string, s)
+  None -> Ok (YPlain empty, s)
   Some b -> if y-at-seq-start s then parse-seq s (y-indent s)
     else if b == 38 then parse-anchor-item s ind
     else case y-find-colon s of
@@ -1103,7 +1105,7 @@ parse-line-node s ind = case parse-inline-node s ind of
 
 parse-inline-node: YState -> Nat -> Result YamlError (YNode, YState)
 parse-inline-node s ind = case y-peek s of
-  None -> Ok (YPlain empty-string, s)
+  None -> Ok (YPlain empty, s)
   Some b -> if b == 33 then y-refuse-tag s
     else if b == 38 then parse-anchor-value s ind
     else if b == 42 then parse-alias s
@@ -1117,16 +1119,16 @@ parse-plain-scalar: YState -> Result YamlError (YNode, YState)
 parse-plain-scalar s =
   let stop = end-in (y-src s) (plain-end (y-src s) (y-off s) (y-off s) (y-off s)) in
   let text = text-range (y-src s) (y-off s) stop in
-  if non-finite-text text then y-err s YamlUnsupportedScalar (string-concat "scalar " text)
+  if non-finite-text text then y-err s YamlUnsupportedScalar (string/concat "scalar " text)
   else Ok (YPlain text, y-advance-to s stop)
 
 -- The end of a plain scalar on its line: trailing spaces drop, a ` #`
 -- begins a comment, the break ends it (the named boundary).
 plain-end: Bytes -> Nat -> Nat -> Nat -> Nat
 plain-end b start i last =
-  if i >= bytes-len b then last
+  if i >= len b then last
   else
-    let c = bytes-get b i in
+    let c = get b i in
     if c == 10 || c == 13 then last
     else if c == 35 then (if comment-begins b start i then last else plain-end b start (i + 1) (i + 1))
     else if c == 32 || c == 9 then plain-end b start (i + 1) last
@@ -1140,9 +1142,9 @@ y-find-colon s = colon-scan (y-src s) (y-off s) (y-off s) 0
 #[diverges]
 colon-scan: Bytes -> Nat -> Nat -> Nat -> Option Nat
 colon-scan b start i depth =
-  if i >= bytes-len b then None
+  if i >= len b then None
   else
-    let c = bytes-get b i in
+    let c = get b i in
     if c == 10 || c == 13 then None
     else if c == 35 then (if comment-begins b start i then None else colon-scan b start (i + 1) depth)
     else if c == 39 then colon-scan b start (skip-single b i) depth
@@ -1154,9 +1156,9 @@ colon-scan b start i depth =
 
 colon-ends-key: Bytes -> Nat -> Bool
 colon-ends-key b i =
-  if i + 1 >= bytes-len b then True
+  if i + 1 >= len b then True
   else
-    let c = bytes-get b (i + 1) in
+    let c = get b (i + 1) in
     c == 32 || c == 9 || c == 10 || c == 13
 
 skip-single: Bytes -> Nat -> Nat
@@ -1164,11 +1166,11 @@ skip-single b j = skip-single-body b (j + 1)
 
 skip-single-body: Bytes -> Nat -> Nat
 skip-single-body b j =
-  if j >= bytes-len b then j
+  if j >= len b then j
   else
-    let c = bytes-get b j in
+    let c = get b j in
     if c == 10 || c == 13 then j
-    else if c == 39 then (if j + 1 < bytes-len b then (if bytes-get b (j + 1) == 39 then skip-single-body b (j + 2) else j + 1) else j + 1)
+    else if c == 39 then (if j + 1 < len b then (if get b (j + 1) == 39 then skip-single-body b (j + 2) else j + 1) else j + 1)
     else skip-single-body b (j + 1)
 
 skip-double: Bytes -> Nat -> Nat
@@ -1176,9 +1178,9 @@ skip-double b j = skip-double-body b (j + 1)
 
 skip-double-body: Bytes -> Nat -> Nat
 skip-double-body b j =
-  if j >= bytes-len b then j
+  if j >= len b then j
   else
-    let c = bytes-get b j in
+    let c = get b j in
     if c == 10 || c == 13 then j
     else if c == 34 then j + 1
     else if c == 92 then skip-double-body b (j + 2)
@@ -1248,7 +1250,7 @@ parse-map-more s0 ind acc keys = case y-skip-blank-lines (y-next-line-from s0) o
               (entry, s2) -> case entry of
                 (key, value) ->
                   if member-text keys key then
-                    Err (YamlError YamlDuplicateKey (y-line s1) (y-col s1) (string-concat "duplicate mapping key " key))
+                    Err (YamlError YamlDuplicateKey (y-line s1) (y-col s1) (string/concat "duplicate mapping key " key))
                   else parse-map-more s2 ind (Cons (key, value) acc) (Cons key keys)
 
 #[diverges]
@@ -1257,7 +1259,7 @@ parse-map-entry s ind = case parse-key s of
   Err e -> Err e
   Ok p -> case p of
     (key, s1) -> case key of
-      YKey text plain -> if plain && eq-i64 (string-compare text "<<") 0 then
+      YKey text plain -> if plain && eq-i64 (string/compare text "<<") 0 then
           Err (YamlError YamlMergeKey (y-line s) (y-col s) "merge key << is not implemented")
         else case y-peek s1 of
           None -> y-err s1 YamlSyntaxError "a mapping key must be followed by ':'"
@@ -1315,8 +1317,8 @@ parse-document: Bytes -> Result YamlError (YNode, YState)
 parse-document src = case y-skip-blank-lines (YState src 0 1 1) of
   Err e -> Err e
   Ok s ->
-    if y-at-eof s then Ok (YPlain empty-string, s)
-    else if y-at-directive s then y-err s YamlDirective (string-concat "directive " (token-range s))
+    if y-at-eof s then Ok (YPlain empty, s)
+    else if y-at-directive s then y-err s YamlDirective (string/concat "directive " (token-range s))
     else if y-at-doc-marker s then parse-after-marker (y-advance-to s (y-off s + 3))
     else parse-rooted s
 
@@ -1422,9 +1424,9 @@ resolve-node env ip node = case node of
     Ok p -> case p of
       (v, env2) -> Ok (v, Cons (YAnchor name v) env2)
   YAliasNode name line col -> if member-text ip name then
-      Err (YamlError YamlAliasCycle line col (string-concat "the alias reaches its own anchor " name))
+      Err (YamlError YamlAliasCycle line col (string/concat "the alias reaches its own anchor " name))
     else case lookup-anchor env name of
-      None -> Err (YamlError YamlUndefinedAlias line col (string-concat "no anchor named " name))
+      None -> Err (YamlError YamlUndefinedAlias line col (string/concat "no anchor named " name))
       Some v -> Ok (copy-json v, env)
 
 -- The sequence spine walk. The last arm covers a malformed spine (a
@@ -1454,13 +1456,13 @@ resolve-map env ip spine acc = case spine of
   other -> case resolve-node env ip other of
     Err e -> Err e
     Ok p -> case p of
-      (rv, env2) -> Ok (build-obj (reverse (Cons (empty-string, rv) acc)), env2)
+      (rv, env2) -> Ok (build-obj (reverse (Cons (empty, rv) acc)), env2)
 
 lookup-anchor: List YAnchor -> String -> Option Json
 lookup-anchor env name = case env of
   Nil -> None
   Cons a rest -> case a of
-    YAnchor n v -> if eq-i64 (string-compare n name) 0 then Some v else lookup-anchor rest name
+    YAnchor n v -> if eq-i64 (string/compare n name) 0 then Some v else lookup-anchor rest name
 
 build-arr: List Json -> Json
 build-arr xs = case xs of
@@ -1499,22 +1501,22 @@ copy-json v = case v of
 
 typed-scalar: String -> Json
 typed-scalar t =
-  if string-length t == 0 then JNull
+  if string/length t == 0 then JNull
   else if is-null-text t then JNull
   else case bool-text t of
     Some b -> JBool b
     None -> if is-int-text t then JNum (int-of-text t)
-      else if is-float-text t then JFloat (f64-from-decimal (string-to-bytes t))
+      else if is-float-text t then JFloat (f64-from-decimal (to-bytes t))
       else JStr t
 
 is-null-text: String -> Bool
-is-null-text t = eq-i64 (string-compare t "null") 0 || eq-i64 (string-compare t "Null") 0
-  || eq-i64 (string-compare t "NULL") 0 || eq-i64 (string-compare t "~") 0
+is-null-text t = eq-i64 (string/compare t "null") 0 || eq-i64 (string/compare t "Null") 0
+  || eq-i64 (string/compare t "NULL") 0 || eq-i64 (string/compare t "~") 0
 
 bool-text: String -> Option Bool
 bool-text t =
-  if eq-i64 (string-compare t "true") 0 || eq-i64 (string-compare t "True") 0 || eq-i64 (string-compare t "TRUE") 0 then Some True
-  else if eq-i64 (string-compare t "false") 0 || eq-i64 (string-compare t "False") 0 || eq-i64 (string-compare t "FALSE") 0 then Some False
+  if eq-i64 (string/compare t "true") 0 || eq-i64 (string/compare t "True") 0 || eq-i64 (string/compare t "TRUE") 0 then Some True
+  else if eq-i64 (string/compare t "false") 0 || eq-i64 (string/compare t "False") 0 || eq-i64 (string/compare t "FALSE") 0 then Some False
   else None
 
 -- `[-+]?[0-9]+`.
@@ -1522,33 +1524,33 @@ is-int-text: String -> Bool
 is-int-text t = is-digits-only (sign-body t)
 
 is-digits-only: String -> Bool
-is-digits-only t = if string-length t == 0 then False else digits-from t 0
+is-digits-only t = if string/length t == 0 then False else digits-from t 0
 
 digits-from: String -> Nat -> Bool
 digits-from t i =
-  if i >= string-length t then True
-  else case string-char-at t i of
+  if i >= string/length t then True
+  else case char-at t i of
     Some c -> if c >= '0' && c <= '9' then digits-from t (i + 1) else False
     None -> False
 
 sign-body: String -> String
-sign-body t = case string-char-at t 0 of
-  Some c -> if c == '-' || c == '+' then string-slice t 1 (string-length t) else t
+sign-body t = case char-at t 0 of
+  Some c -> if c == '-' || c == '+' then slice t 1 (string/length t) else t
   None -> t
 
 int-of-text: String -> Int
-int-of-text t = case string-char-at t 0 of
-  Some c -> if c == '-' then int-neg (fold-digits (string-slice t 1 (string-length t)) 0 (int-from-i64 0))
-    else if c == '+' then fold-digits (string-slice t 1 (string-length t)) 0 (int-from-i64 0)
-    else fold-digits t 0 (int-from-i64 0)
-  None -> int-from-i64 0
+int-of-text t = case char-at t 0 of
+  Some c -> if c == '-' then neg (fold-digits (slice t 1 (string/length t)) 0 (from-i64 0))
+    else if c == '+' then fold-digits (slice t 1 (string/length t)) 0 (from-i64 0)
+    else fold-digits t 0 (from-i64 0)
+  None -> from-i64 0
 
 -- Called only on a digit-only spelling (the `is-int-text` guard).
 fold-digits: String -> Nat -> Int -> Int
 fold-digits t i acc =
-  if i >= string-length t then acc
-  else case string-char-at t i of
-    Some c -> fold-digits t (i + 1) (int-add (int-mul acc (int-from-i64 10)) (int-sub (int-from-i64 (nat-to-i64 (char-code c))) (int-from-i64 48)))
+  if i >= string/length t then acc
+  else case char-at t i of
+    Some c -> fold-digits t (i + 1) (add (mul acc (from-i64 10)) (sub (from-i64 (nat/to-i64 (code c))) (from-i64 48)))
     None -> acc
 
 -- The core schema's float: a digit run with a fraction or an
@@ -1559,8 +1561,8 @@ is-float-text t = float-go (sign-body t) 0 0
 
 float-go: String -> Nat -> Nat -> Bool
 float-go t i s =
-  if i >= string-length t then float-end s
-  else case string-char-at t i of
+  if i >= string/length t then float-end s
+  else case char-at t i of
     Some c -> if c >= '0' && c <= '9' then
         if s == 0 || s == 1 then float-go t (i + 1) 1
         else if s == 2 || s == 3 then float-go t (i + 1) 3
@@ -1585,9 +1587,9 @@ float-end s = s == 2 || s == 3 || s == 5
 -- as non-finite floats, which the finite `JFloat` domain cannot carry.
 non-finite-text: String -> Bool
 non-finite-text t = case sign-body t of
-  body -> eq-i64 (string-compare body ".inf") 0 || eq-i64 (string-compare body ".Inf") 0
-    || eq-i64 (string-compare body ".INF") 0 || eq-i64 (string-compare body ".nan") 0
-    || eq-i64 (string-compare body ".NaN") 0 || eq-i64 (string-compare body ".NAN") 0
+  body -> eq-i64 (string/compare body ".inf") 0 || eq-i64 (string/compare body ".Inf") 0
+    || eq-i64 (string/compare body ".INF") 0 || eq-i64 (string/compare body ".nan") 0
+    || eq-i64 (string/compare body ".NaN") 0 || eq-i64 (string/compare body ".NAN") 0
 
 
 -- ---------------------------------------------------------------------------
@@ -1624,17 +1626,17 @@ write-scalar v = case v of
 #[diverges]
 write-value-block: Nat -> Json -> String
 write-value-block ind v = case v of
-  JArr h t -> string-concat "\n" (write-seq ind h t)
-  JObj k x t -> string-concat "\n" (write-map ind (Cons (k, x) (pairs-of t)))
+  JArr h t -> string/concat "\n" (write-seq ind h t)
+  JObj k x t -> string/concat "\n" (write-map ind (Cons (k, x) (pairs-of t)))
   JArrEnd -> " []"
   JObjEnd -> " {}"
-  other -> string-concat " " (write-scalar other)
+  other -> string/concat " " (write-scalar other)
 
 pairs-of: Json -> List (String, Json)
 pairs-of t = case t of
   JObj k v rest -> Cons (k, v) (pairs-of rest)
   JObjEnd -> Nil
-  other -> Cons (empty-string, other) Nil
+  other -> Cons (empty, other) Nil
 
 #[diverges]
 write-map: Nat -> List (String, Json) -> String
@@ -1642,28 +1644,28 @@ write-map ind pairs = case pairs of
   Nil -> "{}"
   Cons p rest -> case p of
     (k, v) ->
-      let line = string-concat (pad ind) (string-concat (write-text k) (string-concat ":" (write-value-block (ind + 2) v))) in
-      if is-empty rest then line else string-concat line (string-concat "\n" (write-map ind rest))
+      let line = string/concat (pad ind) (string/concat (write-text k) (string/concat ":" (write-value-block (ind + 2) v))) in
+      if is-empty rest then line else string/concat line (string/concat "\n" (write-map ind rest))
 
 write-seq: Nat -> Json -> Json -> String
-write-seq ind h t = string-concat (write-seq-item ind h) (write-seq-tail ind t)
+write-seq ind h t = string/concat (write-seq-item ind h) (write-seq-tail ind t)
 
 write-seq-tail: Nat -> Json -> String
 write-seq-tail ind t = case t of
-  JArr h2 t2 -> string-concat "\n" (write-seq ind h2 t2)
-  JArrEnd -> empty-string
-  other -> string-concat "\n" (write-seq-item ind other)
+  JArr h2 t2 -> string/concat "\n" (write-seq ind h2 t2)
+  JArrEnd -> empty
+  other -> string/concat "\n" (write-seq-item ind other)
 
 write-seq-item: Nat -> Json -> String
-write-seq-item ind v = string-concat (pad ind) (string-concat "-" (write-value-block (ind + 2) v))
+write-seq-item ind v = string/concat (pad ind) (string/concat "-" (write-value-block (ind + 2) v))
 
 pad: Nat -> String
-pad n = if n == 0 then empty-string else string-concat " " (pad (n - 1))
+pad n = if n == 0 then empty else string/concat " " (pad (n - 1))
 
 write-float: F64 -> String
 write-float f =
-  if is-na-nf64 f || is-infinite-f64 f then "null"
-  else case string-from-bytes (f64-to-decimal f) of
+  if is-nf64 f || is-infinite-f64 f then "null"
+  else case from-bytes (f64-to-decimal f) of
     Some s -> s
     None -> "null"
 
@@ -1675,7 +1677,7 @@ write-text: String -> String
 write-text s = if plain-safe s then s else quote-text s
 
 plain-safe: String -> Bool
-plain-safe s = let size = string-length s in
+plain-safe s = let size = string/length s in
   if size == 0 then False
   else if is-null-text s then False
   else case bool-text s of
@@ -1683,9 +1685,9 @@ plain-safe s = let size = string-length s in
     None -> if is-int-text s then False
       else if is-float-text s then False
       else if non-finite-text s then False
-      else case string-char-at s 0 of
+      else case char-at s 0 of
         Some c -> if plain-indicator c then False
-          else case string-char-at s (size - 1) of
+          else case char-at s (size - 1) of
             Some c2 -> if c2 == ' ' || c2 == ':' then False
               else plain-body-ok s 0 && not (contains-text s ": ")
             None -> False
@@ -1699,8 +1701,8 @@ plain-indicator c =
 
 plain-body-ok: String -> Nat -> Bool
 plain-body-ok s i =
-  if i >= string-length s then True
-  else case string-char-at s i of
+  if i >= string/length s then True
+  else case char-at s i of
     Some c -> if plain-body-char c then plain-body-ok s (i + 1) else False
     None -> False
 
@@ -1711,17 +1713,17 @@ plain-body-char c =
     && not (control-char c)
 
 control-char: Char -> Bool
-control-char c = char-code c < 32 || char-code c == 127
+control-char c = code c < 32 || code c == 127
 
 quote-text: String -> String
-quote-text s = string-concat "\"" (string-concat (quote-chars s 0) "\"")
+quote-text s = string/concat "\"" (string/concat (quote-chars s 0) "\"")
 
 quote-chars: String -> Nat -> String
 quote-chars s i =
-  if i >= string-length s then empty-string
-  else case string-char-at s i of
-    Some c -> string-concat (quote-char c) (quote-chars s (i + 1))
-    None -> empty-string
+  if i >= string/length s then empty
+  else case char-at s i of
+    Some c -> string/concat (quote-char c) (quote-chars s (i + 1))
+    None -> empty
 
 quote-char: Char -> String
 quote-char c =
@@ -1730,11 +1732,11 @@ quote-char c =
   else if c == '\n' then "\\n"
   else if c == '\t' then "\\t"
   else if c == '\r' then "\\r"
-  else if control-char c then string-concat "\\x" (hex2 (char-code c))
+  else if control-char c then string/concat "\\x" (hex2 (code c))
   else char-string c
 
 hex2: Nat -> String
-hex2 n = string-concat (hex-digit-of (nat-div n 16)) (hex-digit-of (nat-rem n 16))
+hex2 n = string/concat (hex-digit-of (nat/div n 16)) (hex-digit-of (nat/rem n 16))
 
 hex-digit-of: Nat -> String
 hex-digit-of n =
@@ -1752,7 +1754,7 @@ hex-digit-of n =
 -- ---------------------------------------------------------------------------
 
 yaml-parse: String -> Result YamlError Json
-yaml-parse text = case parse-document (string-to-bytes text) of
+yaml-parse text = case parse-document (to-bytes text) of
   Err e -> Err e
   Ok p -> case p of
     (node, s1) -> case resolve-node Nil Nil node of

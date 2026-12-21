@@ -6,14 +6,16 @@
 -- `Effect.Http.Server` can mount their handlers directly on `Net.Http.Server`
 -- while performance-critical hot routes stay on the Tier-1 `#[no-alloc]` path.
 
+import data/bytes as bytes
+import data/list as list
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/nat
-import data/option
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/http/server (HttpHandler, http-run-handler)
 import effect/io
 import engine/timer
@@ -41,32 +43,32 @@ export compat-serve-h1-dma
 copy-dma-to-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 copy-dma-to-bytes src dst i n =
   if i >= n then ()
-  else if i < bytes-len dst then do
-    bytes-set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i)))
+  else if i < bytes/len dst then do
+    set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (to-i64 i)))
     copy-dma-to-bytes src dst (i + 1) n
   else ()
 
 copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma src i dst n =
   if i >= n then ()
-  else if i < bytes-len src then do
-    raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i)
+  else if i < bytes/len src then do
+    raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 src i)
     copy-bytes-to-dma src (i + 1) dst n
   else ()
 
 dma-to-bytes: I64 -> U32 -> [MVar] Bytes
 dma-to-bytes addr len =
-  if eq-i64 addr 0 || eq-u32 len 0 then bytes-new 0
+  if eq-i64 addr 0 || eq-u32 len 0 then new 0
   else do
     let
       n = u32-to-nat len
-      out = bytes-new n
+      out = new n
     copy-dma-to-bytes addr out 0 n
     out
 
 dma-to-string: I64 -> U32 -> [MVar] String
 dma-to-string addr len =
-  case string-from-bytes (dma-to-bytes addr len) of
+  case from-bytes (dma-to-bytes addr len) of
     Some s -> s
     None -> ""
 
@@ -97,7 +99,7 @@ compat-request-from-dma rv rx-base body-addr body-len = do
   full-uri <- (
     if gt-u32 rv.rv-query-len 0 then do
       qstr <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 rv.rv-query-off)) rv.rv-query-len
-      string-concat-all [path-str, "?", qstr]
+      concat-all [path-str, "?", qstr]
     else path-str)
   body-bytes <- dma-to-bytes body-addr body-len
   let base-req = http-new-request method-str full-uri body-bytes
@@ -123,24 +125,24 @@ is-managed-header k =
   || k == "Connection" || k == "connection"
   || k == "Alt-Svc" || k == "alt-svc"
 
-write-header-pairs-dma: List (String, String) -> I64 -> U32 -> U32 -> [MVar] U32
+write-header-pairs-dma: list/List (String, String) -> I64 -> U32 -> U32 -> [MVar] U32
 write-header-pairs-dma ps tx-base pos cap =
   if gt-u32 pos cap then wrapping-add-u32 cap 1
   else case ps of
-    Nil -> pos
-    Cons pair rest -> case pair of
+    list/Nil -> pos
+    list/Cons pair rest -> case pair of
       (k, v) ->
         if is-managed-header k then write-header-pairs-dma rest tx-base pos cap
         else do
           let
-            kb = string-to-bytes k
-            vb = string-to-bytes v
-            klen = wrapping-i64-to-u32 (bytes-len-i64 kb)
-            vlen = wrapping-i64-to-u32 (bytes-len-i64 vb)
+            kb = to-bytes k
+            vb = to-bytes v
+            klen = wrapping-i64-to-u32 (len-i64 kb)
+            vlen = wrapping-i64-to-u32 (len-i64 vb)
           next-pos <- h1-write-header-raw-dma tx-base pos cap (bytes-data kb) klen (bytes-data vb) vlen
           let
-            _keep-k = bytes-len kb
-            _keep-v = bytes-len vb
+            _keep-k = bytes/len kb
+            _keep-v = bytes/len vb
           write-header-pairs-dma rest tx-base next-pos cap
 
 write-compat-alt-svc: I64 -> U32 -> U32 -> U16 -> U32 -> [MVar] U32
@@ -175,9 +177,9 @@ compat-write-response-dma: HttpWireResponse -> CoarseClockCache -> Bool -> U16 -
 compat-write-response-dma resp clk keep-alive alt-port alt-max-age tx-base pos cap = do
   let
     st-n = resp-status resp
-    st-u16 = if st-n <= 999 then wrapping-i64-to-u16 (nat-to-i64 st-n) else 500
+    st-u16 = if st-n <= 999 then wrapping-i64-to-u16 (to-i64 st-n) else 500
     body = resp-body resp
-    blen = wrapping-i64-to-u32 (bytes-len-i64 body)
+    blen = wrapping-i64-to-u32 (len-i64 body)
   p1 <- h1-write-status-line-dma tx-base pos cap (status-of st-u16)
   if gt-u32 p1 cap then wrapping-add-u32 cap 1
     else do
@@ -201,7 +203,7 @@ compat-write-response-dma resp clk keep-alive alt-port alt-max-age tx-base pos c
                             else if eq-u32 blen 0 then p7
                             else do
                               p8 <- h1-write-bytes-dma tx-base p7 cap (bytes-data body) blen
-                              let _keep = bytes-len body
+                              let _keep = bytes/len body
                               p8
 
 -- | Stage a `Text.Http.HttpWireResponse` (optional `Content-Type` + body)
@@ -210,14 +212,14 @@ compat-write-response-dma resp clk keep-alive alt-port alt-max-age tx-base pos c
 compat-response-to-tier1: HttpWireResponse -> I64 -> U32 -> [MVar] Tier1Response
 compat-response-to-tier1 resp scratch scratch-cap =
   let st-n = resp-status resp in
-  let st-u16 = if st-n <= 999 then wrapping-i64-to-u16 (nat-to-i64 st-n) else 500 in
+  let st-u16 = if st-n <= 999 then wrapping-i64-to-u16 (to-i64 st-n) else 500 in
   let ct-str = (case resp-header resp "Content-Type" of Some v -> v; None -> "text/plain; charset=utf-8") in
-  let ctb = string-to-bytes ct-str in
-  let ctn = bytes-len ctb in
-  let ct32 = wrapping-i64-to-u32 (bytes-len-i64 ctb) in
+  let ctb = to-bytes ct-str in
+  let ctn = bytes/len ctb in
+  let ct32 = wrapping-i64-to-u32 (len-i64 ctb) in
   let body = resp-body resp in
-  let bn = bytes-len body in
-  let b32 = wrapping-i64-to-u32 (bytes-len-i64 body) in
+  let bn = bytes/len body in
+  let b32 = wrapping-i64-to-u32 (len-i64 body) in
   let need = wrapping-add-u32 ct32 b32 in
   if eq-i64 scratch 0 || gt-u32 need scratch-cap then
     Tier1Response 500 ct-kind-plain t1w-flag-none 0 0 0 0 0 0 0

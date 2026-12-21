@@ -11,14 +11,16 @@
 -- offered to the local machine; over `SmtpTlsClient` (via `smtp-dial-tls` or `smtp-starttls`) PLAIN
 -- authentication is allowed to remote hosts over the encrypted TLS 1.3 link.
 
+import data/bool as bool
+import data/string as string
 import crypto/tls
 import data/bytes
 import data/bytes/build
 import data/list
 import data/machine (max-bound-u64, wrapping-i64-to-u64)
 import data/nat
-import data/result
-import data/string
+import data/result hiding (map, from)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 import effect/net
 import effect/tls
 import text/base64 (base64-encode, base64-decode)
@@ -55,7 +57,7 @@ with-greeting c g = case c of SmtpClient s b sv l old o -> SmtpClient s b sv l g
 
 -- | Clamp a `Nat` port to `U64` (saturating at `max-bound-u64`).
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None -> max-bound-u64
 
@@ -64,7 +66,7 @@ smtp-dial: String -> Nat -> [IO] Result SmtpError SmtpClient
 smtp-dial host port = case net-connect host (nat-to-u64-clamped port) of
   Err e -> Err (SmtpNetError (net-text e))
   Ok sock ->
-    let c = SmtpClient sock (bytes-new 0) host "localhost" NotGreeted True in
+    let c = SmtpClient sock (new 0) host "localhost" NotGreeted True in
     (case read-reply c 220 of
       (Ok r, c2) -> Ok c2
       (Err e, c2) -> do
@@ -87,22 +89,22 @@ net-text e = case e of
 read-line: SmtpClient -> [IO] (Result SmtpError String, SmtpClient)
 read-line c = case c of
   SmtpClient sock pending sv local g open ->
-    if not open then (Err SmtpClosed, c)
+    if bool/not open then (Err SmtpClosed, c)
     else case newline-at pending 0 of
-      Some i -> (Ok (smtp-strip-line (slice pending 0 (i + 1))), SmtpClient sock (slice pending (i + 1) (minus (bytes-len pending) (i + 1))) sv local g open)
+      Some i -> (Ok (smtp-strip-line (slice pending 0 (i + 1))), SmtpClient sock (slice pending (i + 1) (minus (len pending) (i + 1))) sv local g open)
       None -> (case net-read sock 4096 of
         Err e -> (Err (SmtpNetError (net-text e)), c)
         Ok more ->
-          if bytes-len more == 0 then (if bytes-len pending == 0 then (Err SmtpEof, c) else (Ok (smtp-strip-line pending), SmtpClient sock (bytes-new 0) sv local g open))
+          if len more == 0 then (if len pending == 0 then (Err SmtpEof, c) else (Ok (smtp-strip-line pending), SmtpClient sock (new 0) sv local g open))
           else read-line (SmtpClient sock (bytes-concat [pending, more]) sv local g open))
 
 -- | The first LF from i.
 newline-at: Bytes -> Nat -> Option Nat
-newline-at b i = if i >= bytes-len b then None else if bytes-get b i == 10 then Some i else newline-at b (i + 1)
+newline-at b i = if i >= len b then None else if get b i == 10 then Some i else newline-at b (i + 1)
 
 -- | n bytes from an offset, copied.
 slice: Bytes -> Nat -> Nat -> Bytes
-slice b o n = let out = bytes-new n in let c = (if o + n <= bytes-len b then bytes-copy-range out b 0 o n else ()) in out
+slice b o n = let out = new n in let c = (if o + n <= len b then copy-range out b 0 o n else ()) in out
 
 -- | Saturating subtraction.
 minus: Nat -> Nat -> Nat
@@ -125,8 +127,8 @@ feed c reader = case read-line c of
 cmd: SmtpClient -> Nat -> String -> [IO] (Result SmtpError SmtpReply, SmtpClient)
 cmd c expect line = case c of
   SmtpClient sock pending sv local g open ->
-    if not open then (Err SmtpClosed, c)
-    else case net-write sock (string-to-bytes (string-concat line "\r\n")) of
+    if bool/not open then (Err SmtpClosed, c)
+    else case net-write sock (to-bytes (string/concat line "\r\n")) of
       Err e -> (Err (SmtpNetError (net-text e)), c)
       Ok n -> read-reply c expect
 
@@ -137,9 +139,9 @@ greet c = case c of
   SmtpClient sock pending sv local g open -> (case g of
     Greeted exts -> (Ok (), c)
     GreetFailed e -> (Err e, c)
-    NotGreeted -> (case cmd c 250 (string-concat "EHLO " local) of
+    NotGreeted -> (case cmd c 250 (string/concat "EHLO " local) of
       (Ok r, c2) -> (Ok (), with-greeting c2 (Greeted (Some (smtp-extensions (smtp-reply-message r)))))
-      (Err e, c2) -> (case cmd c2 250 (string-concat "HELO " local) of
+      (Err e, c2) -> (case cmd c2 250 (string/concat "HELO " local) of
         (Ok r, c3) -> (Ok (), with-greeting c3 (Greeted None))
         (Err e2, c3) -> (Err e2, with-greeting c3 (GreetFailed e2)))))
 
@@ -181,7 +183,7 @@ smtp-auth c auth = case greet c of
     Err e -> (Err e, snd-client (smtp-quit c2))
     Ok start -> (case start of
       (mech, resp) ->
-        let first = if bytes-len resp == 0 then string-concat "AUTH " mech else string-concat "AUTH " (string-concat mech (string-concat " " (base64-encode resp))) in
+        let first = if len resp == 0 then string/concat "AUTH " mech else string/concat "AUTH " (string/concat mech (string/concat " " (base64-encode resp))) in
         exchange auth (cmd c2 0 first)))
 
 -- | One round of the authentication exchange: decode the server's reply and answer it.
@@ -191,7 +193,7 @@ exchange auth sent = case sent of
   (Err e, c) -> (Err e, c)
   (Ok r, c) ->
     let code = smtp-reply-code r in
-    let message = (if code == 334 then decode-challenge (smtp-reply-message r) else if code == 235 then Ok (string-to-bytes (smtp-reply-message r)) else Err (SmtpReplyError code (smtp-reply-message r))) in
+    let message = (if code == 334 then decode-challenge (smtp-reply-message r) else if code == 235 then Ok (to-bytes (smtp-reply-message r)) else Err (SmtpReplyError code (smtp-reply-message r))) in
     (case message of
       Err e -> abort c e
       Ok m -> (case smtp-auth-next auth m (code == 334) of
@@ -229,7 +231,7 @@ smtp-mail c from = case smtp-validate-line from of
   Err e -> (Err e, c)
   Ok u -> (case greet c of
     (Err e, c2) -> (Err e, c2)
-    (Ok v, c2) -> drop-reply (cmd c2 250 (string-concat (string-concat "MAIL FROM:<" (string-concat from ">")) (mail-params (extensions c2)))))
+    (Ok v, c2) -> drop-reply (cmd c2 250 (string/concat (string/concat "MAIL FROM:<" (string/concat from ">")) (mail-params (extensions c2)))))
 
 -- | The MAIL parameters for the offered extensions.
 mail-params: Option (List (String, String)) -> String
@@ -239,7 +241,7 @@ mail-params exts = case exts of
     let eight = (case smtp-extension-lookup e "8BITMIME" of
       Some v -> " BODY=8BITMIME"
       None -> "") in
-    string-concat eight (case smtp-extension-lookup e "SMTPUTF8" of
+    string/concat eight (case smtp-extension-lookup e "SMTPUTF8" of
       Some v -> " SMTPUTF8"
       None -> "")
 
@@ -247,7 +249,7 @@ mail-params exts = case exts of
 smtp-rcpt: SmtpClient -> String -> [IO] (Result SmtpError Unit, SmtpClient)
 smtp-rcpt c rcpts = case smtp-validate-line rcpts of
   Err e -> (Err e, c)
-  Ok u -> drop-reply (cmd c 25 (string-concat "RCPT TO:<" (string-concat rcpts ">")))
+  Ok u -> drop-reply (cmd c 25 (string/concat "RCPT TO:<" (string/concat rcpts ">")))
 
 -- | Send the message: DATA, the transparency-encoded body and its end, then the server's 250.
 smtp-data: SmtpClient -> Bytes -> [IO] (Result SmtpError Unit, SmtpClient)
@@ -262,7 +264,7 @@ smtp-data c message = case cmd c 354 "DATA" of
 smtp-verify: SmtpClient -> String -> [IO] (Result SmtpError Unit, SmtpClient)
 smtp-verify c address = case smtp-validate-line address of
   Err e -> (Err e, c)
-  Ok u -> greeted-cmd c (string-concat "VRFY " address)
+  Ok u -> greeted-cmd c (string/concat "VRFY " address)
 
 -- | Abort the current mail transaction.
 smtp-reset: SmtpClient -> [IO] (Result SmtpError Unit, SmtpClient)
@@ -289,10 +291,10 @@ smtp-quit c = case greet c of
 smtp-close: SmtpClient -> [IO] (Result SmtpError Unit, SmtpClient)
 smtp-close c = case c of
   SmtpClient sock pending sv local g open ->
-    if not open then (Ok (), c)
+    if bool/not open then (Ok (), c)
     else (case net-close sock of
-      Ok u -> (Ok (), SmtpClient sock (bytes-new 0) sv local g False)
-      Err e -> (Err (SmtpNetError (net-text e)), SmtpClient sock (bytes-new 0) sv local g False))
+      Ok u -> (Ok (), SmtpClient sock (new 0) sv local g False)
+      Err e -> (Err (SmtpNetError (net-text e)), SmtpClient sock (new 0) sv local g False))
 
 -- | Send one message: connect, greet, authenticate when asked (the server must offer AUTH), give the sender
 -- and recipients, send the data and quit.
@@ -374,7 +376,7 @@ smtp-dial-tls: forall r. String -> Nat -> TlsConfig -> [IO] Result SmtpError (Sm
 smtp-dial-tls host port cfg = case tls-dial host (nat-to-u64-clamped port) cfg of
   Err te -> Err (SmtpNetError (tls-io-error-message te))
   Ok conn ->
-    let c = SmtpTlsClient conn (bytes-new 0) host "localhost" NotGreeted True in
+    let c = SmtpTlsClient conn (new 0) host "localhost" NotGreeted True in
     (case tls-read-reply c 220 of
       (Ok r, c2) -> Ok c2
       (Err e, c2) ->
@@ -398,27 +400,27 @@ smtp-starttls c cfg = case greet c of
         (Err e, _) -> Err e
         (Ok _, c3) -> case c3 of
           SmtpClient sock _ sv local _ open ->
-            if not open then Err SmtpClosed
+            if bool/not open then Err SmtpClosed
             else
-              let cfg-sni = if bytes-len (string-to-bytes (tls-config-server-name cfg)) == 0 then tls-config-with-server-name sv cfg else cfg in
+              let cfg-sni = if len (to-bytes (tls-config-server-name cfg)) == 0 then tls-config-with-server-name sv cfg else cfg in
               case tls-client sock cfg-sni of
                 Err te -> Err (SmtpNetError (tls-io-error-message te))
-                Ok conn -> Ok (SmtpTlsClient conn (bytes-new 0) sv local NotGreeted True)
+                Ok conn -> Ok (SmtpTlsClient conn (new 0) sv local NotGreeted True)
 
 -- | Read one decrypted line (without CR/LF) from a TLS SMTP connection.
 #[diverges]
 tls-read-line: forall r. SmtpTlsClient r -> [IO] (Result SmtpError String, SmtpTlsClient r)
 tls-read-line c = case c of
   SmtpTlsClient conn pending sv local g open ->
-    if not open then (Err SmtpClosed, c)
+    if bool/not open then (Err SmtpClosed, c)
     else case newline-at pending 0 of
-      Some i -> (Ok (smtp-strip-line (slice pending 0 (i + 1))), SmtpTlsClient conn (slice pending (i + 1) (minus (bytes-len pending) (i + 1))) sv local g open)
+      Some i -> (Ok (smtp-strip-line (slice pending 0 (i + 1))), SmtpTlsClient conn (slice pending (i + 1) (minus (len pending) (i + 1))) sv local g open)
       None -> (case tls-read conn 4096 of
         Err te -> (Err (SmtpNetError (tls-io-error-message te)), c)
         Ok (more, conn2) ->
-          if bytes-len more == 0 then
-            if bytes-len pending == 0 then (Err SmtpEof, SmtpTlsClient conn2 pending sv local g open)
-            else (Ok (smtp-strip-line pending), SmtpTlsClient conn2 (bytes-new 0) sv local g open)
+          if len more == 0 then
+            if len pending == 0 then (Err SmtpEof, SmtpTlsClient conn2 pending sv local g open)
+            else (Ok (smtp-strip-line pending), SmtpTlsClient conn2 (new 0) sv local g open)
           else tls-read-line (SmtpTlsClient conn2 (bytes-concat [pending, more]) sv local g open))
 
 -- | Read a complete SMTP reply over TLS expecting `expect` (`0` accepts any code).
@@ -438,8 +440,8 @@ tls-feed c reader = case tls-read-line c of
 tls-cmd: forall r. SmtpTlsClient r -> Nat -> String -> [IO] (Result SmtpError SmtpReply, SmtpTlsClient r)
 tls-cmd c expect line = case c of
   SmtpTlsClient conn pending sv local g open ->
-    if not open then (Err SmtpClosed, c)
-    else case tls-write conn (string-to-bytes (string-concat line "\r\n")) of
+    if bool/not open then (Err SmtpClosed, c)
+    else case tls-write conn (to-bytes (string/concat line "\r\n")) of
       Err te -> (Err (SmtpNetError (tls-io-error-message te)), c)
       Ok (_, conn2) -> tls-read-reply (SmtpTlsClient conn2 pending sv local g open) expect
 
@@ -449,9 +451,9 @@ tls-greet c = case c of
   SmtpTlsClient conn pending sv local g open -> (case g of
     Greeted exts -> (Ok (), c)
     GreetFailed e -> (Err e, c)
-    NotGreeted -> (case tls-cmd c 250 (string-concat "EHLO " local) of
+    NotGreeted -> (case tls-cmd c 250 (string/concat "EHLO " local) of
       (Ok r, c2) -> (Ok (), tls-with-greeting c2 (Greeted (Some (smtp-extensions (smtp-reply-message r)))))
-      (Err e, c2) -> (case tls-cmd c2 250 (string-concat "HELO " local) of
+      (Err e, c2) -> (case tls-cmd c2 250 (string/concat "HELO " local) of
         (Ok r, c3) -> (Ok (), tls-with-greeting c3 (Greeted None))
         (Err e2, c3) -> (Err e2, tls-with-greeting c3 (GreetFailed e2)))))
 
@@ -487,7 +489,7 @@ smtp-tls-auth c auth = case tls-greet c of
     Err e -> (Err e, tls-snd-client (smtp-tls-quit c2))
     Ok start -> (case start of
       (mech, resp) ->
-        let first = if bytes-len resp == 0 then string-concat "AUTH " mech else string-concat "AUTH " (string-concat mech (string-concat " " (base64-encode resp))) in
+        let first = if len resp == 0 then string/concat "AUTH " mech else string/concat "AUTH " (string/concat mech (string/concat " " (base64-encode resp))) in
         tls-exchange auth (tls-cmd c2 0 first)))
 
 -- | Run one round of a SASL authentication exchange over TLS.
@@ -497,7 +499,7 @@ tls-exchange auth sent = case sent of
   (Err e, c) -> (Err e, c)
   (Ok r, c) ->
     let code = smtp-reply-code r in
-    let message = (if code == 334 then decode-challenge (smtp-reply-message r) else if code == 235 then Ok (string-to-bytes (smtp-reply-message r)) else Err (SmtpReplyError code (smtp-reply-message r))) in
+    let message = (if code == 334 then decode-challenge (smtp-reply-message r) else if code == 235 then Ok (to-bytes (smtp-reply-message r)) else Err (SmtpReplyError code (smtp-reply-message r))) in
     (case message of
       Err e -> tls-abort c e
       Ok m -> (case smtp-auth-next auth m (code == 334) of
@@ -528,13 +530,13 @@ smtp-tls-mail c from = case smtp-validate-line from of
   Err e -> (Err e, c)
   Ok _ -> (case tls-greet c of
     (Err e, c2) -> (Err e, c2)
-    (Ok _, c2) -> tls-drop-reply (tls-cmd c2 250 (string-concat (string-concat "MAIL FROM:<" (string-concat from ">")) (mail-params (tls-extensions c2)))))
+    (Ok _, c2) -> tls-drop-reply (tls-cmd c2 250 (string/concat (string/concat "MAIL FROM:<" (string/concat from ">")) (mail-params (tls-extensions c2)))))
 
 -- | Add a recipient over TLS (accepting any 25x reply).
 smtp-tls-rcpt: forall r. SmtpTlsClient r -> String -> [IO] (Result SmtpError Unit, SmtpTlsClient r)
 smtp-tls-rcpt c rcpt = case smtp-validate-line rcpt of
   Err e -> (Err e, c)
-  Ok _ -> tls-drop-reply (tls-cmd c 25 (string-concat "RCPT TO:<" (string-concat rcpt ">")))
+  Ok _ -> tls-drop-reply (tls-cmd c 25 (string/concat "RCPT TO:<" (string/concat rcpt ">")))
 
 -- | Send the transparency-encoded message body over TLS after `DATA` (354) and expect 250.
 smtp-tls-data: forall r. SmtpTlsClient r -> Bytes -> [IO] (Result SmtpError Unit, SmtpTlsClient r)
@@ -549,7 +551,7 @@ smtp-tls-data c message = case tls-cmd c 354 "DATA" of
 smtp-tls-verify: forall r. SmtpTlsClient r -> String -> [IO] (Result SmtpError Unit, SmtpTlsClient r)
 smtp-tls-verify c address = case smtp-validate-line address of
   Err e -> (Err e, c)
-  Ok _ -> tls-greeted-cmd c (string-concat "VRFY " address)
+  Ok _ -> tls-greeted-cmd c (string/concat "VRFY " address)
 
 -- | Abort the current mail transaction over TLS (`RSET`).
 smtp-tls-reset: forall r. SmtpTlsClient r -> [IO] (Result SmtpError Unit, SmtpTlsClient r)
@@ -576,10 +578,10 @@ smtp-tls-quit c = case tls-greet c of
 smtp-tls-close: forall r. SmtpTlsClient r -> [IO] (Result SmtpError Unit, SmtpTlsClient r)
 smtp-tls-close c = case c of
   SmtpTlsClient conn _ sv local g open ->
-    if not open then (Ok (), c)
+    if bool/not open then (Ok (), c)
     else (case tls-close conn of
-      Ok _ -> (Ok (), SmtpTlsClient conn (bytes-new 0) sv local g False)
-      Err te -> (Err (SmtpNetError (tls-io-error-message te)), SmtpTlsClient conn (bytes-new 0) sv local g False))
+      Ok _ -> (Ok (), SmtpTlsClient conn (new 0) sv local g False)
+      Err te -> (Err (SmtpNetError (tls-io-error-message te)), SmtpTlsClient conn (new 0) sv local g False))
 
 -- | Authenticate a TLS SMTP client when credentials are supplied (requiring server `AUTH` extension).
 tls-authenticate: forall r. SmtpTlsClient r -> Option SmtpAuth -> [IO] (Result SmtpError Unit, SmtpTlsClient r)

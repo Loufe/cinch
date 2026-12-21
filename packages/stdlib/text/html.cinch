@@ -8,11 +8,12 @@
 -- All returned byte buffers are fresh. Complete scanning blocks use portable
 -- 16-byte SIMD classification over checked byte buffers.
 
+import data/bool as bool
 import data/bytes
 import data/machine
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import data/wide
 
 export html-escape, html-unescape, html-escape-bytes, html-unescape-bytes, html-escaped-length
@@ -55,20 +56,20 @@ extra-byte byte = if eq-u8 byte 38 || eq-u8 byte 39 || eq-u8 byte 34 then 4 else
 -- | Count expansion across remaining scalar bytes after complete sixteen-byte blocks.
 count-extra-tail: Bytes -> I64 -> U64 -> U64
 count-extra-tail input i total =
-  if 0 <= i && i < bytes-len-i64 input then
-    count-extra-tail input (wrapping-add-i64 i 1) (wrapping-add-u64 total (extra-byte (bytes-get-u8-at input i)))
+  if 0 <= i && i < len-i64 input then
+    count-extra-tail input (wrapping-add-i64 i 1) (wrapping-add-u64 total (extra-byte (get-u8-at input i)))
   else total
 
 -- | Count expansion with exact sixteen-byte SIMD loads and bounded machine counters.
 count-extra: Bytes -> I64 -> U64 -> U64
 count-extra input i total =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 16 <= n && 0 <= i then
-    let nn = nat-from-i64 n in
+    let nn = from-i64 n in
     if 16 <= nn then
-      let ni = nat-from-i64 i in
+      let ni = from-i64 i in
       if ni <= nn - 16 then
-        let delta = extra-sixteen (bytes-load-u128-at input i) in
+        let delta = extra-sixteen (load-u128-at input i) in
         count-extra input (wrapping-add-i64 i 16) (wrapping-add-u64 total delta)
       else count-extra-tail input i total
     else count-extra-tail input i total
@@ -76,36 +77,36 @@ count-extra input i total =
 
 -- | Preserve exact natural arithmetic even for a conceptual buffer whose expansion exceeds one machine word.
 count-extra-natural: Bytes -> Nat -> Nat -> Nat
-count-extra-natural input i total = if i < bytes-len input then
-  count-extra-natural input (i + 1) (total + word-natural (extra-byte (bytes-get-u8 input i)))
+count-extra-natural input i total = if i < len input then
+  count-extra-natural input (i + 1) (total + word-natural (extra-byte (get-u8 input i)))
   else total
 
 -- | Exact escaped byte count. Only five ASCII bytes expand; all other bytes retain their size.
 html-escaped-length: Bytes -> Nat
 html-escaped-length input =
-  let n = bytes-len input in
+  let n = len input in
   if n <= 4611686018427387903 then n + word-natural (count-extra input 0 0)
   else n + count-extra-natural input 0 0
 
 -- | Find an HTML-escaped byte in an exact scalar fringe.
 find-fringe-escape: Bytes -> I64 -> I64
 find-fringe-escape input i =
-  if 0 <= i && i < bytes-len-i64 input then
-    let byte = bytes-get-u8-at input i in
+  if 0 <= i && i < len-i64 input then
+    let byte = get-u8-at input i in
     if eq-u8 byte 38 || eq-u8 byte 39 || eq-u8 byte 34 || eq-u8 byte 60 || eq-u8 byte 62 then i
     else find-fringe-escape input (wrapping-add-i64 i 1)
-  else bytes-len-i64 input
+  else len-i64 input
 
 -- | Skip complete ordinary spans in 16-byte SIMD and stop at the next HTML-escaped byte or end.
 find-special-escape: Bytes -> I64 -> I64
 find-special-escape input i =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 16 <= n && 0 <= i then
-    let nn = nat-from-i64 n in
+    let nn = from-i64 n in
     if 16 <= nn then
-      let ni = nat-from-i64 i in
+      let ni = from-i64 i in
       if ni <= nn - 16 then
-        if eq-u32 (escape-mask16 (bytes-load-u128-at input i)) 0 then
+        if eq-u32 (escape-mask16 (load-u128-at input i)) 0 then
           find-special-escape input (wrapping-add-i64 i 16)
         else find-fringe-escape input i
       else find-fringe-escape input i
@@ -115,21 +116,21 @@ find-special-escape input i =
 -- | Find an ampersand in an exact scalar fringe.
 find-fringe-amp: Bytes -> I64 -> I64
 find-fringe-amp input i =
-  if 0 <= i && i < bytes-len-i64 input then
-    if eq-u8 (bytes-get-u8-at input i) 38 then i
+  if 0 <= i && i < len-i64 input then
+    if eq-u8 (get-u8-at input i) 38 then i
     else find-fringe-amp input (wrapping-add-i64 i 1)
-  else bytes-len-i64 input
+  else len-i64 input
 
 -- | Skip complete non-ampersand spans in 16-byte SIMD and stop at the next ampersand or end.
 find-special-amp: Bytes -> I64 -> I64
 find-special-amp input i =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 16 <= n && 0 <= i then
-    let nn = nat-from-i64 n in
+    let nn = from-i64 n in
     if 16 <= nn then
-      let ni = nat-from-i64 i in
+      let ni = from-i64 i in
       if ni <= nn - 16 then
-        let mask = simd-u8x16-movemask (simd-u8x16-cmpeq (bytes-load-u128-at input i) (simd-u8x16-splat 38)) in
+        let mask = simd-u8x16-movemask (simd-u8x16-cmpeq (load-u128-at input i) (simd-u8x16-splat 38)) in
         if eq-u32 mask 0 then
           find-special-amp input (wrapping-add-i64 i 16)
         else find-fringe-amp input i
@@ -140,22 +141,22 @@ find-special-amp input i =
 -- | Return the next source byte needing interpretation without re-scanning an immediately special byte.
 next-special: Bytes -> Nat -> U8 -> Nat
 next-special input start mode =
-  if start < bytes-len input then
-    let si = nat-to-i64 start in
-    if 0 <= si && si < bytes-len-i64 input then
-      let first = bytes-get-u8-at input si in
+  if start < len input then
+    let si = to-i64 start in
+    if 0 <= si && si < len-i64 input then
+      let first = get-u8-at input si in
       if eq-u8 mode 0 then
         if eq-u8 first 38 || eq-u8 first 39 || eq-u8 first 34 || eq-u8 first 60 || eq-u8 first 62 then start
         else
           let found = find-special-escape input (wrapping-add-i64 si 1) in
-          if 0 <= found then nat-from-i64 found else bytes-len input
+          if 0 <= found then from-i64 found else len input
       else
         if eq-u8 first 38 then start
         else
           let found = find-special-amp input (wrapping-add-i64 si 1) in
-          if 0 <= found then nat-from-i64 found else bytes-len input
-    else bytes-len input
-  else bytes-len input
+          if 0 <= found then from-i64 found else len input
+    else len input
+  else len input
 
 -- | A private replacement whose low bytes are UTF-8 and whose top byte stores its byte count.
 packed-length: U64 -> Nat
@@ -164,12 +165,12 @@ packed-length word = u8-to-nat (wrapping-u64-to-u8 (wrapping-shr-u64 word 56))
 -- | Store only the live low replacement bytes within a checked output interval.
 store-packed: Bytes -> Nat -> U64 -> Nat -> Unit
 store-packed out at word count =
-  if count >= 4 && at + 4 <= bytes-len out then
-    let written = bytes-store-le32 out at (wrapping-u64-to-u32 word) in
+  if count >= 4 && at + 4 <= len out then
+    let written = store-le32 out at (wrapping-u64-to-u32 word) in
     store-packed out (at + 4) (wrapping-shr-u64 word 32) (count - 4)
-  else if count == 1 && at < bytes-len out then bytes-set-u8 out at (wrapping-u64-to-u8 word)
-  else if count > 0 && at < bytes-len out then
-    let written = bytes-set-u8 out at (wrapping-u64-to-u8 word) in
+  else if count == 1 && at < len out then set-u8 out at (wrapping-u64-to-u8 word)
+  else if count > 0 && at < len out then
+    let written = set-u8 out at (wrapping-u64-to-u8 word) in
     store-packed out (at + 1) (wrapping-shr-u64 word 8) (count - 1)
   else ()
 
@@ -187,16 +188,16 @@ escape-span byte =
 escape-from: Bytes -> Nat -> Bytes -> Nat -> Bytes -> Unit
 escape-from input start out oi table =
   let stop = next-special input start 0 in
-  if start <= stop && stop <= bytes-len input && oi + stop - start <= bytes-len out then
-    let copied = if start < stop then bytes-copy-range out input oi start (stop - start) else () in
+  if start <= stop && stop <= len input && oi + stop - start <= len out then
+    let copied = if start < stop then copy-range out input oi start (stop - start) else () in
     let next = oi + stop - start in
-    if stop < bytes-len input then
-      let byte = bytes-get-u8 input stop in
+    if stop < len input then
+      let byte = get-u8 input stop in
       let span = escape-span byte in
       let offset = u8-to-nat (wrapping-u64-to-u8 span) in
       let n = u8-to-nat (wrapping-u64-to-u8 (wrapping-shr-u64 span 8)) in
-      if offset + n <= bytes-len table && next + n <= bytes-len out then
-        let written = bytes-copy-range out table next offset n in
+      if offset + n <= len table && next + n <= len out then
+        let written = copy-range out table next offset n in
         escape-from input (stop + 1) out (next + n) table
       else ()
     else ()
@@ -204,9 +205,9 @@ escape-from input start out oi table =
 
 -- | Allocate one exact escaped output after its complete byte count is known.
 escape-sized: Bytes -> Nat -> Bytes
-escape-sized input size = let out = bytes-new size in
-  if size == bytes-len input then let copied = bytes-copy-range out input 0 0 size in out
-  else let table = string-to-bytes "&amp;&#39;&#34;&lt;&gt;" in
+escape-sized input size = let out = new size in
+  if size == len input then let copied = copy-range out input 0 0 size in out
+  else let table = to-bytes "&amp;&#39;&#34;&lt;&gt;" in
     let written = escape-from input 0 out 0 table in out
 
 -- | Escape arbitrary input bytes into fresh storage. Unrelated non-UTF-8 bytes are preserved exactly.
@@ -217,11 +218,11 @@ html-escape-bytes input = escape-sized input (html-escaped-length input)
 -- Apostrophes use &#39; and double quotation marks use &#34;.
 html-escape: String -> String
 html-escape input =
-  let bytes = string-to-bytes input in let size = html-escaped-length bytes in
-  if size == bytes-len bytes then input
-  else case string-from-bytes (escape-sized bytes size) of
+  let bytes = to-bytes input in let size = html-escaped-length bytes in
+  if size == len bytes then input
+  else case from-bytes (escape-sized bytes size) of
     Some result -> result
-    None -> empty-string
+    None -> empty
 
 -- | Whether a byte is an ASCII letter or digit used in a named reference.
 entity-byte: U8 -> Bool
@@ -233,23 +234,23 @@ entity-byte byte =
 scan-name: Bytes -> I64 -> U64 -> U64 -> U64
 scan-name input i limit count =
   if eq-u64 limit 0 then count
-  else if 0 <= i && i < bytes-len-i64 input then
-    let byte = bytes-get-u8-at input i in
+  else if 0 <= i && i < len-i64 input then
+    let byte = get-u8-at input i in
     if entity-byte byte then scan-name input (wrapping-add-i64 i 1) (wrapping-sub-u64 limit 1) (wrapping-add-u64 count 1)
     else if eq-u8 byte 59 then wrapping-add-u64 count 1 else count
   else count
 
 -- | Scan no more than the longest possible complete name plus one sentinel byte.
 named-end: Bytes -> Nat -> Nat
-named-end input start = if start <= bytes-len input then
-  start + word-natural (scan-name input (nat-to-i64 start) 33 0)
-  else bytes-len input
+named-end input start = if start <= len input then
+  start + word-natural (scan-name input (to-i64 start) 33 0)
+  else len input
 
 -- | Pack fewer than eight checked name bytes without reading beyond the source.
 name-fringe: Bytes -> I64 -> U64 -> U64 -> U32 -> U64
 name-fringe input i n word shift =
-  if ne-u64 n 0 && 0 <= i && i < bytes-len-i64 input then
-    let byte = u8-to-u64 (bytes-get-u8-at input i) in
+  if ne-u64 n 0 && 0 <= i && i < len-i64 input then
+    let byte = u8-to-u64 (get-u8-at input i) in
     name-fringe input (wrapping-add-i64 i 1) (wrapping-sub-u64 n 1) (bit-or-u64 word (wrapping-shl-u64 byte shift)) (wrapping-add-u32 shift 8)
   else word
 
@@ -257,9 +258,9 @@ name-fringe input i n word shift =
 name-word: Bytes -> Nat -> Nat -> Nat -> U64
 name-word input start n offset = if offset < n then
   let at = start + offset in let remaining = n - offset in
-  if remaining >= 8 && at + 8 <= bytes-len input then bytes-load-le64 input at
-  else if remaining < 8 && at + remaining <= bytes-len input then
-    name-fringe input (nat-to-i64 at) (wrapping-i64-to-u64 (nat-to-i64 remaining)) 0 0
+  if remaining >= 8 && at + 8 <= len input then load-le64 input at
+  else if remaining < 8 && at + remaining <= len input then
+    name-fringe input (to-i64 at) (wrapping-i64-to-u64 (to-i64 remaining)) 0 0
   else 0
   else 0
 
@@ -275,8 +276,8 @@ entity-name-hash w0 w1 w2 w3 len =
 
 -- | Match one complete name using four packed source words without allocating a temporary name.
 lookup-name: Bytes -> Nat -> Nat -> U64
-lookup-name input start n = if n > 0 && n <= 32 && start + n <= bytes-len input then
-  entity-lookup (name-word input start n 0) (name-word input start n 8) (name-word input start n 16) (name-word input start n 24) (wrapping-i64-to-u64 (nat-to-i64 n))
+lookup-name input start n = if n > 0 && n <= 32 && start + n <= len input then
+  entity-lookup (name-word input start n 0) (name-word input start n 8) (name-word input start n 16) (name-word input start n 24) (wrapping-i64-to-u64 (to-i64 n))
   else 0
 
 -- | A decoded reference's source end and packed UTF-8 replacement; zero means no reference matched.
@@ -293,14 +294,14 @@ legacy-reference input start n = if n > 1 then
 
 -- | Resolve an exact named reference or its longest accepted legacy prefix.
 named-reference: Bytes -> Nat -> HtmlReference
-named-reference input start = if start + 4 <= bytes-len input then
-  let prefix = bytes-load-le32 input start in
+named-reference input start = if start + 4 <= len input then
+  let prefix = load-le32 input start in
   case bit-and-u32 prefix 16777215 of
     3896428 -> Reference (start + 3) (pack-scalar 60) -- lt;
     3896423 -> Reference (start + 3) (pack-scalar 62) -- gt;
     _ -> case prefix of
       997223777 -> Reference (start + 4) (pack-scalar 38) -- amp;
-      _ -> if start + 4 < bytes-len input && bytes-get input (start + 4) == 59 then
+      _ -> if start + 4 < len input && get input (start + 4) == 59 then
         case prefix of
           1953461617 -> Reference (start + 5) (pack-scalar 34) -- quot;
           1936683105 -> Reference (start + 5) (pack-scalar 39) -- apos;
@@ -320,9 +321,9 @@ named-reference-full input start =
 -- | Convert one ASCII decimal or hexadecimal digit to a bounded numeric value.
 numeric-digit: Bool -> Nat -> Option U32
 numeric-digit hex byte =
-  if byte >= 48 && byte <= 57 then Some (wrapping-i64-to-u32 (nat-to-i64 (byte - 48)))
-  else if hex && byte >= 65 && byte <= 70 then Some (wrapping-i64-to-u32 (nat-to-i64 (byte - 55)))
-  else if hex && byte >= 97 && byte <= 102 then Some (wrapping-i64-to-u32 (nat-to-i64 (byte - 87)))
+  if byte >= 48 && byte <= 57 then Some (wrapping-i64-to-u32 (to-i64 (byte - 48)))
+  else if hex && byte >= 65 && byte <= 70 then Some (wrapping-i64-to-u32 (to-i64 (byte - 55)))
+  else if hex && byte >= 97 && byte <= 102 then Some (wrapping-i64-to-u32 (to-i64 (byte - 87)))
   else None
 
 -- | Apply the HTML numeric reference replacements for legacy Windows-1252 values.
@@ -376,8 +377,8 @@ finish-numeric amp end value =
 -- | Consume decimal or hexadecimal digits with explicit 32-bit wrapping accumulation.
 numeric-from: Bytes -> Nat -> Nat -> Bool -> U32 -> HtmlReference
 numeric-from input amp at hex value =
-  if at < bytes-len input then
-    let byte = bytes-get input at in case numeric-digit hex byte of
+  if at < len input then
+    let byte = get input at in case numeric-digit hex byte of
       Some digit -> numeric-from input amp (at + 1) hex (wrapping-add-u32 (wrapping-mul-u32 value (if hex then 16 else 10)) digit)
       None -> finish-numeric amp (if byte == 59 then at + 1 else at) value
   else finish-numeric amp at value
@@ -385,12 +386,12 @@ numeric-from input amp at hex value =
 -- | Parse one numeric or named reference after an ampersand, without recursive expansion.
 reference-at: Bytes -> Nat -> HtmlReference
 reference-at input amp =
-  if amp + 1 < bytes-len input then
-    if bytes-get input (amp + 1) == 35 && amp + 3 < bytes-len input then
-      let byte = bytes-get input (amp + 2) in
+  if amp + 1 < len input then
+    if get input (amp + 1) == 35 && amp + 3 < len input then
+      let byte = get input (amp + 2) in
       if byte == 120 || byte == 88 then numeric-from input amp (amp + 3) True 0
       else numeric-from input amp (amp + 2) False 0
-    else if bytes-get input (amp + 1) == 35 then Reference (amp + 1) 0
+    else if get input (amp + 1) == 35 then Reference (amp + 1) 0
     else named-reference input (amp + 1)
   else Reference (amp + 1) 0
 
@@ -404,17 +405,17 @@ html-token-reference input amp attribute = case html-token-reference-packed inpu
 -- A zero replacement indicates that the ampersand remains literal.
 html-token-reference-packed: Bytes -> Nat -> Bool -> HtmlReference
 html-token-reference-packed input amp attribute =
-  if amp + 1 < bytes-len input && bytes-get input amp == 38 then
+  if amp + 1 < len input && get input amp == 38 then
     let start = amp + 1 in
-    if bytes-get input start == 35 then
+    if get input start == 35 then
       let first = start + 1 in
-      if first < bytes-len input && (bytes-get input first == 120 || bytes-get input first == 88) then
+      if first < len input && (get input first == 120 || get input first == 88) then
         token-number input (first + 1) (first + 1) True 0
       else token-number input first first False 0
     else case named-reference input start of
       Reference end word ->
-        if attribute && start < end && end < bytes-len input && not (bytes-get input (end - 1) == 59) &&
-          (entity-byte (bytes-get-u8 input end) || bytes-get input end == 61)
+        if attribute && start < end && end < len input && bool/not (get input (end - 1) == 59) &&
+          (entity-byte (get-u8 input end) || get input end == 61)
         then Reference amp 0
         else Reference end word
   else Reference amp 0
@@ -422,8 +423,8 @@ html-token-reference-packed input amp attribute =
 -- | Accumulate a nonempty numeric reference with saturation above the Unicode range.
 token-number: Bytes -> Nat -> Nat -> Bool -> U32 -> HtmlReference
 token-number input start at hex value =
-  if at < bytes-len input then
-    let byte = bytes-get input at in
+  if at < len input then
+    let byte = get input at in
     case numeric-digit hex byte of
       Some digit ->
         let next = if gt-u32 value 1114111 then 1114112
@@ -435,9 +436,9 @@ token-number input start at hex value =
 
 -- | Materialize the nonempty bytes of a packed reference in source order.
 html-reference-bytes: U64 -> Bytes
-html-reference-bytes word = if eq-u64 word 0 then bytes-new 0 else
+html-reference-bytes word = if eq-u64 word 0 then new 0 else
   let count = packed-length word in
-  let replacement = bytes-new count in
+  let replacement = new count in
   let written = store-packed replacement 0 word count in
   replacement
 
@@ -446,16 +447,16 @@ html-reference-bytes word = if eq-u64 word 0 then bytes-new 0 else
 unescape-from: Bytes -> Nat -> Bytes -> Nat -> Nat
 unescape-from input start out oi =
   let stop = next-special input start 1 in
-  if start <= stop && stop <= bytes-len input && oi + stop - start <= bytes-len out then
-    let copied = if start < stop then bytes-copy-range out input oi start (stop - start) else () in
+  if start <= stop && stop <= len input && oi + stop - start <= len out then
+    let copied = if start < stop then copy-range out input oi start (stop - start) else () in
     let next = oi + stop - start in
-    if stop < bytes-len input then case reference-at input stop of
+    if stop < len input then case reference-at input stop of
       Reference end word ->
         if ne-u64 word 0 then
           let n = packed-length word in let written = store-packed out next word n in
           unescape-from input end out (next + n)
-        else if next < bytes-len out then
-          let written = bytes-set out next 38 in unescape-from input (stop + 1) out (next + 1)
+        else if next < len out then
+          let written = set out next 38 in unescape-from input (stop + 1) out (next + 1)
         else next
     else next
   else oi
@@ -464,18 +465,18 @@ unescape-from input start out oi =
 -- An input with no ampersand needs only the required fresh result allocation.
 unescape-since: Bytes -> Nat -> Bytes
 unescape-since input first =
-  if first == bytes-len input then
-    let result = bytes-new first in let copied = bytes-copy-range result input 0 0 first in result
-  else if first < bytes-len input then
-    let out = bytes-new (bytes-len input * 2) in
-    if first <= bytes-len out then
-      let prefix = bytes-copy-range out input 0 0 first in
+  if first == len input then
+    let result = new first in let copied = copy-range result input 0 0 first in result
+  else if first < len input then
+    let out = new (len input * 2) in
+    if first <= len out then
+      let prefix = copy-range out input 0 0 first in
       let n = unescape-from input first out first in
-      if n <= bytes-len out then
-        let result = bytes-new n in let copied = bytes-copy-range result out 0 0 n in result
-      else bytes-new 0
-    else bytes-new 0
-  else bytes-new 0
+      if n <= len out then
+        let result = new n in let copied = copy-range result out 0 0 n in result
+      else new 0
+    else new 0
+  else new 0
 
 -- | Decode HTML5 references into fresh arbitrary bytes, retaining unrelated bytes exactly.
 -- Complete named references may expand: for example, &nLt; produces two scalars and six UTF-8 bytes.
@@ -487,11 +488,11 @@ html-unescape-bytes input = unescape-since input (next-special input 0 1)
 -- Numeric accumulation wraps at 32 bits before scalar replacement.
 html-unescape: String -> String
 html-unescape input =
-  let bytes = string-to-bytes input in let first = next-special bytes 0 1 in
-  if first == bytes-len bytes then input
-  else case string-from-bytes (unescape-since bytes first) of
+  let bytes = to-bytes input in let first = next-special bytes 0 1 in
+  if first == len bytes then input
+  else case from-bytes (unescape-since bytes first) of
     Some result -> result
-    None -> empty-string
+    None -> empty
 
 -- | Generated packed HTML named-reference lookup; regenerate with tooling/generate_html_entities.py.
 -- Input data and licensing: tooling/data/html-entities.json and html-entities-PYTHON-LICENSE.txt.

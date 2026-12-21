@@ -3,11 +3,11 @@ import data/bytes
 import data/bytes/build
 import data/list
 import data/machine
-import data/nat
-import data/option
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
 import data/path
-import data/result
-import data/string
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/flate
 import effect/fs
 import effect/stream
@@ -17,29 +17,29 @@ import text/flate
 load: forall r. String -> [IO r] Bytes
 load p = case fs-read (path-from-string p) of
   Ok b -> b
-  Err _ -> bytes-new 0
+  Err _ -> new 0
 
 -- | A fragmented source yielding at most 7 bytes per stream-read call.
 trickle-reader: Bytes -> Nat -> ByteReader
 trickle-reader buf pos = stream-reader (\n ->
-  if pos >= bytes-len buf then (Ok (bytes-new 0), trickle-reader buf pos)
+  if pos >= len buf then (Ok (new 0), trickle-reader buf pos)
   else
-    let rem = bytes-len buf - pos in
+    let rem = len buf - pos in
     let cap = (case checked-u64-to-i64 n of
-      Some n64 -> if n64 < 7 then (if 0 <= n64 then nat-from-i64 n64 else 0) else 7
+      Some n64 -> if n64 < 7 then (if 0 <= n64 then from-i64 n64 else 0) else 7
       None -> 7) in
     let take = if cap < rem then cap else rem in
-    let out = bytes-new take in
-    let u = if pos + take <= bytes-len buf then bytes-copy-range out buf 0 pos take else () in
+    let out = new take in
+    let u = if pos + take <= len buf then copy-range out buf 0 pos take else () in
     (Ok out, trickle-reader buf (pos + take)))
 
 -- | Test chunked streaming write + sync flush + finish + incremental small-chunk read + reset.
 test-sync-stream: forall r. String -> [IO r] Bool
 test-sync-stream out-p =
-  let c1 = string-to-bytes "First streaming chunk with repeated words words words!\n" in
-  let c2 = string-to-bytes "Second streaming chunk referencing repeated words after sync flush!\n" in
-  let c3 = string-to-bytes "Third final chunk completing the raw DEFLATE stream." in
-  let full = string-to-bytes "First streaming chunk with repeated words words words!\nSecond streaming chunk referencing repeated words after sync flush!\nThird final chunk completing the raw DEFLATE stream." in
+  let c1 = to-bytes "First streaming chunk with repeated words words words!\n" in
+  let c2 = to-bytes "Second streaming chunk referencing repeated words after sync flush!\n" in
+  let c3 = to-bytes "Third final chunk completing the raw DEFLATE stream." in
+  let full = to-bytes "First streaming chunk with repeated words words words!\nSecond streaming chunk referencing repeated words after sync flush!\nThird final chunk completing the raw DEFLATE stream." in
   case flate-writer FlateDefaultCompression writer-buffer of
     Err _ -> False
     Ok w0 -> case flate-write w0 c1 of
@@ -66,14 +66,14 @@ test-sync-stream out-p =
                             Err _ -> False
                             Ok _ ->
                               -- Read back incrementally in tiny 13-byte chunks from a 7-byte fragmented source with trailing bytes!
-                              let with-trail = bytes-concat [packed, string-to-bytes "TRAILING"] in
+                              let with-trail = bytes-concat [packed, to-bytes "TRAILING"] in
                               case stream-read-all 13 (flate-reader (trickle-reader with-trail 0)) of
                                 (Err _, _) -> False
                                 (Ok got, _) ->
                                   -- Also verify flate-decompress-at with leading prefix + trailing bytes!
-                                  let framed = bytes-concat [string-to-bytes "HDR:", packed, string-to-bytes ":END"] in
+                                  let framed = bytes-concat [to-bytes "HDR:", packed, to-bytes ":END"] in
                                   let at-ok = (case flate-decompress-at framed 4 of
-                                    Ok (dec, next) -> dec == full && next == 4 + bytes-len packed
+                                    Ok (dec, next) -> dec == full && next == 4 + len packed
                                     Err _ -> False) in
                                   -- Also verify flate-writer-reset on a fresh sink!
                                   let w-reset = flate-writer-reset w7 writer-buffer in
@@ -84,15 +84,15 @@ test-sync-stream out-p =
                                       (Ok _, wr2) -> case writer-bytes (flate-writer-sink wr2) of
                                         None -> False
                                         Some p2 -> case stream-read-all 7 (flate-reader (reader-from-bytes p2)) of
-                                          (Ok g2, _) -> got == full && at-ok && g2 == c1 && n1 == bytes-len c1 && n2 == bytes-len c2 && n3 == bytes-len c3
+                                          (Ok g2, _) -> got == full && at-ok && g2 == c1 && n1 == len c1 && n2 == len c2 && n3 == len c3
                                           _ -> False
                       _ -> False
 
 -- | Test preset dictionary streaming writer + reader and bounded dict decompression.
 test-dict-stream: forall r. [IO r] Bool
 test-dict-stream =
-  let dict = string-to-bytes "PRESET-DICTIONARY-CONTENT-FOR-STREAMING-DEFLATE-ADAPTERS-1234567890" in
-  let msg = string-to-bytes "prefix PRESET-DICTIONARY-CONTENT-FOR-STREAMING-DEFLATE-ADAPTERS-1234567890 suffix" in
+  let dict = to-bytes "PRESET-DICTIONARY-CONTENT-FOR-STREAMING-DEFLATE-ADAPTERS-1234567890" in
+  let msg = to-bytes "prefix PRESET-DICTIONARY-CONTENT-FOR-STREAMING-DEFLATE-ADAPTERS-1234567890 suffix" in
   case flate-writer-dict FlateBestCompression dict writer-buffer of
     Err _ -> False
     Ok w0 -> case flate-write w0 msg of
@@ -103,7 +103,7 @@ test-dict-stream =
           None -> False
           Some packed ->
             let lim-over = (case flate-decompress-dict-limit 10 dict packed of Err FlateOutputLimitExceeded -> True; _ -> False) in
-            let lim-ok = (case flate-decompress-dict-limit (bytes-len msg) dict packed of Ok (d, _) -> d == msg; _ -> False) in
+            let lim-ok = (case flate-decompress-dict-limit (len msg) dict packed of Ok (d, _) -> d == msg; _ -> False) in
             case stream-read-all 11 (flate-reader-dict dict (trickle-reader packed 0)) of
               (Ok got, _) -> got == msg && lim-over && lim-ok
               _ -> False
@@ -126,13 +126,13 @@ test-large-and-errors in-p out-p =
               let full-ok = (case stream-read-all 4096 (flate-reader (reader-from-bytes packed)) of
                 (Ok got, _) -> got == big
                 _ -> False) in
-              let limit-err = (case stream-read-all 4096 (flate-reader-limit 1000 (bytes-new 0) (reader-from-bytes packed)) of
+              let limit-err = (case stream-read-all 4096 (flate-reader-limit 1000 (new 0) (reader-from-bytes packed)) of
                 (Err (StreamEncodingError _ _ _), _) -> True
                 _ -> False) in
-              let trunc-err = (case stream-read-all 64 (flate-reader (reader-from-bytes (bytes-from-u8s [1, 4]))) of
+              let trunc-err = (case stream-read-all 64 (flate-reader (reader-from-bytes (from-u8s [1, 4]))) of
                 (Err (StreamEncodingError _ _ _), _) -> True
                 _ -> False) in
-              let corrupt-err = (case stream-read-all 64 (flate-reader (reader-from-bytes (bytes-from-u8s [7, 0]))) of
+              let corrupt-err = (case stream-read-all 64 (flate-reader (reader-from-bytes (from-u8s [7, 0]))) of
                 (Err (StreamEncodingError _ _ _), _) -> True
                 _ -> False) in
               full-ok && limit-err && trunc-err && corrupt-err

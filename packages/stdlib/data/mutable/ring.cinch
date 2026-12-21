@@ -4,11 +4,12 @@
 -- its old cursors to the larger one; aliases keep denoting their original nodes.
 -- A surviving cursor retains its entire joined arena, including disconnected
 -- subrings. Use ring-copy and release old aliases when only one cycle is needed.
-import data/bytes (bytes-new, bytes-len-i64, bytes-data)
+import data/list as list
+import data/bytes (new, len-i64, bytes-data)
 import data/machine
 import data/wide (wrapping-u128-to-u64, wrapping-shr-u128, simd-u64x2-pack, simd-u64x2-splat, simd-u64x2-add)
 import data/option
-import data/result
+import data/result hiding (from, map)
 
 export Ring, RingError, RingCapacityExceeded
 export ring-new, ring-new-sized, ring-singleton, ring-from-list, ring-copy
@@ -98,8 +99,8 @@ same-arena: forall a. RingArena a -> RingArena a -> Bool
 same-arena first second = case (first, second) of
   (Pool token parent metadata storage, Pool other other-parent other-metadata other-storage) ->
     let equal = eq-i64 (bytes-data token) (bytes-data other) in
-    let first-length = bytes-len-i64 token in
-    let second-length = bytes-len-i64 other in
+    let first-length = len-i64 token in
+    let second-length = len-i64 other in
     eq-i64 first-length 1 && eq-i64 second-length 1 && equal
 
 -- | Follow a one-way forwarding chain, accumulating offsets that stay below the canonical arena's used count.
@@ -117,7 +118,7 @@ canonical ring = case ring of Cursor arena index -> resolve arena index
 -- | Allocate an unexposed dense arena whose node positions are filled before returning a cursor.
 fresh-arena: forall a. U64 -> RingArena a
 fresh-arena count =
-  let token = bytes-new 1 in
+  let token = new 1 in
   let parent = slots-new 1 in
   let metadata = (slots-new 3: Array U64) in
   let used = slots-write metadata 0 count in
@@ -344,19 +345,19 @@ ring-unlink ring count = if le-i64 count 0 then None else
       let linked = splice arena index other-index in Some following
 
 -- | Count immutable constructor input without overflowing its addressable arena size.
-count-values: forall a. List a -> U64 -> Result RingError U64
+count-values: forall a. list/List a -> U64 -> Result RingError U64
 count-values values count = case values of
-  Nil -> Ok count
-  Cons first rest -> if eq-u64 count maximum-slots then Err RingCapacityExceeded else count-values rest (successor count)
+  list/Nil -> Ok count
+  list/Cons first rest -> if eq-u64 count maximum-slots then Err RingCapacityExceeded else count-values rest (successor count)
 
 -- | Fill a checked dense arena from immutable source values.
-fill-values: forall a. RingArena a -> U64 -> U64 -> List a -> Unit
+fill-values: forall a. RingArena a -> U64 -> U64 -> list/List a -> Unit
 fill-values arena count index values = case values of
-  Nil -> ()
-  Cons first rest -> let installed = install-node arena count index first in fill-values arena count (successor index) rest
+  list/Nil -> ()
+  list/Cons first rest -> let installed = install-node arena count index first in fill-values arena count (successor index) rest
 
 -- | Construct a circular sequence in source order, returning None for empty input.
-ring-from-list: forall r a. List a -> [Mut r] Result RingError (Option (Ring r a))
+ring-from-list: forall r a. list/List a -> [Mut r] Result RingError (Option (Ring r a))
 ring-from-list values = case count-values values 0 of
   Err error -> Err error
   Ok count -> if eq-u64 count 0 then Ok None else
@@ -382,21 +383,21 @@ ring-copy ring = case canonical ring of
     let copied = copy-nodes replacement arena count index 0 in Cursor replacement 0
 
 -- | Reverse accumulated immutable output without a provider-specific element variant.
-reverse-values: forall a. List a -> List a -> List a
-reverse-values values reversed = case values of Nil -> reversed; Cons first rest -> reverse-values rest (Cons first reversed)
+reverse-values: forall a. list/List a -> list/List a -> list/List a
+reverse-values values reversed = case values of list/Nil -> reversed; list/Cons first rest -> reverse-values rest (list/Cons first reversed)
 
 -- | Read exactly one canonical cycle while keeping its arena owner alive.
-collect-values: forall a. RingArena a -> U64 -> U64 -> List a -> List a
-collect-values arena index remaining reversed = if eq-u64 remaining 0 then reverse-values reversed Nil else
+collect-values: forall a. RingArena a -> U64 -> U64 -> list/List a -> list/List a
+collect-values arena index remaining reversed = if eq-u64 remaining 0 then reverse-values reversed list/Nil else
   let node = node-at arena index in
-  collect-values arena (node-link node 1) (predecessor remaining) (Cons (node-value node) reversed)
+  collect-values arena (node-link node 1) (predecessor remaining) (list/Cons (node-value node) reversed)
 
 -- | Copy one cycle's current values into an immutable list, or return Nil for None.
-ring-to-list: forall r a. Option (Ring r a) -> [Mut r] List a
+ring-to-list: forall r a. Option (Ring r a) -> [Mut r] list/List a
 ring-to-list ring = case ring of
-  None -> Nil
+  None -> list/Nil
   Some cursor -> case canonical cursor of
-    (arena, index) -> collect-values arena index (count-cycle arena index (node-link (node-at arena index) 1) 1) Nil
+    (arena, index) -> collect-values arena index (count-cycle arena index (node-link (node-at arena index) 1) 1) list/Nil
 
 -- | Visit a bounded number of nodes, resolving again after callbacks can forward or split their arena.
 #[diverges]

@@ -30,8 +30,10 @@
 -- cold compile.
 
 
+import data/list as list
+import cinch/ast as ast
 import algebra/semigroup
-import cinch/ast
+import cinch/ast hiding (Expr)
 import cinch/ast/codec (source-clauses-document, source-identity-expr, source-identity-type, source-law-parameters)
 import cinch/contracts (expr-references)
 import cinch/document
@@ -41,10 +43,10 @@ import cinch/parallel (CompileTuning, strategy-name, tuning-lowering-scope)
 import cinch/runtime-ir/cache (UnitIrCache, empty-unit-ir-cache)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
 import data/list (any, concat-map, foldl, foldr, reverse)
-import data/nat (nat-to-int)
+import data/nat (to-int)
 import data/option (Option, None, Some, is-some)
 import data/result (Result, Ok, Err)
-import data/string (string-compare, string-concat)
+import data/string (compare, concat)
 import text/show (nat-to-string, int-to-string)
 
 export ProgramIndex (..), index-resolved-program, index-body-count
@@ -67,22 +69,22 @@ data ProgramIndex = {
   surface-hash: String,
   sensitive: Bool,
   bodies: HashMap String String,
-  names: List String,
-  body-deps: HashMap String (List String),
-  reverse-deps: HashMap String (List String),
+  names: list/List String,
+  body-deps: HashMap String (list/List String),
+  reverse-deps: HashMap String (list/List String),
 
 }
 index-body-count: ProgramIndex -> Nat
 index-body-count idx = case idx of
-  ProgramIndex surface sensitive bodies names deps rev -> list-length names
+  ProgramIndex surface sensitive bodies names deps rev -> length-nat names
 
-str-list-json: List String -> Json
+str-list-json: list/List String -> Json
 str-list-json xs = foldr (\first acc -> JArr (JStr first) acc) JArrEnd xs
 
-ctor-list-json: List (String, TypeExpr) -> Json
+ctor-list-json: list/List (String, ast/Expr) -> Json
 ctor-list-json cs = foldr (\(name, ty) acc -> JArr (JArr (JStr name) (JArr (source-identity-type ty) JArrEnd)) acc) JArrEnd cs
 
-bool-pair-list-json: List (String, Bool) -> Json
+bool-pair-list-json: list/List (String, Bool) -> Json
 bool-pair-list-json pairs = foldr (\(name, flag) acc -> JArr (JArr (JStr name) (JArr (JBool flag) JArrEnd)) acc) JArrEnd pairs
 
 result-str-json: Result String String -> Json
@@ -90,7 +92,7 @@ result-str-json r = case r of
   Ok s -> JArr (JStr "Ok") (JArr (JStr s) JArrEnd)
   Err s -> JArr (JStr "Err") (JArr (JStr s) JArrEnd)
 
-prim-bodies-json: List PrimBody -> Json
+prim-bodies-json: list/List PrimBody -> Json
 prim-bodies-json bodies = foldr (\b acc -> JArr (JStr (prim-body-tag b)) acc) JArrEnd bodies
 
 prim-body-tag: PrimBody -> String
@@ -130,7 +132,7 @@ decl-surface-json d = case d of
   DInstance sp flag name params head members ->
     JArr (JStr "DInstance") (JArr (JBool flag) (JArr (JStr name) (JArr (source-law-parameters params) (JArr (source-identity-type head) (JArr (decls-surface-json (decls-of members)) JArrEnd)))))
   DFixity sp assoc prec ops ->
-    JArr (JStr "DFixity") (JArr (JStr assoc) (JArr (JNum (nat-to-int prec)) (JArr (str-list-json ops) JArrEnd)))
+    JArr (JStr "DFixity") (JArr (JStr assoc) (JArr (JNum (to-int prec)) (JArr (str-list-json ops) JArrEnd)))
   DRecord sp name params fields ->
     JArr (JStr "DRecord") (JArr (JStr name) (JArr (source-law-parameters params) (JArr (ctor-list-json fields) JArrEnd)))
   DCodata sp name params obs ->
@@ -140,7 +142,7 @@ decl-surface-json d = case d of
   DForeign sp dir abi sym name ty ->
     JArr (JStr "DForeign") (JArr (JStr dir) (JArr (JStr abi) (JArr (JStr sym) (JArr (JStr name) (JArr (source-identity-type ty) JArrEnd)))))
   DStatic sp name ty tls align ->
-    JArr (JStr "DStatic") (JArr (JStr name) (JArr (source-identity-type ty) (JArr (case tls of Some b -> JBool b; None -> JNull) (JArr (JNum (nat-to-int align)) JArrEnd))))
+    JArr (JStr "DStatic") (JArr (JStr name) (JArr (source-identity-type ty) (JArr (case tls of Some b -> JBool b; None -> JNull) (JArr (JNum (to-int align)) JArrEnd))))
   DPrim sp name ty spec-opt bodies ->
     JArr (JStr "DPrim") (JArr (JStr name) (JArr (source-identity-type ty) (JArr (case spec-opt of Some e -> source-identity-expr e; None -> JNull) (JArr (prim-bodies-json bodies) JArrEnd))))
   DModuleProfile sp profile ->
@@ -190,7 +192,7 @@ decl-surface-json d = case d of
   other -> JArr (JStr "DOther") JArrEnd
 
 #[diverges]
-decls-surface-json: List Decl -> Json
+decls-surface-json: list/List Decl -> Json
 decls-surface-json ds = foldr (\d acc -> JArr (decl-surface-json d) acc) JArrEnd ds
 
 decl-is-sensitive: Decl -> Bool
@@ -224,7 +226,7 @@ json-has-str wanted doc = case doc of
   JObj key val rest -> json-has-str wanted val || json-has-str wanted rest
   other -> False
 
-collect-clauses-map: List Decl -> HashMap String (List (List Pat, Expr)) -> List String -> (HashMap String (List (List Pat, Expr)), List String)
+collect-clauses-map: list/List Decl -> HashMap String (list/List (list/List Pat, Expr)) -> list/List String -> (HashMap String (list/List (list/List Pat, Expr)), list/List String)
 collect-clauses-map ds acc names-rev = case ds of
   [] -> (acc, reverse names-rev)
   d : rest -> case d of
@@ -233,22 +235,22 @@ collect-clauses-map ds acc names-rev = case ds of
       None -> collect-clauses-map rest (hash-map-insert name clauses acc) (name : names-rev)
     other -> collect-clauses-map rest acc names-rev
 
-clauses-refs: List (List Pat, Expr) -> List String -> List String
+clauses-refs: list/List (list/List Pat, Expr) -> list/List String -> list/List String
 clauses-refs cs acc = foldl (\refs (pats, body) -> expr-references body <> refs) acc cs
 
-dedup-names: List String -> HashMap String Nat -> List String -> List String
+dedup-names: list/List String -> HashMap String Nat -> list/List String -> list/List String
 dedup-names xs seen acc = case xs of
   [] -> reverse acc
   name : rest -> case hash-map-lookup name seen of
     Some present -> dedup-names rest seen acc
     None -> dedup-names rest (hash-map-insert name 1 seen) (name : acc)
 
-add-reverse-edges: String -> List String -> HashMap String (List String) -> HashMap String (List String)
+add-reverse-edges: String -> list/List String -> HashMap String (list/List String) -> HashMap String (list/List String)
 add-reverse-edges caller callees rev = foldl (\acc callee ->
     let existing = case hash-map-lookup callee acc of Some xs -> xs; None -> [] in
     hash-map-insert callee (caller : existing) acc) rev callees
 
-build-body-tables: List String -> HashMap String (List (List Pat, Expr)) -> HashMap String String -> HashMap String (List String) -> HashMap String (List String) -> (HashMap String String, HashMap String (List String), HashMap String (List String))
+build-body-tables: list/List String -> HashMap String (list/List (list/List Pat, Expr)) -> HashMap String String -> HashMap String (list/List String) -> HashMap String (list/List String) -> (HashMap String String, HashMap String (list/List String), HashMap String (list/List String))
 build-body-tables names clause-map hashes deps rev = case names of
   [] -> (hashes, deps, rev)
   name : rest ->
@@ -259,7 +261,7 @@ build-body-tables names clause-map hashes deps rev = case names of
 
 module-surface-entry: Module -> Json
 module-surface-entry m = JArr (JStr (m.name)) (JArr (decls-surface-json (module-decls m)) JArrEnd)
-modules-surface-json: List Module -> Json
+modules-surface-json: list/List Module -> Json
 modules-surface-json ms = foldr (\m acc -> JArr (module-surface-entry m) acc) JArrEnd ms
 
 
@@ -278,7 +280,7 @@ index-resolved-program program =
 
 data IncrementalPlan
   | PlanReuseIr: ProgramIndex -> String -> Nat -> IncrementalPlan
-  | PlanBodyOnly: ProgramIndex -> List String -> HashMap String Nat -> Nat -> Nat -> IncrementalPlan
+  | PlanBodyOnly: ProgramIndex -> list/List String -> HashMap String Nat -> Nat -> Nat -> IncrementalPlan
   | PlanFullRebuild: ProgramIndex -> IncrementalPlan
 
 data IncrementalSession = {
@@ -295,7 +297,7 @@ empty-incremental-session = IncrementalSession 0 None empty-unit-ir-cache None N
 session-cached-body-count: IncrementalSession -> Nat
 session-cached-body-count session = case session of
   IncrementalSession rev idx units ir profile-key -> case idx of
-    Some (ProgramIndex surface sensitive bodies names deps rev-deps) -> list-length names
+    Some (ProgramIndex surface sensitive bodies names deps rev-deps) -> length-nat names
     None -> 0
 
 invalidate-incremental-session: IncrementalSession -> IncrementalSession
@@ -312,9 +314,9 @@ record-incremental-success: IncrementalSession -> ProgramIndex -> UnitIrCache ->
 record-incremental-success session idx units ir =
   IncrementalSession (session.revision + 1) (Some idx) units (Some ir) (session.target-context)
 
-find-dirty-bodies: List String -> HashMap String String -> HashMap String String -> List String -> HashMap String Nat -> Nat -> (List String, HashMap String Nat, Nat, Nat)
+find-dirty-bodies: list/List String -> HashMap String String -> HashMap String String -> list/List String -> HashMap String Nat -> Nat -> (list/List String, HashMap String Nat, Nat, Nat)
 find-dirty-bodies names old-hashes new-hashes dirty-rev dirty-set reused = case names of
-  [] -> (reverse dirty-rev, dirty-set, list-length dirty-rev, reused)
+  [] -> (reverse dirty-rev, dirty-set, length-nat dirty-rev, reused)
   name : rest ->
     let unchanged = case (hash-map-lookup name old-hashes, hash-map-lookup name new-hashes) of
           (Some a, Some b) -> a == b
@@ -322,10 +324,10 @@ find-dirty-bodies names old-hashes new-hashes dirty-rev dirty-set reused = case 
     if unchanged then find-dirty-bodies rest old-hashes new-hashes dirty-rev dirty-set (reused + 1)
     else find-dirty-bodies rest old-hashes new-hashes (name : dirty-rev) (hash-map-insert name 1 dirty-set) reused
 
-any-in-set: List String -> HashMap String Nat -> Bool
+any-in-set: list/List String -> HashMap String Nat -> Bool
 any-in-set names table = any (\name -> is-some (hash-map-lookup name table)) names
 
-mark-name-list: List String -> HashMap String Nat -> HashMap String Nat
+mark-name-list: list/List String -> HashMap String Nat -> HashMap String Nat
 mark-name-list names table = foldl (\acc name -> hash-map-insert name 1 acc) table names
 
 -- Direct callers of an edited function may have inlined its small total
@@ -333,7 +335,7 @@ mark-name-list names table = foldl (\acc name -> hash-map-insert name 1 acc) tab
 -- Invalidating 1-hop reverse-deps in the LINK unit cache keeps emitted IR
 -- byte-identical to a fresh cold compile. Body checking itself never reuses
 -- an independently cached Core definition.
-expand-ir-dirty: List String -> HashMap String (List String) -> HashMap String (List String) -> HashMap String Nat -> HashMap String Nat
+expand-ir-dirty: list/List String -> HashMap String (list/List String) -> HashMap String (list/List String) -> HashMap String Nat -> HashMap String Nat
 expand-ir-dirty dirty old-rev new-rev acc = foldl (\marked name ->
     let callers1 = case hash-map-lookup name old-rev of Some xs -> xs; None -> [] in
     let callers2 = case hash-map-lookup name new-rev of Some xs -> xs; None -> [] in
@@ -369,40 +371,40 @@ render-ready-event tuning = json-line (
   JObj "event" (JStr "ready")
     (JObj "strategy" (JStr (strategy-name (tuning.strategy)))
       (JObj "lowering_scope" (JStr (lowering-scope-name (tuning-lowering-scope tuning)))
-        (JObj "workers" (JNum (nat-to-int (tuning.workers))) JObjEnd))))
+        (JObj "workers" (JNum (to-int (tuning.workers))) JObjEnd))))
 
 render-plan-event: Nat -> String -> Nat -> Nat -> String
 render-plan-event rev kind dirty reused = json-line (
   JObj "event" (JStr "plan")
-    (JObj "revision" (JNum (nat-to-int rev))
+    (JObj "revision" (JNum (to-int rev))
       (JObj "kind" (JStr kind)
-        (JObj "dirty" (JNum (nat-to-int dirty))
-          (JObj "reused" (JNum (nat-to-int reused)) JObjEnd)))))
+        (JObj "dirty" (JNum (to-int dirty))
+          (JObj "reused" (JNum (to-int reused)) JObjEnd)))))
 
 render-done-event: Nat -> Int -> String -> Nat -> Nat -> Nat -> Nat -> String
 render-done-event rev status kind rechecked reused-bodies emitted-units reused-units = json-line (
   JObj "event" (JStr "done")
-    (JObj "revision" (JNum (nat-to-int rev))
+    (JObj "revision" (JNum (to-int rev))
       (JObj "status" (JNum status)
         (JObj "kind" (JStr kind)
-          (JObj "rechecked" (JNum (nat-to-int rechecked))
-            (JObj "reused_bodies" (JNum (nat-to-int reused-bodies))
-              (JObj "emitted_units" (JNum (nat-to-int emitted-units))
-                (JObj "reused_units" (JNum (nat-to-int reused-units)) JObjEnd))))))))
+          (JObj "rechecked" (JNum (to-int rechecked))
+            (JObj "reused_bodies" (JNum (to-int reused-bodies))
+              (JObj "emitted_units" (JNum (to-int emitted-units))
+                (JObj "reused_units" (JNum (to-int reused-units)) JObjEnd))))))))
 
 render-error-event: Nat -> Int -> String -> String
 render-error-event rev status message = json-line (
   JObj "event" (JStr "error")
-    (JObj "revision" (JNum (nat-to-int rev))
+    (JObj "revision" (JNum (to-int rev))
       (JObj "status" (JNum status)
         (JObj "message" (JStr message) JObjEnd))))
 
 render-stats-event: IncrementalSession -> CompileTuning -> String
 render-stats-event session tuning = json-line (
   JObj "event" (JStr "stats")
-    (JObj "revision" (JNum (nat-to-int (session.revision)))
-      (JObj "cached_bodies" (JNum (nat-to-int (session-cached-body-count session)))
-        (JObj "cached_units" (JNum (nat-to-int (session.unit-cache.cache-size)))
+    (JObj "revision" (JNum (to-int (session.revision)))
+      (JObj "cached_bodies" (JNum (to-int (session-cached-body-count session)))
+        (JObj "cached_units" (JNum (to-int (session.unit-cache.cache-size)))
           (JObj "strategy" (JStr (strategy-name (tuning.strategy)))
             (JObj "lowering_scope" (JStr (lowering-scope-name (tuning-lowering-scope tuning)))
-              (JObj "workers" (JNum (nat-to-int (tuning.workers))) JObjEnd)))))))
+              (JObj "workers" (JNum (to-int (tuning.workers))) JObjEnd)))))))

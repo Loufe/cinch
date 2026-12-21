@@ -14,14 +14,14 @@
 
 import algebra/semigroup ((<>))
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/bytes-builder (format-i64-dec-bytes, format-u64-dec-bytes)
 import data/list
 import data/machine
 import data/nat
-import data/option
+import data/option hiding (from-list, map)
 import data/result (Result, Ok, Err)
-import data/string
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import postgres/parser/keywords
 import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
@@ -58,7 +58,7 @@ instance Eq PgParseError
 
 -- | Decimal formatting helper for `I64` offsets.
 fmt-i64: I64 -> String
-fmt-i64 n = case string-from-bytes (format-i64-dec-bytes n) of
+fmt-i64 n = case from-bytes (format-i64-dec-bytes n) of
   Some s -> s
   None -> "0"
 
@@ -103,8 +103,8 @@ data PgToken = {
 -- | Total byte lookup returning `0` when `idx` is outside `[0 .. bytes-len-i64 b)`.
 byte-at: Bytes -> I64 -> U8
 byte-at b idx =
-  let n = bytes-len-i64 b in
-  if 0 <= idx && idx < n then bytes-get-u8-at b idx else 0
+  let n = len-i64 b in
+  if 0 <= idx && idx < n then get-u8-at b idx else 0
 
 -- | Copy `len` bytes from `src[start..]` into `dst[di..]`.
 slice-copy-loop: Bytes -> I64 -> Bytes -> I64 -> I64 -> Unit
@@ -113,10 +113,10 @@ slice-copy-loop src start dst di len =
   else
     let
       si = wrapping-add-i64 start di
-      slen = bytes-len-i64 src
-      dlen = bytes-len-i64 dst
+      slen = len-i64 src
+      dlen = len-i64 dst
     in if 0 <= si && si < slen && 0 <= di && di < dlen then
-      let _ = bytes-set-u8-at dst di (bytes-get-u8-at src si) in
+      let _ = set-u8-at dst di (get-u8-at src si) in
       slice-copy-loop src start dst (wrapping-add-i64 di 1) len
     else ()
 
@@ -127,10 +127,10 @@ slice-str src start end =
   if len <= 0 then ""
   else
     let
-      n = if 0 <= len then nat-from-i64 len else 0
-      dst = bytes-new n
+      n = if 0 <= len then from-i64 len else 0
+      dst = new n
       _ = slice-copy-loop src start dst 0 len
-    in case string-from-bytes dst of
+    in case from-bytes dst of
       Some s -> s
       None -> ""
 
@@ -139,9 +139,9 @@ u8-rev-to-str-loop: List U8 -> Bytes -> I64 -> Unit
 u8-rev-to-str-loop xs dst idx = case xs of
   Nil -> ()
   Cons b rest ->
-    let dlen = bytes-len-i64 dst in
+    let dlen = len-i64 dst in
     if 0 <= idx && idx < dlen then
-      let _ = bytes-set-u8-at dst idx b in
+      let _ = set-u8-at dst idx b in
       u8-rev-to-str-loop rest dst (wrapping-add-i64 idx 1)
     else ()
 
@@ -156,9 +156,9 @@ rev-u8s-to-string: List U8 -> String
 rev-u8s-to-string rev-xs =
   let
     xs = reverse rev-xs
-    dst = bytes-new (u8-list-len xs)
+    dst = new (u8-list-len xs)
     _ = u8-rev-to-str-loop xs dst 0
-  in case string-from-bytes dst of
+  in case from-bytes dst of
     Some s -> s
     None -> ""
 
@@ -226,7 +226,7 @@ ascii-lower c = if c >= 65 && c <= 90 then wrapping-add-u8 c 32 else c
 -- | Skip `--` line comment to newline or EOF.
 skip-line-comment: Bytes -> I64 -> I64
 skip-line-comment src pos =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if pos >= n then pos
   else if is-newline (byte-at src pos) then pos
   else skip-line-comment src (wrapping-add-i64 pos 1)
@@ -235,7 +235,7 @@ skip-line-comment src pos =
 #[diverges]
 skip-block-comment: Bytes -> I64 -> I64 -> I64 -> Result PgParseError I64
 skip-block-comment src open-pos pos depth =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if pos >= n then
     Err (PgParseError { message = "unterminated /* comment", offset = open-pos })
   else
@@ -254,7 +254,7 @@ skip-block-comment src open-pos pos depth =
 #[diverges]
 skip-ws-and-comments: Bytes -> I64 -> Result PgParseError I64
 skip-ws-and-comments src pos =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if pos >= n then Ok pos
   else
     let
@@ -274,7 +274,7 @@ skip-ws-and-comments src pos =
 #[diverges]
 scan-quote-continue: Bytes -> I64 -> Bool -> Option I64
 scan-quote-continue src pos saw-nl =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if pos >= n then None
   else
     let
@@ -294,7 +294,7 @@ scan-quote-continue src pos saw-nl =
 #[diverges]
 scan-std-string: Bytes -> I64 -> I64 -> List U8 -> Result PgParseError (String, I64)
 scan-std-string src open-pos pos rev-acc =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if pos >= n then
     Err (PgParseError { message = "unterminated quoted string", offset = open-pos })
   else
@@ -341,7 +341,7 @@ read-fixed-hex: Bytes -> I64 -> Nat -> U32 -> Option U32
 read-fixed-hex src pos count acc =
   if count == 0 then Some acc
   else
-    let n = bytes-len-i64 src in
+    let n = len-i64 src in
     if pos >= n then None
     else case hex-val (byte-at src pos) of
       None -> None
@@ -351,7 +351,7 @@ read-fixed-hex src pos count acc =
 #[diverges]
 scan-esc-string: Bytes -> I64 -> I64 -> List U8 -> Result PgParseError (String, I64)
 scan-esc-string src open-pos pos rev-acc =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if pos >= n then
     Err (PgParseError { message = "unterminated quoted string", offset = open-pos })
   else
@@ -424,7 +424,7 @@ scan-esc-string src open-pos pos rev-acc =
 -- | Scan `"..."` double-quoted identifier (`""` -> `"`).
 scan-dquote-ident: Bytes -> I64 -> I64 -> List U8 -> Result PgParseError (String, I64)
 scan-dquote-ident src open-pos pos rev-acc =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if pos >= n then
     Err (PgParseError { message = "unterminated quoted identifier", offset = open-pos })
   else
@@ -443,7 +443,7 @@ scan-dquote-ident src open-pos pos rev-acc =
 -- | Scan optional dollar-quote tag after leading `$`: returns `Some tag_end_inclusive` when `$tag$` matches.
 scan-dolq-tag-end: Bytes -> I64 -> Option I64
 scan-dolq-tag-end src pos =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if pos >= n then None
   else
     let c = byte-at src pos in
@@ -455,7 +455,7 @@ scan-dolq-tag-end src pos =
 match-slice-at: Bytes -> I64 -> I64 -> I64 -> Bool
 match-slice-at src tag-start pos rem-len =
   if rem-len <= 0 then True
-  else if wrapping-add-i64 pos rem-len > bytes-len-i64 src then False
+  else if wrapping-add-i64 pos rem-len > len-i64 src then False
   else if byte-at src tag-start == byte-at src pos then
     match-slice-at src (wrapping-add-i64 tag-start 1) (wrapping-add-i64 pos 1) (wrapping-sub-i64 rem-len 1)
   else False
@@ -464,7 +464,7 @@ match-slice-at src tag-start pos rem-len =
 scan-dolq-body: Bytes -> I64 -> I64 -> I64 -> Result PgParseError (String, I64)
 scan-dolq-body src open-pos body-start pos =
   let
-    n = bytes-len-i64 src
+    n = len-i64 src
     tag-len = wrapping-sub-i64 body-start open-pos
   in if pos >= n then
     Err (PgParseError { message = "unterminated dollar-quoted string", offset = open-pos })
@@ -476,7 +476,7 @@ scan-dolq-body src open-pos body-start pos =
 -- | Scan contiguous ASCII decimal digits `[0-9]+` returning end offset.
 scan-digits-end: Bytes -> I64 -> I64
 scan-digits-end src pos =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if pos >= n then pos
   else if is-digit (byte-at src pos) then scan-digits-end src (wrapping-add-i64 pos 1)
   else pos
@@ -510,7 +510,7 @@ digit-in-base c base =
 -- | Scan underscore-grouped digits `(_?{digit})*` returning `(end_offset, trailing_underscore_error)`.
 scan-grouped-digits: Bytes -> I64 -> I64 -> Bool -> (I64, Bool)
 scan-grouped-digits src pos base saw-digit =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if pos >= n then (pos, not saw-digit)
   else
     let c = byte-at src pos in
@@ -554,7 +554,7 @@ make-int-token src start digit-start end base =
 scan-number: Bytes -> I64 -> Result PgParseError (PgToken, I64)
 scan-number src start =
   let
-    n = bytes-len-i64 src
+    n = len-i64 src
     c0 = byte-at src start
     c1 = byte-at src (wrapping-add-i64 start 1)
   in if c0 == 48 && (c1 == 120 || c1 == 88) then
@@ -625,7 +625,7 @@ scan-number src start =
 -- | Scan maximal `op_chars+` stopping before embedded `/*` or `--` (`scan.l:907-920`).
 scan-op-raw-end: Bytes -> I64 -> I64
 scan-op-raw-end src pos =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if pos >= n then pos
   else
     let
@@ -690,7 +690,7 @@ scan-operator kw-tbl src start =
 -- | Scan an unquoted identifier `[start .. end)`, lowercasing ASCII and truncating at 63 bytes (`NAMEDATALEN - 1` - genuine PG identifier cap, not fuel!).
 scan-ident-bytes: Bytes -> I64 -> List U8 -> Nat -> (String, I64)
 scan-ident-bytes src pos rev-acc kept =
-  let n = bytes-len-i64 src in
+  let n = len-i64 src in
   if pos >= n then (rev-u8s-to-string rev-acc, pos)
   else
     let c = byte-at src pos in
@@ -708,7 +708,7 @@ lex-loop kw-tbl src pos rev-toks =
   case skip-ws-and-comments src pos of
     Err e -> Err e
     Ok p ->
-      let n = bytes-len-i64 src in
+      let n = len-i64 src in
       if p >= n then
         let eof-tok = PgToken { sym = sym-eof, payload = EofPayload, span = PgSpan { start = p, end = p } } in
         Ok (reverse (eof-tok : rev-toks))
@@ -779,7 +779,7 @@ lex-loop kw-tbl src pos rev-toks =
                 Some hidx ->
                   let
                     end = wrapping-add-i64 dig-end 1
-                    hnat = if 0 <= hidx then nat-from-i64 hidx else 0
+                    hnat = if 0 <= hidx then from-i64 hidx else 0
                     tok = PgToken { sym = sym-param, payload = HolePayload hnat, span = PgSpan { start = p, end = end } }
                   in lex-loop kw-tbl src end (tok : rev-toks)
           else if p1 < n && is-digit c1 then
@@ -849,7 +849,7 @@ lex-loop kw-tbl src pos rev-toks =
 #[diverges]
 lex-sql: PgKeywordTable -> String -> Result PgParseError (List PgToken)
 lex-sql kw-tbl sql =
-  lex-loop kw-tbl (string-to-bytes sql) 0 Nil
+  lex-loop kw-tbl (to-bytes sql) 0 Nil
 
 -- | Splice `parts` (`N + 1` literal fragments around `N` `${expr}` syntax-island holes)
 -- with explicit ` ${0} `, ` ${1} `, ... markers.
@@ -859,7 +859,7 @@ join-island-parts parts idx = case parts of
   Cons only Nil -> only
   Cons first rest ->
     let
-      idx-str = case string-from-bytes (format-u64-dec-bytes idx) of
+      idx-str = case from-bytes (format-u64-dec-bytes idx) of
         Some s -> s
         None -> "0"
     in first <> " ${" <> idx-str <> "} " <> join-island-parts rest (wrapping-add-u64 idx 1)

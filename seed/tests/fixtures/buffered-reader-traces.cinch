@@ -1,4 +1,6 @@
 -- | Independent buffered-reader histories check every byte, status, cursor and actual source request.
+import data/nat as nat
+import data/string as string
 import effect/buffered/reader
 import effect/buffered/core
 import effect/buffered/internal/cell as Cell
@@ -10,10 +12,10 @@ import data/char
 import data/int
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/show
 
 -- | An operation and its exact independently observed post-operation state.
@@ -28,7 +30,7 @@ data Observation
 
 -- | Compare arbitrary bytes without applying a text conversion.
 same: Bytes -> Bytes -> Bool
-same first second = eq-i64 (bytes-compare first second) 0
+same first second = eq-i64 (compare first second) 0
 
 -- | Decode one generator-owned lowercase hexadecimal digit.
 hex-digit: Nat -> Nat
@@ -36,22 +38,22 @@ hex-digit value = if value >= 97 then value - 87 else if value >= 48 then value 
 
 -- | Fill exact byte pairs from an ASCII hexadecimal fixture, with both intervals checked.
 unhex-from: Bytes -> Bytes -> Nat -> Unit
-unhex-from input output at = if at < bytes-len output && at * 2 + 1 < bytes-len input then
-  let high = hex-digit (bytes-get input (at * 2)) in let low = hex-digit (bytes-get input (at * 2 + 1)) in
+unhex-from input output at = if at < len output && at * 2 + 1 < len input then
+  let high = hex-digit (get input (at * 2)) in let low = hex-digit (get input (at * 2 + 1)) in
   let value = high * 16 + low in
-  if value <= 255 then let written = bytes-set output at value in unhex-from input output (at + 1) else ()
+  if value <= 255 then let written = set output at value in unhex-from input output (at + 1) else ()
   else ()
 
 -- | Reconstruct an arbitrary byte fixture without a deeply nested numeric constructor list.
 unhex: String -> Bytes
-unhex text = let input = string-to-bytes text in let output = bytes-new (string-byte-length text / 2) in
+unhex text = let input = to-bytes text in let output = new (byte-length text / 2) in
   let written = unhex-from input output 0 in output
 
 -- | Copy one checked raw source interval into a fresh event.
 part: Bytes -> Nat -> Nat -> Bytes
-part input at count = if at + count <= bytes-len input then
-  let output = bytes-new count in let copied = bytes-copy-range output input 0 at count in output
-  else bytes-new 0
+part input at count = if at + count <= len input then
+  let output = new count in let copied = copy-range output input 0 at count in output
+  else new 0
 
 -- | Normalize only structural error families; presentation strings remain native diagnostics.
 error-code: Option BufferError -> Nat
@@ -69,11 +71,11 @@ error-code status = case status of
 -- | Convert an unsigned 64-bit word to its exact mathematical natural number.
 u64-to-nat-exact: U64 -> Nat
 u64-to-nat-exact w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then nat/from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    nat/add (nat/mul hi 4294967296) lo
 
 -- | Preserve actual source request widths in initialized private I/O storage.
 source: forall r. (io: Io r) => Bytes -> Nat -> Nat -> Bool -> Nat -> Cell/IoCell r (List Int) -> Bool -> Bool -> BufferSource
@@ -84,43 +86,43 @@ source input at chunk together empties calls logging fast = let plain = buffer-s
 source-read: forall r. (io: Io r) => Bytes -> Nat -> Nat -> Bool -> Nat -> Cell/IoCell r (List Int) -> Bool -> Bool -> U64 -> [IO] (ReadEvent, BufferSource)
 source-read input at chunk together empties calls logging fast wanted =
   let wanted-nat = u64-to-nat-exact wanted in
-  let logged = if logging then Cell/cell-write calls (Cons (nat-to-int wanted-nat) (Cell/cell-read calls)) else () in
-  if empties > 0 then (ReadEvent 0 (bytes-new 0) None, source input at chunk together (empties - 1) calls logging fast)
-  else if wanted-nat == 0 then (ReadEvent 0 (bytes-new 0) None, source input at chunk together 0 calls logging fast)
-  else if at < bytes-len input then
-    let remaining = bytes-len input - at in let limited = if remaining < wanted-nat then remaining else wanted-nat in
+  let logged = if logging then Cell/cell-write calls (Cons (to-int wanted-nat) (Cell/cell-read calls)) else () in
+  if empties > 0 then (ReadEvent 0 (new 0) None, source input at chunk together (empties - 1) calls logging fast)
+  else if wanted-nat == 0 then (ReadEvent 0 (new 0) None, source input at chunk together 0 calls logging fast)
+  else if at < len input then
+    let remaining = len input - at in let limited = if remaining < wanted-nat then remaining else wanted-nat in
     let count = if chunk > 0 && chunk < limited then chunk else limited in
-    let status = if together && at + count == bytes-len input then Some BufferEnd else None in
+    let status = if together && at + count == len input then Some BufferEnd else None in
     let output = part input at count in
-    (ReadEvent (bytes-len-i64 output) output status, source input (at + count) chunk together 0 calls logging fast)
-  else (ReadEvent 0 (bytes-new 0) (Some BufferEnd), source input at chunk together 0 calls logging fast)
+    (ReadEvent (len-i64 output) output status, source input (at + count) chunk together 0 calls logging fast)
+  else (ReadEvent 0 (new 0) (Some BufferEnd), source input at chunk together 0 calls logging fast)
 
 -- | Expose a direct source transfer whose request log remains distinguishable from ordinary reads.
 source-transfer: forall r. (io: Io r) => Bytes -> Nat -> Nat -> Bool -> Nat -> Cell/IoCell r (List Int) -> Bool -> (Bytes -> [IO] WriteEvent) -> [IO] (TransferEvent, BufferSource)
 source-transfer input at chunk together empties calls logging write =
   let logged = if logging then Cell/cell-write calls (Cons (-1) (Cell/cell-read calls)) else () in
-  let remaining = if at <= bytes-len input then bytes-len input - at else 0 in
+  let remaining = if at <= len input then len input - at else 0 in
   let payload = part input at remaining in
-  let rem-u64 = wrapping-i64-to-u64 (bytes-len-i64 payload) in
+  let rem-u64 = wrapping-i64-to-u64 (len-i64 payload) in
   case write payload of
     event -> case buffer-write-accepted rem-u64 event of
       Err failure -> (TransferEvent 0 (Some failure), source input at chunk together empties calls logging True)
       Ok accepted -> case event of
         WriteEvent actual status -> case checked-u64-to-i64 accepted of
           Some acc-i -> if 0 <= acc-i then
-            (TransferEvent acc-i status, source input (at + nat-from-i64 acc-i) chunk together empties calls logging True)
+            (TransferEvent acc-i status, source input (at + nat/from-i64 acc-i) chunk together empties calls logging True)
             else (TransferEvent 0 (Some (BufferInvalidWriteCount rem-u64 actual)), source input at chunk together empties calls logging True)
           None -> (TransferEvent 0 (Some (BufferInvalidWriteCount rem-u64 actual)), source input at chunk together empties calls logging True)
 
 -- | Produce an independently configured invalid source count without inventing initialized payload bytes.
 fault-source: forall r. (io: Io r) => Int -> Cell/IoCell r (List Int) -> BufferSource
 fault-source fault calls = buffer-source (\wanted -> let wanted-nat = u64-to-nat-exact wanted in
-  let logged = Cell/cell-write calls (Cons (nat-to-int wanted-nat) (Cell/cell-read calls)) in
+  let logged = Cell/cell-write calls (Cons (to-int wanted-nat) (Cell/cell-read calls)) in
   let actual = if fault < 0 then (-1) else
         case checked-u64-to-i64 wanted of
           Some w-i -> if lt-i64 w-i 9223372036854775807 then wrapping-add-i64 w-i 1 else max-bound-i64
           None -> max-bound-i64 in
-  (ReadEvent actual (bytes-new 0) None, fault-source fault calls))
+  (ReadEvent actual (new 0) None, fault-source fault calls))
 
 -- | Compare complete callback histories rather than only the final byte result.
 same-calls: List Int -> List Int -> Bool
@@ -133,14 +135,14 @@ same-calls first second = case first of
 -- | Normalize one raw read event without losing its simultaneous terminal status.
 read-observation: ReadEvent -> Observation
 read-observation event = case event of
-  ReadEvent count payload status -> if 0 <= count then Observed payload (nat-from-i64 count) 0 0 False (error-code status)
+  ReadEvent count payload status -> if 0 <= count then Observed payload (nat/from-i64 count) 0 0 False (error-code status)
     else Observed payload 0 0 0 False 99
 
 -- | Preserve an unread result's exact structural failure family.
 unread-observation: Result BufferError Unit -> Observation
 unread-observation result = case result of
-  Ok unit -> Observed (bytes-new 0) 0 0 0 False 0
-  Err error -> Observed (bytes-new 0) 0 0 0 False (error-code (Some error))
+  Ok unit -> Observed (new 0) 0 0 0 False 0
+  Err error -> Observed (new 0) 0 0 0 False (error-code (Some error))
 
 -- | Widen an exact conversion result to its ordinary nonnegative carrier.
 natural: Nat -> Nat
@@ -148,52 +150,52 @@ natural value = value
 
 -- | Convert fixture delimiter arguments through a checked signed-machine boundary.
 delimiter: Int -> U8
-delimiter argument = case checked-int-to-i64 argument of
+delimiter argument = case checked-to-i64 argument of
   Some value -> wrapping-i64-to-u8 value
   None -> 0
 
 -- | Snapshot every sink offer into independent fixture state for transfer-result comparison.
 sink: forall r. (io: Io r) => Cell/IoCell r (List Bytes) -> BufferSink
 sink output = buffer-sink (\payload -> let prior = Cell/cell-read output in
-  let stored = Cell/cell-write output (Cons (part payload 0 (bytes-len payload)) prior) in
-  (WriteEvent (bytes-len-i64 payload) None, sink output))
+  let stored = Cell/cell-write output (Cons (part payload 0 (len payload)) prior) in
+  (WriteEvent (len-i64 payload) None, sink output))
 
 -- | Run one public reader operation, retaining every authoritative advanced handle.
 action: forall r. (io: Io r) => BufferedReader -> Nat -> Int -> Bytes -> Cell/IoCell r (List Int) -> [IO] (Observation, BufferedReader)
-action reader op argument reset calls = if op <= 1 then (Observed (bytes-new 0) 0 0 0 False 0, reader)
-  else if op == 2 then case checked-int-to-i64 argument of
+action reader op argument reset calls = if op <= 1 then (Observed (new 0) 0 0 0 False 0, reader)
+  else if op == 2 then case checked-to-i64 argument of
     Some arg -> case buffered-peek reader arg of (event, next) -> (read-observation event, next)
-    None -> (Observed (bytes-new 0) 0 0 0 False 99, reader)
-  else if op == 3 then case checked-int-to-i64 argument of
+    None -> (Observed (new 0) 0 0 0 False 99, reader)
+  else if op == 3 then case checked-to-i64 argument of
     Some arg -> case buffered-discard reader arg of
-      (CountEvent count status, next) -> (Observed (bytes-new 0) (u64-to-nat-exact count) 0 0 False (error-code status), next)
-    None -> (Observed (bytes-new 0) 0 0 0 False 99, reader)
+      (CountEvent count status, next) -> (Observed (new 0) (u64-to-nat-exact count) 0 0 False (error-code status), next)
+    None -> (Observed (new 0) 0 0 0 False 99, reader)
   else if op == 4 then
-    let wanted = if 0 <= argument then (case checked-int-to-i64 argument of Some arg -> wrapping-i64-to-u64 arg; None -> max-bound-u64) else 0 in
+    let wanted = if 0 <= argument then (case checked-to-i64 argument of Some arg -> wrapping-i64-to-u64 arg; None -> max-bound-u64) else 0 in
     case buffered-read reader wanted of (event, next) -> (read-observation event, next)
   else if op == 5 then case buffered-read-byte reader of
-    (Ok value, next) -> let payload = bytes-new 1 in let written = bytes-set payload 0 (u8-to-nat value) in (Observed payload 1 0 0 False 0, next)
-    (Err error, next) -> (Observed (bytes-new 1) 0 0 0 False (error-code (Some error)), next)
+    (Ok value, next) -> let payload = new 1 in let written = set payload 0 (u8-to-nat value) in (Observed payload 1 0 0 False 0, next)
+    (Err error, next) -> (Observed (new 1) 0 0 0 False (error-code (Some error)), next)
   else if op == 6 then case buffered-read-rune reader of
-    (Ok (value, width), next) -> let w = u64-to-nat-exact width in (Observed (bytes-new 0) w (char-code value) w False 0, next)
-    (Err error, next) -> (Observed (bytes-new 0) 0 0 0 False (error-code (Some error)), next)
+    (Ok (value, width), next) -> let w = u64-to-nat-exact width in (Observed (new 0) w (code value) w False 0, next)
+    (Err error, next) -> (Observed (new 0) 0 0 0 False (error-code (Some error)), next)
   else if op == 7 then case buffered-unread-byte reader of (event, next) -> (unread-observation event, next)
   else if op == 8 then case buffered-unread-rune reader of (event, next) -> (unread-observation event, next)
   else if op == 9 then case buffered-read-slice reader (delimiter argument) of (event, next) -> (read-observation event, next)
   else if op == 10 then case buffered-read-bytes reader (delimiter argument) of (event, next) -> (read-observation event, next)
   else if op == 11 then case buffered-read-string reader (delimiter argument) of
-    (TextEvent payload text status, next) -> (Observed payload (bytes-len payload) 0 0 False (error-code status), next)
+    (TextEvent payload text status, next) -> (Observed payload (len payload) 0 0 False (error-code status), next)
   else if op == 12 then case buffered-read-line reader of
-    (LineEvent payload prefix status, next) -> (Observed payload (bytes-len payload) 0 0 prefix (error-code status), next)
-  else if op == 13 then (Observed (bytes-new 0) 0 0 0 False 0, buffered-reader-reset-self reader)
-  else if op == 14 then (Observed (bytes-new 0) 0 0 0 False 0, buffered-reader-reset reader (source reset 0 0 False 0 calls False False))
+    (LineEvent payload prefix status, next) -> (Observed payload (len payload) 0 0 prefix (error-code status), next)
+  else if op == 13 then (Observed (new 0) 0 0 0 False 0, buffered-reader-reset-self reader)
+  else if op == 14 then (Observed (new 0) 0 0 0 False 0, buffered-reader-reset reader (source reset 0 0 False 0 calls False False))
   else if op == 15 then let output = Cell/cell-new Nil in
     case buffered-write-to reader (sink output) of
       (TransferEvent count status, next, destination) ->
         let payload = bytes-concat (reverse (Cell/cell-read output)) in
-        if 0 <= count then (Observed payload (nat-from-i64 count) 0 0 False (error-code status), next)
+        if 0 <= count then (Observed payload (nat/from-i64 count) 0 0 False (error-code status), next)
         else (Observed payload 0 0 0 False 99, next)
-  else (Observed (bytes-new 0) 0 0 0 False 99, reader)
+  else (Observed (new 0) 0 0 0 False 99, reader)
 
 -- | Check complete operation results and source call traces, reporting the first absolute operation index.
 checks: forall r. (io: Io r) => BufferedReader -> Cell/IoCell r (List Int) -> List Check -> Nat -> [IO] Int
@@ -208,11 +210,11 @@ checks reader calls rows index = case rows of
             if same payload expected && actual == count && actual-scalar == scalar && actual-width == width
               && actual-prefix == prefix && actual-error == error && u64-to-nat-exact (buffered-reader-buffered next) == buffered
               && same-calls (reverse (Cell/cell-read calls)) requests then checks next calls rest (index + 1)
-            else nat-to-int index
+            else to-int index
 
 -- | Print the full observation index and normalize every failure to a nonzero process status without byte truncation.
 report-failure: forall r. (io: Io r) => Int -> [IO] Int
-report-failure index = let printed = ioWrite (string-to-bytes (string-concat (int-to-string index) "\n")) in 1
+report-failure index = let printed = ioWrite (to-bytes (string/concat (int-to-string index) "\n")) in 1
 
 -- | Independently observed complete reader trace 0, including transfer and reset continuations.
 tracecase0: forall r. (io: Io r) => [IO] Int

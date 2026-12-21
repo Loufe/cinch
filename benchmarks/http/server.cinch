@@ -11,16 +11,17 @@
 --
 -- With a document root it serves `api.json`, `index.html` and `app.js` from
 -- memory, each with the `ETag` and `Last-Modified` nginx would send for the file.
+import data/list as list
 import crypto/tls
 import data/bool
 import data/bytes
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/option
+import data/option hiding (from-list, map)
 import data/path
-import data/result
-import data/string
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
 import effect/file (fs-stat, file-stat-size, file-stat-mtime-ns)
 import effect/fs (fs-read)
 import effect/process
@@ -30,15 +31,15 @@ import engine/types
 import net/http/router
 import net/http/uring
 import prim/atomic
-import prim/sys/io/linux
+import prim/sys/io/linux hiding (is-err)
 import text/strconv
 
 foreign import ccall "fork" c-fork: [IO] I32
 
 say: String -> [IO] Unit
-say s = ioWrite (string-to-bytes (string-concat-all [s, "\n"]))
+say s = ioWrite (to-bytes (concat-all [s, "\n"]))
 
-arg-or: List String -> Nat -> I64 -> I64
+arg-or: list/List String -> Nat -> I64 -> I64
 arg-or args i fallback = case nth i args of
   None -> fallback
   Some s -> case parse-int s 10 64 of
@@ -69,7 +70,7 @@ validators size mtime = case coarse-clock-new of
     coarse-date-refresh clock mtime
     date <- coarse-date-to-string clock
     coarse-clock-destroy clock
-    string-concat-all ["ETag: \"", hex mtime, "-", hex size, "\"\r\nLast-Modified: ", date, "\r\n"]
+    concat-all ["ETag: \"", hex mtime, "-", hex size, "\"\r\nLast-Modified: ", date, "\r\n"]
 
 asset: UringWorker -> String -> U32 -> String -> String -> [IO, MVar] Bool
 asset w root id name content-type = do
@@ -79,7 +80,7 @@ asset w root id name content-type = do
       extra <- validators (file-stat-size st) (div-u64 (wrapping-i64-to-u64 (file-stat-mtime-ns st)) 1000000000)
       uring-worker-asset w id content-type extra body
     _ -> do
-      say (string-concat-all ["cannot read ", name, " under ", root])
+      say (concat-all ["cannot read ", name, " under ", root])
       False
 
 -- The certificate and key of a TLS server, restricted to what the benchmark
@@ -115,7 +116,7 @@ ticket-policy =
     fp-pqc-only = fp.fp-pqc-only
   }
 
-serve: UringWorker -> List String -> Bytes -> [IO, MVar] I32
+serve: UringWorker -> list/List String -> Bytes -> [IO, MVar] I32
 serve w args ticket-key = case (nth 3 args, nth 4 args) of
   (Some cert, Some key) -> do
     config <- tls-config cert key ticket-key
@@ -126,7 +127,7 @@ serve w args ticket-key = case (nth 3 args, nth 4 args) of
         uring-worker-run-tls w tls
   _ -> uring-worker-run w
 
-worker: List String -> U16 -> U32 -> Bytes -> [IO, MVar] Int
+worker: list/List String -> U16 -> U32 -> Bytes -> [IO, MVar] Int
 worker args port core ticket-key =
   case routes () of
     Err e -> do { say e; 2 }
@@ -147,12 +148,12 @@ worker args port core ticket-key =
           if not loaded then 6
             else do
               rc <- serve w args ticket-key
-              say (string-concat-all ["worker ", string-from-u64 (u32-to-u64 core), " stopped: ", string-from-i64 (i32-to-i64 rc)])
+              say (concat-all ["worker ", from-u64 (u32-to-u64 core), " stopped: ", from-i64 (i32-to-i64 rc)])
               5
 
 -- Fork one process per remaining worker; the process left at the end is worker 0.
 #[diverges]
-spawn: List String -> U16 -> U32 -> U32 -> Bytes -> [IO, MVar] Int
+spawn: list/List String -> U16 -> U32 -> U32 -> Bytes -> [IO, MVar] Int
 spawn args port core count ticket-key =
   if ge-u32 core count then worker args port 0 ticket-key
   else do
@@ -171,5 +172,5 @@ main = case process-args of
       -- handshake, which is what the full-handshake benchmark row measures.
       tickets = case nth 5 args of { Some "no-tickets" -> False; _ -> True }
     -- One ticket key for all workers, drawn before the first fork.
-    ticket-key <- if tickets then random-bytes 32 else bytes-new 0
+    ticket-key <- if tickets then random-bytes 32 else new 0
     spawn args port 1 count ticket-key

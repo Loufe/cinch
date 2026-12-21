@@ -13,12 +13,12 @@ import algebra/semigroup ((<>))
 import cinch/document (Json, JArr, JArrEnd, JBool, JNull, JNum, JObj, JObjEnd, JStr, ordered-json-bytes)
 import cinch/interface (sha256-hex)
 import data/bool (not)
-import data/list (List, append-list, elem, length, map, reverse)
+import data/list (List, append, elem, length, map, reverse)
 import data/option (Option, None, Some)
 import data/path (path-dirname, path-from-string, path-join, path-to-string)
-import data/string (pack, string-from-bytes, string-to-bytes, unpack)
+import data/string (pack, from-bytes, to-bytes, unpack)
 import effect/fs (FileIsDirectory, FileIsFile, file-meta-kind, fs-list, fs-metadata, fs-read, fs-write)
-import text/scan (string-contains, string-drop, string-ends-with, string-join, string-lines, string-split-on, string-starts-with, string-strip)
+import text/scan (string-contains, string-drop, string-ends-with, join, string-lines, string-split-on, string-starts-with, string-strip)
 
 export run-licenses-cli, run-sbom-cli, format-manifest-license-lines
 
@@ -55,7 +55,7 @@ data SbomFlags = {
 }
 
 write-str: String -> [IO] Unit
-write-str s = case ioWrite (string-to-bytes s) of _ -> ()
+write-str s = case ioWrite (to-bytes s) of _ -> ()
 
 unquote: String -> String
 unquote raw =
@@ -90,7 +90,7 @@ split-kv line =
   if t == "" || string-starts-with "#" t then None
   else case string-split-on "=" t of
     k : v : rest ->
-      let val = if rest == [] then v else string-join "=" (v : rest)
+      let val = if rest == [] then v else join "=" (v : rest)
       in Some (string-strip k, string-strip val)
     _ -> None
 
@@ -160,9 +160,9 @@ parse-policy-section lines in-pol pol = case lines of
       parse-policy-section rest False pol
     else case split-kv t of
       Some ("allow", v) ->
-        parse-policy-section rest True (LicensePolicy (append-list pol.lp-allow (parse-toml-string-list v)) pol.lp-deny pol.lp-require-license True)
+        parse-policy-section rest True (LicensePolicy (append pol.lp-allow (parse-toml-string-list v)) pol.lp-deny pol.lp-require-license True)
       Some ("deny", v) ->
-        parse-policy-section rest True (LicensePolicy pol.lp-allow (append-list pol.lp-deny (parse-toml-string-list v)) pol.lp-require-license True)
+        parse-policy-section rest True (LicensePolicy pol.lp-allow (append pol.lp-deny (parse-toml-string-list v)) pol.lp-require-license True)
       Some ("require-license", v) ->
         let req = string-strip v == "true"
         in parse-policy-section rest True (LicensePolicy pol.lp-allow pol.lp-deny req True)
@@ -184,7 +184,7 @@ inspect-manifest: String -> Bool -> [IO] Option PackageLicenseRecord
 inspect-manifest manifest-path is-root =
   case fs-read (path-from-string manifest-path) of
     Err _ -> None
-    Ok bs -> case string-from-bytes bs of
+    Ok bs -> case from-bytes bs of
       None -> None
       Some txt ->
         let lines = string-lines txt
@@ -243,7 +243,7 @@ parse-workspace-members lines in-ws acc = case lines of
     else if not in-ws then
       parse-workspace-members rest False acc
     else case split-kv t of
-      Some ("members", v) -> append-list (reverse acc) (parse-toml-string-list v)
+      Some ("members", v) -> append (reverse acc) (parse-toml-string-list v)
       _ -> parse-workspace-members rest True acc
 
 load-manifest-list: List String -> Bool -> List PackageLicenseRecord -> [IO] List PackageLicenseRecord
@@ -267,19 +267,19 @@ discover-project-packages project = do
   vendor-paths <- collect-vendor-manifests vendor-dir []
   vendor-recs <- load-manifest-list (reverse vendor-paths) False []
   let roots = case root-rec of Some r -> r : ws-recs; None -> ws-recs
-  (append-list roots vendor-recs, pol)
+  (append roots vendor-recs, pol)
 
 read-root-policy: String -> [IO] LicensePolicy
 read-root-policy manifest = case fs-read (path-from-string manifest) of
   Err _ -> LicensePolicy [] [] False False
-  Ok bs -> case string-from-bytes bs of
+  Ok bs -> case from-bytes bs of
     None -> LicensePolicy [] [] False False
     Some txt -> parse-policy-section (string-lines txt) False (LicensePolicy [] [] False False)
 
 read-workspace-manifest-paths: String -> String -> [IO] List String
 read-workspace-manifest-paths project ws-manifest = case fs-read (path-from-string ws-manifest) of
   Err _ -> []
-  Ok bs -> case string-from-bytes bs of
+  Ok bs -> case from-bytes bs of
     None -> []
     Some txt ->
       let members = parse-workspace-members (string-lines txt) False []
@@ -307,13 +307,13 @@ evaluate-record pol rec =
                 allowed ->
                   if elem lic allowed then []
                   else [label <> ": license `" <> lic <> "` is not in allowlist"]
-          in append-list denied not-allowed
-  in append-list v1 v2
+          in append denied not-allowed
+  in append v1 v2
 
 evaluate-policy: LicensePolicy -> List PackageLicenseRecord -> List String
 evaluate-policy pol recs = case recs of
   [] -> []
-  r : rest -> append-list (evaluate-record pol r) (evaluate-policy pol rest)
+  r : rest -> append (evaluate-record pol r) (evaluate-policy pol rest)
 
 jarr-of: List Json -> Json
 jarr-of xs = case xs of
@@ -326,7 +326,7 @@ jopt-str opt = case opt of
   Some s -> JStr s
 
 json-to-str: Json -> String
-json-to-str doc = case string-from-bytes (ordered-json-bytes doc) of
+json-to-str doc = case from-bytes (ordered-json-bytes doc) of
   Some s -> s
   None -> "{}"
 
@@ -366,8 +366,8 @@ render-licenses-text recs violations =
           in r.plr-name <> " " <> r.plr-version <> "  " <> lic <> lf) recs
       tail = case violations of
         [] -> ""
-        vs -> "\npolicy violations:\n" <> string-join "\n" (map (\v -> "  - " <> v) vs) <> "\n"
-  in string-join "\n" rows <> "\n" <> tail
+        vs -> "\npolicy violations:\n" <> join "\n" (map (\v -> "  - " <> v) vs) <> "\n"
+  in join "\n" rows <> "\n" <> tail
 
 spdx-id: String -> String
 spdx-id raw = "SPDXRef-" <> pack (map (\c -> if c == '/' || c == '@' || c == '.' || c == ' ' then '-' else c) (unpack raw))
@@ -428,8 +428,8 @@ parse-license-flags args fl = case args of
   "--project" : dir : rest -> parse-license-flags rest (LicenseFlags dir fl.lf-json fl.lf-check fl.lf-allow fl.lf-deny)
   "--json" : rest -> parse-license-flags rest (LicenseFlags fl.lf-project True fl.lf-check fl.lf-allow fl.lf-deny)
   "--check" : rest -> parse-license-flags rest (LicenseFlags fl.lf-project fl.lf-json True fl.lf-allow fl.lf-deny)
-  "--allow" : v : rest -> parse-license-flags rest (LicenseFlags fl.lf-project fl.lf-json fl.lf-check (append-list fl.lf-allow (split-csv v)) fl.lf-deny)
-  "--deny" : v : rest -> parse-license-flags rest (LicenseFlags fl.lf-project fl.lf-json fl.lf-check fl.lf-allow (append-list fl.lf-deny (split-csv v)))
+  "--allow" : v : rest -> parse-license-flags rest (LicenseFlags fl.lf-project fl.lf-json fl.lf-check (append fl.lf-allow (split-csv v)) fl.lf-deny)
+  "--deny" : v : rest -> parse-license-flags rest (LicenseFlags fl.lf-project fl.lf-json fl.lf-check fl.lf-allow (append fl.lf-deny (split-csv v)))
   _ : rest -> parse-license-flags rest fl
 
 parse-sbom-flags: List String -> SbomFlags -> SbomFlags
@@ -453,8 +453,8 @@ run-licenses-cli args = do
   discovered <- discover-project-packages fl.lf-project
   case discovered of
     (recs, root-pol) ->
-      let merged-allow = append-list root-pol.lp-allow fl.lf-allow
-          merged-deny = append-list root-pol.lp-deny fl.lf-deny
+      let merged-allow = append root-pol.lp-allow fl.lf-allow
+          merged-deny = append root-pol.lp-deny fl.lf-deny
           active = root-pol.lp-active || fl.lf-check || length merged-allow > 0 || length merged-deny > 0
           pol = LicensePolicy merged-allow merged-deny root-pol.lp-require-license active
           violations = evaluate-policy pol recs
@@ -468,7 +468,7 @@ emit-sbom out-opt text = case out-opt of
   None -> do
     _ <- write-str text
     0
-  Some path -> case fs-write (path-from-string path) (string-to-bytes text) of
+  Some path -> case fs-write (path-from-string path) (to-bytes text) of
     Ok () -> 0
     Err _ -> do
       _ <- write-str ("cinch pkg sbom: cannot write `" <> path <> "`\n")

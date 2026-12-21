@@ -7,14 +7,15 @@
 -- branches the computation. Digest words and the length field use little-endian
 -- order as the algorithm defines; checkpoint fields use network order.
 
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
-import data/bytes
-import data/machine
+import data/bytes hiding (set, len)
+import data/machine hiding (BigEndian, LittleEndian)
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
 import data/wide
 import text/binary
 
@@ -47,50 +48,50 @@ initial-words = Words128 1732584193 4023233417 2562383102 271733878
 
 -- | Initial state with no pending bytes.
 md5-state: Md5State
-md5-state = State128 0 (bytes-new 0) initial-words
+md5-state = State128 0 (new 0) initial-words
 
 -- | Compute a fresh 16-byte digest of a complete input.
 md5-sum: Bytes -> Bytes
 md5-sum input =
   let
-    n = bytes-len input
-    count = wrapping-i64-to-u64 (nat-to-i64 n)
+    n = bytes/len input
+    count = wrapping-i64-to-u64 (to-i64 n)
     words = blocks-from initial-words input 0
-    tail = nat-rem n 64
+    tail = rem n 64
   in if tail <= n then render (finish-interval count input (n - tail) tail words) else render words
 
 -- | Consume a complete chunk without mutating any previous state or retaining the input buffer.
 -- Empty chunks preserve the supplied state. Counts use explicit unsigned 64-bit wrapping.
 md5-state-update: Md5State -> Bytes -> Md5State
 md5-state-update state input = with (add = WrappingAddU64) in
-  if bytes-len input == 0 then state else case state of
+  if bytes/len input == 0 then state else case state of
     State128 count pending words ->
       let
-        total = count + wrapping-i64-to-u64 (nat-to-i64 (bytes-len input))
-        have = bytes-len pending
+        total = count + wrapping-i64-to-u64 (to-i64 (bytes/len input))
+        have = bytes/len pending
       in if have < 64 then
         if have == 0 then process-from total words input 0
         else
           let needed = 64 - have in
-          if bytes-len input < needed then State128 total (join pending input) words
+          if bytes/len input < needed then State128 total (join pending input) words
           else do
-            let block = bytes-new 64
-            bytes-copy-range block pending 0 0 have
-            bytes-copy-range block input have 0 needed
+            let block = new 64
+            copy-range block pending 0 0 have
+            copy-range block input have 0 needed
             process-from total (blocks-from words block 0) input needed
       else state
 
 -- | Process every complete suffix block and retain only a fresh final partial block.
 process-from: U64 -> Md5Words -> Bytes -> Nat -> Md5State
 process-from total words input start =
-  if start <= bytes-len input then
+  if start <= bytes/len input then
     let
-      remaining = bytes-len input - start
-      next = blocks-from words input (nat-to-i64 start)
-      tail = nat-rem remaining 64
-    in if tail <= bytes-len input then State128 total (part input (bytes-len input - tail) tail) next
-    else State128 total (bytes-new 0) next
-  else State128 total (bytes-new 0) words
+      remaining = bytes/len input - start
+      next = blocks-from words input (to-i64 start)
+      tail = rem remaining 64
+    in if tail <= bytes/len input then State128 total (part input (bytes/len input - tail) tail) next
+    else State128 total (new 0) next
+  else State128 total (new 0) words
 
 -- | Reverse the bytes of a word so an explicit little-endian store writes network order.
 wire-word: U32 -> U32
@@ -99,26 +100,26 @@ wire-word word = swap-bytes-u32 word
 -- | Copy an exact interval into fresh storage without retaining a mutable source alias.
 part: Bytes -> Nat -> Nat -> Bytes
 part input start count =
-  if start + count <= bytes-len input then do
-    let out = bytes-new count
-    bytes-copy-range out input 0 start count
+  if start + count <= bytes/len input then do
+    let out = new count
+    copy-range out input 0 start count
     out
-  else bytes-new 0
+  else new 0
 
 -- | Concatenate two intervals in fresh storage, preserving both inputs.
 join: Bytes -> Bytes -> Bytes
 join first last = do
   let
-    n1 = bytes-len-i64 first
-    n2 = bytes-len-i64 last
+    n1 = len-i64 first
+    n2 = len-i64 last
     total = case checked-add-i64 n1 n2 of
       Some t -> t
       None -> 9223372036854775807
-    out = if 0 <= total then bytes-new (nat-from-i64 total) else bytes-new 0
-    n = nat-from-i64 n1
-    m = nat-from-i64 n2
-  if n <= bytes-len out && n <= bytes-len first then bytes-copy-range out first 0 0 n else ()
-  if n + m <= bytes-len out && m <= bytes-len last then bytes-copy-range out last n 0 m else ()
+    out = if 0 <= total then new (from-i64 total) else new 0
+    n = from-i64 n1
+    m = from-i64 n2
+  if n <= bytes/len out && n <= bytes/len first then copy-range out first 0 0 n else ()
+  if n + m <= bytes/len out && m <= bytes/len last then copy-range out last n 0 m else ()
   out
 
 -- | Return the initial state, preserving the supplied state.
@@ -140,19 +141,19 @@ padding-size pending = if pending < 56 then 64 else 128
 -- | Pad an exact interval of fewer than 64 bytes and append the wrapping little-endian bit count.
 finish-interval: U64 -> Bytes -> Nat -> Nat -> Md5Words -> Md5Words
 finish-interval count input start n words =
-  if n < 64 && start + n <= bytes-len input then do
+  if n < 64 && start + n <= bytes/len input then do
     let
       size = padding-size n
-      padding = bytes-new size
-    bytes-copy-range padding input 0 start n
-    bytes-set padding n 128
+      padding = new size
+    copy-range padding input 0 start n
+    bytes/set padding n 128
     ignore (binary-put-u64 LittleEndian padding (size - 8) (count << 3))
     blocks-from words padding 0
   else words
 
 -- | Store one network-order word only within a checked complete destination interval.
 put-word: Bytes -> Nat -> U32 -> Unit
-put-word out pos word = if pos + 4 <= bytes-len out then bytes-store-le32 out pos (wire-word word) else ()
+put-word out pos word = if pos + 4 <= bytes/len out then store-le32 out pos (wire-word word) else ()
 
 -- | Render all four words into an existing complete network-order interval.
 put-words: Bytes -> Nat -> Md5Words -> Unit
@@ -165,13 +166,13 @@ put-words out pos words = case words of
 
 -- | Store one little-endian digest word only within a checked complete destination interval.
 put-digest-word: Bytes -> Nat -> U32 -> Unit
-put-digest-word out pos word = if pos + 4 <= bytes-len out then bytes-store-le32 out pos word else ()
+put-digest-word out pos word = if pos + 4 <= bytes/len out then store-le32 out pos word else ()
 
 -- | Render finalized words as a fresh 16-byte digest with each word in little-endian order.
 render: Md5Words -> Bytes
 render words = case words of
   Words128 a b c d -> do
-    let out = bytes-new 16
+    let out = new 16
     put-digest-word out 0 a
     put-digest-word out 4 b
     put-digest-word out 8 c
@@ -181,7 +182,7 @@ render words = case words of
 -- | Return the digest in fresh storage without changing the state.
 md5-state-sum: Md5State -> Bytes
 md5-state-sum state = case state of
-  State128 count pending words -> render (finish-interval count pending 0 (bytes-len pending) words)
+  State128 count pending words -> render (finish-interval count pending 0 (bytes/len pending) words)
 
 -- | Append the digest to a copied prefix, preserving the state and caller buffer.
 md5-state-append: Bytes -> Md5State -> Bytes
@@ -192,13 +193,13 @@ md5-state-append prefix state = join prefix (md5-state-sum state)
 md5-state-save: Md5State -> Bytes
 md5-state-save state = case state of
   State128 count pending words -> do
-    let out = bytes-new 92
-    bytes-set out 0 109
-    bytes-set out 1 100
-    bytes-set out 2 53
-    bytes-set out 3 1
+    let out = new 92
+    bytes/set out 0 109
+    bytes/set out 1 100
+    bytes/set out 2 53
+    bytes/set out 3 1
     put-words out 4 words
-    if bytes-len pending < 64 then bytes-copy-range out pending 20 0 (bytes-len pending) else ()
+    if bytes/len pending < 64 then copy-range out pending 20 0 (bytes/len pending) else ()
     ignore (binary-put-u64 BigEndian out 84 count)
     out
 
@@ -217,19 +218,19 @@ data Md5StateError
 md5-state-error-message: Md5StateError -> String
 md5-state-error-message error = case error of
   InvalidMd5StateIdentifier -> "MD5 state identifier is invalid"
-  InvalidMd5StateSize expected actual -> string-concat "MD5 state requires " (string-concat (string-from-u64 expected) (string-concat " bytes; received " (string-from-u64 actual)))
+  InvalidMd5StateSize expected actual -> concat "MD5 state requires " (concat (from-u64 expected) (concat " bytes; received " (from-u64 actual)))
 
 -- | Read one network-order chaining word after checking its complete interval.
 read-word: Bytes -> Nat -> U32
-read-word input pos = if pos + 4 <= bytes-len input then wire-word (bytes-load-le32 input pos) else 0
+read-word input pos = if pos + 4 <= bytes/len input then wire-word (load-le32 input pos) else 0
 
 -- | Restore every chaining and count bit, copying only the live partial block into private storage.
 -- Identifier checks precede exact-size checks; unused tail bytes are ignored and saved as zeros.
 md5-state-load: Bytes -> Result Md5StateError Md5State
 md5-state-load input =
-  let len = bytes-len-i64 input in
+  let len = len-i64 input in
   if 4 <= len then
-    if eq-u8 (bytes-get-u8-at input 0) 109 && eq-u8 (bytes-get-u8-at input 1) 100 && eq-u8 (bytes-get-u8-at input 2) 53 && eq-u8 (bytes-get-u8-at input 3) 1 then
+    if eq-u8 (get-u8-at input 0) 109 && eq-u8 (get-u8-at input 1) 100 && eq-u8 (get-u8-at input 2) 53 && eq-u8 (get-u8-at input 3) 1 then
       let actual = wrapping-i64-to-u64 len in
       if eq-i64 len 92 then case binary-read-u64 BigEndian input 84 of
         Err error -> Err (InvalidMd5StateSize 92 actual)
@@ -245,9 +246,9 @@ md5-state-load input =
 -- | Load sixteen little-endian bytes as four U32 lanes packed into one U128.
 load-group: Bytes -> I64 -> U128
 load-group input offset =
-  let n = bytes-len-i64 input in
+  let n = len-i64 input in
   if 0 <= offset && 16 <= n then
-    if nat-from-i64 offset <= nat-from-i64 n - 16 then bytes-load-u128-at input offset
+    if from-i64 offset <= from-i64 n - 16 then load-u128-at input offset
     else u64-to-u128 0
   else u64-to-u128 0
 
@@ -270,13 +271,13 @@ lane3 group = wrapping-u128-to-u32 (group >> 96)
 -- | One ordered round with the F function: b + rotl(a + ((b and c) or (not b and d)) + m + k, s).
 md5-f: U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32
 md5-f a b c d m k s = with (add = WrappingAddU32) in
-  let fn = (b & c) | (bit-not b & d) in
+  let fn = (b & c) | (not b & d) in
   b + rotate-left (a + fn + m + k) s
 
 -- | One ordered round with the G function: b + rotl(a + ((b and d) or (c and not d)) + m + k, s).
 md5-g: U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32
 md5-g a b c d m k s = with (add = WrappingAddU32) in
-  let fn = (b & d) | (c & bit-not d) in
+  let fn = (b & d) | (c & not d) in
   b + rotate-left (a + fn + m + k) s
 
 -- | One ordered round with the H function: b + rotl(a + (b xor c xor d) + m + k, s).
@@ -288,7 +289,7 @@ md5-h a b c d m k s = with (add = WrappingAddU32) in
 -- | One ordered round with the I function: b + rotl(a + (c xor (b or not d)) + m + k, s).
 md5-i: U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32
 md5-i a b c d m k s = with (add = WrappingAddU32) in
-  let fn = c ^ (b | bit-not d) in
+  let fn = c ^ (b | not d) in
   b + rotate-left (a + fn + m + k) s
 
 -- | Advance sixteen ordered rounds with the F function, returning the four working words unboxed in a U128.
@@ -394,7 +395,7 @@ md5-rounds-d prior m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 =
 -- | Compress every complete 64-byte block starting at offset without allocating per block.
 blocks-from: Md5Words -> Bytes -> I64 -> Md5Words
 blocks-from words input offset = case words of
-  Words128 h0 h1 h2 h3 -> blocks-loop input offset (bytes-len-i64 input) h0 h1 h2 h3
+  Words128 h0 h1 h2 h3 -> blocks-loop input offset (len-i64 input) h0 h1 h2 h3
 
 -- | Outer multi-block compression loop holding all four chaining words unboxed in registers.
 blocks-loop: Bytes -> I64 -> I64 -> U32 -> U32 -> U32 -> U32 -> Md5Words

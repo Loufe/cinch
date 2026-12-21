@@ -75,14 +75,15 @@
 -- order; the numeric fields accumulate little-endian (`bits-read`)
 -- and the codes accumulate high-bit-first (`huff-walk`).
 
+import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
 import algebra/semigroup
 import data/nat
 import data/list
-import data/option
-import data/result
-import data/bytes
+import data/option hiding (map, from)
+import data/result hiding (from, map)
+import data/bytes hiding (from-list, set, len)
 import data/machine
 import text/checksum as Checksum
 import text/flate
@@ -122,21 +123,21 @@ data ZlibError
 -- One runtime `memmove` (`bytes-copy-range`, whose two range
 -- obligations it carries); every caller copies between two distinct
 -- buffers.
-bytes-move: (at + n <= bytes-len dst, from + n <= bytes-len src) => (dst: Bytes) -> (at: Nat) -> (src: Bytes) -> (from: Nat) -> (n: Nat) -> Unit
-bytes-move dst at src from n = bytes-copy-range dst src at from n
+bytes-move: (at + n <= bytes/len dst, from + n <= bytes/len src) => (dst: Bytes) -> (at: Nat) -> (src: Bytes) -> (from: Nat) -> (n: Nat) -> Unit
+bytes-move dst at src from n = copy-range dst src at from n
 
 -- Two bytes at `p` little-endian (a stored block's LEN/NLEN wire
 -- order); the caller has checked that both bytes exist.
-le16-at: (p + 1 < bytes-len src) => (src: Bytes) -> (p: Nat) -> Nat
-le16-at src p = bytes-get src p + bytes-get src (p + 1) * 256
+le16-at: (p + 1 < bytes/len src) => (src: Bytes) -> (p: Nat) -> Nat
+le16-at src p = get src p + get src (p + 1) * 256
 
 -- Four bytes at `p` big-endian (the Adler-32's wire order); fewer
 -- than four is TruncatedStream.
 be32-at: Bytes -> Nat -> Result ZlibError Nat
 be32-at src p =
-  if p + 4 <= bytes-len src then
-    let hi = (bytes-get src p * 256 + bytes-get src (p + 1)) * 256 + bytes-get src (p + 2) in
-    Ok (hi * 256 + bytes-get src (p + 3))
+  if p + 4 <= bytes/len src then
+    let hi = (get src p * 256 + get src (p + 1)) * 256 + get src (p + 2) in
+    Ok (hi * 256 + get src (p + 3))
   else Err TruncatedStream
 
 -- ---------------------------------------------------------------------
@@ -157,7 +158,7 @@ crc32 b = Checksum/crc32-sum b
 
 -- A byte value (0..=255) as a `U32`.
 byte-u32: Nat -> U32
-byte-u32 v = let w = nat-rem v 4294967296 in wrapping-i64-to-u32 (nat-to-i64 w)
+byte-u32 v = let w = rem v 4294967296 in wrapping-i64-to-u32 (to-i64 w)
 
 -- ---------------------------------------------------------------------
 -- The bit reader.
@@ -194,15 +195,15 @@ bit-read: Bits -> Result ZlibError (Bits, Nat)
 bit-read b = case b of
   Bits src i cur n ->
     if n == 0 then load-bit b
-    else Ok (Bits src i (nat-div cur 2) (n - 1), nat-rem cur 2)
+    else Ok (Bits src i (div cur 2) (n - 1), rem cur 2)
 
 load-bit: Bits -> Result ZlibError (Bits, Nat)
 load-bit b = case b of
   Bits src i cur n ->
-    if i >= bytes-len src then Err TruncatedStream
+    if i >= bytes/len src then Err TruncatedStream
     else
-      let c = bytes-get src i in
-      Ok (Bits src (i + 1) (nat-div c 2) 7, nat-rem c 2)
+      let c = get src i in
+      Ok (Bits src (i + 1) (div c 2) 7, rem c 2)
 
 -- `n` bits as a number, the FIRST bit read the least significant:
 -- the packing of every numeric field (RFC 1951 3.1.1). The tail's
@@ -345,13 +346,13 @@ data Sink
   | Sink: Bytes -> Nat -> Sink
 
 out-new: Nat -> Sink
-out-new n = Sink (bytes-new n) 0
+out-new n = Sink (new n) 0
 
 out-push: Sink -> InRange 0 255 Nat -> Sink
 out-push o v = case o of
   Sink buf len ->
-    if len < bytes-len buf then do
-      bytes-set buf len v
+    if len < bytes/len buf then do
+      bytes/set buf len v
       Sink buf (len + 1)
     else grow-push buf v
 
@@ -362,11 +363,11 @@ out-push o v = case o of
 grow-push: Bytes -> InRange 0 255 Nat -> Sink
 grow-push buf v = do
   let
-    cap2 = double-cap (bytes-len buf)
-    buf2 = bytes-new cap2
-  bytes-move buf2 0 buf 0 (bytes-len buf)
-  bytes-set buf2 (bytes-len buf) v
-  Sink buf2 (bytes-len buf + 1)
+    cap2 = double-cap (bytes/len buf)
+    buf2 = new cap2
+  bytes-move buf2 0 buf 0 (bytes/len buf)
+  bytes/set buf2 (bytes/len buf) v
+  Sink buf2 (bytes/len buf + 1)
 
 -- The doubled capacity, and 1 for a sink grown off nothing (a fresh
 -- buffer always holds at least one more byte than the old one). The
@@ -381,11 +382,11 @@ double-cap cap = if cap == 0 then cap + 1 else cap * 2
 -- below the length is the length).
 out-bytes: Sink -> Bytes
 out-bytes o = case o of
-  Sink buf len -> if len < bytes-len buf then out-slice buf len else buf
+  Sink buf len -> if len < bytes/len buf then out-slice buf len else buf
 
-out-slice: (len <= bytes-len buf) => (buf: Bytes) -> (len: Nat) -> Bytes
+out-slice: (len <= bytes/len buf) => (buf: Bytes) -> (len: Nat) -> Bytes
 out-slice buf len = do
-  let b2 = bytes-new len
+  let b2 = new len
   bytes-move b2 0 buf 0 len
   b2
 
@@ -398,7 +399,7 @@ out-slice buf len = do
 out-back: Sink -> Nat -> Option (InRange 0 255 Nat)
 out-back o dist = case o of
   Sink buf len ->
-    if dist <= len && len - dist < bytes-len buf then Some (bytes-get buf (len - dist))
+    if dist <= len && len - dist < bytes/len buf then Some (get buf (len - dist))
     else None
 
 -- ---------------------------------------------------------------------
@@ -446,13 +447,13 @@ inflate-raw-stream src start = do
 -- decode).
 check-header: Bytes -> Result ZlibError Sink
 check-header src =
-  if bytes-len src < 2 then Err TruncatedStream
-  else if header-ok (bytes-get src 0) (bytes-get src 1) then Ok (out-new 1024)
+  if bytes/len src < 2 then Err TruncatedStream
+  else if header-ok (get src 0) (get src 1) then Ok (out-new 1024)
   else Err BadHeader
 
 header-ok: Nat -> Nat -> Bool
 header-ok cmf flg =
-  nat-rem cmf 16 == 8 && nat-rem (nat-div cmf 16) 16 <= 7 && nat-rem (nat-div flg 32) 2 == 0 && nat-rem (cmf * 256 + flg) 31 == 0
+  rem cmf 16 == 8 && rem (div cmf 16) 16 <= 7 && rem (div flg 32) 2 == 0 && rem (cmf * 256 + flg) 31 == 0
 
 -- The trailing Adler-32 (four bytes big-endian) against the decoded
 -- bytes; the reader is aligned to the byte boundary the checksum
@@ -476,8 +477,8 @@ blocks st = do
 block-at: (seq: ResultSequencing ZlibError) => St -> Nat -> Result ZlibError St
 block-at st hdr =
   let
-    final = nat-rem hdr 2
-    btype = nat-rem (nat-div hdr 2) 4
+    final = rem hdr 2
+    btype = rem (div hdr 2) 4
   in if btype == 0 then stored-block st final
   else if btype == 1 then huff-block st final fixed-lit-table fixed-dist-table
   else if btype == 2 then dynamic-block st final
@@ -506,7 +507,7 @@ stored-length b =
   let
     p = bits-align b
     src = bits-src b
-  in if p + 4 <= bytes-len src then
+  in if p + 4 <= bytes/len src then
     let
       len = le16-at src p
       nlen = le16-at src (p + 2)
@@ -519,8 +520,8 @@ stored-length b =
 stored-copy: Bytes -> Sink -> Nat -> Nat -> Result ZlibError Sink
 stored-copy src o at n =
   if n == 0 then Ok o
-  else if at >= bytes-len src then Err TruncatedStream
-  else stored-copy src (out-push o (bytes-get src at)) (at + 1) (n - 1)
+  else if at >= bytes/len src then Err TruncatedStream
+  else stored-copy src (out-push o (get src at)) (at + 1) (n - 1)
 
 -- The last block ends the stream; any other continues the block loop.
 #[diverges]
@@ -735,10 +736,10 @@ zlib-flg level = case level of
 zlib-wrap: InRange 0 255 Nat -> Bytes -> Bytes -> Bytes
 zlib-wrap flg src payload = do
   let
-    plen = bytes-len payload
-    out = bytes-new (plen + 6)
-  bytes-set out 0 120
-  bytes-set out 1 flg
+    plen = bytes/len payload
+    out = new (plen + 6)
+  bytes/set out 0 120
+  bytes/set out 1 flg
   bytes-move out 2 payload 0 plen
   write-be32 out (plen + 2) (adler-nat src)
   out
@@ -762,8 +763,8 @@ deflate-level level src = case level of
 deflate-stored: Bytes -> Bytes
 deflate-stored src = do
   let out = write-blocks 2 src 0 (Some (adler-nat src))
-  bytes-set out 0 120
-  bytes-set out 1 1
+  bytes/set out 0 120
+  bytes/set out 1 1
   out
 
 -- | Encode a raw DEFLATE stream (RFC 1951) using default compression.
@@ -789,14 +790,14 @@ deflate-raw-stored src = write-blocks 0 src 0 None
 deflate-raw-rle: Bytes -> Bytes
 deflate-raw-rle src =
   let
-    n = bytes-len src
+    n = bytes/len src
     -- Three header bits, at most nine bits per literal, seven end bits.
-    out = bytes-new (nat-div (9 * n + 17) 8)
+    out = new (div (9 * n + 17) 8)
     last = encode-runs src 0 out (put-field out 0 3 3)
     end = put-symbol out last 256
-    size = nat-div (end + 7) 8
-    blocks = if n == 0 then (1: Nat) else nat-div (n + 65534) 65535
-  in if size <= n + 5 * blocks && size <= bytes-len out then out-slice out size
+    size = div (end + 7) 8
+    blocks = if n == 0 then (1: Nat) else div (n + 65534) 65535
+  in if size <= n + 5 * blocks && size <= bytes/len out then out-slice out size
   else deflate-raw-stored src
 
 -- | Add up to nine low-first bits at a bit offset. Existing low bits in
@@ -804,14 +805,14 @@ deflate-raw-rle src =
 put-field: Bytes -> Nat -> Nat -> Nat -> Nat
 put-field out bit width value =
   let
-    at = nat-div bit 8
-    shift = nat-rem bit 8
+    at = div bit 8
+    shift = rem bit 8
     packed = byte-u32 value << byte-u32 shift
-  in if at < bytes-len out then do
-    let low = byte-u32 (bytes-get out at) | packed
-    bytes-set out at (u8-to-nat (wrapping-u32-to-u8 low))
-    if shift + width > 8 && at + 1 < bytes-len out then do
-        bytes-set out (at + 1) (u8-to-nat (wrapping-u32-to-u8 (packed >> 8)))
+  in if at < bytes/len out then do
+    let low = byte-u32 (get out at) | packed
+    bytes/set out at (u8-to-nat (wrapping-u32-to-u8 low))
+    if shift + width > 8 && at + 1 < bytes/len out then do
+        bytes/set out (at + 1) (u8-to-nat (wrapping-u32-to-u8 (packed >> 8)))
         bit + width
       else bit + width
   else bit + width
@@ -835,19 +836,19 @@ put-symbol out bit symbol =
 -- | Count a distance-one match against the preceding decoded byte.
 run-length: Bytes -> Nat -> Nat -> Nat -> Nat
 run-length src at previous n =
-  if n < 258 && at + n < bytes-len src then
-    if bytes-get src (at + n) == previous then run-length src at previous (n + 1) else n
+  if n < 258 && at + n < bytes/len src then
+    if get src (at + n) == previous then run-length src at previous (n + 1) else n
   else n
 
 #[diverges]
 encode-runs: Bytes -> Nat -> Bytes -> Nat -> Nat
 encode-runs src at out bit =
-  if at < bytes-len src then
-    let n = if 0 < at then run-length src at (bytes-get src (at - 1)) 0 else 0 in
+  if at < bytes/len src then
+    let n = if 0 < at then run-length src at (get src (at - 1)) 0 else 0 in
     if n >= 3 then
       let after-length = put-length out bit n 257 len-base len-extra in
       encode-runs src (at + n) out (put-field out after-length 5 0)
-    else encode-runs src (at + 1) out (put-symbol out bit (bytes-get src at))
+    else encode-runs src (at + 1) out (put-symbol out bit (get src at))
   else bit
 
 -- | Locate the length's canonical base and emit its low-first extra bits.
@@ -861,12 +862,12 @@ put-length out bit n symbol bases extras = case (bases, extras) of
   _ -> bit
 
 -- | Reserve the final output once and append an optional zlib checksum.
-allocate-stream: (end: Nat) -> Option Nat -> { out: Bytes | end <= bytes-len out }
+allocate-stream: (end: Nat) -> Option Nat -> { out: Bytes | end <= bytes/len out }
 allocate-stream end trailer = case trailer of
-  None -> bytes-new end
+  None -> new end
   Some checksum ->
     let
-      out = bytes-new (end + 4)
+      out = new (end + 4)
       written = write-be32 out end checksum
     in out
 
@@ -880,33 +881,33 @@ allocate-stream end trailer = case trailer of
 -- header bytes at least), so no size is computed apart from the
 -- writes. A block is final exactly when what is left fits in one
 -- (at most 65535 bytes).
-write-blocks: (from <= bytes-len src) => (at: Nat) -> (src: Bytes) -> (from: Nat) -> Option Nat -> { out: Bytes | at + 5 <= bytes-len out }
+write-blocks: (from <= bytes/len src) => (at: Nat) -> (src: Bytes) -> (from: Nat) -> Option Nat -> { out: Bytes | at + 5 <= bytes/len out }
 write-blocks at src from adler =
-  if from + 65535 < bytes-len src then
+  if from + 65535 < bytes/len src then
     let
       out = write-blocks (at + 65540) src (from + 65535) adler
-      u = bytes-set out at 0
+      u = bytes/set out at 0
       v = write-le16 out (at + 1) 65535
       w = write-le16 out (at + 3) 0
       x = bytes-move out (at + 5) src from 65535
     in out
   else
     let
-      out = allocate-stream (at + 5 + (bytes-len src - from)) adler
-      u = bytes-set out at 1
-      v = write-le16 out (at + 1) (bytes-len src - from)
-      w = write-le16 out (at + 3) (65535 - (bytes-len src - from))
-      x = bytes-move out (at + 5) src from (bytes-len src - from)
+      out = allocate-stream (at + 5 + (bytes/len src - from)) adler
+      u = bytes/set out at 1
+      v = write-le16 out (at + 1) (bytes/len src - from)
+      w = write-le16 out (at + 3) (65535 - (bytes/len src - from))
+      x = bytes-move out (at + 5) src from (bytes/len src - from)
     in out
 
-write-le16: (at + 1 < bytes-len out) => (out: Bytes) -> (at: Nat) -> Nat -> Unit
+write-le16: (at + 1 < bytes/len out) => (out: Bytes) -> (at: Nat) -> Nat -> Unit
 write-le16 out at v = do
-  bytes-set out at (nat-rem v 256)
-  bytes-set out (at + 1) (nat-rem (nat-div v 256) 256)
+  bytes/set out at (rem v 256)
+  bytes/set out (at + 1) (rem (div v 256) 256)
 
-write-be32: (at + 3 < bytes-len out) => (out: Bytes) -> (at: Nat) -> Nat -> Unit
+write-be32: (at + 3 < bytes/len out) => (out: Bytes) -> (at: Nat) -> Nat -> Unit
 write-be32 out at v = do
-  bytes-set out at (nat-rem (nat-div v 16777216) 256)
-  bytes-set out (at + 1) (nat-rem (nat-div v 65536) 256)
-  bytes-set out (at + 2) (nat-rem (nat-div v 256) 256)
-  bytes-set out (at + 3) (nat-rem v 256)
+  bytes/set out at (rem (div v 16777216) 256)
+  bytes/set out (at + 1) (rem (div v 65536) 256)
+  bytes/set out (at + 2) (rem (div v 256) 256)
+  bytes/set out (at + 3) (rem v 256)

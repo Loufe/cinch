@@ -6,14 +6,15 @@
 -- definition or mid-frame yields a truncation format error. Borrowed streams
 -- are never closed or flushed.
 
+import data/string as string
 import data/bool
 import data/bytes
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/stream
 import text/gob
 import text/show (nat-to-string)
@@ -41,9 +42,9 @@ gob-stream-error-message: GobStreamError -> String
 gob-stream-error-message err = case err of
   GobStreamEndOfInput -> "gob stream: end of input"
   GobStreamInputFailure count _ ->
-    string-concat "gob stream: input failed after " (string-concat (nat-to-string count) " bytes")
+    string/concat "gob stream: input failed after " (string/concat (nat-to-string count) " bytes")
   GobStreamOutputFailure count _ ->
-    string-concat "gob stream: output failed after " (string-concat (nat-to-string count) " bytes")
+    string/concat "gob stream: output failed after " (string/concat (nat-to-string count) " bytes")
   GobStreamFormatFailure cause -> gob-error-message cause
 
 -- | Immutable streaming gob encoder pairing a ByteWriter with persistent type-ID state.
@@ -91,45 +92,45 @@ stream-max-message-bytes = 67108864
 -- | Copy a checked subrange into a fresh private byte buffer for safe writer retries.
 slice-chunk: Bytes -> Nat -> Nat -> Bytes
 slice-chunk buf start count =
-  if start + count <= bytes-len buf then
-    let out = bytes-new count in
-    let copied = bytes-copy-range out buf 0 start count in
+  if start + count <= len buf then
+    let out = new count in
+    let copied = copy-range out buf 0 start count in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Convert a Nat to U64, clamping above max-bound-u64.
 nat-to-u64-clamped: Nat -> U64
-nat-to-u64-clamped n = case checked-nat-to-i64 n of
+nat-to-u64-clamped n = case checked-to-i64 n of
   Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
   None ->
     let trimmed = saturating-sub n 9223372036854775808 in
-    case checked-nat-to-i64 trimmed of
+    case checked-to-i64 trimmed of
       Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
       None -> max-bound-u64
 
 -- | Convert U64 to Nat exactly.
 u64-to-nat-exact: U64 -> Nat
 u64-to-nat-exact w = case checked-u64-to-i64 w of
-  Some i -> if 0 <= i then nat-from-i64 i else 0
+  Some i -> if 0 <= i then from-i64 i else 0
   None ->
     let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
     let lo = u32-to-nat (wrapping-u64-to-u32 w) in
-    nat-add (nat-mul hi 4294967296) lo
+    add (mul hi 4294967296) lo
 
 -- | Write the entire byte buffer to sink, handling partial writes and preserving progress.
 #[diverges]
 write-all-bytes: ByteWriter -> Bytes -> Nat -> [IO] (Result GobStreamError Nat, ByteWriter)
 write-all-bytes sink payload offset =
-  if offset >= bytes-len payload then (Ok offset, sink)
+  if offset >= len payload then (Ok offset, sink)
   else
-    let remaining = bytes-len payload - offset in
+    let remaining = len payload - offset in
     let chunk = slice-chunk payload offset remaining in
     case stream-write sink chunk of
       (Err se, advanced) -> (Err (GobStreamOutputFailure offset se), advanced)
       (Ok count-u64, advanced) ->
         let count = u64-to-nat-exact count-u64 in
         if count == 0 then
-          (Err (GobStreamOutputFailure offset (StreamShortWrite (nat-to-u64-clamped (bytes-len payload)) (nat-to-u64-clamped offset))), advanced)
+          (Err (GobStreamOutputFailure offset (StreamShortWrite (nat-to-u64-clamped (len payload)) (nat-to-u64-clamped offset))), advanced)
         else
           write-all-bytes advanced payload (offset + count)
 
@@ -167,20 +168,20 @@ read-exact-frame source frame required got =
     case stream-read source (nat-to-u64-clamped left) of
       (Err se, advanced) -> (Err (GobStreamInputFailure got se), advanced)
       (Ok chunk, advanced) ->
-        if bytes-len chunk == 0 then
+        if len chunk == 0 then
           (Err (GobStreamFormatFailure GobTruncated), advanced)
-        else if got + bytes-len chunk <= bytes-len frame then
-          let copied = bytes-copy-range frame chunk got 0 (bytes-len chunk) in
-          read-exact-frame advanced frame required (got + bytes-len chunk)
+        else if got + len chunk <= len frame then
+          let copied = copy-range frame chunk got 0 (len chunk) in
+          read-exact-frame advanced frame required (got + len chunk)
         else
-          (Err (GobStreamInputFailure got (StreamInvalidCount (nat-to-u64-clamped left) (nat-to-u64-clamped (bytes-len chunk)))), advanced)
+          (Err (GobStreamInputFailure got (StreamInvalidCount (nat-to-u64-clamped left) (nat-to-u64-clamped (len chunk)))), advanced)
 
 -- | Assemble big-endian bytes of a gob unsigned length header into a U64 word.
 assemble-be-u64: Bytes -> Nat -> Nat -> U64 -> U64
 assemble-be-u64 buf idx count acc =
   if idx >= count then acc
-  else if idx < bytes-len buf then
-    let b = wrapping-i64-to-u64 (nat-to-i64 (bytes-get buf idx)) in
+  else if idx < len buf then
+    let b = wrapping-i64-to-u64 (to-i64 (get buf idx)) in
     assemble-be-u64 buf (idx + 1) count (bit-or-u64 (wrapping-shl-u64 acc 8) b)
   else acc
 
@@ -190,11 +191,11 @@ read-message-length source saw-type =
   case stream-read source 1 of
     (Err se, advanced) -> (Err (GobStreamInputFailure 0 se), advanced)
     (Ok head, advanced) ->
-      if bytes-len head == 0 then
+      if len head == 0 then
         if saw-type then (Err (GobStreamFormatFailure GobTruncated), advanced)
         else (Err GobStreamEndOfInput, advanced)
-      else if 0 < bytes-len head then
-        let first = bytes-get head 0 in
+      else if 0 < len head then
+        let first = get head 0 in
         if first <= 127 then
           if first == 0 then
             (Err (GobStreamFormatFailure (GobMalformedWire "empty gob message")), advanced)
@@ -203,11 +204,11 @@ read-message-length source saw-type =
           (Err (GobStreamFormatFailure GobOverflow), advanced)
         else
           let width = 256 - first in
-          case read-exact-frame advanced (bytes-new width) width 0 of
+          case read-exact-frame advanced (new width) width 0 of
             (Err err, advanced2) -> (Err err, advanced2)
             (Ok raw, advanced2) ->
               let word = assemble-be-u64 raw 0 width 0 in
-              case checked-nat-from-i64 (wrapping-u64-to-i64 word) of
+              case checked-from-i64 (wrapping-u64-to-i64 word) of
                 None -> (Err (GobStreamFormatFailure GobOverflow), advanced2)
                 Some msg-len ->
                   if msg-len == 0 then
@@ -224,7 +225,7 @@ decode-next-value source state saw-type =
   case read-message-length source saw-type of
     (Err err, advanced) -> (Err err, GobDecoderHandle advanced state)
     (Ok msg-len, advanced) ->
-      case read-exact-frame advanced (bytes-new msg-len) msg-len 0 of
+      case read-exact-frame advanced (new msg-len) msg-len 0 of
         (Err err, advanced2) -> (Err err, GobDecoderHandle advanced2 state)
         (Ok payload, advanced2) ->
           case gob-decoder-decode-message state payload of

@@ -3,9 +3,9 @@ import data/bool
 import data/bytes
 import data/core
 import data/machine
-import data/nat
+import data/nat hiding (rem)
 import data/result
-import data/string
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/types
 import net/http/router
 import prim/atomic
@@ -148,8 +148,8 @@ build-rest-routes _ =
 -- Verify a captured ParamSpan matches an expected string slice inside `path`.
 span-eq-str: Bytes -> ParamSpan -> String -> Bool
 span-eq-str path sp expected =
-  let eb = string-to-bytes expected in
-  let elen = bytes-len-i64 eb in
+  let eb = to-bytes expected in
+  let elen = len-i64 eb in
   let slen = u32-to-i64 sp.param-len in
   if ne-i64 elen slen then False
   else span-bytes-eq path (u32-to-i64 sp.param-off) eb 0 elen
@@ -157,15 +157,15 @@ span-eq-str path sp expected =
 span-bytes-eq: Bytes -> I64 -> Bytes -> I64 -> I64 -> Bool
 span-bytes-eq a aoff b boff rem =
   if le-i64 rem 0 then True
-  else if 0 <= aoff && aoff < bytes-len-i64 a && 0 <= boff && boff < bytes-len-i64 b then
-    if eq-u8 (bytes-get-u8-at a aoff) (bytes-get-u8-at b boff) then
+  else if 0 <= aoff && aoff < len-i64 a && 0 <= boff && boff < len-i64 b then
+    if eq-u8 (get-u8-at a aoff) (get-u8-at b boff) then
       span-bytes-eq a (wrapping-add-i64 aoff 1) b (wrapping-add-i64 boff 1) (wrapping-sub-i64 rem 1)
     else False
   else False
 
 check-match: RouterFrozen -> I64 -> U8 -> String -> U32 -> U8 -> [MVar] Bool
 check-match router scratch m path exp-id exp-params =
-  let pb = string-to-bytes path in
+  let pb = to-bytes path in
   let res = router-match-bytes router m pb scratch in
   eq-u8 res.match-kind route-matched
     && eq-u32 res.match-handler-id exp-id
@@ -174,7 +174,7 @@ check-match router scratch m path exp-id exp-params =
 
 check-not-found: RouterFrozen -> I64 -> U8 -> String -> [MVar] Bool
 check-not-found router scratch m path =
-  let pb = string-to-bytes path in
+  let pb = to-bytes path in
   let res = router-match-bytes router m pb scratch in
   eq-u8 res.match-kind route-not-found
     && eq-u16 res.match-allow-mask 0
@@ -182,7 +182,7 @@ check-not-found router scratch m path =
 
 check-method-not-allowed: RouterFrozen -> I64 -> U8 -> String -> U16 -> [MVar] Bool
 check-method-not-allowed router scratch m path exp-mask =
-  let pb = string-to-bytes path in
+  let pb = to-bytes path in
   let res = router-match-bytes router m pb scratch in
   eq-u8 res.match-kind route-method-not-allowed
     && eq-u16 res.match-allow-mask exp-mask
@@ -227,7 +227,7 @@ test-suite router scratch =
   else if not (check-match router scratch route-method-get "/search/code" 120 0) then 111
   else
     -- 2. Nested GitHub `:owner/:repo/issues/:num` + exact ParamSpan capture
-    let gh-path = string-to-bytes "/repos/octocat/cinch-lang/issues/4201" in
+    let gh-path = to-bytes "/repos/octocat/cinch-lang/issues/4201" in
     let gh-res = router-match-bytes router route-method-get gh-path scratch in
     let gh-ok = (
       eq-u8 gh-res.match-kind route-matched
@@ -239,7 +239,7 @@ test-suite router scratch =
     if not gh-ok then 11
     else
       -- 3. Deep 4-param Kubernetes route
-      let k8s-path = string-to-bytes "/apis/apps/v1/namespaces/prod-us-east/deployments/edge-gateway/pods/gw-7f9b/logs/envoy" in
+      let k8s-path = to-bytes "/apis/apps/v1/namespaces/prod-us-east/deployments/edge-gateway/pods/gw-7f9b/logs/envoy" in
       let k8s-res = router-match-bytes router route-method-get k8s-path scratch in
       let k8s-ok = (
         eq-u8 k8s-res.match-kind route-matched
@@ -253,7 +253,7 @@ test-suite router scratch =
       else
         -- 4. Static-over-param precedence AND full backtracking out of static prefix into :param
         let bt1-ok = check-match router scratch route-method-get "/users/me" 27 0 in
-        let bt2-path = string-to-bytes "/users/me/repos" in
+        let bt2-path = to-bytes "/users/me/repos" in
         let bt2-res = router-match-bytes router route-method-get bt2-path scratch in
         let bt2-ok = (
           eq-u8 bt2-res.match-kind route-matched
@@ -261,7 +261,7 @@ test-suite router scratch =
           && eq-u8 bt2-res.match-param-count 1
           && span-eq-str bt2-path (router-param-get scratch 0) "me") in
         let bt3-ok = check-match router scratch route-method-get "/repos/official/featured" 39 0 in
-        let bt4-path = string-to-bytes "/repos/official/featured/issues/7" in
+        let bt4-path = to-bytes "/repos/official/featured/issues/7" in
         let bt4-res = router-match-bytes router route-method-get bt4-path scratch in
         let bt4-ok = (
           eq-u8 bt4-res.match-kind route-matched
@@ -271,7 +271,7 @@ test-suite router scratch =
           && span-eq-str bt4-path (router-param-get scratch 1) "featured"
           && span-eq-str bt4-path (router-param-get scratch 2) "7") in
         let bt5-ok = check-match router scratch route-method-get "/repos/alice/app/releases/latest" 70 2 in
-        let bt6-path = string-to-bytes "/repos/alice/app/releases/v2.0" in
+        let bt6-path = to-bytes "/repos/alice/app/releases/v2.0" in
         let bt6-res = router-match-bytes router route-method-get bt6-path scratch in
         let bt6-ok = (
           eq-u8 bt6-res.match-kind route-matched
@@ -282,21 +282,21 @@ test-suite router scratch =
         else
           -- 5. Priority static > :param > *wildcard + nested param+wildcard
           let w1-ok = check-match router scratch route-method-get "/static/css/main.css" 111 0 in
-          let w2-path = string-to-bytes "/static/css/index.html" in
+          let w2-path = to-bytes "/static/css/index.html" in
           let w2-res = router-match-bytes router route-method-get w2-path scratch in
           let w2-ok = (
             eq-u8 w2-res.match-kind route-matched
             && eq-u32 w2-res.match-handler-id 112
             && eq-u8 w2-res.match-param-count 1
             && span-eq-str w2-path (router-param-get scratch 0) "css") in
-          let w3-path = string-to-bytes "/static/css/theme/dark.css" in
+          let w3-path = to-bytes "/static/css/theme/dark.css" in
           let w3-res = router-match-bytes router route-method-get w3-path scratch in
           let w3-ok = (
             eq-u8 w3-res.match-kind route-matched
             && eq-u32 w3-res.match-handler-id 113
             && eq-u8 w3-res.match-param-count 1
             && span-eq-str w3-path (router-param-get scratch 0) "css/theme/dark.css") in
-          let w4-path = string-to-bytes "/raw/torvalds/linux/master/net/ipv4/tcp.c" in
+          let w4-path = to-bytes "/raw/torvalds/linux/master/net/ipv4/tcp.c" in
           let w4-res = router-match-bytes router route-method-get w4-path scratch in
           let w4-ok = (
             eq-u8 w4-res.match-kind route-matched
@@ -311,14 +311,14 @@ test-suite router scratch =
             -- 6. Query-string stripping (`?foo=bar`) on static, param, and wildcard routes
             let q1-ok = check-match router scratch route-method-get "/?probe=1" 1 0 in
             let q2-ok = check-match router scratch route-method-get "/healthz?verbose=true" 3 0 in
-            let q3-path = string-to-bytes "/repos/octocat/cinch/issues/99?state=open&per_page=50" in
+            let q3-path = to-bytes "/repos/octocat/cinch/issues/99?state=open&per_page=50" in
             let q3-res = router-match-bytes router route-method-get q3-path scratch in
             let q3-ok = (
               eq-u8 q3-res.match-kind route-matched
               && eq-u32 q3-res.match-handler-id 46
               && eq-u8 q3-res.match-param-count 3
               && span-eq-str q3-path (router-param-get scratch 2) "99") in
-            let q4-path = string-to-bytes "/docs/guide/getting-started.md?lang=en" in
+            let q4-path = to-bytes "/docs/guide/getting-started.md?lang=en" in
             let q4-res = router-match-bytes router route-method-get q4-path scratch in
             let q4-ok = (
               eq-u8 q4-res.match-kind route-matched

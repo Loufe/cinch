@@ -2,7 +2,7 @@
 import data/bool
 import data/machine
 import data/option
-import data/result
+import data/result hiding (from, map)
 import engine/mem/arena
 import engine/mem/dma-pool
 import engine/reactor/darwin
@@ -138,9 +138,9 @@ run-server-worker slot-addr ws coord =
                               ok-s <- send-all-nb peer-fd rx-buf 0 32 10000
                               case ok-s of
                                 True -> do
-                                  _ <- atomic-fetch-add-acqrel-i64 (wrapping-add-i64 coord 8) 1
+                                  _ <- fetch-add-acqrel-i64 (wrapping-add-i64 coord 8) 1
                                   ()
-                                False -> atomic-store-release-i64 (wrapping-add-i64 coord 32) (-20)
+                                False -> store-release-i64 (wrapping-add-i64 coord 32) (-20)
                   if gt-i32 nev 0 then wrapping-i32-to-u32 nev else 0),
                 raw-on-timer = (\tok ->
                   if eq-u32 (io-token-slot tok) 55 then
@@ -192,7 +192,7 @@ run-client-worker slot-addr ws coord =
                 -- Received server's bound TCP port via CoreMesh SPSC! Connect via Darwin TCP!
                 let port = wrapping-u64-to-u16 msg.msg-w0 in
                 case darwin-tcp-connect-nonblock ipv4-loopback port of
-                  Err _ -> atomic-store-release-i64 (wrapping-add-i64 coord 32) -32
+                  Err _ -> store-release-i64 (wrapping-add-i64 coord 32) -32
                   Ok cfd -> do
                     _ <- raw-store-u32 (wrapping-add-i64 lslab 4) (wrapping-i32-to-u32 cfd.fd-raw)
                     _ <- darwin-reactor-arm-read drx cfd (io-token-pack op-code-recv 1 10)
@@ -205,9 +205,9 @@ run-client-worker slot-addr ws coord =
                 else if eq-u32 msg.msg-kind 201 then
                   -- Received SPSC pong from Core 0!
                   if eq-u64 msg.msg-w0 42 then do
-                    _ <- atomic-fetch-add-acqrel-i64 (wrapping-add-i64 coord 24) 1
+                    _ <- fetch-add-acqrel-i64 (wrapping-add-i64 coord 24) 1
                     raw-store-u64 (wrapping-add-i64 lslab 24) 1
-                  else atomic-store-release-i64 (wrapping-add-i64 coord 32) -33
+                  else store-release-i64 (wrapping-add-i64 coord 32) -33
                 else ()),
             raw-on-poll = (\timeout -> do
               let cqe-buf = worker-cqe-scratch-addr ws
@@ -228,7 +228,7 @@ run-client-worker slot-addr ws coord =
                     if ok-rest then do
                       _ <- raw-store-u32 (wrapping-add-i64 lslab 12) 0
                       raw-store-u32 (wrapping-add-i64 lslab 8) 2
-                      else atomic-store-release-i64 (wrapping-add-i64 coord 32) -34
+                      else store-release-i64 (wrapping-add-i64 coord 32) -34
                   else ()
                 else if eq-u32 st-mode 2 && ge-i32 peer-raw 0 then do
                   -- Receive 32B echo frame and verify bit-exact contents
@@ -245,11 +245,11 @@ run-client-worker slot-addr ws coord =
                           seq <- raw-load-u64 (wrapping-add-i64 lslab 16)
                           vm <- verify-msg32 rx-buf seq
                           case vm of
-                            False -> atomic-store-release-i64 (wrapping-add-i64 coord 32) -35
+                            False -> store-release-i64 (wrapping-add-i64 coord 32) -35
                             True -> do
                               let next-seq = wrapping-add-u64 seq 1
                               _ <- raw-store-u64 (wrapping-add-i64 lslab 16) next-seq
-                              _ <- atomic-fetch-add-acqrel-i64 (wrapping-add-i64 coord 16) 1
+                              _ <- fetch-add-acqrel-i64 (wrapping-add-i64 coord 16) 1
                               if ge-u64 next-seq total-echoes then
                                 raw-store-u32 (wrapping-add-i64 lslab 8) 3
                                 else
@@ -260,7 +260,7 @@ run-client-worker slot-addr ws coord =
                   case eq-u64 pong-flag 1 of
                     False -> ()
                     True -> do
-                      _ <- atomic-store-release-i64 coord 1
+                      _ <- store-release-i64 coord 1
                       raw-store-u32 (wrapping-add-i64 lslab 8) 4
                 else ())
               if gt-i32 nev 0 then wrapping-i32-to-u32 nev else 0),
@@ -301,8 +301,8 @@ foreign export ccall "rt_pinned_worker_entry" worker-entry: I64 -> [IO, MVar] I6
 
 wait-coord-done: I64 -> U64 -> [MVar] Bool
 wait-coord-done coord rem =
-  if ne-i64 (atomic-load-acquire-i64 coord) 0 then True
-  else if ne-i64 (atomic-load-acquire-i64 (wrapping-add-i64 coord 32)) 0 then False
+  if ne-i64 (load-acquire-i64 coord) 0 then True
+  else if ne-i64 (load-acquire-i64 (wrapping-add-i64 coord 32)) 0 then False
   else if eq-u64 rem 0 then False
   else do
     _ <- cpu-pause ()
@@ -331,10 +331,10 @@ main = do
           m0 <- runtime-worker-slot-metrics rt (core-id 0)
           m1 <- runtime-worker-slot-metrics rt (core-id 1)
           done-cnt <- runtime-done-count rt
-          srv-e <- atomic-load-acquire-i64 (wrapping-add-i64 coord 8)
-          cli-e <- atomic-load-acquire-i64 (wrapping-add-i64 coord 16)
-          pongs <- atomic-load-acquire-i64 (wrapping-add-i64 coord 24)
-          err-c <- atomic-load-acquire-i64 (wrapping-add-i64 coord 32)
+          srv-e <- load-acquire-i64 (wrapping-add-i64 coord 8)
+          cli-e <- load-acquire-i64 (wrapping-add-i64 coord 16)
+          pongs <- load-acquire-i64 (wrapping-add-i64 coord 24)
+          err-c <- load-acquire-i64 (wrapping-add-i64 coord 32)
           dest-err <- runtime-destroy rt
           _ <- engine-dma-free coord-u 4096
           if not rdy then 3

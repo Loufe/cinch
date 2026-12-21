@@ -2,6 +2,8 @@
 -- `Parser` with JSONPath tracking, `ToJSON`/`FromJSON`/`ToJSONKey`/`FromJSONKey`
 -- type classes, RFC 8259 parser/printer, and all standard manual instances.
 
+import data/string as string
+import data/bytes as bytes
 import algebra/monoid
 import algebra/semigroup
 import category/alternative
@@ -10,26 +12,26 @@ import category/functor
 import category/monad
 import data/array as DArr
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/bytes-builder (BytesBuilder, bb-with-capacity, bb-push-u8, bb-push-u16-be, bb-push-u32-le, bb-push-bytes, bb-push-i64-dec, bb-push-u64-dec, bb-finish)
 import data/char
 import data/const
 import data/hash
 import data/hash-map
 import data/identity
-import data/int
+import data/int hiding (cmp)
 import data/json
 import data/list hiding (map)
 import data/machine
-import data/map (Map, map-to-list, map-from-pairs)
-import data/nat
+import data/map (Map, to-list, from-pairs)
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/non-empty
-import data/option
+import data/option hiding (from-list, to-list, map)
 import data/ordering
-import data/result
+import data/result hiding (from, map)
 import data/scientific
 import data/set (Set, set-to-list, set-from-list)
-import data/string
+import data/string hiding (join, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, empty, slice)
 import data/symbol
 import data/wide
 import relation/eq
@@ -98,14 +100,14 @@ key-to-string k = case k of
   Key s -> s
 
 instance Eq_Key: Eq Key
-  (==) a b = string-compare (key-to-string a) (key-to-string b) == 0
-  (/=) a b = string-compare (key-to-string a) (key-to-string b) /= 0
+  (==) a b = string/compare (key-to-string a) (key-to-string b) == 0
+  (/=) a b = string/compare (key-to-string a) (key-to-string b) /= 0
 
 instance Ord_Key: Ord Key
-  (<) a b = lt-i64 (string-compare (key-to-string a) (key-to-string b)) 0
-  (<=) a b = le-i64 (string-compare (key-to-string a) (key-to-string b)) 0
-  (>) a b = gt-i64 (string-compare (key-to-string a) (key-to-string b)) 0
-  (>=) a b = ge-i64 (string-compare (key-to-string a) (key-to-string b)) 0
+  (<) a b = lt-i64 (string/compare (key-to-string a) (key-to-string b)) 0
+  (<=) a b = le-i64 (string/compare (key-to-string a) (key-to-string b)) 0
+  (>) a b = gt-i64 (string/compare (key-to-string a) (key-to-string b)) 0
+  (>=) a b = ge-i64 (string/compare (key-to-string a) (key-to-string b)) 0
 
 instance Show_Key: Show Key
   show k = show (key-to-string k)
@@ -194,7 +196,7 @@ object-insert: String -> Value -> Object -> Object
 object-insert k v o = case o of
   ObjTip -> object-singleton k v
   ObjBin n ok ov l r ->
-    let cmp = string-compare k ok in
+    let cmp = string/compare k ok in
     if lt-i64 cmp 0 then obj-balance-l ok ov (object-insert k v l) r
     else if gt-i64 cmp 0 then obj-balance-r ok ov l (object-insert k v r)
     else ObjBin n k v l r
@@ -203,7 +205,7 @@ object-lookup: String -> Object -> Option Value
 object-lookup k o = case o of
   ObjTip -> None
   ObjBin _ ok ov l r ->
-    let cmp = string-compare k ok in
+    let cmp = string/compare k ok in
     if lt-i64 cmp 0 then object-lookup k l
     else if gt-i64 cmp 0 then object-lookup k r
     else Some ov
@@ -225,7 +227,7 @@ object-delete: String -> Object -> Object
 object-delete k o = case o of
   ObjTip -> ObjTip
   ObjBin _ ok ov l r ->
-    let cmp = string-compare k ok in
+    let cmp = string/compare k ok in
     if lt-i64 cmp 0 then obj-balance-r ok ov (object-delete k l) r
     else if gt-i64 cmp 0 then obj-balance-l ok ov l (object-delete k r)
     else case l of
@@ -357,7 +359,7 @@ pairs-eq xs ys = case xs of
   Cons (k1, v1) r1 -> case ys of
     Nil -> False
     Cons (k2, v2) r2 ->
-      if string-compare k1 k2 == 0 && value-eq v1 v2 then pairs-eq r1 r2
+      if string/compare k1 k2 == 0 && value-eq v1 v2 then pairs-eq r1 r2
       else False
 
 #[diverges]
@@ -372,7 +374,7 @@ value-eq a b = case a of
   VNull -> case b of VNull -> True; _ -> False
   VBool x -> case b of VBool y -> x == y; _ -> False
   VNumber x -> case b of VNumber y -> x == y; _ -> False
-  VString x -> case b of VString y -> string-compare x y == 0; _ -> False
+  VString x -> case b of VString y -> string/compare x y == 0; _ -> False
   VArray x -> case b of VArray y -> array-eq x y; _ -> False
   VObject x -> case b of VObject y -> object-eq x y; _ -> False
 
@@ -389,7 +391,7 @@ instance Eq_JsonArray: Eq JsonArray
   (/=) a b = not (array-eq a b)
 
 instance Show_Value: Show Value
-  show v = case string-from-bytes (encode-value v) of
+  show v = case from-bytes (encode-value v) of
     Some s -> s
     None -> "null"
 
@@ -513,23 +515,23 @@ encoding-to-bytes e = case e of
   Encoding bs -> bs
 
 encoding-to-string: Encoding -> String
-encoding-to-string e = case string-from-bytes (encoding-to-bytes e) of
+encoding-to-string e = case from-bytes (encoding-to-bytes e) of
   Some s -> s
   None -> ""
 
 instance Eq_Encoding: Eq Encoding
-  (==) a b = bytes-content-eq (encoding-to-bytes a) (encoding-to-bytes b)
-  (/=) a b = not (bytes-content-eq (encoding-to-bytes a) (encoding-to-bytes b))
+  (==) a b = content-eq (encoding-to-bytes a) (encoding-to-bytes b)
+  (/=) a b = not (content-eq (encoding-to-bytes a) (encoding-to-bytes b))
 
 push-json-string: String -> BytesBuilder %1 -> BytesBuilder
 push-json-string s b =
-  let raw = string-to-bytes s in
+  let raw = to-bytes s in
   bb-push-u8 (push-json-string-loop raw 0 (bb-push-u8 b 34)) 34
 
 push-json-string-loop: Bytes -> Nat -> BytesBuilder %1 -> BytesBuilder
 push-json-string-loop raw i b =
-  if i < bytes-len raw then
-    let x = bytes-get-u8 raw i in
+  if i < bytes/len raw then
+    let x = get-u8 raw i in
     if eq-u8 x 34 then push-json-string-loop raw (i + 1) (bb-push-u16-be b 0x5c22)
     else if eq-u8 x 92 then push-json-string-loop raw (i + 1) (bb-push-u16-be b 0x5c5c)
     else if eq-u8 x 8 then push-json-string-loop raw (i + 1) (bb-push-u16-be b 0x5c62)
@@ -618,10 +620,10 @@ encode-pretty-value: Value -> Bytes
 encode-pretty-value v = bb-finish (push-pretty-value 0 v (bb-with-capacity 256))
 
 null-encoding: Encoding
-null-encoding = Encoding (string-to-bytes "null")
+null-encoding = Encoding (to-bytes "null")
 
 bool-encoding: Bool -> Encoding
-bool-encoding flag = Encoding (string-to-bytes (if flag then "true" else "false"))
+bool-encoding flag = Encoding (to-bytes (if flag then "true" else "false"))
 
 string-encoding: String -> Encoding
 string-encoding s = Encoding (bb-finish (push-json-string s (bb-with-capacity 32)))
@@ -630,12 +632,12 @@ scientific-encoding: Scientific -> Encoding
 scientific-encoding sc = Encoding (bb-finish (scientific-push-bytes sc (bb-with-capacity 32)))
 
 int-encoding: Int -> Encoding
-int-encoding n = case checked-int-to-i64 n of
+int-encoding n = case checked-to-i64 n of
   Some i -> i64-encoding i
-  None -> Encoding (string-to-bytes (int-to-string n))
+  None -> Encoding (to-bytes (int-to-string n))
 
 nat-encoding: Nat -> Encoding
-nat-encoding n = Encoding (string-to-bytes (nat-to-string n))
+nat-encoding n = Encoding (to-bytes (nat-to-string n))
 
 i64-encoding: I64 -> Encoding
 i64-encoding n = Encoding (bb-finish (bb-push-i64-dec (bb-with-capacity 24) n))
@@ -652,10 +654,10 @@ value-encoding: Value -> Encoding
 value-encoding v = Encoding (encode-value v)
 
 empty-array-encoding: Encoding
-empty-array-encoding = Encoding (string-to-bytes "[]")
+empty-array-encoding = Encoding (to-bytes "[]")
 
 empty-object-encoding: Encoding
-empty-object-encoding = Encoding (string-to-bytes "{}")
+empty-object-encoding = Encoding (to-bytes "{}")
 
 pair-encoding: String -> Encoding -> Series
 pair-encoding k e = SeriesCons k e SeriesNil
@@ -698,7 +700,7 @@ push-dict-list fk fv xs b = case xs of
 -- ---------------------------------------------------------------------------
 
 decode-value-string: String -> Result String Value
-decode-value-string s = decode-value (string-to-bytes s)
+decode-value-string s = decode-value (to-bytes s)
 
 decode-value: Bytes -> Result String Value
 decode-value src =
@@ -707,7 +709,7 @@ decode-value src =
     Err msg -> Err msg
     Ok (v, i1) ->
       let end = skip-ws-at src i1 in
-      if end == bytes-len src then Ok v
+      if end == bytes/len src then Ok v
       else Err "trailing characters after JSON value"
 
 is-json-ws: Nat -> Bool
@@ -715,13 +717,13 @@ is-json-ws b = b == 32 || b == 9 || b == 10 || b == 13
 
 skip-ws-at: Bytes -> Nat -> Nat
 skip-ws-at src i =
-  if i < bytes-len src && is-json-ws (bytes-get src i) then skip-ws-at src (i + 1)
+  if i < bytes/len src && is-json-ws (get src i) then skip-ws-at src (i + 1)
   else i
 
 scan-val: Bytes -> Nat -> Result String (Value, Nat)
 scan-val src i =
-  if i < bytes-len src then
-    let b = bytes-get src i in
+  if i < bytes/len src then
+    let b = get src i in
     if b == 123 then scan-obj src (skip-ws-at src (i + 1))
     else if b == 91 then scan-arr src (skip-ws-at src (i + 1))
     else if b == 34 then
@@ -737,16 +739,16 @@ scan-val src i =
 
 scan-lit: Bytes -> Nat -> String -> Value -> Result String (Value, Nat)
 scan-lit src i expected val =
-  let eb = string-to-bytes expected in
-  let elen = bytes-len eb in
-  if i + elen <= bytes-len src && match-bytes-at src eb i 0 then Ok (val, i + elen)
-  else Err (string-concat "expected " expected)
+  let eb = to-bytes expected in
+  let elen = bytes/len eb in
+  if i + elen <= bytes/len src && match-bytes-at src eb i 0 then Ok (val, i + elen)
+  else Err (string/concat "expected " expected)
 
 match-bytes-at: Bytes -> Bytes -> Nat -> Nat -> Bool
 match-bytes-at src eb off j =
-  if j < bytes-len eb then
-    if off + j < bytes-len src then
-      if bytes-get src (off + j) == bytes-get eb j then match-bytes-at src eb off (j + 1)
+  if j < bytes/len eb then
+    if off + j < bytes/len src then
+      if get src (off + j) == get eb j then match-bytes-at src eb off (j + 1)
       else False
     else False
   else True
@@ -754,7 +756,7 @@ match-bytes-at src eb off j =
 scan-num: Bytes -> Nat -> Result String (Value, Nat)
 scan-num src start =
   let end = scan-num-end src start in
-  if end > start && end <= bytes-len src then
+  if end > start && end <= bytes/len src then
     let slice = bytes-copy-slice src start end in
     case scientific-from-bytes slice of
       Some sc -> Ok (VNumber sc, end)
@@ -763,8 +765,8 @@ scan-num src start =
 
 scan-num-end: Bytes -> Nat -> Nat
 scan-num-end src i =
-  if i < bytes-len src then
-    let b = bytes-get src i in
+  if i < bytes/len src then
+    let b = get src i in
     if (b >= 48 && b <= 57) || b == 45 || b == 43 || b == 46 || b == 101 || b == 69 then
       scan-num-end src (i + 1)
     else i
@@ -772,36 +774,36 @@ scan-num-end src i =
 
 bytes-copy-slice: Bytes -> Nat -> Nat -> Bytes
 bytes-copy-slice src start end =
-  if start <= end && end <= bytes-len src then
+  if start <= end && end <= bytes/len src then
     let len = end - start in
-    let out = bytes-new len in
-    let _ = bytes-copy-range out src 0 start len in
+    let out = new len in
+    let _ = copy-range out src 0 start len in
     out
-  else bytes-new 0
+  else new 0
 
 scan-obj: Bytes -> Nat -> Result String (Value, Nat)
 scan-obj src i =
-  if i < bytes-len src then
-    if bytes-get src i == 125 then Ok (VObject ObjTip, i + 1)
+  if i < bytes/len src then
+    if get src i == 125 then Ok (VObject ObjTip, i + 1)
     else scan-obj-entries src i ObjTip
   else Err "unterminated JSON object"
 
 #[diverges]
 scan-obj-entries: Bytes -> Nat -> Object -> Result String (Value, Nat)
 scan-obj-entries src i acc =
-  if i < bytes-len src && bytes-get src i == 34 then
+  if i < bytes/len src && get src i == 34 then
     case scan-str src i of
       Err e -> Err e
       Ok (k, after-k) ->
         let cpos = skip-ws-at src after-k in
-        if cpos < bytes-len src && bytes-get src cpos == 58 then
+        if cpos < bytes/len src && get src cpos == 58 then
           case scan-val src (skip-ws-at src (cpos + 1)) of
             Err e -> Err e
             Ok (v, after-v) ->
               let next-acc = object-insert k v acc in
               let sep = skip-ws-at src after-v in
-              if sep < bytes-len src then
-                let sb = bytes-get src sep in
+              if sep < bytes/len src then
+                let sb = get src sep in
                 if sb == 125 then Ok (VObject next-acc, sep + 1)
                 else if sb == 44 then scan-obj-entries src (skip-ws-at src (sep + 1)) next-acc
                 else Err "expected ',' or '}' in JSON object"
@@ -811,8 +813,8 @@ scan-obj-entries src i acc =
 
 scan-arr: Bytes -> Nat -> Result String (Value, Nat)
 scan-arr src i =
-  if i < bytes-len src then
-    if bytes-get src i == 93 then Ok (VArray ArrNil, i + 1)
+  if i < bytes/len src then
+    if get src i == 93 then Ok (VArray ArrNil, i + 1)
     else scan-arr-elems src i Nil
   else Err "unterminated JSON array"
 
@@ -824,8 +826,8 @@ scan-arr-elems src i acc =
     Ok (v, after-v) ->
       let next-acc = Cons v acc in
       let sep = skip-ws-at src after-v in
-      if sep < bytes-len src then
-        let sb = bytes-get src sep in
+      if sep < bytes/len src then
+        let sb = get src sep in
         if sb == 93 then Ok (VArray (array-from-list (reverse next-acc)), sep + 1)
         else if sb == 44 then scan-arr-elems src (skip-ws-at src (sep + 1)) next-acc
         else Err "expected ',' or ']' in JSON array"
@@ -836,15 +838,15 @@ scan-str src quote =
   let start = quote + 1 in
   case scan-str-plain src start of
     Some end ->
-      case string-from-bytes (bytes-copy-slice src start end) of
+      case from-bytes (bytes-copy-slice src start end) of
         Some s -> Ok (s, end + 1)
         None -> Err "invalid UTF-8 in JSON string"
     None -> scan-str-escaped src start Nil
 
 scan-str-plain: Bytes -> Nat -> Option Nat
 scan-str-plain src i =
-  if i < bytes-len src then
-    let b = bytes-get src i in
+  if i < bytes/len src then
+    let b = get src i in
     if b == 34 then Some i
     else if b == 92 || b < 32 || b >= 128 then None
     else scan-str-plain src (i + 1)
@@ -853,8 +855,8 @@ scan-str-plain src i =
 #[diverges]
 scan-str-escaped: Bytes -> Nat -> List Char -> Result String (String, Nat)
 scan-str-escaped src i acc =
-  if i < bytes-len src then
-    let b = bytes-get src i in
+  if i < bytes/len src then
+    let b = get src i in
     if b == 34 then Ok (pack (reverse acc), i + 1)
     else if b == 92 then scan-str-esc-char src (i + 1) acc
     else if b < 32 then Err "unescaped control character in JSON string"
@@ -865,8 +867,8 @@ scan-str-escaped src i acc =
 
 scan-str-esc-char: Bytes -> Nat -> List Char -> Result String (String, Nat)
 scan-str-esc-char src i acc =
-  if i < bytes-len src then
-    let b = bytes-get src i in
+  if i < bytes/len src then
+    let b = get src i in
     if b == 34 then scan-str-escaped src (i + 1) (Cons '"' acc)
     else if b == 92 then scan-str-escaped src (i + 1) (Cons '\\' acc)
     else if b == 47 then scan-str-escaped src (i + 1) (Cons '/' acc)
@@ -891,11 +893,11 @@ hex-byte-val b =
 
 scan-hex4-val: Bytes -> Nat -> Option Nat
 scan-hex4-val src i =
-  if i + 4 <= bytes-len src then
-    let b0 = bytes-get src i in
-    let b1 = bytes-get src (i + 1) in
-    let b2 = bytes-get src (i + 2) in
-    let b3 = bytes-get src (i + 3) in
+  if i + 4 <= bytes/len src then
+    let b0 = get src i in
+    let b1 = get src (i + 1) in
+    let b2 = get src (i + 2) in
+    let b3 = get src (i + 3) in
     if is-hex-byte b0 && is-hex-byte b1 && is-hex-byte b2 && is-hex-byte b3 then
       Some (((hex-byte-val b0 * 16 + hex-byte-val b1) * 16 + hex-byte-val b2) * 16 + hex-byte-val b3)
     else None
@@ -908,12 +910,12 @@ scan-str-unicode src i acc =
     Some hi ->
       let after-hi = i + 4 in
       if hi >= 55296 && hi < 56320 then
-        if after-hi + 6 <= bytes-len src && bytes-get src after-hi == 92 && bytes-get src (after-hi + 1) == 117 then
+        if after-hi + 6 <= bytes/len src && get src after-hi == 92 && get src (after-hi + 1) == 117 then
           case scan-hex4-val src (after-hi + 2) of
             Some lo ->
               if lo >= 56320 && lo < 57344 then
                 let cp = 65536 + (hi - 55296) * 1024 + (lo - 56320) in
-                case char-from-code cp of
+                case from-code cp of
                   Some c -> scan-str-escaped src (after-hi + 6) (Cons c acc)
                   None -> Err "invalid Unicode scalar value in surrogate pair"
               else Err "unpaired high surrogate in JSON string"
@@ -921,7 +923,7 @@ scan-str-unicode src i acc =
         else Err "unpaired high surrogate in JSON string"
       else if hi >= 56320 && hi < 57344 then
         Err "unpaired low surrogate in JSON string"
-      else case char-from-code hi of
+      else case from-code hi of
         Some c -> scan-str-escaped src after-hi (Cons c acc)
         None -> Err "invalid Unicode scalar value in JSON string"
 
@@ -936,18 +938,18 @@ data JSONPathElement
 format-path-elems: List JSONPathElement -> String
 format-path-elems elems = case elems of
   Nil -> ""
-  Cons (KeyPath k) rest -> string-concat "." (string-concat k (format-path-elems rest))
+  Cons (KeyPath k) rest -> string/concat "." (string/concat k (format-path-elems rest))
   Cons (IndexPath idx) rest ->
-    string-concat "[" (string-concat (nat-to-string idx) (string-concat "]" (format-path-elems rest)))
+    string/concat "[" (string/concat (nat-to-string idx) (string/concat "]" (format-path-elems rest)))
 
 -- | Render a JSONPath in aeson's exact format (`$`, `$.foo`, `$.items[2].name`).
 format-path: List JSONPathElement -> String
-format-path path = string-concat "$" (format-path-elems path)
+format-path path = string/concat "$" (format-path-elems path)
 
 -- | Format a parser error with its JSONPath (`Error in $.foo: expected Int, but encountered String`).
 format-error: List JSONPathElement -> String -> String
 format-error path msg =
-  string-concat "Error in " (string-concat (format-path path) (string-concat ": " msg))
+  string/concat "Error in " (string/concat (format-path path) (string/concat ": " msg))
 
 -- | Result of decoding a JSON `Value` (mirrors `Data.Aeson.Types.Result`).
 data JsonResult a
@@ -956,14 +958,14 @@ data JsonResult a
 
 instance Eq_JsonResult a: (e: Eq a) => Eq (JsonResult a)
   (==) a b = case a of
-    JsonError m1 -> case b of JsonError m2 -> string-compare m1 m2 == 0; _ -> False
+    JsonError m1 -> case b of JsonError m2 -> string/compare m1 m2 == 0; _ -> False
     JsonSuccess x -> case b of JsonSuccess y -> x == y; _ -> False
   (/=) a b = not (a == b)
 
 instance Show_JsonResult a: (s: Show a) => Show (JsonResult a)
   show r = case r of
-    JsonError msg -> string-concat "JsonError " (show msg)
-    JsonSuccess x -> string-concat "JsonSuccess " (show x)
+    JsonError msg -> string/concat "JsonError " (show msg)
+    JsonSuccess x -> string/concat "JsonSuccess " (show x)
 
 -- | Backtracking JSON value parser carrying the reversed current `JSONPath`.
 data Parser a
@@ -1010,10 +1012,10 @@ modify-failure f p = MkParser (\path -> case run-parser p path of
   Err (epath, msg) -> Err (epath, f msg))
 
 prepend-failure: forall a. String -> Parser a -> Parser a
-prepend-failure prefix p = modify-failure (\msg -> string-concat prefix msg) p
+prepend-failure prefix p = modify-failure (\msg -> string/concat prefix msg) p
 
 prepend-context: forall a. String -> Parser a -> Parser a
-prepend-context name p = prepend-failure (string-concat "parsing " (string-concat name " failed, ")) p
+prepend-context name p = prepend-failure (string/concat "parsing " (string/concat name " failed, ")) p
 
 instance Functor_Parser: Functor Parser
   map f p = parser-map f p
@@ -1062,12 +1064,12 @@ value-type-name v = case v of
 -- | Fail with aeson's standard `"expected X, but encountered Y"` message.
 type-mismatch: forall a. String -> Value -> Parser a
 type-mismatch expected actual =
-  parser-fail (string-concat "expected " (string-concat expected (string-concat ", but encountered " (value-type-name actual))))
+  parser-fail (string/concat "expected " (string/concat expected (string/concat ", but encountered " (value-type-name actual))))
 
 -- | Fail with aeson's `"unexpected Y"` message.
 unexpected: forall a. Value -> Parser a
 unexpected actual =
-  parser-fail (string-concat "unexpected " (value-type-name actual))
+  parser-fail (string/concat "unexpected " (value-type-name actual))
 
 with-object: forall a. String -> (Object -> Parser a) -> Value -> Parser a
 with-object name f v = case v of
@@ -1102,7 +1104,7 @@ with-embedded-json name f v =
 
 explicit-parse-field: forall a. (Value -> Parser a) -> Object -> String -> Parser a
 explicit-parse-field p o key = case object-lookup key o of
-  None -> parser-fail (string-concat "key \"" (string-concat key "\" not found"))
+  None -> parser-fail (string/concat "key \"" (string/concat key "\" not found"))
   Some v -> parser-in-path (KeyPath key) (p v)
 
 explicit-parse-field-maybe: forall a. (Value -> Parser a) -> Object -> String -> Parser (Option a)
@@ -1221,7 +1223,7 @@ encode-pretty x = encode-pretty-value (to-json x)
 
 -- | Serialize any `ToJSON` value to a pretty-printed JSON `String`.
 encode-pretty-string: forall a. (t: ToJSON a) => a -> String
-encode-pretty-string x = case string-from-bytes (encode-pretty x) of
+encode-pretty-string x = case from-bytes (encode-pretty x) of
   Some s -> s
   None -> ""
 
@@ -1233,7 +1235,7 @@ decode bs = case either-decode bs of
 
 -- | Decode a JSON `String` returning `Option a`.
 decode-string: forall a. (f: FromJSON a) => String -> Option a
-decode-string s = decode (string-to-bytes s)
+decode-string s = decode (to-bytes s)
 
 -- | Decode UTF-8 JSON `Bytes` returning `Result String a` (mirrors `Data.Aeson.eitherDecode`).
 either-decode: forall a. (f: FromJSON a) => Bytes -> Result String a
@@ -1243,7 +1245,7 @@ either-decode bs = case decode-value bs of
 
 -- | Decode a JSON `String` returning `Result String a`.
 either-decode-string: forall a. (f: FromJSON a) => String -> Result String a
-either-decode-string s = either-decode (string-to-bytes s)
+either-decode-string s = either-decode (to-bytes s)
 
 -- ---------------------------------------------------------------------------
 -- Manual ToJSON / FromJSON Instances: JSON Types & Primitives
@@ -1333,10 +1335,10 @@ instance ToJSON_Ordering: ToJSON Ordering
 
 instance FromJSON_Ordering: FromJSON Ordering
   parse-json v = with-text "Ordering" (\s ->
-    if string-compare s "LT" == 0 then parser-pure LT
-    else if string-compare s "EQ" == 0 then parser-pure EQ
-    else if string-compare s "GT" == 0 then parser-pure GT
-    else parser-fail (string-concat "parsing Ordering failed, unexpected " s)) v
+    if string/compare s "LT" == 0 then parser-pure LT
+    else if string/compare s "EQ" == 0 then parser-pure EQ
+    else if string/compare s "GT" == 0 then parser-pure GT
+    else parser-fail (string/concat "parsing Ordering failed, unexpected " s)) v
 
 -- | `Bytes` encodes as standard RFC 4648 base64 JSON string.
 bytes-to-base64-str: Bytes -> String
@@ -1361,7 +1363,7 @@ parse-sci-checked: forall a. String -> (Scientific -> Option a) -> Value -> Pars
 parse-sci-checked label convert v = with-scientific label (\sc ->
   case convert sc of
     Some x -> parser-pure x
-    None -> parser-fail (string-concat "parsing " (string-concat label (string-concat " failed, value is either floating or will cause over or underflow " (scientific-to-string sc))))) v
+    None -> parser-fail (string/concat "parsing " (string/concat label (string/concat " failed, value is either floating or will cause over or underflow " (scientific-to-string sc))))) v
 
 instance ToJSON_Scientific: ToJSON Scientific
   to-json sc = VNumber sc
@@ -1493,7 +1495,7 @@ instance ToJSON_F32: ToJSON F32
     Some sc -> VNumber sc
     None -> VNull
   to-encoding f =
-    if is-na-nf32 f || is-infinite-f32 f then null-encoding
+    if is-nf32 f || is-infinite-f32 f then null-encoding
     else f64-encoding (f32-to-f64 f)
 
 instance FromJSON_F32: FromJSON F32
@@ -1508,10 +1510,10 @@ instance FromJSON_F32: FromJSON F32
 
 parse-key-num: forall a. String -> (Scientific -> Option a) -> String -> Parser a
 parse-key-num label convert s = case scientific-from-string s of
-  None -> parser-fail (string-concat "could not parse " (string-concat label (string-concat " key: " s)))
+  None -> parser-fail (string/concat "could not parse " (string/concat label (string/concat " key: " s)))
   Some sc -> case convert sc of
     Some x -> parser-pure x
-    None -> parser-fail (string-concat "out-of-range " (string-concat label (string-concat " key: " s)))
+    None -> parser-fail (string/concat "out-of-range " (string/concat label (string/concat " key: " s)))
 
 instance ToJSONKey_String: ToJSONKey String
   to-json-key = ToJSONKeyText (\s -> s)
@@ -1536,9 +1538,9 @@ instance ToJSONKey_Bool: ToJSONKey Bool
 
 instance FromJSONKey_Bool: FromJSONKey Bool
   from-json-key = FromJSONKeyTextParser (\s ->
-    if string-compare s "true" == 0 then parser-pure True
-    else if string-compare s "false" == 0 then parser-pure False
-    else parser-fail (string-concat "invalid Bool key: " s))
+    if string/compare s "true" == 0 then parser-pure True
+    else if string/compare s "false" == 0 then parser-pure False
+    else parser-fail (string/concat "invalid Bool key: " s))
 
 instance ToJSONKey_Char: ToJSONKey Char
   to-json-key = ToJSONKeyText char-string
@@ -1561,25 +1563,25 @@ instance FromJSONKey_Nat: FromJSONKey Nat
   from-json-key = FromJSONKeyTextParser (parse-key-num "Nat" scientific-to-nat)
 
 instance ToJSONKey_I8: ToJSONKey I8
-  to-json-key = ToJSONKeyText (\n -> int-to-string (int-from-i64 (i8-to-i64 n)))
+  to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (i8-to-i64 n)))
 
 instance FromJSONKey_I8: FromJSONKey I8
   from-json-key = FromJSONKeyTextParser (parse-key-num "I8" scientific-to-i8)
 
 instance ToJSONKey_I16: ToJSONKey I16
-  to-json-key = ToJSONKeyText (\n -> int-to-string (int-from-i64 (i16-to-i64 n)))
+  to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (i16-to-i64 n)))
 
 instance FromJSONKey_I16: FromJSONKey I16
   from-json-key = FromJSONKeyTextParser (parse-key-num "I16" scientific-to-i16)
 
 instance ToJSONKey_I32: ToJSONKey I32
-  to-json-key = ToJSONKeyText (\n -> int-to-string (int-from-i64 (i32-to-i64 n)))
+  to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (i32-to-i64 n)))
 
 instance FromJSONKey_I32: FromJSONKey I32
   from-json-key = FromJSONKeyTextParser (parse-key-num "I32" scientific-to-i32)
 
 instance ToJSONKey_I64: ToJSONKey I64
-  to-json-key = ToJSONKeyText (\n -> int-to-string (int-from-i64 n))
+  to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 n))
 
 instance FromJSONKey_I64: FromJSONKey I64
   from-json-key = FromJSONKeyTextParser (parse-key-num "I64" scientific-to-i64)
@@ -1591,25 +1593,25 @@ instance FromJSONKey_I128: FromJSONKey I128
   from-json-key = FromJSONKeyTextParser (parse-key-num "I128" scientific-to-i128)
 
 instance ToJSONKey_Isize: ToJSONKey Isize
-  to-json-key = ToJSONKeyText (\n -> int-to-string (int-from-i64 (isize-to-i64 n)))
+  to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (isize-to-i64 n)))
 
 instance FromJSONKey_Isize: FromJSONKey Isize
   from-json-key = FromJSONKeyTextParser (parse-key-num "Isize" scientific-to-isize)
 
 instance ToJSONKey_U8: ToJSONKey U8
-  to-json-key = ToJSONKeyText (\n -> int-to-string (int-from-i64 (u8-to-i64 n)))
+  to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (u8-to-i64 n)))
 
 instance FromJSONKey_U8: FromJSONKey U8
   from-json-key = FromJSONKeyTextParser (parse-key-num "U8" scientific-to-u8)
 
 instance ToJSONKey_U16: ToJSONKey U16
-  to-json-key = ToJSONKeyText (\n -> int-to-string (int-from-i64 (u16-to-i64 n)))
+  to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (u16-to-i64 n)))
 
 instance FromJSONKey_U16: FromJSONKey U16
   from-json-key = FromJSONKeyTextParser (parse-key-num "U16" scientific-to-u16)
 
 instance ToJSONKey_U32: ToJSONKey U32
-  to-json-key = ToJSONKeyText (\n -> int-to-string (int-from-i64 (u32-to-i64 n)))
+  to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (u32-to-i64 n)))
 
 instance FromJSONKey_U32: FromJSONKey U32
   from-json-key = FromJSONKeyTextParser (parse-key-num "U32" scientific-to-u32)
@@ -1746,11 +1748,11 @@ parse-kv-pairs v = case from-json-key of
       _ -> parser-fail "expected 2-element [key, value] array") elem) v
 
 instance ToJSON_Map k v: (tk: ToJSONKey k, tv: ToJSON v) => ToJSON (Map k v)
-  to-json m = encode-kv-value (map-to-list m)
-  to-encoding m = encode-kv-encoding (map-to-list m)
+  to-json m = encode-kv-value (to-list m)
+  to-encoding m = encode-kv-encoding (to-list m)
 
 instance FromJSON_Map k v: (ok: Ord k, fk: FromJSONKey k, fv: FromJSON v) => FromJSON (Map k v)
-  parse-json v = parser-map map-from-pairs (parse-kv-pairs v)
+  parse-json v = parser-map from-pairs (parse-kv-pairs v)
 
 instance ToJSON_HashMap k v: (tk: ToJSONKey k, tv: ToJSON v) => ToJSON (HashMap k v)
   to-json m = encode-kv-value (hash-map-to-list m)

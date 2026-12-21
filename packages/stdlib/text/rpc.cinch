@@ -4,6 +4,8 @@
 -- 4-byte big-endian length-prefixed binary framing with configurable size limits, and typed
 -- gob-RPC request/response framing over Text.Gob values.
 
+import data/string as string
+import data/nat as nat
 import data/bool
 import data/bytes
 import data/bytes/build
@@ -11,10 +13,10 @@ import data/int
 import data/json
 import data/list
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import text/gob
 import text/json (parse-json, print-json, ordered-json-bytes, json-eq)
 import text/parse (ParseOutcome, Parsed, Failed)
@@ -65,7 +67,7 @@ rpc-id-eq a b = case a of
 -- | Convert an RpcId into its wire Json representation.
 rpc-id-to-json: RpcId -> Json
 rpc-id-to-json rid = case rid of
-  RpcIdInt n -> JNum (int-from-i64 n)
+  RpcIdInt n -> JNum (from-i64 n)
   RpcIdString s -> JStr s
   RpcIdNull -> JNull
 
@@ -74,7 +76,7 @@ rpc-id-from-json: Json -> Option RpcId
 rpc-id-from-json val = case val of
   JNull -> Some RpcIdNull
   JStr s -> Some (RpcIdString s)
-  JNum n -> case checked-int-to-i64 n of
+  JNum n -> case checked-to-i64 n of
     Some i -> Some (RpcIdInt i)
     None -> None
   _ -> None
@@ -138,7 +140,7 @@ rpc-invalid-request msg = RpcErrorDetail rpc-err-invalid-request msg None
 
 -- | Construct a standard JSON-RPC 2.0 method not found error (-32601).
 rpc-method-not-found: String -> RpcError
-rpc-method-not-found method = RpcErrorDetail rpc-err-method-not-found (string-concat "method not found: " method) None
+rpc-method-not-found method = RpcErrorDetail rpc-err-method-not-found (string/concat "method not found: " method) None
 
 -- | Construct a standard JSON-RPC 2.0 invalid params error (-32602).
 rpc-invalid-params: String -> RpcError
@@ -185,8 +187,8 @@ data RpcFrameError
 rpc-frame-error-message: RpcFrameError -> String
 rpc-frame-error-message err = case err of
   RpcFrameIncomplete -> "rpc frame: incomplete frame"
-  RpcFrameTooLarge n -> string-concat "rpc frame: frame size exceeds limit: " (nat-to-string n)
-  RpcFrameMalformed detail -> string-concat "rpc frame: malformed payload: " detail
+  RpcFrameTooLarge n -> string/concat "rpc frame: frame size exceeds limit: " (nat-to-string n)
+  RpcFrameMalformed detail -> string/concat "rpc frame: malformed payload: " detail
 
 -- | Default maximum binary frame size in bytes (16 MiB).
 rpc-default-max-frame-bytes: Nat
@@ -285,15 +287,15 @@ rpc-response-eq a b = case a of
 -- | Copy bytes in the half-open interval [start, stop) into a fresh buffer.
 slice-bytes: Bytes -> Nat -> Nat -> Bytes
 slice-bytes buf start stop =
-  if start <= stop && stop <= bytes-len buf then
-    let out = bytes-new (stop - start) in
-    let copied = bytes-copy-range out buf 0 start (stop - start) in
+  if start <= stop && stop <= len buf then
+    let out = new (stop - start) in
+    let copied = copy-range out buf 0 start (stop - start) in
     out
-  else bytes-new 0
+  else new 0
 
 -- | Single ASCII newline byte buffer.
 newline-bytes: Bytes
-newline-bytes = bytes-from-list [10]
+newline-bytes = from-list [10]
 
 -- | Append a trailing newline to a UTF-8 rendered JSON value.
 json-line-bytes: Json -> Bytes
@@ -330,8 +332,8 @@ is-json-ws b = b == 32 || b == 9 || b == 10 || b == 13
 -- | Advance past leading JSON whitespace bytes.
 skip-ws-pos: Bytes -> Nat -> Nat
 skip-ws-pos buf pos =
-  if pos < bytes-len buf then
-    if is-json-ws (bytes-get buf pos) then skip-ws-pos buf (pos + 1)
+  if pos < len buf then
+    if is-json-ws (get buf pos) then skip-ws-pos buf (pos + 1)
     else pos
   else pos
 
@@ -339,7 +341,7 @@ skip-ws-pos buf pos =
 jsonrpc-is-batch: Bytes -> Bool
 jsonrpc-is-batch buf =
   let pos = skip-ws-pos buf 0 in
-  if pos < bytes-len buf then bytes-get buf pos == 91 else False
+  if pos < len buf then get buf pos == 91 else False
 
 -- | Convert a list of Json values into a JArr spine.
 list-to-jarr: List Json -> Json
@@ -363,14 +365,14 @@ error-to-json err = case err of
     let tail = (case opt-detail of
       None -> JObjEnd
       Some d -> JObj "data" d JObjEnd) in
-    JObj "code" (JNum (int-from-i64 code)) (JObj "message" (JStr msg) tail)
+    JObj "code" (JNum (from-i64 code)) (JObj "message" (JStr msg) tail)
 
 -- | Decode a standard JSON-RPC 2.0 error object into an RpcError.
 error-from-json2: Json -> Result RpcError RpcError
 error-from-json2 val =
   if not (is-json-object val) then Err (rpc-invalid-request "error member must be a JSON object")
   else case json-obj-get "code" val of
-    Some (JNum code-int) -> case checked-int-to-i64 code-int of
+    Some (JNum code-int) -> case checked-to-i64 code-int of
       None -> Err (rpc-invalid-request "error code out of 64-bit integer range")
       Some code -> case json-obj-get "message" val of
         Some (JStr msg) ->
@@ -612,29 +614,29 @@ max-u32-frame-len = 4294967295
 -- | Wrap a payload in a 4-byte big-endian length-prefixed frame, enforcing max-size (0 disables custom cap).
 rpc-frame-encode: Nat -> Bytes -> Result RpcFrameError Bytes
 rpc-frame-encode max-size payload =
-  let n = bytes-len payload in
+  let n = len payload in
   if n > max-u32-frame-len then Err (RpcFrameTooLarge n)
   else if max-size > 0 && n > max-size then Err (RpcFrameTooLarge n)
   else
-    let out = bytes-new (4 + n) in
-    let w0 = bytes-set out 0 (nat-rem (nat-div n 16777216) 256) in
-    let w1 = bytes-set out 1 (nat-rem (nat-div n 65536) 256) in
-    let w2 = bytes-set out 2 (nat-rem (nat-div n 256) 256) in
-    let w3 = bytes-set out 3 (nat-rem n 256) in
-    let copied = bytes-copy-range out payload 4 0 n in
+    let out = new (4 + n) in
+    let w0 = set out 0 (nat/rem (nat/div n 16777216) 256) in
+    let w1 = set out 1 (nat/rem (nat/div n 65536) 256) in
+    let w2 = set out 2 (nat/rem (nat/div n 256) 256) in
+    let w3 = set out 3 (nat/rem n 256) in
+    let copied = copy-range out payload 4 0 n in
     Ok out
 
 -- | Decode one 4-byte big-endian length-prefixed frame from a streaming byte buffer, enforcing max-size.
 -- Returns the extracted payload paired with any trailing unread bytes.
 rpc-frame-decode: Nat -> Bytes -> Result RpcFrameError (Bytes, Bytes)
 rpc-frame-decode max-size buf =
-  let total = bytes-len buf in
+  let total = len buf in
   if total < 4 then Err RpcFrameIncomplete
   else
-    let b0 = bytes-get buf 0 in
-    let b1 = bytes-get buf 1 in
-    let b2 = bytes-get buf 2 in
-    let b3 = bytes-get buf 3 in
+    let b0 = get buf 0 in
+    let b1 = get buf 1 in
+    let b2 = get buf 2 in
+    let b3 = get buf 3 in
     let frame-len = b0 * 16777216 + b1 * 65536 + b2 * 256 + b3 in
     if max-size > 0 && frame-len > max-size then Err (RpcFrameTooLarge frame-len)
     else if total < 4 + frame-len then Err RpcFrameIncomplete
@@ -794,7 +796,7 @@ gobrpc-encode-response-limit max-size resp = case resp of
           ("ErrorCode", GobInt 0),
           ("ErrorMessage", GobString ""),
           ("HasErrorData", GobBool False),
-          ("ErrorData", GobBytes (bytes-new 0)),
+          ("ErrorData", GobBytes (new 0)),
           ("Body", GobBytes body-bytes)] in
         case gob-encode gobrpc-resp-wire-type env of
           Err err -> Err (lift-gob-error err)
@@ -803,7 +805,7 @@ gobrpc-encode-response-limit max-size resp = case resp of
       RpcErrorDetail code msg opt-detail ->
         let has-detail = (case opt-detail of Some _ -> True; None -> False) in
         let detail-bytes = (case opt-detail of
-          None -> bytes-new 0
+          None -> new 0
           Some d -> ordered-json-bytes d) in
         let env = gob-struct "RpcResponse" [
           ("Seq", GobInt seq),
@@ -812,7 +814,7 @@ gobrpc-encode-response-limit max-size resp = case resp of
           ("ErrorMessage", GobString msg),
           ("HasErrorData", GobBool has-detail),
           ("ErrorData", GobBytes detail-bytes),
-          ("Body", GobBytes (bytes-new 0))] in
+          ("Body", GobBytes (new 0))] in
         case gob-encode gobrpc-resp-wire-type env of
           Err err -> Err (lift-gob-error err)
           Ok raw -> rpc-frame-encode max-size raw

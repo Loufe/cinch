@@ -33,16 +33,18 @@
 --       - `http-server-sim-tick` runs the identical protocol/routing engine
 --         deterministically inside `Engine.Sim`.
 
+import data/bytes as bytes
+import data/list as list
 import crypto/tls
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/nat
-import data/option
-import data/result
-import data/string
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import engine/mem/dma-pool
 import engine/reactor/darwin
 import engine/security/dos
@@ -209,16 +211,16 @@ shift-left-dma buf i consumed rem =
 copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma src i dst n =
   if i >= n then ()
-  else if i < bytes-len src then do
-    raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i)
+  else if i < bytes/len src then do
+    raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 src i)
     copy-bytes-to-dma src (i + 1) dst n
   else ()
 
 copy-dma-to-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 copy-dma-to-bytes src dst i n =
   if i >= n then ()
-  else if i < bytes-len dst then do
-    bytes-set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i)))
+  else if i < bytes/len dst then do
+    set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (to-i64 i)))
     copy-dma-to-bytes src dst (i + 1) n
   else ()
 
@@ -567,7 +569,7 @@ data HttpServerConfig = {
   srv-cfg-alt-svc-max-age: U32,
   srv-cfg-static-prefix-len: U32,
   srv-cfg-dos-policy: DosPolicy,
-  tls-versions: List TlsVersion,
+  tls-versions: list/List TlsVersion,
 
 }
 http-server-config-default: Unit -> HttpServerConfig
@@ -610,7 +612,7 @@ http-server-config-with-tls en c =
     c.srv-cfg-dos-policy c.tls-versions
 
 -- | Explicitly configure supported TLS protocol versions on `HttpServerConfig` (default `[Tls13]`; opt into `Tls12` explicitly).
-http-server-config-with-tls-versions: List TlsVersion -> HttpServerConfig -> HttpServerConfig
+http-server-config-with-tls-versions: list/List TlsVersion -> HttpServerConfig -> HttpServerConfig
 http-server-config-with-tls-versions vers c =
   HttpServerConfig c.srv-cfg-port c.srv-cfg-proto-mode c.srv-cfg-enable-alt-svc c.srv-cfg-enable-tls
     c.srv-cfg-enable-h3 c.srv-cfg-core-id c.srv-cfg-max-conns c.srv-cfg-max-pipeline
@@ -618,7 +620,7 @@ http-server-config-with-tls-versions vers c =
     c.srv-cfg-dos-policy vers
 
 -- | Read the configured supported TLS protocol versions from `HttpServerConfig`.
-http-server-config-tls-versions: HttpServerConfig -> List TlsVersion
+http-server-config-tls-versions: HttpServerConfig -> list/List TlsVersion
 http-server-config-tls-versions c = c.tls-versions
 
 http-server-config-with-static-prefix: U32 -> HttpServerConfig -> HttpServerConfig
@@ -944,10 +946,10 @@ http-server-tls-open-record tls-conn rec-addr wire-len =
   else tls-fast-conn-open-in-place tls-conn rec-addr wire-len
 
 -- | Encode a `List TlsVersion` into a compact bitmask (`bit 0 = TLS 1.3`, `bit 1 = TLS 1.2`).
-encode-tls-version-mask: List TlsVersion -> U8 -> U8
+encode-tls-version-mask: list/List TlsVersion -> U8 -> U8
 encode-tls-version-mask vers acc = case vers of
-  Nil -> acc
-  Cons v rest -> case v of
+  list/Nil -> acc
+  list/Cons v rest -> case v of
     Tls13 -> encode-tls-version-mask rest (bit-or-u8 acc 1)
     Tls12 -> encode-tls-version-mask rest (bit-or-u8 acc 2)
 
@@ -1257,20 +1259,20 @@ http-server-set-static-prefix srv prefix =
   if eq-u64 base 0 then ()
   else do
     let
-      b = string-to-bytes prefix
-      n = bytes-len b
+      b = to-bytes prefix
+      n = bytes/len b
       cap = if n > 63 then (63: Nat) else n
     copy-bytes-to-dma b 0 (addr-at base s-off-static-prefix-buf) cap
-    let cap32 = if cap <= 63 then wrapping-i64-to-u32 (nat-to-i64 cap) else 63
+    let cap32 = if cap <= 63 then wrapping-i64-to-u32 (to-i64 cap) else 63
     raw-store-u32 (addr-at base s-off-static-prefix-len) cap32
 
 -- Allocate bytes from the server's inline DMA payload pool (startup only).
 pool-copy-string: U64 -> String -> [MVar] (U32, U32)
 pool-copy-string base s = do
   let
-    b = string-to-bytes s
-    n = bytes-len b
-    n32 = wrapping-i64-to-u32 (bytes-len-i64 b)
+    b = to-bytes s
+    n = bytes/len b
+    n32 = wrapping-i64-to-u32 (len-i64 b)
   used <- raw-load-u32 (addr-at base s-off-pool-used)
   if gt-u32 n32 (saturating-sub-u32 s-pool-cap used) then (0, 0)
     else do
@@ -2353,11 +2355,11 @@ http-server-sim-tick w srv sim-tcp-fd sim-udp-fd =
         case sim-tcp-recv w sim-tcp-fd 4096 of
           Err _ -> 0
           Ok req-bytes ->
-            let n = bytes-len req-bytes in
+            let n = bytes/len req-bytes in
             if n == 0 then 0
             else do
               let
-                n32 = wrapping-i64-to-u32 (bytes-len-i64 req-bytes)
+                n32 = wrapping-i64-to-u32 (len-i64 req-bytes)
                 rx-buf = addr-at (conn-slot-base base 0) 4096
                 tx-buf = addr-at (conn-slot-base base 0) 10240
                 h1-addr = addr-at (conn-slot-base base 0) 64
@@ -2368,7 +2370,7 @@ http-server-sim-tick w srv sim-tcp-fd sim-udp-fd =
                 rv-addr = addr-at base s-off-sim-tmp-rv
               tx-len <- http-server-dispatch-h1-dma srv h1-addr rx-buf 0 n32 hdrs-addr rv-addr tx-buf 0 c-buf-cap
               if gt-u32 tx-len 0 then do
-                  let out-b = bytes-new (u32-to-nat tx-len)
+                  let out-b = new (u32-to-nat tx-len)
                   copy-dma-to-bytes tx-buf out-b 0 (u32-to-nat tx-len)
                   ignore (sim-tcp-send w sim-tcp-fd out-b)
                   1

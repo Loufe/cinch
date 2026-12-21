@@ -11,14 +11,17 @@
 -- The encoder writes GIF89a with a global palette when one is given, reusing
 -- it for frames whose palettes match it apart from the transparent entry.
 
+import data/string as string
+import data/bool as bool
+import data/nat as nat
 import data/bytes
 import data/bytes/build
 import data/int
-import data/list
+import data/list hiding (sum)
 import data/machine
-import data/nat
-import data/result
-import data/string
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/result hiding (map, from)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, finish, slice)
 import data/wide (simd-u8x16-splat, simd-u8x16-cmplt, simd-u8x16-movemask)
 import image/raster
 import text/lzw
@@ -168,16 +171,16 @@ gif-error-message: GifError -> String
 gif-error-message error = case error of
   GifBadHeader -> "gif: can't recognize format"
   GifTruncated -> "gif: unexpected end of data"
-  GifUnknownBlock b -> string-concat "gif: unknown block type " (nat-to-string b)
-  GifUnknownExtension b -> string-concat "gif: unknown extension " (nat-to-string b)
+  GifUnknownBlock b -> string/concat "gif: unknown block type " (nat-to-string b)
+  GifUnknownExtension b -> string/concat "gif: unknown extension " (nat-to-string b)
   GifBadGraphicControl -> "gif: invalid graphic control extension"
   GifFrameOutOfBounds -> "gif: frame bounds larger than image bounds"
   GifNoColorTable -> "gif: no color table"
-  GifBadLiteralWidth n -> string-concat "gif: pixel size in decode out of range: " (nat-to-string n)
+  GifBadLiteralWidth n -> string/concat "gif: pixel size in decode out of range: " (nat-to-string n)
   GifNotEnoughData -> "gif: not enough image data"
   GifTooMuchData -> "gif: too much image data"
   GifBadPixel -> "gif: invalid pixel value"
-  GifBadImageData cause -> string-concat "gif: reading image data: " (lzw-error-message cause)
+  GifBadImageData cause -> string/concat "gif: reading image data: " (lzw-error-message cause)
   GifMissingImage -> "gif: missing image data"
   GifNoFrames -> "gif: must provide at least one image"
   GifEmptyPalette -> "gif: cannot encode image block with empty palette"
@@ -220,15 +223,15 @@ gif-config input = case screen input of
 -- | Read the header and screen descriptor (and the global palette); the offset after them.
 screen: Bytes -> Result GifError (Screen, Nat)
 screen input =
-  if bytes-len input < 13 then Err GifTruncated
-  else if not (has-signature input) then Err GifBadHeader
+  if len input < 13 then Err GifTruncated
+  else if bool/not (has-signature input) then Err GifBadHeader
   else
     let fields = at input 10 in
     if fields >= 128 then
       (case color-table input 13 fields of
         None -> Err GifTruncated
         Some (p, next) -> Ok (Screen (le16 input 6) (le16 input 8) (at input 11) p, next))
-    else Ok (Screen (le16 input 6) (le16 input 8) 0 (bytes-new 0), 13)
+    else Ok (Screen (le16 input 6) (le16 input 8) 0 (new 0), 13)
 
 -- | "GIF87a" or "GIF89a".
 has-signature: Bytes -> Bool
@@ -237,9 +240,9 @@ has-signature input = at input 0 == 71 && at input 1 == 73 && at input 2 == 70 &
 -- | A color table of 2^(1 + size bits) RGB entries as opaque RGBA quadruples.
 color-table: Bytes -> Nat -> Nat -> Option (Bytes, Nat)
 color-table input at-offset fields =
-  let n = power2 (1 + nat-rem fields 8) in
-  if at-offset + 3 * n > bytes-len input then None
-  else let out = bytes-new (4 * n) in let filled = rgba input at-offset out 0 n in Some (out, at-offset + 3 * n)
+  let n = power2 (1 + nat/rem fields 8) in
+  if at-offset + 3 * n > len input then None
+  else let out = new (4 * n) in let filled = rgba input at-offset out 0 n in Some (out, at-offset + 3 * n)
 
 -- | Expand RGB triples into opaque RGBA quadruples.
 rgba: Bytes -> Nat -> Bytes -> Nat -> Nat -> Unit
@@ -262,7 +265,7 @@ decode input keep = case screen input of
 #[diverges]
 blocks: Bytes -> Bool -> Screen -> Nat -> GifLoop -> Control -> List GifFrame -> Result GifError Gif
 blocks input keep s i loop control frames =
-  if i >= bytes-len input then Err GifTruncated
+  if i >= len input then Err GifTruncated
   else
     let c = at input i in
     if c == 33 then (case extension input (i + 1) loop control of
@@ -273,7 +276,7 @@ blocks input keep s i loop control frames =
       Ok (f, next) -> case control of
         Control delay disposal t ->
           let kept = if keep || is-empty frames then Cons f frames else frames in
-          if not keep then finish s loop kept
+          if bool/not keep then finish s loop kept
           else blocks input keep s next loop (Control 0 disposal None) kept)
     else if c == 59 then (if is-empty frames then Err GifMissingImage else finish s loop frames)
     else Err (GifUnknownBlock c)
@@ -290,39 +293,39 @@ is-empty frames = case frames of Nil -> True; Cons f rest -> False
 -- extension sets the loop count); other labels are errors. Returns the offset after it.
 extension: Bytes -> Nat -> GifLoop -> Control -> Result GifError (Nat, GifLoop, Control)
 extension input i loop control =
-  if i >= bytes-len input then Err GifTruncated
+  if i >= len input then Err GifTruncated
   else
     let label = at input i in
     if label == 249 then graphic-control input (i + 1) loop control
     else if label == 254 then skip-blocks input (i + 1) loop control
-    else if label == 1 then (if i + 14 > bytes-len input then Err GifTruncated else skip-blocks input (i + 14) loop control)
+    else if label == 1 then (if i + 14 > len input then Err GifTruncated else skip-blocks input (i + 14) loop control)
     else if label == 255 then application input (i + 1) loop control
     else Err (GifUnknownExtension label)
 
 -- | The graphic control extension: size 4, flags, delay, transparent index and a zero terminator.
 graphic-control: Bytes -> Nat -> GifLoop -> Control -> Result GifError (Nat, GifLoop, Control)
 graphic-control input i loop control =
-  if i + 6 > bytes-len input then Err GifTruncated
-  else if not (at input i == 4) || not (at input (i + 5) == 0) then Err GifBadGraphicControl
+  if i + 6 > len input then Err GifTruncated
+  else if bool/not (at input i == 4) || bool/not (at input (i + 5) == 0) then Err GifBadGraphicControl
   else
     let flags = at input (i + 1) in
-    let transparent = if nat-rem flags 2 == 1 then Some (at input (i + 4)) else None in
-    Ok (i + 6, loop, Control (le16 input (i + 2)) (nat-rem (nat-div flags 4) 8) transparent)
+    let transparent = if nat/rem flags 2 == 1 then Some (at input (i + 4)) else None in
+    Ok (i + 6, loop, Control (le16 input (i + 2)) (nat/rem (nat/div flags 4) 8) transparent)
 
 -- | An application extension: its identifier block, the looping sub-block when the identifier is NETSCAPE2.0,
 -- then sub-blocks to the terminator.
 application: Bytes -> Nat -> GifLoop -> Control -> Result GifError (Nat, GifLoop, Control)
 application input i loop control =
-  if i >= bytes-len input then Err GifTruncated
+  if i >= len input then Err GifTruncated
   else
     let size = at input i in
-    if i + 1 + size > bytes-len input then Err GifTruncated
+    if i + 1 + size > len input then Err GifTruncated
     else if size == 11 && is-netscape input (i + 1) then
       (let j = i + 12 in
-      if j >= bytes-len input then Err GifTruncated
+      if j >= len input then Err GifTruncated
       else
         let n = at input j in
-        if j + 1 + n > bytes-len input then Err GifTruncated
+        if j + 1 + n > len input then Err GifTruncated
         else if n == 0 then Ok (j + 1, loop, control)
         else skip-blocks input (j + 1 + n) (if n == 3 && at input (j + 1) == 1 then looping (le16 input (j + 2)) else loop) control)
     else skip-blocks input (i + 1 + size) loop control
@@ -333,27 +336,27 @@ looping n = if n == 0 then GifLoopForever else GifLoopTimes n
 
 -- | Whether the eleven bytes at i spell NETSCAPE2.0.
 is-netscape: Bytes -> Nat -> Bool
-is-netscape input i = same-bytes input i (string-to-bytes "NETSCAPE2.0") 0
+is-netscape input i = same-bytes input i (to-bytes "NETSCAPE2.0") 0
 
 -- | Whether input at i starts with the given bytes.
 same-bytes: Bytes -> Nat -> Bytes -> Nat -> Bool
-same-bytes input i want k = if k >= bytes-len want then True else if at input (i + k) == at want k then same-bytes input i want (k + 1) else False
+same-bytes input i want k = if k >= len want then True else if at input (i + k) == at want k then same-bytes input i want (k + 1) else False
 
 -- | Skip sub-blocks through the zero-length terminator.
 skip-blocks: Bytes -> Nat -> GifLoop -> Control -> Result GifError (Nat, GifLoop, Control)
 skip-blocks input i loop control =
-  if i >= bytes-len input then Err GifTruncated
+  if i >= len input then Err GifTruncated
   else
     let n = at input i in
     if n == 0 then Ok (i + 1, loop, control)
-    else if i + 1 + n > bytes-len input then Err GifTruncated
+    else if i + 1 + n > len input then Err GifTruncated
     else skip-blocks input (i + 1 + n) loop control
 
 -- | An image after its separator: descriptor, palette, transparency, LZW data, index validation and interlace.
 image: Bytes -> Screen -> Nat -> Control -> Result GifError (GifFrame, Nat)
 image input s i control = case s of
   Screen sw sh bg global ->
-    if i + 9 > bytes-len input then Err GifTruncated
+    if i + 9 > len input then Err GifTruncated
     else
       let left = le16 input i in
       let top = le16 input (i + 2) in
@@ -370,7 +373,7 @@ image input s i control = case s of
 frame-palette: Bytes -> Nat -> Nat -> Bytes -> Result GifError (Bytes, Nat)
 frame-palette input i fields global =
   if fields >= 128 then (case color-table input i fields of None -> Err GifTruncated; Some found -> Ok found)
-  else if bytes-len global == 0 then Err GifNoColorTable
+  else if len global == 0 then Err GifNoColorTable
   else Ok (global, i)
 
 -- | A copy of the palette whose transparent entry (extended when beyond it) is zero in all four channels.
@@ -378,9 +381,9 @@ transparent-palette: Bytes -> Option Nat -> Bytes
 transparent-palette palette transparent = case transparent of
   None -> palette
   Some t ->
-    let n = if 4 * t + 4 > bytes-len palette then 4 * t + 4 else bytes-len palette in
-    let out = bytes-new n in
-    let copied = if bytes-len palette <= n then bytes-copy-range out palette 0 0 (bytes-len palette) else () in
+    let n = if 4 * t + 4 > len palette then 4 * t + 4 else len palette in
+    let out = new n in
+    let copied = if len palette <= n then copy-range out palette 0 0 (len palette) else () in
     let cleared = clear4 out (4 * t) in
     out
 
@@ -391,7 +394,7 @@ clear4 out o = let a = put out o 0 in let b = put out (o + 1) 0 in let c = put o
 -- | Read the code size and sub-blocks, decompress exactly w * h indices, validate and de-interlace them.
 pixels: Bytes -> Nat -> Nat -> Nat -> Nat -> Bytes -> Nat -> Nat -> Nat -> Nat -> Result GifError (GifFrame, Nat)
 pixels input i w h fields palette left top delay disposal =
-  if i >= bytes-len input then Err GifTruncated
+  if i >= len input then Err GifTruncated
   else
     let width = at input i in
     if width < 2 || width > 8 then Err (GifBadLiteralWidth width)
@@ -403,10 +406,10 @@ pixels input i w h fields palette left top delay disposal =
           Ok (indices, ending) -> case ending of
             LzwOverflow -> Err GifTooMuchData
             other ->
-              if bytes-len indices < w * h then Err GifNotEnoughData
-              else if bytes-len palette < 1024 && not (indices-below indices (nat-div (bytes-len palette) 4)) then Err GifBadPixel
+              if len indices < w * h then Err GifNotEnoughData
+              else if len palette < 1024 && bool/not (indices-below indices (nat/div (len palette) 4)) then Err GifBadPixel
               else
-                let ordered = if nat-rem (nat-div fields 64) 2 == 1 then deinterlace indices w h else indices in
+                let ordered = if nat/rem (nat/div fields 64) 2 == 1 then deinterlace indices w h else indices in
                 case raster Indexed w h ordered palette of
                   None -> Err GifNotEnoughData
                   Some r -> Ok (GifFrame r left top delay (disposal-of disposal), next)
@@ -414,12 +417,12 @@ pixels input i w h fields palette left top delay disposal =
 -- | Concatenate sub-blocks through the terminator; the offset after it (the input length when it is missing).
 sub-blocks: Bytes -> Nat -> List Bytes -> (Bytes, Nat)
 sub-blocks input i acc =
-  if i >= bytes-len input then (bytes-concat (reverse acc), i)
+  if i >= len input then (bytes-concat (reverse acc), i)
   else
     let n = at input i in
     if n == 0 then (bytes-concat (reverse acc), i + 1)
     else
-      let end = if i + 1 + n <= bytes-len input then i + 1 + n else bytes-len input in
+      let end = if i + 1 + n <= len input then i + 1 + n else len input in
       sub-blocks input end (Cons (slice input (i + 1) end) acc)
 
 -- | The disposal method for its number.
@@ -430,19 +433,19 @@ disposal-of n = if n == 0 then GifDisposalUnspecified else if n == 1 then GifDis
 indices-below: Bytes -> Nat -> Bool
 indices-below indices n =
   if n >= 256 then True
-  else if n == 0 then bytes-len indices == 0
-  else below-vec indices (wrapping-i64-to-u8 (nat-to-i64 n)) 0
+  else if n == 0 then len indices == 0
+  else below-vec indices (wrapping-i64-to-u8 (nat/to-i64 n)) 0
 
 -- | Validate sixteen-byte chunks using portable SIMD comparisons, then finish the scalar tail.
 below-vec: Bytes -> U8 -> I64 -> Bool
 below-vec indices limit i =
-  let n = bytes-len-i64 indices in
+  let n = len-i64 indices in
   if 16 <= n && 0 <= i then
-    let nn = nat-from-i64 n in
+    let nn = nat/from-i64 n in
     if 16 <= nn then
-      let ni = nat-from-i64 i in
+      let ni = nat/from-i64 i in
       if ni <= nn - 16 then
-        if eq-u32 (simd-u8x16-movemask (simd-u8x16-cmplt (bytes-load-u128-at indices i) (simd-u8x16-splat limit))) 65535 then
+        if eq-u32 (simd-u8x16-movemask (simd-u8x16-cmplt (load-u128-at indices i) (simd-u8x16-splat limit))) 65535 then
           below-vec indices limit (wrapping-add-i64 i 16)
         else False
       else below-tail indices limit i
@@ -452,15 +455,15 @@ below-vec indices limit i =
 -- | Validate remaining bytes one at a time.
 below-tail: Bytes -> U8 -> I64 -> Bool
 below-tail indices limit i =
-  if 0 <= i && i < bytes-len-i64 indices then
-    if lt-u8 (bytes-get-u8-at indices i) limit then below-tail indices limit (wrapping-add-i64 i 1)
+  if 0 <= i && i < len-i64 indices then
+    if lt-u8 (get-u8-at indices i) limit then below-tail indices limit (wrapping-add-i64 i 1)
     else False
   else True
 
 -- | Reorder interlaced rows: passes start at rows 0, 4, 2 and 1 and step by 8, 8, 4 and 2.
 deinterlace: Bytes -> Nat -> Nat -> Bytes
 deinterlace indices w h =
-  let out = bytes-new (w * h) in
+  let out = new (w * h) in
   let a = pass indices out w h 0 8 0 in
   let b = pass indices out w h 4 8 (rows-in h 0 8) in
   let c = pass indices out w h 2 4 (rows-in h 0 8 + rows-in h 4 8) in
@@ -478,7 +481,7 @@ pass: Bytes -> Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> Unit
 pass indices out w h y step src =
   if y >= h then ()
   else
-    let copied = if src * w + w <= bytes-len indices && y * w + w <= bytes-len out then bytes-copy-range out indices (y * w) (src * w) w else () in
+    let copied = if src * w + w <= len indices && y * w + w <= len out then copy-range out indices (y * w) (src * w) w else () in
     pass indices out w h (y + step) step (src + 1)
 
 -- ---------------------------------------------------------------------
@@ -495,13 +498,13 @@ gif-encode-all g = case g of
   Gif w h frames loop bg global ->
     if is-empty frames then Err GifNoFrames
     else if w >= 65536 || h >= 65536 || bg >= 256 then Err GifTooLarge
-    else if bytes-len global > 1024 then Err GifPaletteTooLarge
+    else if len global > 1024 then Err GifPaletteTooLarge
     else case loop-block frames loop of
       Err error -> Err error
       Ok looped ->
-        let table = if bytes-len global > 0 then color-table-bytes global else bytes-new 0 in
-        let flags = if bytes-len global > 0 then 128 + padded (entries global) else 0 in
-        let header = bytes-concat [string-to-bytes "GIF89a", le16-bytes w, le16-bytes h, one flags, one (if bytes-len global > 0 then bg else 0), one 0, table, looped] in
+        let table = if len global > 0 then color-table-bytes global else new 0 in
+        let flags = if len global > 0 then 128 + padded (entries global) else 0 in
+        let header = bytes-concat [to-bytes "GIF89a", le16-bytes w, le16-bytes h, one flags, one (if len global > 0 then bg else 0), one 0, table, looped] in
         case encode-frames w h table frames Nil of
           Err error -> Err error
           Ok parts -> Ok (bytes-concat [header, bytes-concat parts, one 59])
@@ -509,15 +512,15 @@ gif-encode-all g = case g of
 -- | The looping extension for animations that loop.
 loop-block: List GifFrame -> GifLoop -> Result GifError Bytes
 loop-block frames loop =
-  if list-length frames <= 1 then Ok (bytes-new 0)
+  if length-nat frames <= 1 then Ok (new 0)
   else case loop of
-    GifPlayOnce -> Ok (bytes-new 0)
+    GifPlayOnce -> Ok (new 0)
     GifLoopForever -> Ok (netscape 0)
     GifLoopTimes n -> if n >= 65536 then Err GifLoopTooLarge else Ok (netscape n)
 
 -- | The NETSCAPE2.0 application extension with a loop count.
 netscape: Nat -> Bytes
-netscape n = bytes-concat [bytes-from-u8s [33, 255, 11], string-to-bytes "NETSCAPE2.0", bytes-from-u8s [3, 1], le16-bytes n, one 0]
+netscape n = bytes-concat [from-u8s [33, 255, 11], to-bytes "NETSCAPE2.0", from-u8s [3, 1], le16-bytes n, one 0]
 
 -- | Encode frames in order; parts are gathered in reverse.
 encode-frames: Nat -> Nat -> Bytes -> List GifFrame -> List Bytes -> Result GifError (List Bytes)
@@ -534,18 +537,18 @@ encode-frame sw sh global f = case f of
     let palette = raster-palette r in
     let fw = raster-width r in
     let fh = raster-height r in
-    if not (is-indexed (raster-format r)) then Err GifNotIndexed
-    else if bytes-len palette == 0 then Err GifEmptyPalette
-    else if bytes-len palette > 1024 then Err GifPaletteTooLarge
+    if bool/not (is-indexed (raster-format r)) then Err GifNotIndexed
+    else if len palette == 0 then Err GifEmptyPalette
+    else if len palette > 1024 then Err GifPaletteTooLarge
     else if left + fw >= 65536 || top + fh >= 65536 || delay >= 65536 then Err GifTooLarge
     else if left + fw > sw || top + fh > sh then Err GifTooLarge
     else
       let n = entries palette in
       let transparent = first-transparent palette 0 n in
       let code = disposal-number disposal in
-      let control = if delay > 0 || code > 0 || is-some transparent then graphic-control-bytes delay code transparent else bytes-new 0 in
+      let control = if delay > 0 || code > 0 || is-some transparent then graphic-control-bytes delay code transparent else new 0 in
       let local = color-table-bytes palette in
-      let use-global = bytes-len local <= bytes-len global && tables-match global local n transparent in
+      let use-global = len local <= len global && tables-match global local n transparent in
       let table-part = if use-global then one 0 else bytes-concat [one (128 + padded n), local] in
       let literal = if padded n + 1 < 2 then (2: Nat) else padded n + 1 in
       case lzw-compress LzwLsb literal (tight r) of
@@ -560,7 +563,7 @@ is-indexed f = case f of Indexed -> True; other -> False
 tight: Raster -> Bytes
 tight r =
   if raster-stride r == raster-width r then slice (raster-pixels r) 0 (raster-width r * raster-height r)
-  else let out = bytes-new (raster-width r * raster-height r) in let copied = tight-rows r out 0 in out
+  else let out = new (raster-width r * raster-height r) in let copied = tight-rows r out 0 in out
 
 -- | Copy rows into a tight buffer.
 #[diverges]
@@ -570,7 +573,7 @@ tight-rows r out y =
   else
     let w = raster-width r in
     let from = y * raster-stride r in
-    let c = if from + w <= bytes-len (raster-pixels r) && y * w + w <= bytes-len out then bytes-copy-range out (raster-pixels r) (y * w) from w else () in
+    let c = if from + w <= len (raster-pixels r) && y * w + w <= len out then copy-range out (raster-pixels r) (y * w) from w else () in
     tight-rows r out (y + 1)
 
 -- | The disposal method's number.
@@ -580,7 +583,7 @@ disposal-number d = case d of
   GifDisposalNone -> 1
   GifDisposalBackground -> 2
   GifDisposalPrevious -> 3
-  GifDisposalReserved n -> nat-rem n 8
+  GifDisposalReserved n -> nat/rem n 8
 
 -- | Whether an option holds a value.
 is-some: Option Nat -> Bool
@@ -589,8 +592,8 @@ is-some o = case o of Some v -> True; None -> False
 -- | The graphic control extension.
 graphic-control-bytes: Nat -> Nat -> Option Nat -> Bytes
 graphic-control-bytes delay code transparent = case transparent of
-  Some t -> bytes-concat [bytes-from-u8s [33, 249, 4], one (1 + 4 * code), le16-bytes delay, one t, one 0]
-  None -> bytes-concat [bytes-from-u8s [33, 249, 4], one (4 * code), le16-bytes delay, one 0, one 0]
+  Some t -> bytes-concat [from-u8s [33, 249, 4], one (1 + 4 * code), le16-bytes delay, one t, one 0]
+  None -> bytes-concat [from-u8s [33, 249, 4], one (4 * code), le16-bytes delay, one 0, one 0]
 
 -- | The first palette entry with alpha zero.
 first-transparent: Bytes -> Nat -> Nat -> Option Nat
@@ -610,7 +613,7 @@ match-from global local i end skip =
 
 -- | Palette entries.
 entries: Bytes -> Nat
-entries palette = nat-div (bytes-len palette + 3) 4
+entries palette = nat/div (len palette + 3) 4
 
 -- | The table size code: the smallest k with 2^(k+1) >= n.
 padded: Nat -> Nat
@@ -625,7 +628,7 @@ color-table-bytes: Bytes -> Bytes
 color-table-bytes palette =
   let n = entries palette in
   let size = power2 (padded n + 1) in
-  let out = bytes-new (3 * size) in
+  let out = new (3 * size) in
   let filled = rgb palette out 0 n in
   out
 
@@ -643,9 +646,9 @@ rgb palette out i n =
 #[diverges]
 chunks: Bytes -> Nat -> List Bytes -> Bytes
 chunks stream i acc =
-  if i >= bytes-len stream then bytes-concat (reverse (Cons (one 0) acc))
+  if i >= len stream then bytes-concat (reverse (Cons (one 0) acc))
   else
-    let n = if i + 255 <= bytes-len stream then (255: Nat) else bytes-len stream - i in
+    let n = if i + 255 <= len stream then (255: Nat) else len stream - i in
     chunks stream (i + n) (Cons (slice stream i (i + n)) (Cons (one n) acc))
 
 -- ---------------------------------------------------------------------
@@ -654,7 +657,7 @@ chunks stream i acc =
 
 -- | A byte or zero past the end.
 at: Bytes -> Nat -> Nat
-at b i = if i < bytes-len b then bytes-get b i else 0
+at b i = if i < len b then get b i else 0
 
 -- | A little-endian 16-bit field.
 le16: Bytes -> Nat -> Nat
@@ -662,22 +665,22 @@ le16 b i = at b i + 256 * at b (i + 1)
 
 -- | Two little-endian bytes.
 le16-bytes: Nat -> Bytes
-le16-bytes n = let out = bytes-new 2 in let a = put out 0 (nat-rem n 256) in let b = put out 1 (nat-rem (nat-div n 256) 256) in out
+le16-bytes n = let out = new 2 in let a = put out 0 (nat/rem n 256) in let b = put out 1 (nat/rem (nat/div n 256) 256) in out
 
 -- | One byte.
 one: Nat -> Bytes
-one v = let out = bytes-new 1 in let a = put out 0 v in out
+one v = let out = new 1 in let a = put out 0 v in out
 
 -- | Store a byte when it fits.
 put: Bytes -> Nat -> Nat -> Unit
-put b i v = if i < bytes-len b && v < 256 then bytes-set b i v else ()
+put b i v = if i < len b && v < 256 then set b i v else ()
 
 -- | A copy of b[x, y).
 slice: Bytes -> Nat -> Nat -> Bytes
 slice b x y =
   let n = if x <= y then y - x else 0 in
-  let out = bytes-new n in
-  if x + n <= bytes-len b then let c = bytes-copy-range out b 0 x n in out else out
+  let out = new n in
+  if x + n <= len b then let c = copy-range out b 0 x n in out else out
 
 -- | 2^n for n below 9.
 power2: Nat -> Nat
@@ -706,7 +709,7 @@ gif-encode-options-with-palette opts pal = case opts of
 default-gif-palette: Nat -> Bytes
 default-gif-palette limit =
   let capped = if limit < 2 then (2: Nat) else if limit > 256 then (256: Nat) else limit in
-  let out = bytes-new (capped * 4) in
+  let out = new (capped * 4) in
   let filled = if capped <= 216 then fill-cube-palette out 0 capped else let a = fill-cube-palette out 0 216 in fill-gray-tail out 216 capped in
   out
 
@@ -715,9 +718,9 @@ fill-cube-palette: Bytes -> Nat -> Nat -> Unit
 fill-cube-palette out i limit =
   if i >= limit then ()
   else
-    let r = nat-div i 36 * 51 in
-    let g = nat-rem (nat-div i 6) 6 * 51 in
-    let b = nat-rem i 6 * 51 in
+    let r = nat/div i 36 * 51 in
+    let g = nat/rem (nat/div i 6) 6 * 51 in
+    let b = nat/rem i 6 * 51 in
     let w0 = put out (4 * i) r in
     let w1 = put out (4 * i + 1) g in
     let w2 = put out (4 * i + 2) b in
@@ -730,7 +733,7 @@ fill-gray-tail out i limit =
   if i >= limit || i < 216 then ()
   else
     let span = if limit > 217 then limit - 217 else 1 in
-    let v = if span > 0 then nat-div ((i - 216) * 255) span else 0 in
+    let v = if span > 0 then nat/div ((i - 216) * 255) span else 0 in
     let w0 = put out (4 * i) v in
     let w1 = put out (4 * i + 1) v in
     let w2 = put out (4 * i + 2) v in
@@ -761,33 +764,33 @@ nearest-palette-index pal n r g b a i best-idx best-dist =
 
 -- | Clamp a signed integer channel to `[0, 255]`.
 clamp-u8: Int -> Nat
-clamp-u8 v = if v <= 0 then 0 else if v >= 255 then 255 else nat-from-int v
+clamp-u8 v = if v <= 0 then 0 else if v >= 255 then 255 else from-int v
 
 -- | Read a signed 16-bit error value stored as little-endian biased by 32768.
 err-get: Bytes -> Nat -> Int
 err-get buf idx =
   let raw = le16 buf (idx * 2) in
-  int-sub (nat-to-int raw) 32768
+  sub (to-int raw) 32768
 
 -- | Add `delta` to a signed 16-bit error cell (clamped to `[-32000, 32000]`).
 err-add: Bytes -> Nat -> Int -> Unit
 err-add buf idx delta =
-  if idx * 2 + 1 < bytes-len buf then
+  if idx * 2 + 1 < len buf then
     let cur = err-get buf idx in
-    let sum = int-add cur delta in
+    let sum = add cur delta in
     let clamped = if sum < (0 - 32000) then (0 - 32000) else if sum > 32000 then 32000 else sum in
-    let biased = int-add clamped 32768 in
+    let biased = add clamped 32768 in
     if biased >= 0 then
-      let enc = nat-from-int biased in
-      let w0 = put buf (idx * 2) (nat-rem enc 256) in
-      put buf (idx * 2 + 1) (nat-div enc 256)
+      let enc = from-int biased in
+      let w0 = put buf (idx * 2) (nat/rem enc 256) in
+      put buf (idx * 2 + 1) (nat/div enc 256)
     else ()
   else ()
 
 -- | Initialize an error buffer of `n` signed cells to zero (encoded as 32768).
 zero-err-buf: Nat -> Bytes
 zero-err-buf n =
-  let out = bytes-new (n * 2) in
+  let out = new (n * 2) in
   let done = fill-zero-err out 0 n in
   out
 
@@ -802,27 +805,27 @@ fill-zero-err buf i n =
 
 -- | Convert a non-negative `Int` to `Nat`, clamping negatives to zero.
 safe-nat: Int -> Nat
-safe-nat x = if x >= 0 then nat-from-int x else 0
+safe-nat x = if x >= 0 then from-int x else 0
 
 -- | Signed division by 16 rounding toward zero.
 div16: Int -> Int
-div16 v = if v >= 0 then nat-to-int (nat-div (safe-nat v) 16) else int-neg (nat-to-int (nat-div (safe-nat (int-neg v)) 16))
+div16 v = if v >= 0 then to-int (nat/div (safe-nat v) 16) else neg (to-int (nat/div (safe-nat (neg v)) 16))
 
 -- | Quantize one pixel row, optionally diffusing Floyd-Steinberg error to neighbors.
 quantize-row: Raster -> Bytes -> Nat -> Bool -> Bytes -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Unit
 quantize-row src pal pal-n dither out cur-err nxt-err x y w =
   if x >= w then ()
   else
-    let px = (case raster-pixel src x y of Some (r16, g16, b16, a16) -> (nat-div r16 256, nat-div g16 256, nat-div b16 256, nat-div a16 256); None -> (0, 0, 0, 255)) in
+    let px = (case raster-pixel src x y of Some (r16, g16, b16, a16) -> (nat/div r16 256, nat/div g16 256, nat/div b16 256, nat/div a16 256); None -> (0, 0, 0, 255)) in
     case px of
       (r0, g0, b0, a0) ->
-        let r = if dither then clamp-u8 (int-add (nat-to-int r0) (err-get cur-err (x * 4))) else r0 in
-        let g = if dither then clamp-u8 (int-add (nat-to-int g0) (err-get cur-err (x * 4 + 1))) else g0 in
-        let b = if dither then clamp-u8 (int-add (nat-to-int b0) (err-get cur-err (x * 4 + 2))) else b0 in
-        let a = if dither then clamp-u8 (int-add (nat-to-int a0) (err-get cur-err (x * 4 + 3))) else a0 in
+        let r = if dither then clamp-u8 (add (to-int r0) (err-get cur-err (x * 4))) else r0 in
+        let g = if dither then clamp-u8 (add (to-int g0) (err-get cur-err (x * 4 + 1))) else g0 in
+        let b = if dither then clamp-u8 (add (to-int b0) (err-get cur-err (x * 4 + 2))) else b0 in
+        let a = if dither then clamp-u8 (add (to-int a0) (err-get cur-err (x * 4 + 3))) else a0 in
         let idx = nearest-palette-index pal pal-n r g b a 0 0 1000000 in
         let w0 = put out (y * w + x) idx in
-        let diffused = if dither then diffuse-pixel cur-err nxt-err x w (int-sub (nat-to-int r) (nat-to-int (at pal (4 * idx)))) (int-sub (nat-to-int g) (nat-to-int (at pal (4 * idx + 1)))) (int-sub (nat-to-int b) (nat-to-int (at pal (4 * idx + 2)))) (int-sub (nat-to-int a) (nat-to-int (at pal (4 * idx + 3)))) else () in
+        let diffused = if dither then diffuse-pixel cur-err nxt-err x w (sub (to-int r) (to-int (at pal (4 * idx)))) (sub (to-int g) (to-int (at pal (4 * idx + 1)))) (sub (to-int b) (to-int (at pal (4 * idx + 2)))) (sub (to-int a) (to-int (at pal (4 * idx + 3)))) else () in
         quantize-row src pal pal-n dither out cur-err nxt-err (x + 1) y w
 
 -- | Distribute one pixel's RGBA error to right (7/16), below-left (3/16), below (5/16), and below-right (1/16).
@@ -836,17 +839,17 @@ diffuse-pixel cur nxt x w er eg eb ea =
 -- | Add `weight/16` of the four channel errors to an error buffer cell.
 diffuse-cell: Bytes -> Nat -> Int -> Int -> Int -> Int -> Int -> Unit
 diffuse-cell buf base er eg eb ea weight =
-  let a = err-add buf base (div16 (int-mul er weight)) in
-  let b = err-add buf (base + 1) (div16 (int-mul eg weight)) in
-  let c = err-add buf (base + 2) (div16 (int-mul eb weight)) in
-  err-add buf (base + 3) (div16 (int-mul ea weight))
+  let a = err-add buf base (div16 (mul er weight)) in
+  let b = err-add buf (base + 1) (div16 (mul eg weight)) in
+  let c = err-add buf (base + 2) (div16 (mul eb weight)) in
+  err-add buf (base + 3) (div16 (mul ea weight))
 
 -- | Quantize all rows of `src` into indexed byte buffer `out`.
 quantize-rows: Raster -> Bytes -> Nat -> Bool -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Unit
 quantize-rows src pal pal-n dither out cur-err y w h =
   if y >= h then ()
   else
-    let nxt-err = if dither then zero-err-buf (w * 4) else bytes-new 0 in
+    let nxt-err = if dither then zero-err-buf (w * 4) else new 0 in
     let done = quantize-row src pal pal-n dither out cur-err nxt-err 0 y w in
     quantize-rows src pal pal-n dither out nxt-err (y + 1) w h
 
@@ -863,8 +866,8 @@ gif-quantize-raster opts src = case opts of
       other ->
         let w = raster-width src in
         let h = raster-height src in
-        let out = bytes-new (w * h) in
-        let cur-err = if dither then zero-err-buf (w * 4) else bytes-new 0 in
+        let out = new (w * h) in
+        let cur-err = if dither then zero-err-buf (w * 4) else new 0 in
         let done = quantize-rows src pal n dither out cur-err 0 w h in
         case raster Indexed w h out pal of
           Some r -> Ok r

@@ -1,8 +1,12 @@
 
+import data/string as string
+import data/list as list
+import data/bool as bool
+import data/option as option
 import cinch/core/scheme (scheme-equivalent)
 import cinch/soa/index (nat-to-u64-clamped)
 import cinch/nominal (GlobalSymbol)
-import cinch/ast
+import cinch/ast hiding (Expr)
 import cinch/type/syntax (KFun, KProp, KType, Kind, Store, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UFun, UFunEff, UIndex, UIndexForget, UIndexList, UIndexMath, UIndexPromote, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropNonZero, UPropNot, UPropOr, URefine, URequire, URigid, URow, UType, UUsageArrow, add-error, core-list-type, index-of-type, integer-carrier, integer-literal-valid, normalize-index, store-error-count, type-all-ids, type-free-bound, type-text)
 import cinch/type/pretty (display-type-text, fresh-id, unwrap-app-spine)
 import cinch/type/subst (core-tuple-fields, float-carrier, free-metas, kind-equal, normalize, refinement-view, store-errors, type-kind, typed-index-carrier, unify, valid-type)
@@ -13,10 +17,10 @@ import cinch/total
 import cinch/body-contract
 import cinch/guarded
 import cinch/proof (Arithmetic, AInteger, AVariable, APlus, AMinus, ATimes, ACall, AArgument, AArgumentsEnd, Comparison, Less, AtMost, Equal, Unequal, AtLeast, Greater, Proposition, PTruth, PFalsehood, PCompare, PBoth, PEither, PNegate)
-import data/nat (nat-to-int)
+import data/nat (to-int)
 import text/show (int-to-string, nat-to-string)
-import text/scan (string-words, string-starts-with, string-ends-with, string-split-on, string-join, string-strip, string-drop, string-take)
-import data/bytes (bytes-len, bytes-get)
+import text/scan (string-words, string-starts-with, string-ends-with, string-split-on, join, string-strip, string-drop, string-take)
+import data/bytes (len, get)
 import data/string (string-byte-length, string-slice, string-utf8-first, unpack)
 import cinch/core/syntax (CApply, CApplyEff, CArgument, CArgumentsEnd, CCast, CDischarge, CENeeded, CErasedApply, CError, CForget, CHandle, CHandler, CInt, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor, CPDone, CPField, CPInt, CPVar, CPrimitive, CProofComb, CProofRef, CProved, CQualifiedUse, CRefine, CRefineProof, CTuple, CUse, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-type, term-children)
 import cinch/core/ops (borrowed-carrier, core-definition-has-proof-todo, normalize-term-types, scheme-concludes-prop)
@@ -46,7 +50,7 @@ import cinch/elaboration (MkSyntaxBinding, MkValueBinding)
 import cinch/elaboration (checked-method-matches, checked-name)
 import cinch/elaboration (checked-role, checked-scheme, conditional-role)
 import data/list (any, elem, find, map)
-import data/option (map-option)
+import data/option (map)
 
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (primitive-type, same-type)
@@ -61,16 +65,16 @@ export apply-argument-lets, apply-checked-runtime, apply-runtime-argument, bisim
 
 negate-float-text: String -> String
 negate-float-text raw =
-  let bs = string-to-bytes raw in
-  if 0 < bytes-len bs && bytes-get bs 0 == 45 then string-slice raw 1 (string-length raw)
-  else string-concat "-" raw
+  let bs = to-bytes raw in
+  if 0 < len bs && get bs 0 == 45 then slice raw 1 (string/length raw)
+  else string/concat "-" raw
 index-math: String -> IndexTerm -> IndexTerm -> IndexTerm
 index-math op a b = if op == "+" then IAdd a b else if op == "*" then IMultiply a b else ISubtract a b
 is-byte-length-symbol: String -> Bool
 is-byte-length-symbol symbol = symbol == "cinch.runtime.bytesLen" || symbol == "cinch.runtime.bytesLenI64"
 byte-length-carrier: String -> UType
 byte-length-carrier symbol = if symbol == "cinch.runtime.bytesLenI64" then primitive-type "I64" else primitive-type "Nat"
-projection-syntax-head: List CheckedBinding -> Expr -> Option String
+projection-syntax-head: list/List CheckedBinding -> Expr -> Option String
 projection-syntax-head env expr = case expr of
   EVar sp name -> if elem name ["b.unrefine", "b.copyOut"] then
     (case lookup-binding name env of Some (MkSyntaxBinding symbol) -> if symbol == name then Some name else None; other -> None)
@@ -84,17 +88,17 @@ par-spelling: String -> String
 par-spelling name = if name == "b.parBoth" then "parBoth"
   else if name == "b.parTabulate" then "parTabulate"
   else "parMap"
-constrained-pure: List CoreGiven -> List String -> Option String
+constrained-pure: list/List CoreGiven -> list/List String -> Option String
 constrained-pure givens candidates = case givens of
   [] -> None
   given : rest -> case root-name (given.ty) of
     Some owner -> (case export-global owner of
-      Ok public -> let method = string-concat public ".pure" in
-        if not (elem public sequencing-providers) && elem method candidates then Some method else constrained-pure rest candidates
+      Ok public -> let method = string/concat public ".pure" in
+        if bool/not (elem public sequencing-providers) && elem method candidates then Some method else constrained-pure rest candidates
       Err error -> constrained-pure rest candidates)
     None -> constrained-pure rest candidates
 #[diverges]
-lookup-overload: Span -> String -> List String -> List CheckedBinding -> Store -> (CoreTerm, Store)
+lookup-overload: Span -> String -> list/List String -> list/List CheckedBinding -> Store -> (CoreTerm, Store)
 lookup-overload sp name candidates env st =
   let givens = env-givens env in
   if elem "effect/sequencing.DirectSequencing.pure" candidates then
@@ -102,7 +106,7 @@ lookup-overload sp name candidates env st =
       Some selected -> lookup-value sp (interface-global selected) env st
       None -> case select-provider givens of
         Err msg -> term-error sp msg st
-        Ok owner -> let selected = string-concat owner ".pure" in
+        Ok owner -> let selected = string/concat owner ".pure" in
           let symbol = interface-global selected in
           if elem selected candidates then lookup-value sp symbol env st else
             -- An explicitly supplied sequencing dictionary grants its own
@@ -110,13 +114,13 @@ lookup-overload sp name candidates env st =
             (case lookup-binding symbol env of
               Some binding | elem owner (provider-owners givens) && checked-method-matches binding symbol (interface-global owner) 0 -> lookup-value sp symbol env st
               other -> term-error sp "the selected sequencing provider has no visible pure method" st))
-  else term-error sp (string-concat "ambiguous imported value or method: " name) st
+  else term-error sp (string/concat "ambiguous imported value or method: " name) st
 
 #[diverges]
-lookup-value: Span -> String -> List CheckedBinding -> Store -> (CoreTerm, Store)
+lookup-value: Span -> String -> list/List CheckedBinding -> Store -> (CoreTerm, Store)
 lookup-value sp name env st = case lookup-binding name env of
   Some (MkOverloadBinding symbol candidates) -> lookup-overload sp symbol candidates env st
-  None -> term-error sp (string-concat "unknown name " (diagnostic-member-name name)) st
+  None -> term-error sp (string/concat "unknown name " (diagnostic-member-name name)) st
   Some b -> case open-qualified False (checked-scheme b) st of
     (ty, requirements, pairs, ss) ->
       let evidence = case requirements of
@@ -145,7 +149,7 @@ lookup-value sp name env st = case lookup-binding name env of
           else if symbol == "b.Proof.rev" then term-error sp "Proof.rev needs an expected proposition" ss
           else if symbol == "b.parWorkers" then term-error sp "parWorkers must be applied directly to its participant count" ss
           else if par-syntax-name symbol then
-            term-error sp (string-concat (par-spelling symbol) " must be applied directly to check its parallel callback (design/parallel-evaluation.md section 4.1)") ss
+            term-error sp (string/concat (par-spelling symbol) " must be applied directly to check its parallel callback (design/parallel-evaluation.md section 4.1)") ss
           else term-error sp "kernel syntax is not a first-class function" ss
         MkMethodBinding method sc owner slot -> (CMethod sp ty name owner slot actuals evidence, ss)
         MkGivenBinding source dict symbol -> (CUse sp ty (GlobalSymbol symbol) "dictionary" actuals, ss)
@@ -158,7 +162,7 @@ lookup-value sp name env st = case lookup-binding name env of
         other -> case requirements of
           [] -> (CUse sp ty (GlobalSymbol name) (checked-role b) actuals, ss)
           more -> (CQualifiedUse sp ty (GlobalSymbol name) (checked-role b) actuals evidence, ss)
-needed-evidence: Span -> List CoreGiven -> List Requirement -> List CoreEvidence
+needed-evidence: Span -> list/List CoreGiven -> list/List Requirement -> list/List CoreEvidence
 needed-evidence sp scope requirements = case requirements of
   [] -> []
   requirement : rest -> (CENeeded sp (requirement.ty) scope) : (needed-evidence sp scope rest)
@@ -170,7 +174,7 @@ decision-call-name expression = case expression of
   EApp sp function argument -> decision-call-name function
   EAnn sp value annotation -> decision-call-name value
   other -> None
-decision-copy-out: List CheckedBinding -> Expr -> Bool
+decision-copy-out: list/List CheckedBinding -> Expr -> Bool
 decision-copy-out env function = case projection-syntax-head env function of
   Some operation -> operation == "b.copyOut"
   None -> False
@@ -193,7 +197,7 @@ decision-math-operator name =
     Ok "algebra/arithmetic.Sub.-" -> Some "-"
     Ok "algebra/arithmetic.Mul.*" -> Some "*"
     other -> None
-decision-hint: Store -> List CheckedBinding -> Expr -> Option UType
+decision-hint: Store -> list/List CheckedBinding -> Expr -> Option UType
 decision-hint st env expression = case expression of
   EVar sp name -> (case lookup-binding name env of Some binding -> let carrier = predicate-base-carrier (normalize st (scheme-body (checked-scheme binding))) in if integer-carrier carrier || float-carrier carrier then Some carrier else None; None -> None)
   EAnn sp value (TName at name) -> if primitive name && (integer-carrier (primitive-type name) || float-carrier (primitive-type name)) then Some (primitive-type name) else decision-hint st env value
@@ -215,9 +219,9 @@ decision-hint st env expression = case expression of
       Some (MkBodyBinding binding) -> Some (primitive-type (total-result (binding-function binding)))
       other -> None)
   other -> None
-decision-carrier: Store -> List CheckedBinding -> Expr -> Expr -> UType
+decision-carrier: Store -> list/List CheckedBinding -> Expr -> Expr -> UType
 decision-carrier st env first second = case decision-hint st env first of Some carrier -> carrier; None -> (case decision-hint st env second of Some carrier -> carrier; None -> primitive-type "Int")
-decision-local: Span -> String -> UType -> List CheckedBinding -> Store -> (CoreTerm, Store)
+decision-local: Span -> String -> UType -> list/List CheckedBinding -> Store -> (CoreTerm, Store)
 decision-local sp name carrier env st = case lookup-value sp name env st of
   (value, checked) ->
     let projected = case refinement-view (normalize checked (core-type value)) of
@@ -228,7 +232,7 @@ decision-local sp name carrier env st = case lookup-value sp name env st of
     else case actual of
       UMeta id KType | integer-carrier carrier || float-carrier carrier -> (projected, unify sp carrier (core-type projected) checked)
       other -> (projected, add-error sp "decision operand is not a numeric runtime value" checked)
-decision-index: Span -> List CheckedBinding -> UType -> CoreTerm -> Store -> (UType, Store)
+decision-index: Span -> list/List CheckedBinding -> UType -> CoreTerm -> Store -> (UType, Store)
 decision-index sp env carrier value st = case reify-argument sp env (normalize-term-types st value) st of
   (index, checked) -> predicate-index-value sp (if same-type carrier (primitive-type "Nat") then primitive-type "Nat" else primitive-type "Int") index checked
 decision-failure: Span -> String -> Store -> (UType, CoreTerm, Store)
@@ -255,14 +259,14 @@ project-comparison sp term st = case term of
   other -> case refinement-view (normalize st (core-type term)) of
     URefine id name carrier predicate -> if comparison-refinement (normalize st (core-type term)) then CForget sp carrier term else term
     other -> term
-refine-inferred: List CheckedBinding -> Span -> UType -> UType -> CoreTerm -> Store -> (CoreTerm, Store)
+refine-inferred: list/List CheckedBinding -> Span -> UType -> UType -> CoreTerm -> Store -> (CoreTerm, Store)
 refine-inferred env sp expected carrier term st =
   let gamma = proof-context env st
       actual = normalize-core-type gamma (normalize st (core-type term))
       wanted = normalize-core-type gamma (normalize st expected)
   in if valid-type actual && valid-type wanted && body-types-equal actual wanted then (term, st)
     else refine-inferred-distinct env sp expected carrier term st
-refine-inferred-distinct: List CheckedBinding -> Span -> UType -> UType -> CoreTerm -> Store -> (CoreTerm, Store)
+refine-inferred-distinct: list/List CheckedBinding -> Span -> UType -> UType -> CoreTerm -> Store -> (CoreTerm, Store)
 refine-inferred-distinct env sp expected carrier term st = case term of
   -- A conditional Nat result may have a checked mathematical equation
   -- while remaining unavailable as an unconditional type-level index.
@@ -282,7 +286,7 @@ refine-inferred-distinct env sp expected carrier term st = case term of
       other -> materialize-refinement env sp expected carrier term st
     other -> let unified = unify sp (core-type term) carrier st in
       case introduce-refinement env sp expected term unified of
-        (result, done) -> if store-error-count done == store-error-count unified || not (certified-arithmetic-operand term) then (result, done)
+        (result, done) -> if store-error-count done == store-error-count unified || bool/not (certified-arithmetic-operand term) then (result, done)
           -- Arithmetic over a certified Nat subtraction has no type-level
           -- index (truncating subtraction is not one), but bound once its
           -- value has the checked let equation that states it exactly.
@@ -300,7 +304,7 @@ certified-arithmetic-operand term = case term of
 -- result once before weakening its checked refinement. The ordinary
 -- CLet/CLocal/CForget/CRefine rules recheck the certificate under the
 -- actual fresh local identity and retain the producer's effect row.
-materialize-refinement: List CheckedBinding -> Span -> UType -> UType -> CoreTerm -> Store -> (CoreTerm, Store)
+materialize-refinement: list/List CheckedBinding -> Span -> UType -> UType -> CoreTerm -> Store -> (CoreTerm, Store)
 materialize-refinement env sp expected carrier term st = case fresh-id st of
   (id, fresh) ->
     let actual = normalize fresh (core-type term) in
@@ -314,7 +318,7 @@ materialize-refinement env sp expected carrier term st = case fresh-id st of
           other -> local in
     case introduce-refinement bound sp expected value (unify sp (core-type value) carrier fresh) of
       (result, checked) -> (CLet sp expected id name scheme term result, checked)
-introduce-refinement: List CheckedBinding -> Span -> UType -> CoreTerm -> Store -> (CoreTerm, Store)
+introduce-refinement: list/List CheckedBinding -> Span -> UType -> CoreTerm -> Store -> (CoreTerm, Store)
 introduce-refinement env sp expected term st = case store-errors st of
   error : rest -> (CError sp, st)
   [] -> let gamma = proof-context env st in
@@ -342,27 +346,27 @@ introduce-refinement env sp expected term st = case store-errors st of
                     other -> term-error sp (missing-obligation message predicate) st)
               None -> term-error sp message st)
 
-unwind-proof-app: Expr -> List Expr -> (Expr, List Expr)
+unwind-proof-app: Expr -> list/List Expr -> (Expr, list/List Expr)
 unwind-proof-app expr acc = case expr of
   EApp sp f arg -> unwind-proof-app f (arg : acc)
   other -> (expr, acc)
 
-lookup-proof-var-name: List CheckedBinding -> String -> String -> Option String
+lookup-proof-var-name: list/List CheckedBinding -> String -> String -> Option String
 lookup-proof-var-name env prefix wanted = case env of
   (MkBodyContext _ _ _ _) : _ -> None
   [] -> None
   (MkLocalBinding name _ id _) : rest ->
-    if string-concat prefix (nat-to-string id) == wanted then Some name
+    if string/concat prefix (nat-to-string id) == wanted then Some name
     else lookup-proof-var-name rest prefix wanted
   (MkValueBinding name _ id _ _) : rest ->
-    if string-concat prefix (nat-to-string id) == wanted then Some name
+    if string/concat prefix (nat-to-string id) == wanted then Some name
     else lookup-proof-var-name rest prefix wanted
   (MkRefinedLocal name _ _ id _) : rest ->
-    if string-concat prefix (nat-to-string id) == wanted then Some name
+    if string/concat prefix (nat-to-string id) == wanted then Some name
     else lookup-proof-var-name rest prefix wanted
   _ : rest -> lookup-proof-var-name rest prefix wanted
 
-render-arith-var: List CheckedBinding -> String -> String
+render-arith-var: list/List CheckedBinding -> String -> String
 render-arith-var env name =
   if string-starts-with "#value:" name then
     case lookup-proof-var-name env "#value:" name of Some n -> n; None -> name
@@ -381,24 +385,24 @@ render-arith-var env name =
   else if string-starts-with "#tf:" name then string-drop 4 name
   else name
 
-render-arith-args: List CheckedBinding -> Arithmetic -> String
+render-arith-args: list/List CheckedBinding -> Arithmetic -> String
 render-arith-args env args = case args of
   AArgumentsEnd -> ""
   AArgument first AArgumentsEnd -> render-arith env first
-  AArgument first rest -> string-concat-all [render-arith env first, " ", render-arith-args env rest]
+  AArgument first rest -> concat-all [render-arith env first, " ", render-arith-args env rest]
   other -> render-arith env other
 
-render-arith: List CheckedBinding -> Arithmetic -> String
+render-arith: list/List CheckedBinding -> Arithmetic -> String
 render-arith env a = case a of
   AInteger n -> int-to-string n
   AVariable name -> render-arith-var env name
-  APlus x y -> string-concat-all ["(", render-arith env x, " + ", render-arith env y, ")"]
-  AMinus x y -> string-concat-all ["(", render-arith env x, " - ", render-arith env y, ")"]
-  ATimes x y -> string-concat-all ["(", render-arith env x, " * ", render-arith env y, ")"]
+  APlus x y -> concat-all ["(", render-arith env x, " + ", render-arith env y, ")"]
+  AMinus x y -> concat-all ["(", render-arith env x, " - ", render-arith env y, ")"]
+  ATimes x y -> concat-all ["(", render-arith env x, " * ", render-arith env y, ")"]
   ACall fn args ->
     let rendered = render-arith-args env args in
-    if string-length rendered == 0 then diagnostic-member-name fn
-    else string-concat-all ["(", diagnostic-member-name fn, " ", rendered, ")"]
+    if string/length rendered == 0 then diagnostic-member-name fn
+    else concat-all ["(", diagnostic-member-name fn, " ", rendered, ")"]
   other -> "?"
 
 render-cmp: Comparison -> String
@@ -410,20 +414,20 @@ render-cmp cmp = case cmp of
   AtLeast -> ">="
   Greater -> ">"
 
-render-prop: List CheckedBinding -> Proposition -> String
+render-prop: list/List CheckedBinding -> Proposition -> String
 render-prop env p = case p of
   PTruth -> "True"
   PFalsehood -> "False"
-  PCompare cmp x y -> string-concat-all [render-arith env x, " ", render-cmp cmp, " ", render-arith env y]
-  PBoth x y -> string-concat-all ["(", render-prop env x, " && ", render-prop env y, ")"]
-  PEither x y -> string-concat-all ["(", render-prop env x, " || ", render-prop env y, ")"]
+  PCompare cmp x y -> concat-all [render-arith env x, " ", render-cmp cmp, " ", render-arith env y]
+  PBoth x y -> concat-all ["(", render-prop env x, " && ", render-prop env y, ")"]
+  PEither x y -> concat-all ["(", render-prop env x, " || ", render-prop env y, ")"]
   PNegate x -> "Not (" <> render-prop env x <> ")"
 
 is-synthetic-local-name: String -> Bool
 is-synthetic-local-name name =
   name == "" || name == "_" || string-starts-with "#" name || string-starts-with "$" name
 
-proof-spine-list: Span -> List CoreTerm -> CoreTerm
+proof-spine-list: Span -> list/List CoreTerm -> CoreTerm
 proof-spine-list sp items = case items of
   [] -> CArgumentsEnd sp
   first : rest -> CArgument sp first (proof-spine-list sp rest)
@@ -433,33 +437,33 @@ codata-index-field-lookup wanted fields = case fields of
   ICodataField name value rest -> if name == wanted then Some value else codata-index-field-lookup wanted rest
   other -> None
 
-unwind-index-apply: IndexTerm -> List IndexTerm -> (IndexTerm, List IndexTerm)
+unwind-index-apply: IndexTerm -> list/List IndexTerm -> (IndexTerm, list/List IndexTerm)
 unwind-index-apply term acc = case term of
   IApply f x -> unwind-index-apply f (x : acc)
   other -> (term, acc)
 
-lookup-index-subst: String -> List (String, IndexTerm) -> Option IndexTerm
+lookup-index-subst: String -> list/List (String, IndexTerm) -> Option IndexTerm
 lookup-index-subst name subst = case subst of
   [] -> None
   (k, v) : rest -> if k == name then Some v else lookup-index-subst name rest
 
-expr-args-list: Expr -> List Expr
+expr-args-list: Expr -> list/List Expr
 expr-args-list spine = case spine of
   EArg _ first rest -> first : (expr-args-list rest)
   other -> []
 
-pat-args-list: Pat -> List Pat
+pat-args-list: Pat -> list/List Pat
 pat-args-list spine = case spine of
   PArg _ first rest -> first : (pat-args-list rest)
   other -> []
 
-fold-index-apply: IndexTerm -> List IndexTerm -> IndexTerm
+fold-index-apply: IndexTerm -> list/List IndexTerm -> IndexTerm
 fold-index-apply head args = case args of
   [] -> head
   a : rest -> fold-index-apply (IApply head a) rest
 
 #[diverges]
-expr-to-index-list: List (String, IndexTerm) -> List Expr -> Store -> (Option (List IndexTerm), Store)
+expr-to-index-list: list/List (String, IndexTerm) -> list/List Expr -> Store -> (Option (list/List IndexTerm), Store)
 expr-to-index-list subst exprs st = case exprs of
   [] -> (Some [], st)
   first : rest -> case expr-to-index subst first st of
@@ -469,7 +473,7 @@ expr-to-index-list subst exprs st = case exprs of
     (None, s1) -> (None, s1)
 
 #[diverges]
-expr-to-index-fields: List (String, IndexTerm) -> Expr -> Store -> (Option IndexTerm, Store)
+expr-to-index-fields: list/List (String, IndexTerm) -> Expr -> Store -> (Option IndexTerm, Store)
 expr-to-index-fields subst fields st = case fields of
   EArgsEnd _ -> (Some ICodataEnd, st)
   ERecordField _ name val rest -> case expr-to-index subst val st of
@@ -480,7 +484,7 @@ expr-to-index-fields subst fields st = case fields of
   other -> (None, st)
 
 #[diverges]
-expr-to-index-lam: List (String, IndexTerm) -> List Pat -> Expr -> Store -> (Option IndexTerm, Store)
+expr-to-index-lam: list/List (String, IndexTerm) -> list/List Pat -> Expr -> Store -> (Option IndexTerm, Store)
 expr-to-index-lam subst pats body st = case pats of
   [] -> expr-to-index subst body st
   p : rest ->
@@ -504,7 +508,7 @@ index-arith-op op =
   else None
 
 #[diverges]
-expr-to-index: List (String, IndexTerm) -> Expr -> Store -> (Option IndexTerm, Store)
+expr-to-index: list/List (String, IndexTerm) -> Expr -> Store -> (Option IndexTerm, Store)
 expr-to-index subst expr st = case expr of
   EVar _ name -> case lookup-index-subst name subst of
     Some v -> (Some v, st)
@@ -515,8 +519,8 @@ expr-to-index subst expr st = case expr of
   ELitInt _ text -> case index-number text of
     Some n -> (Some (IInteger n), st)
     None -> (None, st)
-  ELitChar _ text -> case string-utf8-first text of
-    Some (c, n) | n == string-byte-length text -> (Some (ICharacter c), st)
+  ELitChar _ text -> case utf8-first text of
+    Some (c, n) | n == byte-length text -> (Some (ICharacter c), st)
     other -> (None, st)
   EBin _ op l r | elem op ["+", "-", "*"] -> case expr-to-index subst l st of
     (Some lv, s1) -> (case expr-to-index subst r s1 of
@@ -558,7 +562,7 @@ expr-to-index subst expr st = case expr of
   other -> (None, st)
 
 #[diverges]
-match-bisim-pat: Pat -> IndexTerm -> Option (List (String, IndexTerm))
+match-bisim-pat: Pat -> IndexTerm -> Option (list/List (String, IndexTerm))
 match-bisim-pat pat term = case pat of
   PWild _ -> Some []
   PVar _ name -> Some [(name, term)]
@@ -569,7 +573,7 @@ match-bisim-pat pat term = case pat of
   PCon _ cname pargs ->
     let pat-list = pat-args-list pargs in
     case unwind-index-apply term [] of
-      (IGlobal hname, targs) | hname == cname && list-length pat-list == list-length targs ->
+      (IGlobal hname, targs) | hname == cname && length-nat pat-list == length-nat targs ->
         match-bisim-pats pat-list targs
       other -> None
   PLitInt _ text -> case (index-number text, term) of
@@ -578,7 +582,7 @@ match-bisim-pat pat term = case pat of
   other -> None
 
 #[diverges]
-match-bisim-pats: List Pat -> List IndexTerm -> Option (List (String, IndexTerm))
+match-bisim-pats: list/List Pat -> list/List IndexTerm -> Option (list/List (String, IndexTerm))
 match-bisim-pats pats args = case (pats, args) of
   ([], []) -> Some []
   (p : pr, a : ar) -> case match-bisim-pat p a of
@@ -596,14 +600,14 @@ pat-has-ctor pat = case pat of
   PAs _ _ inner -> pat-has-ctor inner
   other -> False
 
-clause-has-ctor-pat: List Pat -> Bool
+clause-has-ctor-pat: list/List Pat -> Bool
 clause-has-ctor-pat pats = any pat-has-ctor pats
 
-find-matching-bisim-clause: Bool -> List (List Pat, Expr) -> List IndexTerm -> Option (List (String, IndexTerm), Expr)
+find-matching-bisim-clause: Bool -> list/List (list/List Pat, Expr) -> list/List IndexTerm -> Option (list/List (String, IndexTerm), Expr)
 find-matching-bisim-clause require-ctor clauses args = case clauses of
   [] -> None
   (pats, body) : rest ->
-    if (not require-ctor || clause-has-ctor-pat pats) && list-length pats == list-length args then
+    if (bool/not require-ctor || clause-has-ctor-pat pats) && length-nat pats == length-nat args then
       case match-bisim-pats pats args of
         Some subst -> Some (subst, body)
         None -> find-matching-bisim-clause require-ctor rest args
@@ -612,10 +616,10 @@ find-matching-bisim-clause require-ctor clauses args = case clauses of
 unfold-bisim-call: TypeContext -> Bool -> IndexTerm -> Store -> (Option IndexTerm, Store)
 unfold-bisim-call kinds allow-codata term st = case unwind-index-apply term [] of
   (IGlobal fn, args) ->
-    if not allow-codata && is-corec-name kinds fn then (None, st)
+    if bool/not allow-codata && is-corec-name kinds fn then (None, st)
     else case lookup-bisim-clauses kinds fn of
       Some clauses ->
-        let require-ctor = not allow-codata in
+        let require-ctor = bool/not allow-codata in
         (case find-matching-bisim-clause require-ctor clauses args of
           Some (subst, body) -> expr-to-index subst body st
           None -> (None, st))
@@ -717,7 +721,7 @@ subst-index-in-utype needle repl ty = case ty of
   UProofFun p row b -> UProofFun (subst-index-in-utype needle repl p) row (subst-index-in-utype needle repl b)
   other -> other
 
-core-pat-fields-index: Nat -> CorePattern -> Option (List IndexTerm)
+core-pat-fields-index: Nat -> CorePattern -> Option (list/List IndexTerm)
 core-pat-fields-index level fields = case fields of
   CPDone _ -> Some []
   CPField _ head rest -> case core-pat-to-index level head of
@@ -751,15 +755,15 @@ bisim-delay-body expr = case expr of
   EForget _ _ inner -> bisim-delay-body inner
   other -> None
 
-lookup-written-field: String -> List (String, Expr) -> Option Expr
+lookup-written-field: String -> list/List (String, Expr) -> Option Expr
 lookup-written-field wanted fields = case fields of
   [] -> None
   (name, val) : rest -> if name == wanted then Some val else lookup-written-field wanted rest
 
-obs-field-names: List (String, UType) -> List String
+obs-field-names: list/List (String, UType) -> list/List String
 obs-field-names fields = map (\pair -> case pair of (name, _) -> name) fields
 
-collect-case-alt-pats: Expr -> List (List Pat)
+collect-case-alt-pats: Expr -> list/List (list/List Pat)
 collect-case-alt-pats alts = case alts of
   EAlt _ pat _ rest -> [pat] : (collect-case-alt-pats rest)
   other -> []
@@ -772,13 +776,13 @@ proof-with-citation: Span -> UType -> Nat -> String -> CoreTerm -> CoreTerm -> C
 proof-with-citation sp goal id display actual body =
   CProofComb sp goal "with" (CArgument sp (CProofRef sp (core-type actual) id display)
     (CArgument sp actual (CArgument sp body (CArgumentsEnd sp))))
-simp-citation-plan: String -> List String -> String
+simp-citation-plan: String -> list/List String -> String
 simp-citation-plan mode names = let tactic = if mode == "simp" then "simp" else "rw" in
-  tactic <> "[" <> string-join "," (reverse names) <> "]"
+  tactic <> "[" <> join "," (reverse names) <> "]"
 -- Every theorem citation becomes a scoped hypothesis backed by its actual
 -- checked Core application. The theorem table is search metadata only.
 #[diverges]
-proof-index-argument: Span -> List CheckedBinding -> Store -> UType -> Option CoreTerm
+proof-index-argument: Span -> list/List CheckedBinding -> Store -> UType -> Option CoreTerm
 proof-index-argument sp env st value = case normalize st value of
   UIndex carrier expression -> proof-plain-index-argument sp env st carrier expression
   UIndexForget input -> case (typed-index-carrier input, proof-index-argument sp env st input) of
@@ -825,7 +829,7 @@ proof-index-argument sp env st value = case normalize st value of
     other -> None
   other -> None
 #[diverges]
-proof-index-call-arguments: Span -> List CheckedBinding -> Store -> CoreTerm -> List UType -> Option CoreTerm
+proof-index-call-arguments: Span -> list/List CheckedBinding -> Store -> CoreTerm -> list/List UType -> Option CoreTerm
 proof-index-call-arguments sp env st function arguments = case arguments of
   [] -> Some function
   first : rest -> case proof-index-argument sp env st first of
@@ -836,7 +840,7 @@ proof-index-call-arguments sp env st function arguments = case arguments of
       None -> None
     None -> None
 #[diverges]
-proof-index-tuple-fields: Span -> List CheckedBinding -> Store -> List UType -> UType -> Option CoreTerm
+proof-index-tuple-fields: Span -> list/List CheckedBinding -> Store -> list/List UType -> UType -> Option CoreTerm
 proof-index-tuple-fields sp env st types fields = case (types, fields) of
   ([], UEnd) -> Some (CArgumentsEnd sp)
   (carrier : more, UArg field rest) ->
@@ -845,7 +849,7 @@ proof-index-tuple-fields sp env st types fields = case (types, fields) of
         if body-types-equal carrier (core-type actual) then Some (CArgument sp actual values) else None
       other -> None
   other -> None
-proof-plain-index-argument: Span -> List CheckedBinding -> Store -> UType -> IndexTerm -> Option CoreTerm
+proof-plain-index-argument: Span -> list/List CheckedBinding -> Store -> UType -> IndexTerm -> Option CoreTerm
 proof-plain-index-argument sp env st carrier expression = case expression of
   IInteger n -> if integer-literal-valid carrier n then Some (CInt sp carrier (int-to-string n)) else None
   IRigid id display level -> case find-local-id id env of
@@ -862,7 +866,7 @@ proof-plain-index-argument sp env st carrier expression = case expression of
   IMultiply first second -> proof-plain-index-binary sp env st carrier "*" first second
   ISubtract first second -> proof-plain-index-binary sp env st carrier "-" first second
   other -> None
-proof-plain-index-binary: Span -> List CheckedBinding -> Store -> UType -> String -> IndexTerm -> IndexTerm -> Option CoreTerm
+proof-plain-index-binary: Span -> list/List CheckedBinding -> Store -> UType -> String -> IndexTerm -> IndexTerm -> Option CoreTerm
 proof-plain-index-binary sp env st carrier operation first second =
   case (proof-plain-index-argument sp env st carrier first, proof-plain-index-argument sp env st carrier second) of
     (Some left, Some right) -> proof-index-binary sp carrier operation left right
@@ -870,10 +874,10 @@ proof-plain-index-binary sp env st carrier operation first second =
 proof-index-binary: Span -> UType -> String -> CoreTerm -> CoreTerm -> Option CoreTerm
 proof-index-binary sp carrier operation left right =
   if math-carrier carrier && body-types-equal carrier (core-type left) && body-types-equal carrier (core-type right)
-    && (operation == "+" || operation == "*" || (operation == "-" && not (body-types-equal carrier (primitive-type "Nat")))) then
+    && (operation == "+" || operation == "*" || (operation == "-" && bool/not (body-types-equal carrier (primitive-type "Nat")))) then
     Some (CPrimitive sp carrier operation (CArgument sp left (CArgument sp right (CArgumentsEnd sp))))
   else None
-proof-index-arguments: Span -> List CheckedBinding -> CoreTerm -> List UType -> Store -> (CoreTerm, Store)
+proof-index-arguments: Span -> list/List CheckedBinding -> CoreTerm -> list/List UType -> Store -> (CoreTerm, Store)
 proof-index-arguments sp env function arguments st = case arguments of
   [] -> discharge-call [] sp env function st
   first : rest -> case proof-index-argument sp env st first of
@@ -899,7 +903,7 @@ proof-citation-shape ty = case ty of
   UCon name kind -> "name[" <> name <> "]"
   UPi id name domain row result -> "pi[" <> proof-citation-shape domain <> ";" <> proof-citation-shape result <> "]"
   other -> type-text ty
-matched-proof-citation: Span -> List CheckedBinding -> String -> Bool -> UType -> Store -> (CoreTerm, Store)
+matched-proof-citation: Span -> list/List CheckedBinding -> String -> Bool -> UType -> Store -> (CoreTerm, Store)
 matched-proof-citation sp env name reversed goal st = case lookup-binding name env of
   Some (MkErasedBinding display predicate id origin None) -> (CProofRef sp predicate id display, st)
   Some binding | checked-role binding == "closed-proof" ->
@@ -916,7 +920,7 @@ matched-proof-citation sp env name reversed goal st = case lookup-binding name e
 -- Simp can use one checked theorem at several typed subterms. Retain its
 -- value telescope rather than fixing all uses to the first matched value;
 -- the scoped citation still replays the complete actual defining body.
-simp-proof-citation: Span -> List CheckedBinding -> String -> Bool -> UType -> Store -> (CoreTerm, Store)
+simp-proof-citation: Span -> list/List CheckedBinding -> String -> Bool -> UType -> Store -> (CoreTerm, Store)
 simp-proof-citation sp env name reversed goal st = case lookup-binding name env of
   Some binding | checked-role binding == "closed-proof" ->
     let scheme = checked-scheme binding in
@@ -932,12 +936,12 @@ simp-proof-citation sp env name reversed goal st = case lookup-binding name env 
           None -> term-error sp "rewrite lemma could not match the typed goal" st
       other -> term-error sp "rewrite theorem has unresolved dictionary obligations" st
   other -> term-error sp "a computational value is not a checked proof citation" st
-instantiated-proof-citation: Span -> List CheckedBinding -> String -> Scheme -> List UType -> List UType -> Store -> (CoreTerm, Store)
+instantiated-proof-citation: Span -> list/List CheckedBinding -> String -> Scheme -> list/List UType -> list/List UType -> Store -> (CoreTerm, Store)
 instantiated-proof-citation sp env name scheme types arguments st =
   case local-actuals sp (scheme-params scheme) types [] st of
     (pairs, checked) -> proof-index-arguments sp env
       (CUse sp (substitute-bound pairs (scheme-body scheme)) (GlobalSymbol name) "value" types) arguments checked
-env-proof-lemmas-go: List CheckedBinding -> HashMap String () -> List (String, Bool, Scheme) -> List (String, Bool, Scheme)
+env-proof-lemmas-go: list/List CheckedBinding -> HashMap String () -> list/List (String, Bool, Scheme) -> list/List (String, Bool, Scheme)
 env-proof-lemmas-go env seen acc = case env of
   [] -> reverse acc
   (MkSimpLemma name is-simp sc) : rest -> case hash-map-lookup name seen of
@@ -955,10 +959,10 @@ env-proof-lemmas-go env seen acc = case env of
     else env-proof-lemmas-go rest seen acc
   other : rest -> env-proof-lemmas-go rest seen acc
 
-env-proof-lemmas: List CheckedBinding -> List (String, Bool, Scheme)
+env-proof-lemmas: list/List CheckedBinding -> list/List (String, Bool, Scheme)
 env-proof-lemmas env = env-proof-lemmas-go env hash-map-empty []
 
-checked-erased-plan-ref: List CheckedBinding -> String -> Result String String
+checked-erased-plan-ref: list/List CheckedBinding -> String -> Result String String
 checked-erased-plan-ref env reference = case env of
   [] -> Err "tactic citation is not an actual scoped proof"
   (MkBodyContext _ _ _ _) : _ -> Err "tactic citation is not an actual scoped proof"
@@ -966,11 +970,11 @@ checked-erased-plan-ref env reference = case env of
     if reference /= "#erased:" <> nat-to-string id then checked-erased-plan-ref rest reference
     else case invalidated of Some write -> Err (stale-evidence-message origin write); None -> Ok reference
   other : rest -> checked-erased-plan-ref rest reference
-elaborate-lemma-ref: List CheckedBinding -> String -> String -> Result String String
+elaborate-lemma-ref: list/List CheckedBinding -> String -> String -> Result String String
 elaborate-lemma-ref env tactic raw =
   let s = string-strip raw in
   let (rev, sym) = if string-starts-with "<-" s then (True, string-strip (string-drop 2 s)) else (False, s) in
-  if string-length sym == 0 then Err "tactic plan needs 1–8 steps: assumption, linear, refl, decide, omega, simp, rw, split, grind, or bv_decide"
+  if string/length sym == 0 then Err "tactic plan needs 1–8 steps: assumption, linear, refl, decide, omega, simp, rw, split, grind, or bv_decide"
   else if string-starts-with "#erased:" sym then
     case checked-erased-plan-ref env sym of
       Ok reference -> Ok (if rev then "<-" <> reference else reference)
@@ -985,11 +989,11 @@ elaborate-lemma-ref env tactic raw =
       let symbol = checked-name binding in
       Ok (if rev then "<-" <> symbol else symbol)
     Some other ->
-      Err (string-concat-all ["tactic `", tactic, "` requires an equality lemma or hypothesis, but `", sym, "` is not a proof"])
+      Err (concat-all ["tactic `", tactic, "` requires an equality lemma or hypothesis, but `", sym, "` is not a proof"])
     None ->
-      Err (string-concat-all ["tactic `", tactic, "` could not find lemma or hypothesis `", sym, "`"])
+      Err (concat-all ["tactic `", tactic, "` could not find lemma or hypothesis `", sym, "`"])
 
-elaborate-lemma-refs: List CheckedBinding -> String -> List String -> Result String (List String)
+elaborate-lemma-refs: list/List CheckedBinding -> String -> list/List String -> Result String (list/List String)
 elaborate-lemma-refs env tactic items = case items of
   [] -> Ok []
   first : rest -> case elaborate-lemma-ref env tactic first of
@@ -1016,34 +1020,34 @@ is-extended-tactic-step s =
     || (string-starts-with "exact(" s && string-ends-with ")" s)
     || (string-starts-with "apply(" s && string-ends-with ")" s)
 
-elaborate-plan-step: List CheckedBinding -> String -> Result String String
+elaborate-plan-step: list/List CheckedBinding -> String -> Result String String
 elaborate-plan-step env raw =
   let s = string-strip raw
-      n = string-length s
+      n = string/length s
   in if string-starts-with "simp_only[" s && string-ends-with "]" s && n >= 11 then
     let inner = string-strip (string-take (nat-to-u64-clamped (n - 11)) (string-drop 10 s)) in
-    if string-length inner == 0 then Ok "simp_only[]"
+    if string/length inner == 0 then Ok "simp_only[]"
     else case elaborate-lemma-refs env "simp" (string-split-on "," inner) of
       Err msg -> Err msg
-      Ok items -> Ok (string-concat-all ["simp_only[", string-join "," items, "]"])
+      Ok items -> Ok (concat-all ["simp_only[", join "," items, "]"])
   else if string-starts-with "simp[" s && string-ends-with "]" s && n >= 6 then
     let inner = string-strip (string-take (nat-to-u64-clamped (n - 6)) (string-drop 5 s)) in
-    if string-length inner == 0 then Ok "simp"
+    if string/length inner == 0 then Ok "simp"
     else case elaborate-lemma-refs env "simp" (string-split-on "," inner) of
       Err msg -> Err msg
-      Ok items -> Ok (string-concat-all ["simp[", string-join "," items, "]"])
+      Ok items -> Ok (concat-all ["simp[", join "," items, "]"])
   else if string-starts-with "rw[" s && string-ends-with "]" s && n >= 4 then
     let inner = string-strip (string-take (nat-to-u64-clamped (n - 4)) (string-drop 3 s)) in
-    if string-length inner == 0 then
+    if string/length inner == 0 then
       Err "tactic plan needs 1–32 valid steps"
     else case elaborate-lemma-refs env "rw" (string-split-on "," inner) of
       Err msg -> Err msg
-      Ok items -> Ok (string-concat-all ["rw[", string-join "," items, "]"])
+      Ok items -> Ok (concat-all ["rw[", join "," items, "]"])
   else if is-extended-tactic-step s then
     Ok s
   else Err "tactic plan needs 1–32 valid steps"
 
-elaborate-plan-steps: List CheckedBinding -> List String -> Result String (List String)
+elaborate-plan-steps: list/List CheckedBinding -> list/List String -> Result String (list/List String)
 elaborate-plan-steps env steps = case steps of
   [] -> Ok []
   first : rest -> case elaborate-plan-step env first of
@@ -1052,7 +1056,7 @@ elaborate-plan-steps env steps = case steps of
       Err msg -> Err msg
       Ok more -> Ok (s : more)
 
-proof-utype-hyps: List CheckedBinding -> Store -> List UType
+proof-utype-hyps: list/List CheckedBinding -> Store -> list/List UType
 proof-utype-hyps env st = case env of
   (MkBodyContext _ _ _ _) : rest -> []
   [] -> []
@@ -1072,20 +1076,20 @@ plan-simp-cites-lemma: String -> String -> Bool
 plan-simp-cites-lemma plan name =
   let groups = string-split-on ";" plan in
   plan-groups-have-reference True groups name || plan-groups-have-reference True groups ("<-" <> name)
-plan-groups-have-reference: Bool -> List String -> String -> Bool
+plan-groups-have-reference: Bool -> list/List String -> String -> Bool
 plan-groups-have-reference simp-only groups reference = any (\group -> plan-steps-have-reference simp-only (string-words group) reference) groups
-plan-steps-have-reference: Bool -> List String -> String -> Bool
+plan-steps-have-reference: Bool -> list/List String -> String -> Bool
 plan-steps-have-reference simp-only steps reference = any (\step -> let s = string-strip step in
-    let prefix = if string-starts-with "simp_only[" s then 10 else if string-starts-with "simp[" s then 5 else if not simp-only && string-starts-with "rw[" s then 3 else 0 in
-    prefix > 0 && string-length s > prefix && elem reference
-      (string-split-on "," (string-take (nat-to-u64-clamped (string-length s - prefix - 1)) (string-drop (nat-to-u64-clamped prefix) s)))) steps
+    let prefix = if string-starts-with "simp_only[" s then 10 else if string-starts-with "simp[" s then 5 else if bool/not simp-only && string-starts-with "rw[" s then 3 else 0 in
+    prefix > 0 && string/length s > prefix && elem reference
+      (string-split-on "," (string-take (nat-to-u64-clamped (string/length s - prefix - 1)) (string-drop (nat-to-u64-clamped prefix) s)))) steps
 plan-automatic-simp: String -> Bool
 plan-automatic-simp plan = plan-groups-have-simp (string-split-on ";" plan)
-plan-groups-have-simp: List String -> Bool
+plan-groups-have-simp: list/List String -> Bool
 plan-groups-have-simp groups = any (\group -> plan-steps-have-simp (string-words group)) groups
-plan-steps-have-simp: List String -> Bool
+plan-steps-have-simp: list/List String -> Bool
 plan-steps-have-simp steps = any (\step -> step == "simp" || step == "simp_all" || string-starts-with "simp[" step || string-starts-with "simp_at(" step) steps
-record-expression-fields: Expr -> Option (List (String, Expr))
+record-expression-fields: Expr -> Option (list/List (String, Expr))
 record-expression-fields fields = case fields of
   EArgsEnd sp -> Some []
   ERecordField sp name value rest -> (case record-expression-fields rest of Some more -> Some ((name, value) : more); None -> None)
@@ -1095,7 +1099,7 @@ data RecordFieldError
   | DuplicateField: String -> RecordFieldError
   | MissingField: String -> RecordFieldError
 
-record-field-error: List String -> List String -> List String -> Option String
+record-field-error: list/List String -> list/List String -> list/List String -> Option String
 record-field-error allowed labels seen = map-option render-field-error (find-field-error allowed labels seen)
 
 record-construction-error: List String -> List String -> Option String
@@ -1152,9 +1156,9 @@ find-field-error allowed labels seen = case labels of
     if not (elem name allowed) then Some (UnknownField name)
     else if elem name seen then Some (DuplicateField name)
     else find-field-error allowed rest (name : seen)
-record-expression-labels: List (String, Expr) -> List String
+record-expression-labels: list/List (String, Expr) -> list/List String
 record-expression-labels fields = map (\pair -> case pair of (name, value) -> name) fields
-codata-observations-of: TypeContext -> Span -> UType -> Store -> (Option (List (String, UType)), Store)
+codata-observations-of: TypeContext -> Span -> UType -> Store -> (Option (list/List (String, UType)), Store)
 codata-observations-of kinds sp carrier st =
   let norm = normalize st carrier in
   case root-name norm of
@@ -1169,7 +1173,7 @@ codata-observations-of kinds sp carrier st =
           None -> (None, st))
       other -> (None, st)
 
-apply-dependent: List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+apply-dependent: list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
 apply-dependent classes sp env fun value st =
   let fun-ty = normalize st (core-type fun) in
   let (index, checked) = if utype-contains-bisim fun-ty then reify-bisim-argument sp env value st else reify-argument sp env value st in
@@ -1216,7 +1220,7 @@ conditional-erasure ty = case ty of
   UPi id name domain row result -> let output = conditional-erasure result in
     if contains-meta id (type-free-bound output) then UPi id name domain row output else function-type domain row output
   other -> ty
-conditional-function: Span -> String -> Nat -> UType -> UType -> List CheckedBinding -> Store -> (Option CoreTerm, Store)
+conditional-function: Span -> String -> Nat -> UType -> UType -> list/List CheckedBinding -> Store -> (Option CoreTerm, Store)
 conditional-function sp owner slot wanted member env st = case env of
   [] -> (None, st)
   (MkConditionalBinding origin name actual-owner actual-slot dictionary head sc guarded) : rest ->
@@ -1228,14 +1232,14 @@ conditional-function sp owner slot wanted member env st = case env of
       else conditional-function sp owner slot wanted member rest st
     else conditional-function sp owner slot wanted member rest st
   other : rest -> conditional-function sp owner slot wanted member rest st
-conditional-prefix: List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> Store -> (Option CoreTerm, Store)
+conditional-prefix: list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> Store -> (Option CoreTerm, Store)
 conditional-prefix classes sp env term st = case term of
   CMethod source ty name owner slot actuals evidence ->
     if defer-method-search (env-inventory env) (env-givens env) term st then (Some term, st) else
     let (ordinary, trial) = resolve-inventory-term True classes (env-inventory env) (env-givens env) term st in
     if store-error-count trial == store-error-count st then (Some ordinary, trial)
     else (case evidence of
-      (CENeeded at wanted candidates) : rest -> if list-length (free-metas st wanted) == 0 then conditional-function sp owner slot (normalize st wanted) (normalize st ty) env st else (None, st)
+      (CENeeded at wanted candidates) : rest -> if length-nat (free-metas st wanted) == 0 then conditional-function sp owner slot (normalize st wanted) (normalize st ty) env st else (None, st)
       other -> (None, st))
   CApply source ty function argument -> (case conditional-prefix classes sp env function st of
     (Some callee, checked) -> (case apply-checked-runtime classes sp env callee argument checked of (out, done) -> (Some out, done))
@@ -1256,9 +1260,9 @@ performs-operation term = case term of
   CHandle sp ty label residual body handler -> False
   other -> any-operation (term-children term)
 #[diverges]
-any-operation: List CoreTerm -> Bool
+any-operation: list/List CoreTerm -> Bool
 any-operation terms = case terms of [] -> False; term : rest -> performs-operation term || any-operation rest
-conditional-callee: List CheckedBinding -> CoreTerm -> Option CheckedBinding
+conditional-callee: list/List CheckedBinding -> CoreTerm -> Option CheckedBinding
 conditional-callee env fun = case fun of
   CUse sp ty (GlobalSymbol name) role actuals -> lookup-binding name env
   CApply sp ty function argument -> conditional-callee env function
@@ -1268,7 +1272,7 @@ conditional-callee env fun = case fun of
 positional-obligation: Nat -> UType -> String
 positional-obligation position ty = case ty of
   UPi id name domain row result ->
-    let argument = UIndex domain (IRigid id ("arg" <> int-to-string (nat-to-int position)) 0) in
+    let argument = UIndex domain (IRigid id ("arg" <> int-to-string (to-int position)) 0) in
     positional-obligation (position + 1) (substitute-bound [(id, argument)] result)
   UFun domain result -> positional-obligation (position + 1) result
   UFunEff domain row result -> positional-obligation (position + 1) result
@@ -1284,7 +1288,7 @@ resumed-conjuncts call predicate = case predicate of
     (Some a, None) -> Some a
     (None, rest) -> rest)
   other -> if let-chain-mentions (type-all-ids predicate) call then None else Some predicate
-resumed-result: List CheckedBinding -> Span -> CoreTerm -> Store -> (CoreTerm, Store)
+resumed-result: list/List CheckedBinding -> Span -> CoreTerm -> Store -> (CoreTerm, Store)
 resumed-result env sp call st = case refinement-view (normalize st (core-type call)) of
   URefine id name carrier predicate -> if comparison-refinement (core-type call) && let-result-escapes call then
     (case resumed-conjuncts call predicate of
@@ -1292,14 +1296,14 @@ resumed-result env sp call st = case refinement-view (normalize st (core-type ca
       Some kept -> refine-inferred env sp (URefine id name carrier kept) carrier call st)
     else (call, st)
   other -> (call, st)
-apply-runtime-argument: Bool -> List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+apply-runtime-argument: Bool -> list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
 apply-runtime-argument handling classes sp env fun value st = case store-error-count st of
   0 -> (case conditional-prefix classes sp env fun st of
     (selected, checked) -> let callee = case selected of Some implementation -> implementation; None -> fun in
       let interrupted = handling && (performs-operation fun || performs-operation value) in
       case (if interrupted then conditional-callee env callee else None) of
         Some (MkConditionalBinding origin name owner slot dictionary head sc guarded) ->
-          term-error sp (string-concat-all ["`", diagnostic-member-name name, "` needs `", positional-obligation 1 (scheme-body sc),
+          term-error sp (concat-all ["`", diagnostic-member-name name, "` needs `", positional-obligation 1 (scheme-body sc),
             "`: a method with argument obligations must be applied directly"]) checked
         other -> (case apply-scoped-argument classes sp env callee value checked of
           (call, done) -> if interrupted then resumed-result env sp call done else (call, done)))
@@ -1308,17 +1312,17 @@ apply-runtime-argument handling classes sp env fun value st = case store-error-c
 -- application after both operands have been evaluated. Keep the actual
 -- method visible to the proof checker and name the refined value before
 -- forgetting its predicate, just as an explicit source let would.
-arithmetic-projection: List CheckedBinding -> CoreTerm -> Store -> Bool
+arithmetic-projection: list/List CheckedBinding -> CoreTerm -> Store -> Bool
 arithmetic-projection env term st = case term of
   CLet sp ty id name sc rhs body -> arithmetic-projection (proof-let-env env (MkLocalBinding name sc id (st.level)) id sc rhs st) body st
   CForget sp carrier (CLocal at ty id name actuals) -> False
   CForget sp carrier value -> comparison-refinement (core-type value) && (case reify-argument sp env term st of
-    (index, checked) -> not (valid-type index))
+    (index, checked) -> bool/not (valid-type index))
   other -> False
-projected-operand: Span -> List CheckedBinding -> CoreTerm -> (List CheckedBinding -> CoreTerm -> Store -> (CoreTerm, Store)) -> Store -> (CoreTerm, Store)
+projected-operand: Span -> list/List CheckedBinding -> CoreTerm -> (list/List CheckedBinding -> CoreTerm -> Store -> (CoreTerm, Store)) -> Store -> (CoreTerm, Store)
 projected-operand sp env term finish st = case term of
   CLet at ty id name sc rhs body ->
-    let hidden = string-concat "#argument-let:" (int-to-string (nat-to-int id))
+    let hidden = string/concat "#argument-let:" (int-to-string (to-int id))
         bound = proof-let-env env (MkLocalBinding hidden sc id (st.level)) id sc rhs st
     in case projected-operand sp bound body finish st of
       (result, done) -> (CLet at (core-type result) id name sc rhs result, done)
@@ -1333,7 +1337,7 @@ pure-monomorphic-let: CoreTerm -> Bool
 pure-monomorphic-let term = case term of
   CLet _ _ _ _ sc _ _ -> (case (scheme-params sc, scheme-requirements sc) of ([], []) -> True; other -> False)
   other -> False
-numeric-or-comparison-method: List CheckedBinding -> CoreTerm -> CoreTerm -> CoreTerm -> Store -> Bool
+numeric-or-comparison-method: list/List CheckedBinding -> CoreTerm -> CoreTerm -> CoreTerm -> Store -> Bool
 numeric-or-comparison-method env method left right st = case method of
   CMethod sp ty name owner slot actuals evidence ->
     let gamma = proof-context env st
@@ -1346,13 +1350,13 @@ numeric-or-comparison-method env method left right st = case method of
         Some _ -> True
         None -> False)
   other -> False
-checked-arithmetic-application: List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> Option (CoreTerm, Store)
+checked-arithmetic-application: list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> Option (CoreTerm, Store)
 checked-arithmetic-application classes sp env fun right st = case fun of
-  CMethod at ty name owner slot actuals evidence -> if not (arithmetic-projection env right st || pure-monomorphic-let right) then None else
-    if not (numeric-or-comparison-method env fun right right st) then None else
+  CMethod at ty name owner slot actuals evidence -> if bool/not (arithmetic-projection env right st || pure-monomorphic-let right) then None else
+    if bool/not (numeric-or-comparison-method env fun right right st) then None else
     Some (projected-operand sp env right (\bound operand ready -> apply-checked-runtime classes sp bound fun operand ready) st)
-  CApply at ty method first -> if not (arithmetic-projection env right st || pure-monomorphic-let right) then None else
-    if not (numeric-or-comparison-method env method first right st) then None else
+  CApply at ty method first -> if bool/not (arithmetic-projection env right st || pure-monomorphic-let right) then None else
+    if bool/not (numeric-or-comparison-method env method first right st) then None else
     Some (projected-operand sp env first (\outer left ready ->
       case fresh-id ready of
         (id, next) -> let sc = mono (core-type left) in
@@ -1367,13 +1371,13 @@ checked-arithmetic-application classes sp env fun right st = case fun of
 -- Evaluate the function first, then open those existing strict scopes
 -- around the call. The actual result is checked while its witnesses
 -- remain in scope; no symbolic equation for an opaque call is invented.
-apply-scoped-argument: List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+apply-scoped-argument: list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
 apply-scoped-argument classes sp env fun value st =
   if erased-value-arrow (normalize st (core-type fun)) then apply-checked-erased-value classes sp env fun value st
   else case checked-arithmetic-application classes sp env fun value st of
     Some result -> result
     None -> apply-ordinary-scoped-argument classes sp env fun value st
-apply-ordinary-scoped-argument: List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+apply-ordinary-scoped-argument: list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
 apply-ordinary-scoped-argument classes sp env fun value st = case value of
   CLet _ _ _ _ _ _ _ | (case fun of CUse _ _ _ "foreign" [] -> True; other -> False) ->
     apply-argument-lets classes sp env fun value st
@@ -1386,16 +1390,16 @@ apply-ordinary-scoped-argument classes sp env fun value st = case value of
       in case apply-argument-lets classes sp bound (CLocal sp (core-type fun) function-id name []) value next of
         (call, done) -> (CLet sp (core-type call) function-id name scheme fun call, done)
   other -> apply-checked-runtime classes sp env fun value st
-apply-argument-lets: List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+apply-argument-lets: list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
 apply-argument-lets classes sp env fun value st = case value of
   CLet source ty id display sc rhs body ->
-    let hidden = string-concat "#argument-let:" (int-to-string (nat-to-int id)) in
+    let hidden = string/concat "#argument-let:" (int-to-string (to-int id)) in
     case index-let-binding source env hidden sc id (st.level) rhs st of
       (binding, checked) -> let bound = proof-let-env env binding id sc rhs checked in
         case apply-argument-lets classes sp bound fun body checked of
           (call, done) -> (CLet source (core-type call) id display sc rhs call, done)
   other -> apply-checked-runtime classes sp env fun value st
-apply-checked-runtime: List (String, Kind) -> Span -> List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+apply-checked-runtime: list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
 apply-checked-runtime classes sp env fun value st =
   let function = normalize st (core-type fun) in
   if erased-value-arrow function then apply-checked-erased-value classes sp env fun value st

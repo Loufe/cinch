@@ -1,15 +1,17 @@
 -- Real native managed-consumer acceptance. Every assertion reads public client
 -- state or actual Kafka wire results from the single-owner Mock broker.
 
+import data/string as string
+import data/list as list
 import data/bool
-import data/bytes
+import data/bytes hiding (get-u8)
 import data/core
-import data/list
+import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/mutable/var
-import data/option
-import data/result
-import data/string
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
 import effect/clock
 import effect/concurrent/mvar
 import effect/process
@@ -33,7 +35,7 @@ import mock-control
 
 println: String -> [IO] Unit
 println value = do
-  _ <- ioWrite (string-to-bytes (string-concat value "\n"))
+  _ <- ioWrite (to-bytes (string/concat value "\n"))
   ()
 
 within-close-bound: U64 -> [IO] Bool
@@ -48,16 +50,16 @@ ensure: Bool -> String -> Result KafkaError Unit
 ensure condition message = if condition then Ok () else Err (mk-kafka-error UnknownError message)
 
 same: String -> String -> Bool
-same a b = eq-i64 (string-compare a b) 0
+same a b = eq-i64 (string/compare a b) 0
 
 tp: String -> I32 -> TopicPartition
 tp topic partition = TopicPartition { topic = topic, partition = partition }
 
-count: forall a. List a -> I64
-count values = case values of Nil -> 0; Cons _ rest -> wrapping-add-i64 1 (count rest)
+count: forall a. list/List a -> I64
+count values = case values of list/Nil -> 0; list/Cons _ rest -> wrapping-add-i64 1 (count rest)
 
-includes: TopicPartition -> List TopicPartition -> Bool
-includes wanted values = case values of Nil -> False; Cons value rest -> topic-partition-eq wanted value || includes wanted rest
+includes: TopicPartition -> list/List TopicPartition -> Bool
+includes wanted values = case values of list/Nil -> False; list/Cons value rest -> topic-partition-eq wanted value || includes wanted rest
 
 is-offset: I64 -> Option I64 -> Bool
 is-offset expected value = case value of None -> False; Some actual -> eq-i64 expected actual
@@ -68,7 +70,7 @@ no-offset value = case value of None -> True; Some _ -> False
 error-code: forall a. I16 -> Result KafkaError a -> Result KafkaError Unit
 error-code code result = case result of
   Ok _ -> Err (mk-kafka-error UnknownError "expected actual broker rejection")
-  Err error -> ensure (eq-i16 error.error-code code) (string-concat "unexpected broker rejection: " error.message)
+  Err error -> ensure (eq-i16 error.error-code code) (string/concat "unexpected broker rejection: " error.message)
 
 connection-config: ConnectionConfig
 connection-config = ConnectionConfig { client-id = "managed-native-acceptance", tls = None, sasl = default-connection-config.sasl, request-timeout-ms = 2000 }
@@ -88,7 +90,7 @@ consumer-config-for gid auto limit = ConsumerConfig {
   session-timeout-ms = 10000, rebalance-timeout-ms = 10000, heartbeat-interval-ms = 10
 }
 
-group-config-for: String -> CommitMode -> Bool -> I32 -> List String -> String -> GroupConfig
+group-config-for: String -> CommitMode -> Bool -> I32 -> list/List String -> String -> GroupConfig
 group-config-for gid mode auto limit topics strategy = GroupConfig {
   consumer = consumer-config-for gid auto limit, topics = topics, assignor-name = strategy,
   commit-mode = mode, on-error = SkipRecord, poll-timeout-ms = 1, close-timeout-ms = 250
@@ -135,12 +137,12 @@ seed-records: forall (r: Region). BrokerPool r -> [Async r, IO, Mut r, Cancel r,
 seed-records pool = case producer-from-pool default-producer-config pool of
   Err error -> Err error
   Ok producer -> do
-    outcome <- step (producer-send-to-partition producer "keep" 0 None (Some (string-to-bytes "zero")) Nil) (\_ ->
-      step (producer-send-to-partition producer "keep" 0 None (Some (string-to-bytes "one")) Nil) (\_ ->
-      step (producer-send-to-partition producer "keep" 0 None (Some (string-to-bytes "two")) Nil) (\_ ->
-      step (producer-send-to-partition producer "keep" 1 None (Some (string-to-bytes "other-zero")) Nil) (\_ ->
-      step (producer-send-to-partition producer "keep" 1 None (Some (string-to-bytes "other-one")) Nil) (\_ ->
-      step (producer-send-to-partition producer "drop" 0 None (Some (string-to-bytes "released")) Nil) (\_ -> Ok ()))))))
+    outcome <- step (producer-send-to-partition producer "keep" 0 None (Some (to-bytes "zero")) list/Nil) (\_ ->
+      step (producer-send-to-partition producer "keep" 0 None (Some (to-bytes "one")) list/Nil) (\_ ->
+      step (producer-send-to-partition producer "keep" 0 None (Some (to-bytes "two")) list/Nil) (\_ ->
+      step (producer-send-to-partition producer "keep" 1 None (Some (to-bytes "other-zero")) list/Nil) (\_ ->
+      step (producer-send-to-partition producer "keep" 1 None (Some (to-bytes "other-one")) list/Nil) (\_ ->
+      step (producer-send-to-partition producer "drop" 0 None (Some (to-bytes "released")) list/Nil) (\_ -> Ok ()))))))
     _ <- producer-close producer
     outcome
 
@@ -157,7 +159,7 @@ reject-manual-membership: GroupService -> [MVar] Result KafkaError Unit
 reject-manual-membership service =
   let invalid = GroupMembership {
     group-id = "subscribe", member-id = "not-a-member", generation-id = -1,
-    leader-id = "not-a-member", protocol-name = "range", assigned-partitions = Nil
+    leader-id = "not-a-member", protocol-name = "range", assigned-partitions = list/Nil
   } in
   case service-set-membership service invalid of
     Ok _ -> Err (mk-kafka-error NetworkError "manual generation was admitted as managed membership")
@@ -261,8 +263,8 @@ explicit-ack-case: forall (r: Region). BrokerPool r -> [Async r, IO, Mut r, Canc
 explicit-ack-case raw = prepared raw (\foreground plan ->
   with-group-consumer foreground plan (group-config-for "explicit" CommitManual False 500 ["keep"] "range") (\gc ->
     step (poll-once gc) (\records -> case records of
-      Nil -> Err (mk-kafka-error UnknownError "native batch unexpectedly empty")
-      Cons first _ ->
+      list/Nil -> Err (mk-kafka-error UnknownError "native batch unexpectedly empty")
+      list/Cons first _ ->
         step (ensure (eq-i64 (count (current-assignment gc)) 2) "managed bracket did not subscribe") (\_ ->
         step (acknowledge gc [first]) (\_ ->
         step (check-committed foreground "explicit" (tp "keep" 0) None) (\_ ->
@@ -390,10 +392,10 @@ handler-blocked-case raw = do
     step (ensure (eq-i32 (var-read calls) 2) "default native handler did not stop at second record") (\_ ->
     check-committed raw "handler" (tp "keep" 0) (Some 1)))
 
-has-host: String -> I32 -> List (String, I32) -> Bool
+has-host: String -> I32 -> list/List (String, I32) -> Bool
 has-host host port values = case values of
-  Nil -> False
-  Cons (actual, actual-port) rest -> same host actual && eq-i32 port actual-port || has-host host port rest
+  list/Nil -> False
+  list/Cons (actual, actual-port) rest -> same host actual && eq-i32 port actual-port || has-host host port rest
 
 resolution-case: forall (r: Region). BrokerConnection r -> BrokerPool r -> BrokerAddress -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
 resolution-case control raw address = prepared raw (\foreground plan -> do
@@ -418,7 +420,7 @@ queue-newer-after-stall: forall (r: Region). BrokerPool r -> Consumer r -> Group
 queue-newer-after-stall foreground consumer service joined gid =
   step (check-committed foreground gid (tp "keep" 0) None) (\_ ->
   step (consumer-poll consumer 1) (\records ->
-  step (ensure (case records of Cons rec _ -> same (rec: ConsumerRecord).topic "keep" && eq-i32 rec.partition 0 && eq-i64 rec.offset 1; Nil -> False) "async commit did not follow the next real record") (\_ ->
+  step (ensure (case records of list/Cons rec _ -> same (rec: ConsumerRecord).topic "keep" && eq-i32 rec.partition 0 && eq-i64 rec.offset 1; list/Nil -> False) "async commit did not follow the next real record") (\_ ->
   step (service-commit-async service joined [(tp "keep" 0, 2)]) (\_ ->
   input-barrier "COMMIT UNPROCESSED"))))
 
@@ -430,7 +432,7 @@ async-drain-case raw early =
       with-consumer-config foreground (consumer-config-for gid False 1) (\consumer ->
         step (consumer-subscribe service consumer ["keep"]) (\_ ->
         step (consumer-poll consumer 1) (\records ->
-        step (ensure (case records of Cons rec _ -> same (rec: ConsumerRecord).topic "keep" && eq-i32 rec.partition 0 && eq-i64 rec.offset 0; Nil -> False) "async commit did not follow a real record") (\_ ->
+        step (ensure (case records of list/Cons rec _ -> same (rec: ConsumerRecord).topic "keep" && eq-i32 rec.partition 0 && eq-i64 rec.offset 0; list/Nil -> False) "async commit did not follow a real record") (\_ ->
         step (membership service) (\joined ->
         step (service-commit-async service joined [(tp "keep" 0, 1)]) (\_ ->
         step (input-barrier "ASYNC QUEUED") (\_ ->
@@ -488,7 +490,7 @@ input-barrier: String -> [IO] Result KafkaError Unit
 input-barrier marker = do
   _ <- println marker
   case ioRead 1 of
-    Some byte -> ensure (bytes-len byte == 1) "fixture input barrier was short"
+    Some byte -> ensure (len byte == 1) "fixture input barrier was short"
     None -> Err (mk-kafka-error UnknownError "fixture input barrier closed")
 
 ready-mismatch-case: forall (r: Region). BrokerPool r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
@@ -515,7 +517,7 @@ restart-pin-case control raw address = do
   outcome <- run-consumer raw connection-config (group-config-for "pin" CommitSync False 1 ["keep"] "range") callback
   case outcome of
     Ok _ -> Err (mk-kafka-error UnknownError "default owner accepted a different cluster during reprepare")
-    Err error -> ensure (eq-i32 (var-read calls) 1 && same error.message "consumer cluster identity changed during route recovery") (string-concat "wrong pinned identity outcome: " error.message)
+    Err error -> ensure (eq-i32 (var-read calls) 1 && same error.message "consumer cluster identity changed during route recovery") (string/concat "wrong pinned identity outcome: " error.message)
 
 stall-close-case: forall (r: Region). BrokerPool r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
 stall-close-case raw = prepared raw (\foreground plan -> do
@@ -672,13 +674,13 @@ main: forall (r: Region). [Async r, IO, Mut r, Cancel r, MVar] Int
 main = do
   outcome <- step (case process-args of
     Err _ -> Err (mk-kafka-error UnknownError "cannot read scenario argument")
-    Ok args -> case args of Cons name Nil -> Ok name; _ -> Err (mk-kafka-error UnknownError "expected one scenario argument")) (\name ->
+    Ok args -> case args of list/Cons name list/Nil -> Ok name; _ -> Err (mk-kafka-error UnknownError "expected one scenario argument")) (\name ->
     step (mock-address-from-env) (\address ->
     step (run name address) (\_ -> do
-      _ <- println (string-concat "PASS " name)
+      _ <- println (string/concat "PASS " name)
       Ok ())))
   case outcome of
     Err error -> do
-      _ <- println (string-concat "FAIL " error.message)
+      _ <- println (string/concat "FAIL " error.message)
       1
     Ok _ -> 0

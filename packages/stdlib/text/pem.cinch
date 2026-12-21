@@ -11,9 +11,9 @@ import data/char
 import data/list
 import data/machine
 import data/nat
-import data/option
-import data/result
-import data/string hiding (utf8-encode-into)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (utf8-encode-into, utf8-last, utf8-first, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, clone)
 import data/wide (bit-or-u128, simd-u8x16-splat, simd-u8x16-cmpeq, simd-u8x16-movemask)
 import text/base64/encoding
 import effect/stream
@@ -49,13 +49,13 @@ pem-error-message error = case error of
 
 -- | Copy a checked owner interval, refusing malformed private metadata with an empty result.
 part: Bytes -> Nat -> Nat -> Bytes
-part source at size = if at + size <= bytes-len source then
-  let out = bytes-new size in let copied = bytes-copy-range out source 0 at size in out
-  else bytes-new 0
+part source at size = if at + size <= len source then
+  let out = new size in let copied = copy-range out source 0 at size in out
+  else new 0
 
 -- | Snapshot arbitrary mutable bytes into independent owned storage.
 clone: Bytes -> Bytes
-clone source = part source 0 (bytes-len source)
+clone source = part source 0 (len source)
 
 -- | Construct immutable byte metadata without validating or discarding unusual keys or values.
 pem-header: Bytes -> Bytes -> PemHeader
@@ -79,7 +79,7 @@ insert-header-from header headers result = case header of
   OwnedHeader key value -> case headers of
     Nil -> reverse-headers result (Cons header Nil)
     Cons first rest -> case first of
-      OwnedHeader other ignored -> let ordering = bytes-compare key other in
+      OwnedHeader other ignored -> let ordering = compare key other in
         if lt-i64 ordering 0 then reverse-headers result (Cons header headers)
         else if eq-i64 ordering 0 then reverse-headers result (Cons header rest)
         else insert-header-from header rest (Cons first result)
@@ -109,14 +109,14 @@ merge-headers first second result = case first of
     Nil -> reverse-headers result first
     Cons b tail -> case a of
       OwnedHeader key ignored -> case b of
-        OwnedHeader other ignored -> let ordering = bytes-compare key other in
+        OwnedHeader other ignored -> let ordering = compare key other in
           if le-i64 ordering 0 then merge-headers rest second (Cons a result)
           else merge-headers first tail (Cons b result)
 
 -- | Sort metadata in O(n log n) comparisons with logarithmic divide depth.
 sort-headers: List PemHeader -> Nat -> List PemHeader
 sort-headers input count = if count < 2 then input
-  else let middle = nat-div count 2 in
+  else let middle = div count 2 in
     if middle > 0 && middle < count then
       case split-headers input middle Nil of
         (first, second) -> let left = sort-headers first middle in
@@ -128,7 +128,7 @@ skip-equal: Bytes -> List PemHeader -> List PemHeader
 skip-equal key headers = case headers of
   Nil -> Nil
   Cons header rest -> case header of
-    OwnedHeader other ignored -> let ordering = bytes-compare key other in
+    OwnedHeader other ignored -> let ordering = compare key other in
       if eq-i64 ordering 0 then skip-equal key rest else headers
 
 -- | Keep the first value in each sorted equal-key group and preserve byte order.
@@ -175,7 +175,7 @@ find-header: List PemHeader -> Bytes -> Option Bytes
 find-header headers key = case headers of
   Nil -> None
   Cons header rest -> case header of
-    OwnedHeader other value -> let ordering = bytes-compare key other in
+    OwnedHeader other value -> let ordering = compare key other in
       if lt-i64 ordering 0 then None else if eq-i64 ordering 0 then Some (clone value) else find-header rest key
 
 -- | Replace or add a header persistently; both blocks retain immutable independently observable metadata.
@@ -195,7 +195,7 @@ drop-header-from: List PemHeader -> Bytes -> List PemHeader -> List PemHeader
 drop-header-from headers key result = case headers of
   Nil -> reverse-headers result Nil
   Cons header rest -> case header of
-    OwnedHeader other value -> let ordering = bytes-compare key other in
+    OwnedHeader other value -> let ordering = compare key other in
       if lt-i64 ordering 0 then reverse-headers result headers
       else if eq-i64 ordering 0 then reverse-headers result rest
       else drop-header-from rest key (Cons header result)
@@ -215,20 +215,20 @@ pem-with-bytes block payload = case block of OwnedBlock label headers ignored ->
 -- | Scan remaining bytes after the last complete 16-byte block for a single byte.
 find-byte-tail: Bytes -> I64 -> I64 -> U8 -> I64
 find-byte-tail source at end wanted =
-  if 0 <= at && at < end && at < bytes-len-i64 source then
-    if eq-u8 (bytes-get-u8-at source at) wanted then at
+  if 0 <= at && at < end && at < len-i64 source then
+    if eq-u8 (get-u8-at source at) wanted then at
     else find-byte-tail source (wrapping-add-i64 at 1) end wanted
   else end
 
 -- | Search complete 16-byte SIMD blocks, extracting the first matching lane in O(1).
 find-byte-blocks: Bytes -> I64 -> I64 -> I64 -> U8 -> I64
 find-byte-blocks source at end stop-lim wanted =
-  let n = bytes-len-i64 source in
+  let n = len-i64 source in
   if 16 <= n then
-    let nn = nat-from-i64 n in
+    let nn = from-i64 n in
     let lim = nn - 16 in
-    if 0 <= at && at <= stop-lim && at <= wrapping-sub-i64 n 16 && nat-from-i64 at <= lim then
-      let chunk = bytes-load-u128-at source at in
+    if 0 <= at && at <= stop-lim && at <= wrapping-sub-i64 n 16 && from-i64 at <= lim then
+      let chunk = load-u128-at source at in
       let mask = simd-u8x16-movemask (simd-u8x16-cmpeq chunk (simd-u8x16-splat wanted)) in
       if ne-u32 mask 0 then
         wrapping-add-i64 at (u32-to-i64 (trailing-zeros-u32 mask))
@@ -239,7 +239,7 @@ find-byte-blocks source at end stop-lim wanted =
 -- | Find a byte in a checked I64 half-open range, returning stop when absent.
 find-byte-i64: Bytes -> I64 -> I64 -> U8 -> I64
 find-byte-i64 source start end wanted =
-  let n = bytes-len-i64 source in
+  let n = len-i64 source in
   let stop = if end <= n then end else wrapping-add-i64 n 0 in
   if 16 <= stop then find-byte-blocks source start stop (wrapping-sub-i64 stop 16) wanted
   else find-byte-tail source start stop wanted
@@ -247,25 +247,25 @@ find-byte-i64 source start end wanted =
 -- | Find a byte in an absolute half-open owner range, returning its end when absent.
 find-byte: Bytes -> Nat -> Nat -> U8 -> Nat
 find-byte source start end wanted =
-  if start <= end && end <= bytes-len source then
-    let found = find-byte-i64 source (nat-to-i64 start) (nat-to-i64 end) wanted in
-    if 0 <= found then nat-from-i64 found else end
+  if start <= end && end <= len source then
+    let found = find-byte-i64 source (to-i64 start) (to-i64 end) wanted in
+    if 0 <= found then from-i64 found else end
   else end
 
 -- | Match exactly the eleven bytes of a BEGIN prefix, independent of host byte order.
 begin-token: Bytes -> Nat -> Bool
 begin-token source at =
-  if at + 11 <= bytes-len source then
-    eq-u64 (bytes-load-le64 source at) 0x4745422D2D2D2D2D &&
-      eq-u32 (bytes-load-le32 source (at + 7)) 0x204E4947
+  if at + 11 <= len source then
+    eq-u64 (load-le64 source at) 0x4745422D2D2D2D2D &&
+      eq-u32 (load-le32 source (at + 7)) 0x204E4947
   else False
 
 -- | Match exactly a newline and END prefix, without reading beyond its ten-byte bound.
 end-token: Bytes -> Nat -> Bool
 end-token source at =
-  if at + 10 <= bytes-len source then
-    eq-u64 (bytes-load-le64 source at) 0x4E452D2D2D2D2D0A &&
-      eq-u32 (bytes-load-le32 source (at + 6)) 0x20444E45
+  if at + 10 <= len source then
+    eq-u64 (load-le64 source at) 0x4E452D2D2D2D2D0A &&
+      eq-u32 (load-le32 source (at + 6)) 0x20444E45
   else False
 
 -- | Locate a newline-anchored END using dash prefilters and bounded positions.
@@ -280,7 +280,7 @@ find-end-from source at end =
         else
           let prev = wrapping-sub-i64 found 1 in
           if 0 <= prev then
-            let line-pos = nat-from-i64 prev in
+            let line-pos = from-i64 prev in
             if end-token source line-pos then Some line-pos
             else find-end-from source (wrapping-add-i64 found 1) end
           else find-end-from source (wrapping-add-i64 found 1) end
@@ -291,8 +291,8 @@ find-end-from source at end =
 -- | Locate the first END while retaining the immutable source owner.
 find-end: Bytes -> Nat -> Option Nat
 find-end source at =
-  let end = bytes-len source in
-  if at <= end then find-end-from source (nat-to-i64 at) (nat-to-i64 end)
+  let end = len source in
+  if at <= end then find-end-from source (to-i64 at) (to-i64 end)
   else None
 
 -- | Retain the final raw BEGIN before an END without allocating a result per dash candidate.
@@ -304,7 +304,7 @@ last-begin-from source at end best =
     if 0 <= found && found < end then
       if lt-i64 (wrapping-sub-i64 end found) 11 then best
       else
-        let chosen = if begin-token source (nat-from-i64 found) then found else best in
+        let chosen = if begin-token source (from-i64 found) then found else best in
         last-begin-from source (wrapping-add-i64 found 1) end chosen
     else best
   else best
@@ -312,44 +312,44 @@ last-begin-from source at end best =
 -- | Preserve the final raw BEGIN, including an unanchored candidate, inside checked owner bounds.
 last-begin: Bytes -> Nat -> Nat -> Option Nat -> Option Nat
 last-begin source at end best =
-  if at <= end && end <= bytes-len source then
-    let start = nat-to-i64 at in
-    let limit = nat-to-i64 end in
+  if at <= end && end <= len source then
+    let start = to-i64 at in
+    let limit = to-i64 end in
     let prior = (
       case best of
         None -> wrapping-add-i64 limit 0
-        Some position -> if position <= end then wrapping-add-i64 (nat-to-i64 position) 0 else wrapping-add-i64 limit 0
+        Some position -> if position <= end then wrapping-add-i64 (to-i64 position) 0 else wrapping-add-i64 limit 0
     ) in
     let found = last-begin-from source start limit prior in
-    if 0 <= found && found < limit then Some (nat-from-i64 found) else best
+    if 0 <= found && found < limit then Some (from-i64 found) else best
   else best
 
 -- | Strip only trailing space and tab bytes, preserving all other line bytes exactly.
 trim-line: Bytes -> Nat -> Nat -> Nat
-trim-line source start end = if start < end && end <= bytes-len source then
-  let last = end - 1 in let byte = bytes-get source last in
+trim-line source start end = if start < end && end <= len source then
+  let last = end - 1 in let byte = get source last in
   if byte == 32 || byte == 9 then trim-line source start last else end
   else end
 
 -- | Observe a line's trimmed end and the next offset; a CR is removed only immediately before LF.
 line: Bytes -> Nat -> (Nat, Nat)
-line source at = let lf = find-byte source at (bytes-len source) 10 in
-  if lf < bytes-len source then
-    let end = if lf > at then (if bytes-get source (lf - 1) == 13 then lf - 1 else lf) else lf in
+line source at = let lf = find-byte source at (len source) 10 in
+  if lf < len source then
+    let end = if lf > at then (if get source (lf - 1) == 13 then lf - 1 else lf) else lf in
     (trim-line source at end, lf + 1)
-  else (trim-line source at (bytes-len source), bytes-len source)
+  else (trim-line source at (len source), len source)
 
 -- | Recognize an exact run of delimiter dashes through checked single-byte reads.
 dashes: Bytes -> Nat -> Nat -> Bool
 dashes source at count = if count == 0 then True
-  else if at < bytes-len source then bytes-get source at == 45 && dashes source (at + 1) (count - 1)
+  else if at < len source then get source at == 45 && dashes source (at + 1) (count - 1)
   else False
 
 -- | Compare complete arbitrary byte intervals without converting their metadata to String.
 same-span: Bytes -> Nat -> Nat -> Nat -> Bool
 same-span source first second size = if size == 0 then True
-  else if first < bytes-len source && second < bytes-len source then
-    bytes-get source first == bytes-get source second && same-span source (first + 1) (second + 1) (size - 1)
+  else if first < len source && second < len source then
+    get source first == get source second && same-span source (first + 1) (second + 1) (size - 1)
   else False
 
 -- | Trim leading Unicode whitespace while malformed bytes remain ordinary metadata.
@@ -370,13 +370,13 @@ trim-right source start end = if start < end then
 -- | Copy a field after exact Unicode whitespace trimming, preserving invalid UTF-8 bytes.
 trimmed: Bytes -> Nat -> Nat -> Bytes
 trimmed source start end = let low = trim-left source start end in let high = trim-right source low end in
-  if low <= high then part source low (high - low) else bytes-new 0
+  if low <= high then part source low (high - low) else new 0
 
 -- | Scan remaining bytes after the last complete 16-byte block for a space or tab.
 blank-tail: Bytes -> I64 -> I64 -> I64
 blank-tail source at end =
-  if 0 <= at && at < end && at < bytes-len-i64 source then
-    let b = bytes-get-u8-at source at in
+  if 0 <= at && at < end && at < len-i64 source then
+    let b = get-u8-at source at in
     if eq-u8 b 32 || eq-u8 b 9 then at
     else blank-tail source (wrapping-add-i64 at 1) end
   else end
@@ -384,12 +384,12 @@ blank-tail source at end =
 -- | Find the next space or tab in one linear pass with bounded 16-byte SIMD blocks.
 blank-blocks: Bytes -> I64 -> I64 -> I64 -> I64
 blank-blocks source at end stop-lim =
-  let n = bytes-len-i64 source in
+  let n = len-i64 source in
   if 16 <= n then
-    let nn = nat-from-i64 n in
+    let nn = from-i64 n in
     let lim = nn - 16 in
-    if 0 <= at && at <= stop-lim && at <= wrapping-sub-i64 n 16 && nat-from-i64 at <= lim then
-      let chunk = bytes-load-u128-at source at in
+    if 0 <= at && at <= stop-lim && at <= wrapping-sub-i64 n 16 && from-i64 at <= lim then
+      let chunk = load-u128-at source at in
       let spaces = simd-u8x16-cmpeq chunk (simd-u8x16-splat 32) in
       let tabs = simd-u8x16-cmpeq chunk (simd-u8x16-splat 9) in
       let mask = simd-u8x16-movemask (bit-or-u128 spaces tabs) in
@@ -402,13 +402,13 @@ blank-blocks source at end stop-lim =
 -- | Locate spaces and tabs without repeatedly rescanning the remaining input.
 next-blank: Bytes -> Nat -> Nat -> Nat
 next-blank source start end =
-  if start <= end && end <= bytes-len source then
-    let stop = nat-to-i64 end in
+  if start <= end && end <= len source then
+    let stop = to-i64 end in
     let found = (
-      if 16 <= stop then blank-blocks source (nat-to-i64 start) stop (wrapping-sub-i64 stop 16)
-      else blank-tail source (nat-to-i64 start) stop
+      if 16 <= stop then blank-blocks source (to-i64 start) stop (wrapping-sub-i64 stop 16)
+      else blank-tail source (to-i64 start) stop
     ) in
-    if 0 <= found then nat-from-i64 found else end
+    if 0 <= found then from-i64 found else end
   else end
 
 -- | Compute the exact filtered length using complete nonblank runs.
@@ -425,8 +425,8 @@ filtered-copy: Bytes -> Nat -> Nat -> Bytes -> Nat -> Unit
 filtered-copy source at end out cursor = if at < end then
   let blank = next-blank source at end in
   if at <= blank then let size = blank - at in
-    if cursor + size <= bytes-len out && at + size <= bytes-len source then
-      let copied = bytes-copy-range out source cursor at size in
+    if cursor + size <= len out && at + size <= len source then
+      let copied = copy-range out source cursor at size in
       if blank < end then filtered-copy source (blank + 1) end out (cursor + size) else ()
     else ()
   else ()
@@ -435,7 +435,7 @@ filtered-copy source at end out cursor = if at < end then
 -- | Remove spaces and tabs only; the underlying decoder handles CR and LF independently.
 filtered: Bytes -> Nat -> Nat -> Bytes
 filtered source start end = let size = filtered-size source start end 0 in
-  let out = bytes-new size in let copied = filtered-copy source start end out 0 in out
+  let out = new size in let copied = filtered-copy source start end out 0 in out
 
 -- | Distinguish a decoded result, a recoverable candidate and terminal malformed header recovery.
 data Attempt
@@ -455,11 +455,11 @@ finish-candidate: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> List PemHeader -> 
 finish-candidate source type-start type-size body end trailer headers =
   let has-headers = case headers of Nil -> False; Cons first rest -> True in
   if has-headers && body > end then rejected body trailer
-  else if trailer + type-size + 5 <= bytes-len source then
+  else if trailer + type-size + 5 <= len source then
     if same-span source type-start trailer type-size && dashes source (trailer + type-size) 5 then
       let suffix = trailer + type-size + 5 in case line source suffix of
         (trimmed-end, next) -> if trimmed-end == suffix then
-          let encoded = if body < end then filtered source body end else bytes-new 0 in
+          let encoded = if body < end then filtered source body end else new 0 in
           case base64-decode-bytes base64-standard-encoding encoded of
             Err error -> rejected body trailer
             Ok payload -> Found (OwnedBlock (part source type-start type-size) (canonical-reversed headers) payload) next
@@ -471,7 +471,7 @@ finish-candidate source type-start type-size body end trailer headers =
 #[diverges]
 read-headers: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> List PemHeader -> Attempt
 read-headers source type-start type-size cursor end trailer headers =
-  if cursor >= bytes-len source then Stop
+  if cursor >= len source then Stop
   else case line source cursor of
     (line-end, next) -> let colon = find-byte source cursor line-end 58 in
       if colon < line-end then
@@ -485,8 +485,8 @@ candidate: Bytes -> Nat -> Nat -> Nat -> Attempt
 candidate source window begin end = let trailer = end + 10 in
   if begin > window && begin > 0 then
     let previous = begin - 1 in
-    if previous < bytes-len source then
-      if bytes-get source previous /= 10 then Retry trailer else type-line source begin end trailer
+    if previous < len source then
+      if get source previous /= 10 then Retry trailer else type-line source begin end trailer
     else Retry trailer
   else type-line source begin end trailer
 
@@ -503,7 +503,7 @@ type-line source begin end trailer = let start = begin + 11 in case line source 
 #[diverges]
 decode-from: Bytes -> Nat -> Option (PemBlock, Nat)
 decode-from source window =
-  if window <= bytes-len source then
+  if window <= len source then
     case find-end source (window + 1) of
       None -> None
       Some end -> case last-begin source window end None of
@@ -522,21 +522,21 @@ pem-decode: Bytes -> (Option PemBlock, Bytes)
 pem-decode source = case decode-from source 0 of
   None -> (None, clone source)
   Some pair -> case pair of
-    (block, next) -> if next <= bytes-len source then (Some block, part source next (bytes-len source - next)) else (None, clone source)
+    (block, next) -> if next <= len source then (Some block, part source next (len source - next)) else (None, clone source)
 
 -- | Detect invalid keys before allocating encoded output or invoking an output callback.
 invalid-header: List PemHeader -> Nat -> Option Nat
 invalid-header headers index = case headers of
   Nil -> None
   Cons header rest -> case header of
-    OwnedHeader key value -> if find-byte key 0 (bytes-len key) 58 < bytes-len key then Some index else invalid-header rest (index + 1)
+    OwnedHeader key value -> if find-byte key 0 (len key) 58 < len key then Some index else invalid-header rest (index + 1)
 
 -- | Recognize the exact case-sensitive priority header with a checked nine-byte owner bound.
 proc-type: PemHeader -> Bool
 proc-type header = case header of
   OwnedHeader key value ->
-    if bytes-len key == 9 then
-      eq-u64 (bytes-load-le64 key 0) 0x7079542D636F7250 && eq-u8 (bytes-get-u8 key 8) 101
+    if len key == 9 then
+      eq-u64 (load-le64 key 0) 0x7079542D636F7250 && eq-u8 (get-u8 key 8) 101
     else False
 
 -- | Select the priority header without exposing its privately owned key/value storage.
@@ -551,16 +551,16 @@ headers-size headers = headers-size-from headers 0
 headers-size-from: List PemHeader -> Nat -> Nat
 headers-size-from headers size = case headers of
   Nil -> size
-  Cons header rest -> case header of OwnedHeader key value -> headers-size-from rest (size + bytes-len key + bytes-len value + 3)
+  Cons header rest -> case header of OwnedHeader key value -> headers-size-from rest (size + len key + len value + 3)
 
 -- | Copy one exact source into a checked destination interval.
 put: Bytes -> Nat -> Bytes -> Nat
-put out at source = let size = bytes-len source in
-  if at + size <= bytes-len out then let copied = bytes-copy-range out source at 0 size in at + size else at
+put out at source = let size = len source in
+  if at + size <= len out then let copied = copy-range out source at 0 size in at + size else at
 
 -- | Write one checked delimiter byte and advance its output cursor.
 byte: Bytes -> Nat -> Nat -> Nat
-byte out at value = if at < bytes-len out && value <= 255 then let written = bytes-set out at value in at + 1 else at
+byte out at value = if at < len out && value <= 255 then let written = set out at value in at + 1 else at
 
 -- | Write one complete immutable header through checked byte copies.
 put-header: Bytes -> Nat -> PemHeader -> Nat
@@ -584,15 +584,15 @@ put-headers out at headers = case headers of
 -- | Count encoded body bytes including exactly one LF per complete or final partial 64-column line.
 body-size: Nat -> Nat
 body-size size = let encoded = base64-encoded-length base64-standard-encoding size in
-  encoded + nat-div (encoded + 63) 64
+  encoded + div (encoded + 63) 64
 
 -- | Copy complete encoded lines through checked bulk writes, retaining only a bounded batch.
 #[diverges]
 put-lines: Bytes -> Nat -> Bytes -> Nat -> Nat
-put-lines encoded at out cursor = if at < bytes-len encoded then
-  let remaining = bytes-len encoded - at in let count = if remaining < 64 then remaining else 64 in
-  if at + count <= bytes-len encoded && cursor + count <= bytes-len out then
-    let copied = bytes-copy-range out encoded cursor at count in
+put-lines encoded at out cursor = if at < len encoded then
+  let remaining = len encoded - at in let count = if remaining < 64 then remaining else 64 in
+  if at + count <= len encoded && cursor + count <= len out then
+    let copied = copy-range out encoded cursor at count in
     let next = byte out (cursor + count) 10 in put-lines encoded (at + count) out next
   else cursor
   else cursor
@@ -600,8 +600,8 @@ put-lines encoded at out cursor = if at < bytes-len encoded then
 -- | Encode bounded payload batches while preserving canonical 64-column output lines.
 #[diverges]
 put-body: Bytes -> Nat -> Bytes -> Nat -> Nat
-put-body source at out cursor = if at < bytes-len source then
-  let remaining = bytes-len source - at in let size = if remaining < 768 then remaining else 768 in
+put-body source at out cursor = if at < len source then
+  let remaining = len source - at in let size = if remaining < 768 then remaining else 768 in
   let chunk = part source at size in let encoded = base64-encode-bytes base64-standard-encoding chunk in
   let next = put-lines encoded 0 out cursor in put-body source (at + size) out next
   else cursor
@@ -615,12 +615,12 @@ pem-encode-bytes block = case block of
     Some index -> Err (PemInvalidHeaderKey index)
     None ->
       let metadata = headers-size headers + (case headers of Nil -> 0; Cons first rest -> 1) in
-      let size = 32 + bytes-len label * 2 + metadata + body-size (bytes-len payload) in
-      let out = bytes-new size in let a = put out 0 (string-to-bytes "-----BEGIN ") in
-      let b = put out a label in let c = put out b (string-to-bytes "-----\n") in
+      let size = 32 + len label * 2 + metadata + body-size (len payload) in
+      let out = new size in let a = put out 0 (to-bytes "-----BEGIN ") in
+      let b = put out a label in let c = put out b (to-bytes "-----\n") in
       let d = put-headers out c headers in let e = put-body payload 0 out d in
-      let f = put out e (string-to-bytes "-----END ") in let g = put out f label in
-      let h = put out g (string-to-bytes "-----\n") in Ok out
+      let f = put out e (to-bytes "-----END ") in let g = put out f label in
+      let h = put out g (to-bytes "-----\n") in Ok out
 
 -- | Completely offer a fresh encoded chunk, retaining the advanced sink on every outcome.
 send: ByteWriter -> Bytes -> [IO] (Result PemError Unit, ByteWriter)
@@ -631,7 +631,7 @@ send sink output = case stream-write-all sink output of
 -- | Encode one immutable header into fresh callback-visible storage.
 header-bytes: PemHeader -> Bytes
 header-bytes header = case header of
-  OwnedHeader key value -> let out = bytes-new (bytes-len key + bytes-len value + 3) in
+  OwnedHeader key value -> let out = new (len key + len value + 3) in
     let end = put-header out 0 header in out
 
 -- | Write sorted ordinary metadata after any separately emitted priority header.
@@ -657,15 +657,15 @@ write-headers sink headers = case headers of
 write-header-tail: ByteWriter -> List PemHeader -> [IO] (Result PemError Unit, ByteWriter)
 write-header-tail sink headers = case write-ordinary sink headers of
   (Err error, next) -> (Err error, next)
-  (Ok unit, next) -> send next (string-to-bytes "\n")
+  (Ok unit, next) -> send next (to-bytes "\n")
 
 -- | Stream encoded payload in bounded 64-column chunks without exposing private block storage.
 #[diverges]
 write-body: ByteWriter -> Bytes -> Nat -> [IO] (Result PemError Unit, ByteWriter)
-write-body sink source at = if at < bytes-len source then
-  let remaining = bytes-len source - at in let size = if remaining < 768 then remaining else 768 in
+write-body sink source at = if at < len source then
+  let remaining = len source - at in let size = if remaining < 768 then remaining else 768 in
   let input = part source at size in let encoded = base64-encode-bytes base64-standard-encoding input in
-  let count = bytes-len encoded in let line = bytes-new (count + nat-div (count + 63) 64) in
+  let count = len encoded in let line = new (count + div (count + 63) 64) in
   let after = put-lines encoded 0 line 0 in case send sink line of
     (Err error, next) -> (Err error, next)
     (Ok unit, next) -> write-body next source (at + size)
@@ -673,8 +673,8 @@ write-body sink source at = if at < bytes-len source then
 
 -- | Form a complete boundary line in fresh storage, keeping all labels byte-preserving.
 boundary: Bytes -> Bytes -> Bytes
-boundary prefix label = let out = bytes-new (bytes-len prefix + bytes-len label + 6) in
-  let a = put out 0 prefix in let b = put out a label in let c = put out b (string-to-bytes "-----\n") in out
+boundary prefix label = let out = new (len prefix + len label + 6) in
+  let a = put out 0 prefix in let b = put out a label in let c = put out b (to-bytes "-----\n") in out
 
 -- | Write an envelope with bounded payload storage and explicit continuation ownership.
 -- Validate all keys before any callback. Positive short writes are retried; zero progress,
@@ -684,10 +684,10 @@ pem-write: ByteWriter -> PemBlock -> [IO] (Result PemError Unit, ByteWriter)
 pem-write sink block = case block of
   OwnedBlock label headers payload -> case invalid-header headers 0 of
     Some index -> (Err (PemInvalidHeaderKey index), sink)
-    None -> case send sink (boundary (string-to-bytes "-----BEGIN ") label) of
+    None -> case send sink (boundary (to-bytes "-----BEGIN ") label) of
       (Err error, next) -> (Err error, next)
       (Ok unit, next) -> case write-headers next headers of
         (Err error, after) -> (Err error, after)
         (Ok ignored, after) -> case write-body after payload 0 of
           (Err error, final) -> (Err error, final)
-          (Ok ignored, final) -> send final (boundary (string-to-bytes "-----END ") label)
+          (Ok ignored, final) -> send final (boundary (to-bytes "-----END ") label)

@@ -650,13 +650,13 @@ core-mesh-slice-send sl dst msg =
           let mask = wrapping-sub-i64 sl.slice-mesh-cap 1
           let head-addr = wrapping-add-i64 base spsc-off-head
           let ctail-addr = wrapping-add-i64 base spsc-off-cached-tail
-          head <- atomic-load-relaxed-i64 head-addr
+          head <- load-relaxed-i64 head-addr
           ctail <- raw-load-i64 ctail-addr
           let used0 = wrapping-sub-i64 head ctail
           used <- case lt-i64 used0 sl.slice-mesh-cap of
             True -> used0
             False -> do
-              fresh <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-tail)
+              fresh <- load-acquire-i64 (wrapping-add-i64 base spsc-off-tail)
               _ <- raw-store-i64 ctail-addr fresh
               wrapping-sub-i64 head fresh
           case ge-i64 used sl.slice-mesh-cap of
@@ -664,7 +664,7 @@ core-mesh-slice-send sl dst msg =
             False -> do
               let slot = slice-slot-addr base mask head
               _ <- rt-store-msg slot msg
-              _ <- atomic-store-release-i64 head-addr (wrapping-add-i64 head 1)
+              _ <- store-release-i64 head-addr (wrapping-add-i64 head 1)
               rt-true
 
 -- | Non-blocking lock-free receive on this worker's `CoreMeshSlice` from
@@ -686,12 +686,12 @@ core-mesh-slice-recv-unboxed sl src =
           let mask = wrapping-sub-i64 sl.slice-mesh-cap 1
           let tail-addr = wrapping-add-i64 base spsc-off-tail
           let chead-addr = wrapping-add-i64 base spsc-off-cached-head
-          tail <- atomic-load-relaxed-i64 tail-addr
+          tail <- load-relaxed-i64 tail-addr
           chead <- raw-load-i64 chead-addr
           avail <- case lt-i64 tail chead of
             True -> chead
             False -> do
-              fresh <- atomic-load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
+              fresh <- load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
               _ <- raw-store-i64 chead-addr fresh
               fresh
           case ge-i64 tail avail of
@@ -706,7 +706,7 @@ core-mesh-slice-recv-unboxed sl src =
               w3 <- raw-load-u64 (wrapping-add-i64 slot 40)
               w4 <- raw-load-u64 (wrapping-add-i64 slot 48)
               w5 <- raw-load-u64 (wrapping-add-i64 slot 56)
-              _ <- atomic-store-release-i64 tail-addr (wrapping-add-i64 tail 1)
+              _ <- store-release-i64 tail-addr (wrapping-add-i64 tail 1)
               PopEnvelope 1 (wrapping-u64-to-u32 hdr) (wrapping-u64-to-u16 (wrapping-shr-u64 hdr 32)) (wrapping-u64-to-u16 (wrapping-shr-u64 hdr 48)) seq w0 w1 w2 w3 w4 w5
 
 -- | Unboxed POD telemetry snapshot for one share-nothing worker.
@@ -1068,7 +1068,7 @@ worker-is-shutdown-requested ws = do
     True -> rt-true
     False -> do
       caddr <- raw-load-i64 (wrapping-add-i64 ws.ws-slab off-ctrl-shut-addr)
-      if eq-i64 caddr 0 then rt-false else ne-i64 (atomic-load-acquire-i64 caddr) 0
+      if eq-i64 caddr 0 then rt-false else ne-i64 (load-acquire-i64 caddr) 0
 
 -- | Return `True` once this worker has entered its graceful drain countdown.
 #[inline(always)]
@@ -1582,7 +1582,7 @@ init-boot-slots ctrl i count =
       _ <- raw-store-u64 (wrapping-add-i64 slot slot-off-core) (u32-to-u64 i)
       _ <- raw-store-i64 (wrapping-add-i64 slot slot-off-handle) 0
       _ <- raw-store-i64 (wrapping-add-i64 slot slot-off-result) 0
-      _ <- atomic-store-relaxed-i64 (wrapping-add-i64 slot slot-off-ready) 0
+      _ <- store-relaxed-i64 (wrapping-add-i64 slot slot-off-ready) 0
       init-boot-slots ctrl (wrapping-add-u32 i 1) count
 
 -- | Join worker threads `0..limit` during normal shutdown or spawn-failure cleanup.
@@ -1614,7 +1614,7 @@ spawn-workers-loop ctrl entry-closure i count =
       h <- engine-spawn-pinned (core-id (wrapping-u32-to-u16 i)) entry-closure slot
       case le-i64 h 0 of
         True -> do
-          _ <- atomic-store-release-i64 (wrapping-add-i64 ctrl ctrl-off-shutdown) 1
+          _ <- store-release-i64 (wrapping-add-i64 ctrl ctrl-off-shutdown) 1
           _ <- join-workers-loop ctrl 0 i 0
           False
         False -> do
@@ -1644,9 +1644,9 @@ runtime-spawn-workers cfg worker-entry-closure =
               None
             False -> do
               let ctrl = wrapping-u64-to-i64 ctrl-u
-              _ <- atomic-store-relaxed-i64 (wrapping-add-i64 ctrl ctrl-off-shutdown) 0
-              _ <- atomic-store-relaxed-i64 (wrapping-add-i64 ctrl ctrl-off-ready) 0
-              _ <- atomic-store-relaxed-i64 (wrapping-add-i64 ctrl ctrl-off-done) 0
+              _ <- store-relaxed-i64 (wrapping-add-i64 ctrl ctrl-off-shutdown) 0
+              _ <- store-relaxed-i64 (wrapping-add-i64 ctrl ctrl-off-ready) 0
+              _ <- store-relaxed-i64 (wrapping-add-i64 ctrl ctrl-off-done) 0
               _ <- raw-store-u32 (wrapping-add-i64 ctrl ctrl-off-wcount) wc
               _ <- raw-store-u32 (wrapping-add-i64 ctrl ctrl-off-dead) 0
               _ <- raw-store-i64 (wrapping-add-i64 ctrl ctrl-off-mesh-base) mesh.mesh-base
@@ -1664,7 +1664,7 @@ runtime-spawn-workers cfg worker-entry-closure =
               _ <- raw-store-u64 (wrapping-add-i64 ctrl ctrl-off-wait-ns) cfg.cfg-wait-timeout-ns
               _ <- raw-store-i64 (wrapping-add-i64 ctrl ctrl-off-user-ctx) cfg.cfg-user-ctx
               _ <- init-boot-slots ctrl 0 wc
-              _ <- atomic-fence-release
+              _ <- fence-release
               case spawn-workers-loop ctrl worker-entry-closure 0 wc of
                 True -> Some (RuntimeHandle ctrl ctrl-bytes wc mesh)
                 False -> do
@@ -1679,7 +1679,7 @@ runtime-spawn-workers cfg worker-entry-closure =
 runtime-request-shutdown: RuntimeHandle -> [MVar] Unit
 runtime-request-shutdown rt =
   if eq-i64 rt.rt-ctrl-addr 0 then ()
-  else atomic-store-release-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-shutdown) 1
+  else store-release-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-shutdown) 1
 
 -- | Return `True` if shutdown has been requested on `rt`.
 #[inline(always)]
@@ -1687,7 +1687,7 @@ runtime-request-shutdown rt =
 runtime-is-shutdown: RuntimeHandle -> [MVar] Bool
 runtime-is-shutdown rt =
   if eq-i64 rt.rt-ctrl-addr 0 then rt-true
-  else ne-i64 (atomic-load-acquire-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-shutdown)) 0
+  else ne-i64 (load-acquire-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-shutdown)) 0
 
 -- | Return the number of workers that have completed initialization and
 -- called `runtime-boot-mark-ready`.
@@ -1696,7 +1696,7 @@ runtime-is-shutdown rt =
 runtime-ready-count: RuntimeHandle -> [MVar] U32
 runtime-ready-count rt =
   if eq-i64 rt.rt-ctrl-addr 0 then 0
-  else wrapping-i64-to-u32 (atomic-load-acquire-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-ready))
+  else wrapping-i64-to-u32 (load-acquire-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-ready))
 
 -- | Return the number of workers that have finished draining and called
 -- `runtime-boot-publish-and-done`.
@@ -1705,7 +1705,7 @@ runtime-ready-count rt =
 runtime-done-count: RuntimeHandle -> [MVar] U32
 runtime-done-count rt =
   if eq-i64 rt.rt-ctrl-addr 0 then 0
-  else wrapping-i64-to-u32 (atomic-load-acquire-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-done))
+  else wrapping-i64-to-u32 (load-acquire-i64 (wrapping-add-i64 rt.rt-ctrl-addr ctrl-off-done))
 
 -- | Spin-wait helper for `runtime-wait-all-ready`.
 wait-ready-loop: RuntimeHandle -> U64 -> [MVar] Bool
@@ -1841,7 +1841,7 @@ runtime-boot-init slot-addr start-now-ms =
   case eq-i64 slot-addr 0 of
     True -> None
     False -> do
-      _ <- atomic-fence-acquire
+      _ <- fence-acquire
       ctrl <- raw-load-i64 (wrapping-add-i64 slot-addr slot-off-ctrl)
       case eq-i64 ctrl 0 of
         True -> None
@@ -1876,11 +1876,11 @@ runtime-boot-mark-ready slot-addr =
     True -> ()
     False -> do
       ctrl <- raw-load-i64 (wrapping-add-i64 slot-addr slot-off-ctrl)
-      _ <- atomic-store-release-i64 (wrapping-add-i64 slot-addr slot-off-ready) 1
+      _ <- store-release-i64 (wrapping-add-i64 slot-addr slot-off-ready) 1
       case eq-i64 ctrl 0 of
         True -> ()
         False -> do
-          _ <- atomic-fetch-add-acqrel-i64 (wrapping-add-i64 ctrl ctrl-off-ready) 1
+          _ <- fetch-add-acqrel-i64 (wrapping-add-i64 ctrl ctrl-off-ready) 1
           ()
 
 -- | Publish this worker's final `WorkerMetrics`, allocation telemetry, and
@@ -1908,5 +1908,5 @@ runtime-boot-publish-and-done slot-addr ws allocs atomic-rcs user-out =
       case eq-i64 ctrl 0 of
         True -> ()
         False -> do
-          _ <- atomic-fetch-add-acqrel-i64 (wrapping-add-i64 ctrl ctrl-off-done) 1
+          _ <- fetch-add-acqrel-i64 (wrapping-add-i64 ctrl ctrl-off-done) 1
           ()

@@ -2,20 +2,22 @@
 -- and project-local Godot script source loading matching `seed/src/cxx.rs` and
 -- `seed/src/cxx/script.rs`.
 
+import data/list as list
+import data/char as char
 import algebra/semigroup ((<>))
 import cinch/ast (Decl, DForeign, DFun, DSig, Module, Program, module-decls)
 import cinch/document (Json, JArr, JBool, JFloat, JNull, JNum, JObj, JObjEnd, JStr, parse-json)
 import cinch/parse (parse-program-with-index)
 import data/bool (not)
-import data/char (char-code, is-ascii-alpha, is-ascii-alpha-numeric, is-ascii-digit, is-ascii-lower, is-ascii-upper)
+import data/char (code, is-ascii-alpha, is-ascii-alpha-numeric, is-ascii-digit, is-ascii-lower, is-ascii-upper)
 import data/hash-map (hash-map-empty)
 import data/list (List, all, any, elem, filter, foldl, map, reverse)
 import data/option (Option, None, Some)
 import data/path (path-dirname, path-from-string, path-join, path-to-string)
-import data/string (pack, string-from-bytes, string-to-bytes, unpack)
+import data/string (pack, from-bytes, to-bytes, unpack)
 import effect/fs (fs-read)
 import text/parse (Failed, Parsed)
-import text/scan (string-contains, string-ends-with, string-join, string-split-on, string-starts-with)
+import text/scan (string-contains, string-ends-with, join, string-split-on, string-starts-with)
 
 export DirectImport (..), CxxFunction (..), CxxClass (..)
 export ExportFunction (..), ExportMethod (..), ExportField (..), ExportHook (..), ExportSignal (..), ExportClass (..), GodotSpec (..)
@@ -232,12 +234,12 @@ map-result f xs = case xs of
 -- ------------------------------------------------------- name / type helpers
 
 file-stem-of: String -> String
-file-stem-of mod-path = string-join "_" (string-split-on "/" mod-path)
+file-stem-of mod-path = join "_" (string-split-on "/" mod-path)
 
 symbol-stem-of: String -> String
 symbol-stem-of mod-path =
-  let joined = string-join "_" (string-split-on "/" mod-path)
-  in string-join "_" (string-split-on "-" joined)
+  let joined = join "_" (string-split-on "/" mod-path)
+  in join "_" (string-split-on "-" joined)
 
 capitalize-word: String -> String
 capitalize-word w = case unpack w of
@@ -265,8 +267,8 @@ concat-strs xss = case xss of
 heap-name: String -> String -> String
 heap-name mod-path cls =
   let segs = string-split-on "/" mod-path
-      words = concat-strs (map (\s -> string-split-on "-" s) segs)
-      pascal = string-join "" (map capitalize-word words)
+      words = concat-strs (list/map (\s -> string-split-on "-" s) segs)
+      pascal = join "" (list/map capitalize-word words)
   in pascal <> cls <> "Heap"
 
 cpp-scalar: String -> Result String String
@@ -336,7 +338,7 @@ is-mod-seg seg = case unpack seg of
   [] -> False
 
 has-control-char: String -> Bool
-has-control-char s = any (\c -> char-code c < 32 || char-code c == 127) (unpack s)
+has-control-char s = any (\c -> char/code c < 32 || char/code c == 127) (unpack s)
 
 has-bad-header-char: String -> Bool
 has-bad-header-char s =
@@ -346,10 +348,10 @@ fn-type-str: List String -> String -> List String -> String
 fn-type-str params result effs =
   let prefix = case params of
         [] -> ""
-        _ -> string-join " -> " params <> " -> "
+        _ -> join " -> " params <> " -> "
       eff-part = case effs of
         [] -> ""
-        _ -> "[" <> string-join ", " effs <> "] "
+        _ -> "[" <> join ", " effs <> "] "
   in prefix <> eff-part <> result
 
 hex-digit: Nat -> Char
@@ -359,7 +361,7 @@ hex-digit n = case n of
 
 escape-json-char: Char -> List Char
 escape-json-char c =
-  let code = char-code c in
+  let code = char/code c in
   if code == 34 then ['\\', '"']
   else if code == 92 then ['\\', '\\']
   else if code == 10 then ['\\', 'n']
@@ -372,7 +374,7 @@ escape-json-char c =
   else [c]
 
 json-escape-string: String -> String
-json-escape-string s = "\"" <> pack (concat-char-lists (map escape-json-char (unpack s))) <> "\""
+json-escape-string s = "\"" <> pack (concat-char-lists (list/map escape-json-char (unpack s))) <> "\""
 
 concat-char-lists: List (List Char) -> List Char
 concat-char-lists xss = case xss of
@@ -389,7 +391,7 @@ validate-direct-declaration name sym sig =
   else
     let qsym = json-escape-string sym
         decl = "foreign import ccall " <> qsym <> " " <> name <> ": " <> sig <> "\n"
-    in case parse-program-with-index "<direct>" (string-to-bytes decl) hash-map-empty of
+    in case parse-program-with-index "<direct>" (to-bytes decl) hash-map-empty of
       Failed _ -> Err "C++ bindings: a direct import signature must contain exactly one foreign declaration"
       Parsed _ (_ : _) -> Err "C++ bindings: a direct import signature must contain exactly one foreign declaration"
       Parsed prog [] -> case prog.modules of
@@ -685,7 +687,7 @@ load-class-scripts root gd cls seen srcs loaded = case cls of
           let full = path-to-string (path-join (path-from-string root) (path-from-string rel))
           in case fs-read (path-from-string full) of
             Err _ -> Err ("C++ bindings: " <> rel <> ": cannot read script source")
-            Ok bs -> case string-from-bytes bs of
+            Ok bs -> case from-bytes bs of
               None -> Err ("C++ bindings: " <> rel <> ": invalid UTF-8")
               Some txt ->
                 let next-srcs = if elem rel srcs then srcs else srcs <> [rel]
@@ -700,7 +702,7 @@ load-remaining-godot-sources root srcs loaded = case srcs of
       let full = path-to-string (path-join (path-from-string root) (path-from-string rel))
       in case fs-read (path-from-string full) of
         Err _ -> Err ("C++ bindings: " <> rel <> ": cannot read source")
-        Ok bs -> case string-from-bytes bs of
+        Ok bs -> case from-bytes bs of
           None -> Err ("C++ bindings: " <> rel <> ": invalid UTF-8")
           Some txt -> load-remaining-godot-sources root rest (loaded <> [(rel, txt)])
 
