@@ -16,7 +16,7 @@
 -- bytes at compile time, and the key pair `Eq`/`Hash` (a byte slice is
 -- a plausible key: a compiler's names arrive as the lexer's bytes).
 
-import prim/machine (u8-to-i64, u8-to-u64, u32-to-u64, wrapping-add-i64, wrapping-sub-i64, eq-i64, ne-i64, lt-i64, le-i64, wrapping-i64-to-u8, wrapping-i64-to-u64, wrapping-u64-to-i64, mask-i64, bit-xor-u64, bit-or-u64, wrapping-shl-u64, ge-i64, gt-i64, eq-u8, eq-u32, eq-u64, u32-to-i64, trailing-zeros-u32, bit-and-u32, wrapping-sub-u32)
+import prim/machine (u8-to-i64, u8-to-u64, u32-to-u64, wrapping-add-i64, wrapping-sub-i64, eq-i64, ne-i64, lt-i64, le-i64, wrapping-i64-to-u8, wrapping-i64-to-u64, wrapping-u64-to-i64, mask-i64, bit-xor-u64, bit-or-u64, wrapping-shl-u64, ge-i64, gt-i64, eq-u8, eq-u32, eq-u64, u32-to-i64, trailing-zeros-u32, bit-and-u32, wrapping-sub-u32, wrapping-shl-u32, wrapping-i64-to-u32)
 import prim/wide (bit-and-u128, simd-u8x16-splat, simd-u8x16-cmpeq, simd-u8x16-movemask)
 import algebra/arithmetic
 import data/hash
@@ -501,7 +501,20 @@ mula-loop16 hay lim16-n lim16 i simd-end max-pos needle last-off mid-len first l
       mula-loop16 hay lim16-n lim16 (wrapping-add-i64 i 16) simd-end max-pos needle last-off mid-len first last
     else
       mula-verify-hit hay lim16-n lim16 i simd-end max-pos needle last-off mid-len first last eq
-  else mula-tail hay i max-pos needle last-off mid-len first last
+  else if simd-end < i && i <= max-pos && 0 <= simd-end && simd-end <= lim16 then
+    -- Overlap the last complete window and mask out the positions already
+    -- checked. The second load ends at the physical end of the haystack.
+    -- https://github.com/BurntSushi/memchr/blob/5fdb40c054e1fff359a2f7bdf7f87a13b34b465d/src/arch/generic/memchr.rs#L64-L73
+    let
+      c0 = bytes-load-u128-at hay simd-end
+      c1 = bytes-load-u128-at hay lim16
+      eq = bit-and-u128 (simd-u8x16-cmpeq c0 (simd-u8x16-splat first)) (simd-u8x16-cmpeq c1 (simd-u8x16-splat last))
+    in if equal-block eq 0 then -1
+    else
+      -- i is within the final 15 lanes, so the mask shift is in 1..15.
+      let fresh = wrapping-shl-u32 65535 (wrapping-i64-to-u32 (wrapping-sub-i64 i simd-end)) in
+      mula-check-mask hay simd-end (bit-and-u32 (simd-u8x16-movemask eq) fresh) needle mid-len
+  else -1
 
 #[inline(never)]
 mula-verify-hit: (lim16-n + 16 <= bytes-len hay) => (hay: Bytes) -> (lim16-n: Nat) -> (lim16: { r: I64 | r == lim16-n }) -> I64 -> I64 -> I64 -> Bytes -> I64 -> I64 -> U8 -> U8 -> U128 -> I64
