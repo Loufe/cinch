@@ -33,7 +33,8 @@ import cinch/runtime-ir/foreign (move-cpr-inputs, move-call-inputs, move-result-
 import cinch/runtime-ir/alloc (allocate-typed, bundled-let, closure-with, demand-worker, emit-memcmp-eq, fuse-scoped-arity, fuse-scoped-call, match-fields-for, request-demand, simple-word-let, specialize-local, register-site)
 import cinch/runtime-ir/ev (subst-given-term, ev-let-yielding)
 import cinch/runtime-ir/prim (allocate-constructor-fields)
-import cinch/runtime-ir/match (CaseInput, WordInput, input-roots, match-input, tuple-input, reset-reuse-arm, FieldMove, branch, emit-reset-reuse, evaluate-move, late-case, match-alternative, match-alternative-with-tag, match-clause, match-clause-info, move-field, worker-result)
+import cinch/runtime-ir/match (CaseInput, WordInput, case-dtree-roots, input-roots, match-input, tuple-input, reset-reuse-arm, FieldMove, branch, emit-reset-reuse, evaluate-move, late-case, match-alternative, match-alternative-with-tag, match-clause, match-clause-info, move-field, worker-result)
+import cinch/runtime-ir/decision-tree (dtree-compile-clauses, dtree-compile-tail)
 import cinch/runtime-ir/expr (evidences, expr-hooks, expression, expressions)
 
 export constructor-worker, cpr-worker, cpr-ww-worker, csr-worker, ev-worker, global-tail-clauses, lambda-worker, proof-worker-stages-named, self-loop-return, source-tail-clauses, tail-borrow-operands, tail-result, trmc-loop-worker-borrowed, worker, worker-clauses, worker-clauses-arena, worker-clauses-sret, ww-worker
@@ -1549,9 +1550,12 @@ tail-rows-inner definitions locals roots context w failed ty value drop-scrut al
               Some (items, def-opt) | list-length items >= 3 -> tail-string-switch definitions locals roots context one ty value drop-scrut base items def-opt
               other -> tail-chain definitions locals roots context one ty value drop-scrut alternatives)
           else
-            (case collect-tag-groups one alternatives [] of
-              Some (groups, def-opt) | list-length groups >= 3 -> tail-grouped-switch definitions locals roots context one ty value drop-scrut base groups def-opt
-              other -> tail-chain definitions locals roots context one ty value drop-scrut alternatives)
+            (case try-tail-dtree definitions locals roots context one (WordInput None ty value drop-scrut) alternatives of
+              Some compiled -> compiled
+              None ->
+                case collect-tag-groups one alternatives [] of
+                  Some (groups, def-opt) | list-length groups >= 3 -> tail-grouped-switch definitions locals roots context one ty value drop-scrut base groups def-opt
+                  other -> tail-chain definitions locals roots context one ty value drop-scrut alternatives)
 -- The tail case dispatches once too: an arm returns from its own block, so
 -- an unmatched tag reaches the default arm, or no continuation at all.
 tail-switch: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> Bool -> String -> String -> CoreTerm -> Writer
@@ -1599,15 +1603,35 @@ tail-switch-word definitions locals roots context w ty value drop-scrut base mis
   let owned = if drop-scrut then (Discard ty value) : roots else roots in
   tail-switch-arms definitions locals roots context
     (tail-result definitions locals owned context (line w (cat [base, ".", nat-to-string index, ":"])) missed body) ty value drop-scrut base missed rest (index + 1) False
+try-tail-dtree: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> CaseInput -> CoreTerm -> Option Writer
+try-tail-dtree definitions locals roots context w input alternatives =
+  case case-dtree-roots input alternatives of
+    None -> None
+    Some (hoisted-tag, dt-roots) ->
+      let owned = input-roots input roots
+          eval-tail = \arm-ls w0 fail-lbl body ->
+            tail-result definitions arm-ls owned context w0 fail-lbl body
+      in dtree-compile-tail eval-tail locals w hoisted-tag dt-roots locals alternatives
+
 tail-chain: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> CoreTerm -> Writer
 tail-chain definitions locals roots context w ty value drop-scrut alternatives =
-  let (ready-w, hoisted) =
-        if count-boxed-ctor-arms w alternatives >= 2 then
-          (case constructor-tag-for w ty value of (loaded, tag) -> (loaded, Some tag))
-        else (w, None) in
-  tail-chain-input (WordInput hoisted ty value drop-scrut) definitions locals roots context ready-w alternatives
+  case try-tail-dtree definitions locals roots context w (WordInput None ty value drop-scrut) alternatives of
+    Some compiled -> compiled
+    None ->
+      let (ready-w, hoisted) =
+            if count-boxed-ctor-arms w alternatives >= 2 then
+              (case constructor-tag-for w ty value of (loaded, tag) -> (loaded, Some tag))
+            else (w, None) in
+      tail-chain-input-linear (WordInput hoisted ty value drop-scrut) definitions locals roots context ready-w alternatives
+
 tail-chain-input: CaseInput -> List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> CoreTerm -> Writer
-tail-chain-input input definitions locals roots context w alternatives = case alternatives of
+tail-chain-input input definitions locals roots context w alternatives =
+  case try-tail-dtree definitions locals roots context w input alternatives of
+    Some compiled -> compiled
+    None -> tail-chain-input-linear input definitions locals roots context w alternatives
+
+tail-chain-input-linear: CaseInput -> List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> CoreTerm -> Writer
+tail-chain-input-linear input definitions locals roots context w alternatives = case alternatives of
   CAlternativesEnd end -> line w "  unreachable"
   CAlternative sp pattern body rest ->
     let (one, failed) = fresh w "nexttailalt" in
@@ -1615,20 +1639,28 @@ tail-chain-input input definitions locals roots context w alternatives = case al
       (matched, bindings, rebuilt) ->
         let owned = input-roots input roots
             done = tail-result definitions (bindings <> locals) owned context matched failed rebuilt
-        in tail-chain-input input definitions locals roots context (line-label done failed) rest
+        in tail-chain-input-linear input definitions locals roots context (line-label done failed) rest
   other -> line (refuse w (Span 0 0 1 1) "malformed case alternative spine") "  unreachable"
 
 -- The back edge stores all evaluated arguments after releasing the old
 -- frame's roots. Entry allocas are promotable to SSA loop phis by LLVM.
 global-tail-clauses: List CoreDefinition -> List Local -> List Local -> Nat -> TailContext -> List CoreClause -> Writer -> Writer
-global-tail-clauses definitions prefix roots offset context clauses w = case clauses of
+global-tail-clauses definitions prefix roots offset context clauses w =
+  let eval-tail = \arm-ls w0 fail-lbl body ->
+        tail-result definitions arm-ls roots context w0 fail-lbl body
+  in case dtree-compile-clauses eval-tail prefix w offset clauses of
+    Some compiled -> compiled
+    None -> global-tail-clauses-linear definitions prefix roots offset context clauses w
+
+global-tail-clauses-linear: List CoreDefinition -> List Local -> List Local -> Nat -> TailContext -> List CoreClause -> Writer -> Writer
+global-tail-clauses-linear definitions prefix roots offset context clauses w = case clauses of
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
     let (one, failed) = fresh w "nexttaileq" in
     case match-clause patterns body prefix offset failed one of
       (matched, bindings, rebuilt) ->
         let returned = tail-result definitions (bindings <> prefix) roots context matched failed rebuilt in
-        global-tail-clauses definitions prefix roots offset context rest (line-label returned failed)
+        global-tail-clauses-linear definitions prefix roots offset context rest (line-label returned failed)
 global-tail-worker: List CoreDefinition -> CoreDefinition -> List Nat -> List Local -> List Local -> Writer -> Nat -> Nat -> Nat -> Writer
 global-tail-worker definitions d classes prefix roots w group width arity =
   let offset = list-length (runtime-givens w d) in
