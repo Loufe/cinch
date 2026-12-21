@@ -43,7 +43,21 @@ worker-clauses: List CoreDefinition -> List Local -> List Local -> Nat -> List C
 worker-clauses definitions prefix roots offset clauses w =
   worker-clauses-arena definitions prefix roots offset None clauses w
 worker-clauses-arena: List CoreDefinition -> List Local -> List Local -> Nat -> Option String -> List CoreClause -> Writer -> Writer
-worker-clauses-arena definitions prefix roots offset arena-handle clauses w = case clauses of
+worker-clauses-arena definitions prefix roots offset arena-handle clauses w =
+  let eval-clause = \arm-ls w0 fail-lbl body ->
+        let ret-llvm = value-llvm (w0.context) (core-type body)
+            body-locals = (EvFunction ret-llvm (ev-root-pairs roots)) : arm-ls
+        in case (worker-result (expr-hooks ())) definitions body-locals roots w0 fail-lbl body of
+          (done, result) ->
+            let exited = (case arena-handle of
+                  Some h -> insn3 done "  call i64 @cinch_arena_exit_phase(i64 " h ")"
+                  None -> done)
+            in insn4 exited "  ret " (value-llvm (exited.context) (core-type body)) " " result
+  in case dtree-compile-clauses eval-clause prefix w offset clauses of
+    Some compiled -> compiled
+    None -> worker-clauses-arena-linear definitions prefix roots offset arena-handle clauses w
+worker-clauses-arena-linear: List CoreDefinition -> List Local -> List Local -> Nat -> Option String -> List CoreClause -> Writer -> Writer
+worker-clauses-arena-linear definitions prefix roots offset arena-handle clauses w = case clauses of
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
     let (one, failed) = fresh w "nexteq" in
@@ -59,7 +73,7 @@ worker-clauses-arena definitions prefix roots offset arena-handle clauses w = ca
           let returned = insn4 exited "  ret " (value-llvm (exited.context) (core-type body)) " " result in
           case rest of
             [] | irref -> returned
-            other -> worker-clauses-arena definitions prefix roots offset arena-handle rest (line-label returned failed)
+            other -> worker-clauses-arena-linear definitions prefix roots offset arena-handle rest (line-label returned failed)
 -- The ev specializer rewrites the body to the caller's actual types, so an
 -- opening that becomes a caller rigid must map that rigid to the parameter's
 -- representation class; concrete actuals keep the original rigid because
@@ -633,7 +647,16 @@ cpr-case-chain definitions ctor fllvms agg-ty locals roots w ty value drop-scrut
         in cpr-case-chain definitions ctor fllvms agg-ty locals roots (line-label done failed) ty value drop-scrut rest
   other -> line (refuse w (Span 0 0 1 1) "malformed case alternative spine in CPR worker") "  unreachable"
 worker-clauses-sret: List CoreDefinition -> List Local -> List Local -> Nat -> Nat -> Nat -> List CoreClause -> Writer -> Writer
-worker-clauses-sret definitions prefix roots offset sz al clauses w = case clauses of
+worker-clauses-sret definitions prefix roots offset sz al clauses w =
+  let eval-sret = \arm-ls w0 fail-lbl body ->
+        let body-locals = (EvFunction "void" (ev-root-pairs roots)) : arm-ls
+        in case (worker-result (expr-hooks ())) definitions body-locals roots w0 fail-lbl body of
+          (done, result) -> return-indirect done sz al result
+  in case dtree-compile-clauses eval-sret prefix w offset clauses of
+    Some compiled -> compiled
+    None -> worker-clauses-sret-linear definitions prefix roots offset sz al clauses w
+worker-clauses-sret-linear: List CoreDefinition -> List Local -> List Local -> Nat -> Nat -> Nat -> List CoreClause -> Writer -> Writer
+worker-clauses-sret-linear definitions prefix roots offset sz al clauses w = case clauses of
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
     let (one, failed) = fresh w "nexteq" in
@@ -645,7 +668,7 @@ worker-clauses-sret definitions prefix roots offset sz al clauses w = case claus
           let returned = return-indirect done sz al result
           in case rest of
             [] | irref -> returned
-            other -> worker-clauses-sret definitions prefix roots offset sz al rest (line-label returned failed)
+            other -> worker-clauses-sret-linear definitions prefix roots offset sz al rest (line-label returned failed)
 proof-worker-stages-named: List CoreDefinition -> List Nat -> String -> CoreDefinition -> List Local -> List Local -> Nat -> List UType -> List Nat -> Nat -> Writer -> Writer
 proof-worker-stages-named definitions classes base-name d prefix roots offset types arities rung w = case arities of
   [] -> refuse w (Span 0 0 1 1) "runtime function has no checked proof stage"
