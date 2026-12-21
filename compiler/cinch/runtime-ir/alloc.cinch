@@ -33,9 +33,9 @@ import data/array-list (arraylist-push)
 import cinch/ownership (field-needs-storage, frame-let-mode)
 import cinch/document
 import data/hash-map (hash-map-insert, hash-map-lookup)
-import cinch/runtime-ir/plan (GlobalOutput, RuntimeContext, WorkerQueue, Writer, active-niche-layout, arg-word-classes, arguments, arity, base, call, cat, char-word, constructor, continue-if, data-declaration, decision-word-type, definition-all-parameters, definition-parameters, demand-key, entry, erased-decision-fields, field-owner, fresh, fresh-serial, global-parts, head, immediate-literal, insn-parts, insn2, insn3, insn5, insn6, inttoptr-word, is-value-type, line, line-label, list-null, named, number, pattern-type, program-wasm, program-wasm32, raw-integer, refuse, runtime-source-set-trace, runtime-source-slots, scheme-supported, source-scheme-classes, symbol, term-can-yield, term-uses-ev, type-arg-list, type-value-size-align, value-llvm, wide-scalar, wide-type, word-class, word-type, worker-definition, worker-linkage, writer-program)
+import cinch/runtime-ir/plan (GlobalOutput, RuntimeContext, WorkerQueue, Writer, active-niche-layout, arg-word-classes, arguments, arity, base, call, cat, char-word, constructor, continue-if, data-declaration, decision-word-type, definition-all-parameters, definition-parameters, demand-key, entry, erased-decision-fields, field-owner, fresh, fresh-serial, global-parts, head, imm-word-bound, immediate-literal, insn-parts, insn2, insn3, insn5, insn6, inttoptr-word, is-value-type, line, line-label, list-null, named, number, pattern-type, program-wasm, program-wasm32, raw-integer, record-imm-bound, refuse, runtime-source-set-trace, runtime-source-slots, scheme-supported, source-scheme-classes, symbol, term-can-yield, term-uses-ev, type-arg-list, type-value-size-align, value-llvm, wide-scalar, wide-type, word-class, word-type, worker-definition, worker-linkage, writer-program)
 import cinch/runtime-ir/llvm (static-pointer-operand, static-operand, static-aggregate, StaticAddress, StaticBits, actual-pairs, check-niche-range, check-not-sentinels, class-vector, closure-word-classes, combine-scoped-count, constructor-tag-for, constructor-tag-inline, continue-if-cmp, count-op, description-escaped, descriptor-symbol, description-field, emit-gep-offset, emit-niche-unpack-field, erased-region-parameters, external-binding, field-slot-words, fields-are-dead, gep-i64-slot, is-single-ctor-data, load-word, local-function-value, local-in-recursive-functions, niche-ctor-lookup, niche-nullary-sentinels, niche-word-literal, ordinary-call-type, pattern-binds, pattern-is-dead, payload-words, program-foreign-binding, program-ptr-bytes, request-shape-for, rewrap-scoped-let-chain, runtime-number, runtime-source-bindings, runtime-source-closure, runtime-source-constant, scoped-argument-uses, scoped-call-saturated, scoped-callable-arity, scoped-function-alias, scoped-let-chain-tail, scoped-next-local, scoped-partial-alias-step, scoped-partial-name, scoped-prefix-lets, scoped-prefix-values, shape-description, static-block, static-constructor, static-header, static-prefix-words, store-fields, store-typed, string-bytes, term-uses, type-param-count, typed-payload, typed-words, unsupported, val-size-words, wide-literal, with-descriptor, word-codes)
-import cinch/runtime-ir/ownership (borrowed-local-word, deferred-let, foreign-marshal-one, foreign-null-message, inline-immediates-width-cond, inline-runtime, is-immortal-borrow-arg, program-imported-borrows)
+import cinch/runtime-ir/ownership (borrowed-local-word, bounds-fit-imm, bounds-mul-safe, deferred-let, foreign-marshal-one, foreign-null-message, inline-immediates-width-cond, inline-runtime, is-immortal-borrow-arg, program-imported-borrows)
 import cinch/runtime-ir/array (program-consumed-params, runtime-source-enter, runtime-source-reset)
 import cinch/runtime-ir/foreign (evidence-uses, evidences-use, given-in, patterns-bind, program-frame-borrows, runtime-source-string-constant, stack-cell-local, struct-field)
 
@@ -591,94 +591,118 @@ borrowed-operand hooks definitions locals w term = case borrowed-local-word loca
       other -> case hooks.hook-expr definitions locals w term of (w1, word) -> (w1, word, True)
 inline-nat-mul: Writer -> String -> Bool -> String -> Bool -> (Writer, String)
 inline-nat-mul w left drop-l right drop-r =
-  let wasm32 = program-wasm32 (writer-program w) in
-  let intr = if wasm32 then "@llvm.umul.with.overflow.i32" else "@llvm.umul.with.overflow.i64" in
-  let w0 = request-demand (PrimitiveIntrinsicDemand intr) w in
-  let (w1, cond) = inline-immediates-width-cond w0 False left right in
-  let (w2, fast) = fresh w1 "immediate" in
-  let (w3, kept) = fresh w2 "small" in
-  let (w4, slow) = fresh w3 "boxed" in
-  let (w5, joined) = fresh w4 "muldone" in
-  let started = line-label (insn-parts w5 ["  br i1 ", cond, ", label %", fast, ", label %", slow, ", !prof !6"]) fast in
-  let (branched, quick) =
-        if wasm32 then
-          let (a0, l32) = fresh started "%v" in let (a1, r32) = fresh a0 "%v" in
-          let (a2, two-x) = fresh a1 "%v" in let (a3, y) = fresh a2 "%v" in
-          let (a4, mul) = fresh a3 "%v" in let (a5, ov) = fresh a4 "%v" in
-          let (a6, prod) = fresh a5 "%v" in let (a7, t32) = fresh a6 "%v" in let (a8, ext) = fresh a7 "%v" in
-          let c0 = insn-parts a8 ["  ", l32, " = trunc i64 ", left, " to i32"]
-              c1 = insn-parts c0 ["  ", r32, " = trunc i64 ", right, " to i32"]
-              c2 = insn-parts c1 ["  ", two-x, " = sub i32 ", l32, ", 1"]
-              c3 = insn-parts c2 ["  ", y, " = lshr i32 ", r32, ", 1"]
-              c4 = insn-parts c3 ["  ", mul, " = call { i32, i1 } @llvm.umul.with.overflow.i32(i32 ", two-x, ", i32 ", y, ")"]
-              c5 = insn-parts c4 ["  ", ov, " = extractvalue { i32, i1 } ", mul, ", 1"]
-              c6 = line-label (insn-parts c5 ["  br i1 ", ov, ", label %", slow, ", label %", kept, ", !prof !7"]) kept
-              c7 = insn-parts c6 ["  ", prod, " = extractvalue { i32, i1 } ", mul, ", 0"]
-              c8 = insn-parts c7 ["  ", t32, " = or i32 ", prod, ", 1"]
-              c9 = insn-parts c8 ["  ", ext, " = zext i32 ", t32, " to i64"]
-          in (line-label (insn-parts c9 ["  br label %", joined]) slow, ext)
-        else
-          let (a0, two-x) = fresh started "%v" in let (a1, y) = fresh a0 "%v" in
-          let (a2, mul) = fresh a1 "%v" in let (a3, ov) = fresh a2 "%v" in
-          let (a4, prod) = fresh a3 "%v" in let (a5, tagged) = fresh a4 "%v" in
-          let c0 = insn-parts a5 ["  ", two-x, " = sub i64 ", left, ", 1"]
-              c1 = insn-parts c0 ["  ", y, " = lshr i64 ", right, ", 1"]
-              c2 = insn-parts c1 ["  ", mul, " = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 ", two-x, ", i64 ", y, ")"]
-              c3 = insn-parts c2 ["  ", ov, " = extractvalue { i64, i1 } ", mul, ", 1"]
-              c4 = line-label (insn-parts c3 ["  br i1 ", ov, ", label %", slow, ", label %", kept, ", !prof !7"]) kept
-              c5 = insn-parts c4 ["  ", prod, " = extractvalue { i64, i1 } ", mul, ", 0"]
-              c6 = insn-parts c5 ["  ", tagged, " = or i64 ", prod, ", 1"]
-          in (line-label (insn-parts c6 ["  br label %", joined]) slow, tagged) in
-  case inline-runtime branched (UCon "Nat" KType) "@cinch_nat_mul" left drop-l right drop-r joined of
-    (called, general) ->
-      let (done, result) = fresh (line-label called joined) "%v" in
-      (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", kept, " ], [ ", general, ", %", slow, " ]"], result)
+  let fast-bounds = case (imm-word-bound w left, imm-word-bound w right) of
+        (Some (l0, l1), Some (r0, r1)) -> (case bounds-mul-safe w l0 l1 r0 r1 of
+          Some (lo, hi) | bounds-fit-imm w False lo hi -> Some (lo, hi)
+          other -> None)
+        other -> None
+  in case fast-bounds of
+    Some (lo, hi) ->
+      let (a0, two-x) = fresh w "%v" in let (a1, y) = fresh a0 "%v" in
+      let (a2, prod) = fresh a1 "%v" in let (a3, tagged) = fresh a2 "%v" in
+      let e = insn-parts (insn-parts (insn-parts (insn-parts a3 ["  ", two-x, " = sub i64 ", left, ", 1"]) ["  ", y, " = lshr i64 ", right, ", 1"]) ["  ", prod, " = mul i64 ", two-x, ", ", y]) ["  ", tagged, " = or i64 ", prod, ", 1"] in
+      (record-imm-bound tagged lo hi e, tagged)
+    None ->
+      (let wasm32 = program-wasm32 (writer-program w) in
+       let intr = if wasm32 then "@llvm.umul.with.overflow.i32" else "@llvm.umul.with.overflow.i64" in
+       let w0 = request-demand (PrimitiveIntrinsicDemand intr) w in
+       let (w1, cond) = inline-immediates-width-cond w0 False left right in
+       let (w2, fast) = fresh w1 "immediate" in
+       let (w3, kept) = fresh w2 "small" in
+       let (w4, slow) = fresh w3 "boxed" in
+       let (w5, joined) = fresh w4 "muldone" in
+       let started = line-label (insn-parts w5 ["  br i1 ", cond, ", label %", fast, ", label %", slow, ", !prof !6"]) fast in
+       let (branched, quick) =
+             if wasm32 then
+               let (a0, l32) = fresh started "%v" in let (a1, r32) = fresh a0 "%v" in
+               let (a2, two-x) = fresh a1 "%v" in let (a3, y) = fresh a2 "%v" in
+               let (a4, mul) = fresh a3 "%v" in let (a5, ov) = fresh a4 "%v" in
+               let (a6, prod) = fresh a5 "%v" in let (a7, t32) = fresh a6 "%v" in let (a8, ext) = fresh a7 "%v" in
+               let c0 = insn-parts a8 ["  ", l32, " = trunc i64 ", left, " to i32"]
+                   c1 = insn-parts c0 ["  ", r32, " = trunc i64 ", right, " to i32"]
+                   c2 = insn-parts c1 ["  ", two-x, " = sub i32 ", l32, ", 1"]
+                   c3 = insn-parts c2 ["  ", y, " = lshr i32 ", r32, ", 1"]
+                   c4 = insn-parts c3 ["  ", mul, " = call { i32, i1 } @llvm.umul.with.overflow.i32(i32 ", two-x, ", i32 ", y, ")"]
+                   c5 = insn-parts c4 ["  ", ov, " = extractvalue { i32, i1 } ", mul, ", 1"]
+                   c6 = line-label (insn-parts c5 ["  br i1 ", ov, ", label %", slow, ", label %", kept, ", !prof !7"]) kept
+                   c7 = insn-parts c6 ["  ", prod, " = extractvalue { i32, i1 } ", mul, ", 0"]
+                   c8 = insn-parts c7 ["  ", t32, " = or i32 ", prod, ", 1"]
+                   c9 = insn-parts c8 ["  ", ext, " = zext i32 ", t32, " to i64"]
+               in (line-label (insn-parts c9 ["  br label %", joined]) slow, ext)
+             else
+               let (a0, two-x) = fresh started "%v" in let (a1, y) = fresh a0 "%v" in
+               let (a2, mul) = fresh a1 "%v" in let (a3, ov) = fresh a2 "%v" in
+               let (a4, prod) = fresh a3 "%v" in let (a5, tagged) = fresh a4 "%v" in
+               let c0 = insn-parts a5 ["  ", two-x, " = sub i64 ", left, ", 1"]
+                   c1 = insn-parts c0 ["  ", y, " = lshr i64 ", right, ", 1"]
+                   c2 = insn-parts c1 ["  ", mul, " = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 ", two-x, ", i64 ", y, ")"]
+                   c3 = insn-parts c2 ["  ", ov, " = extractvalue { i64, i1 } ", mul, ", 1"]
+                   c4 = line-label (insn-parts c3 ["  br i1 ", ov, ", label %", slow, ", label %", kept, ", !prof !7"]) kept
+                   c5 = insn-parts c4 ["  ", prod, " = extractvalue { i64, i1 } ", mul, ", 0"]
+                   c6 = insn-parts c5 ["  ", tagged, " = or i64 ", prod, ", 1"]
+               in (line-label (insn-parts c6 ["  br label %", joined]) slow, tagged) in
+       case inline-runtime branched (UCon "Nat" KType) "@cinch_nat_mul" left drop-l right drop-r joined of
+         (called, general) ->
+           let (done, result) = fresh (line-label called joined) "%v" in
+           (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", kept, " ], [ ", general, ", %", slow, " ]"], result))
 
 -- Immediate Nat division/remainder via udiv/urem on shifted payloads.
 inline-int-mul: Writer -> String -> Bool -> String -> Bool -> (Writer, String)
 inline-int-mul w left drop-l right drop-r =
-  let wasm32 = program-wasm32 (writer-program w) in
-  let intr = if wasm32 then "@llvm.smul.with.overflow.i32" else "@llvm.smul.with.overflow.i64" in
-  let w0 = request-demand (PrimitiveIntrinsicDemand intr) w in
-  let (w1, cond) = inline-immediates-width-cond w0 True left right in
-  let (w2, fast) = fresh w1 "immediate" in
-  let (w3, kept) = fresh w2 "small" in
-  let (w4, slow) = fresh w3 "boxed" in
-  let (w5, joined) = fresh w4 "imuldone" in
-  let started = line-label (insn-parts w5 ["  br i1 ", cond, ", label %", fast, ", label %", slow, ", !prof !6"]) fast in
-  let (branched, quick) =
-        if wasm32 then
-          let (a0, l32) = fresh started "%v" in let (a1, r32) = fresh a0 "%v" in
-          let (a2, two-x) = fresh a1 "%v" in let (a3, y) = fresh a2 "%v" in
-          let (a4, mul) = fresh a3 "%v" in let (a5, ov) = fresh a4 "%v" in
-          let (a6, prod) = fresh a5 "%v" in let (a7, t32) = fresh a6 "%v" in let (a8, ext) = fresh a7 "%v" in
-          let c0 = insn-parts a8 ["  ", l32, " = trunc i64 ", left, " to i32"]
-              c1 = insn-parts c0 ["  ", r32, " = trunc i64 ", right, " to i32"]
-              c2 = insn-parts c1 ["  ", two-x, " = sub i32 ", l32, ", 1"]
-              c3 = insn-parts c2 ["  ", y, " = ashr i32 ", r32, ", 1"]
-              c4 = insn-parts c3 ["  ", mul, " = call { i32, i1 } @llvm.smul.with.overflow.i32(i32 ", two-x, ", i32 ", y, ")"]
-              c5 = insn-parts c4 ["  ", ov, " = extractvalue { i32, i1 } ", mul, ", 1"]
-              c6 = line-label (insn-parts c5 ["  br i1 ", ov, ", label %", slow, ", label %", kept, ", !prof !7"]) kept
-              c7 = insn-parts c6 ["  ", prod, " = extractvalue { i32, i1 } ", mul, ", 0"]
-              c8 = insn-parts c7 ["  ", t32, " = or i32 ", prod, ", 1"]
-              c9 = insn-parts c8 ["  ", ext, " = sext i32 ", t32, " to i64"]
-          in (line-label (insn-parts c9 ["  br label %", joined]) slow, ext)
-        else
-          let (a0, two-x) = fresh started "%v" in let (a1, y) = fresh a0 "%v" in
-          let (a2, mul) = fresh a1 "%v" in let (a3, ov) = fresh a2 "%v" in
-          let (a4, prod) = fresh a3 "%v" in let (a5, tagged) = fresh a4 "%v" in
-          let c0 = insn-parts a5 ["  ", two-x, " = sub i64 ", left, ", 1"]
-              c1 = insn-parts c0 ["  ", y, " = ashr i64 ", right, ", 1"]
-              c2 = insn-parts c1 ["  ", mul, " = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 ", two-x, ", i64 ", y, ")"]
-              c3 = insn-parts c2 ["  ", ov, " = extractvalue { i64, i1 } ", mul, ", 1"]
-              c4 = line-label (insn-parts c3 ["  br i1 ", ov, ", label %", slow, ", label %", kept, ", !prof !7"]) kept
-              c5 = insn-parts c4 ["  ", prod, " = extractvalue { i64, i1 } ", mul, ", 0"]
-              c6 = insn-parts c5 ["  ", tagged, " = or i64 ", prod, ", 1"]
-          in (line-label (insn-parts c6 ["  br label %", joined]) slow, tagged) in
-  case inline-runtime branched (UCon "Int" KType) "@cinch_int_mul" left drop-l right drop-r joined of
-    (called, general) ->
-      let (done, result) = fresh (line-label called joined) "%v" in
-      (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", kept, " ], [ ", general, ", %", slow, " ]"], result)
+  let fast-bounds = case (imm-word-bound w left, imm-word-bound w right) of
+        (Some (l0, l1), Some (r0, r1)) -> (case bounds-mul-safe w l0 l1 r0 r1 of
+          Some (lo, hi) | bounds-fit-imm w True lo hi -> Some (lo, hi)
+          other -> None)
+        other -> None
+  in case fast-bounds of
+    Some (lo, hi) ->
+      let (a0, two-x) = fresh w "%v" in let (a1, y) = fresh a0 "%v" in
+      let (a2, prod) = fresh a1 "%v" in let (a3, tagged) = fresh a2 "%v" in
+      let e = insn-parts (insn-parts (insn-parts (insn-parts a3 ["  ", two-x, " = sub i64 ", left, ", 1"]) ["  ", y, " = ashr i64 ", right, ", 1"]) ["  ", prod, " = mul i64 ", two-x, ", ", y]) ["  ", tagged, " = or i64 ", prod, ", 1"] in
+      (record-imm-bound tagged lo hi e, tagged)
+    None ->
+      (let wasm32 = program-wasm32 (writer-program w) in
+       let intr = if wasm32 then "@llvm.smul.with.overflow.i32" else "@llvm.smul.with.overflow.i64" in
+       let w0 = request-demand (PrimitiveIntrinsicDemand intr) w in
+       let (w1, cond) = inline-immediates-width-cond w0 True left right in
+       let (w2, fast) = fresh w1 "immediate" in
+       let (w3, kept) = fresh w2 "small" in
+       let (w4, slow) = fresh w3 "boxed" in
+       let (w5, joined) = fresh w4 "imuldone" in
+       let started = line-label (insn-parts w5 ["  br i1 ", cond, ", label %", fast, ", label %", slow, ", !prof !6"]) fast in
+       let (branched, quick) =
+             if wasm32 then
+               let (a0, l32) = fresh started "%v" in let (a1, r32) = fresh a0 "%v" in
+               let (a2, two-x) = fresh a1 "%v" in let (a3, y) = fresh a2 "%v" in
+               let (a4, mul) = fresh a3 "%v" in let (a5, ov) = fresh a4 "%v" in
+               let (a6, prod) = fresh a5 "%v" in let (a7, t32) = fresh a6 "%v" in let (a8, ext) = fresh a7 "%v" in
+               let c0 = insn-parts a8 ["  ", l32, " = trunc i64 ", left, " to i32"]
+                   c1 = insn-parts c0 ["  ", r32, " = trunc i64 ", right, " to i32"]
+                   c2 = insn-parts c1 ["  ", two-x, " = sub i32 ", l32, ", 1"]
+                   c3 = insn-parts c2 ["  ", y, " = ashr i32 ", r32, ", 1"]
+                   c4 = insn-parts c3 ["  ", mul, " = call { i32, i1 } @llvm.smul.with.overflow.i32(i32 ", two-x, ", i32 ", y, ")"]
+                   c5 = insn-parts c4 ["  ", ov, " = extractvalue { i32, i1 } ", mul, ", 1"]
+                   c6 = line-label (insn-parts c5 ["  br i1 ", ov, ", label %", slow, ", label %", kept, ", !prof !7"]) kept
+                   c7 = insn-parts c6 ["  ", prod, " = extractvalue { i32, i1 } ", mul, ", 0"]
+                   c8 = insn-parts c7 ["  ", t32, " = or i32 ", prod, ", 1"]
+                   c9 = insn-parts c8 ["  ", ext, " = sext i32 ", t32, " to i64"]
+               in (line-label (insn-parts c9 ["  br label %", joined]) slow, ext)
+             else
+               let (a0, two-x) = fresh started "%v" in let (a1, y) = fresh a0 "%v" in
+               let (a2, mul) = fresh a1 "%v" in let (a3, ov) = fresh a2 "%v" in
+               let (a4, prod) = fresh a3 "%v" in let (a5, tagged) = fresh a4 "%v" in
+               let c0 = insn-parts a5 ["  ", two-x, " = sub i64 ", left, ", 1"]
+                   c1 = insn-parts c0 ["  ", y, " = ashr i64 ", right, ", 1"]
+                   c2 = insn-parts c1 ["  ", mul, " = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 ", two-x, ", i64 ", y, ")"]
+                   c3 = insn-parts c2 ["  ", ov, " = extractvalue { i64, i1 } ", mul, ", 1"]
+                   c4 = line-label (insn-parts c3 ["  br i1 ", ov, ", label %", slow, ", label %", kept, ", !prof !7"]) kept
+                   c5 = insn-parts c4 ["  ", prod, " = extractvalue { i64, i1 } ", mul, ", 0"]
+                   c6 = insn-parts c5 ["  ", tagged, " = or i64 ", prod, ", 1"]
+               in (line-label (insn-parts c6 ["  br label %", joined]) slow, tagged) in
+       case inline-runtime branched (UCon "Int" KType) "@cinch_int_mul" left drop-l right drop-r joined of
+         (called, general) ->
+           let (done, result) = fresh (line-label called joined) "%v" in
+           (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", kept, " ], [ ", general, ", %", slow, " ]"], result))
 
 -- Immediate Int division/remainder via sdiv/srem on shifted payloads.
 -- `-2^62 / -1` (or `-2^30 / -1` on wasm32) leaves immediate range and routes to slow path.
