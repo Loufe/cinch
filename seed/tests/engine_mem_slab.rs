@@ -26,7 +26,7 @@ mod common;
 use cinch::check::StageMode;
 use cinch::core::TargetProfile;
 use cinch::driver::{DriverOptions, Mode, Package};
-use cinch::lsp::{parse_json, Json};
+use cinch::json_util::{parse_json, Json};
 use std::process::Command;
 
 const PRIM_ATOMIC: &str = include_str!("../../packages/stdlib/prim/atomic.cinch");
@@ -181,7 +181,7 @@ fn slab_machine_m1_formal_model_verifies_uncapped_with_zero_violations() {
         String::from_utf8_lossy(&check_out.stderr)
     );
 
-    let inspect_out = Command::new(bin)
+    let inspect_out = Command::new(common::stage3_cli::stage3_compiler())
         .args([
             "model",
             "inspect",

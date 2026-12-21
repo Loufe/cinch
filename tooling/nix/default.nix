@@ -350,6 +350,7 @@ let
   # travel together; omitting native inputs disables selected-runtime admission.
   ladderSources = select (pinSourceFiles ++ nativeSeedSourceFiles ++ [
     (lib.fileset.maybeMissing (src + "/compiler/pins/module-object-roots.json"))
+    (src + "/packages/terminal-ui")
     (lib.fileset.fileFilter
       (file: lib.hasSuffix ".cinch" file.name)
       (src + "/compiler/cinch"))

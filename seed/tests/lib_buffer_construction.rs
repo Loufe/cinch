@@ -225,9 +225,9 @@ fn rust_typed_constructors_fresh_embedded_epoch_passes_o0_deep_cases() {
 #[test]
 fn rust_typed_constructor_changed_declarations_have_canonical_documentation() {
     for (name, text) in SOURCES {
-        let parsed = cinch::cinchdoc::parse_source(text, Some(name), name, None, false).unwrap();
+        let parsed = common::stage3_cli::doc_extract(text, Some(name), name).unwrap();
         let mut ds = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut ds);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut ds);
         let wanted: Vec<&str> = if name == "data/string" {
             vec!["pack", "pack-size", "pack-copy"]
         } else {

@@ -1,0 +1,700 @@
+-- | cinch/pkg/manifest: Schema 1 & 2 `package.toml` parser, target
+-- resolution (`[[select]]`), validation, canonical identity hashing, and
+-- `cinch pkg info` formatting matching `seed/src/pkg.rs`.
+
+import algebra/semigroup ((<>))
+import cinch/document (Json, JArr, JArrEnd, JBool, JNum, JObj, JObjEnd, JStr, ordered-json-bytes)
+import cinch/interface (sha256-hex)
+import cinch/pkg/licenses (format-manifest-license-lines)
+import cinch/soa/index (nat-to-u64-clamped)
+import cinch/target (TargetProfile, host-profile)
+import data/bool (not)
+import data/char (char-code, is-ascii-digit, is-ascii-lower)
+import data/list (List, any, elem, filter, indexed, list-length, map, reverse, sort-by)
+import data/nat (nat-to-int, saturating-sub)
+import data/option (Option, None, Some)
+import data/ordering (Ordering, LT, EQ, GT)
+import data/path (path-from-string, path-join, path-to-string)
+import data/string (pack, string-compare, string-from-bytes, string-join, string-length, string-to-bytes, unpack)
+import effect/fs (fs-read)
+import text/scan (string-contains, string-drop, string-ends-with, string-lines, string-split-on, string-starts-with, string-strip, string-take)
+import text/show (nat-to-string)
+
+export TargetFacts (..), PackageModule (..), SelectCond (..), PkgLink (..), SelectEntry (..)
+export PackageDep (..), PackageManifest (..)
+export target-facts-of, target-facts-of-triple
+export validate-pkg-name, safe-relative-path, semver-valid, parse-semver-key
+export matches-version-range
+export parse-package-manifest, manifest-to-json
+export compute-package-identity, format-pkg-info
+export pkg-module-names, pkg-source-paths
+
+data TargetFacts = {
+  tf-triple: String,
+  tf-os: String,
+  tf-arch: String,
+  tf-libc: String,
+  tf-os-version: Option String,
+  tf-compiler: String,
+  tf-runtime-abi: String,
+}
+
+data PackageModule = {
+  pm-name: String,
+  pm-path: String,
+  pm-exposed: Bool,
+  pm-facade: Bool,
+}
+
+data SelectCond = {
+  sc-os: List String,
+  sc-arch: List String,
+  sc-libc: List String,
+  sc-os-version: Option String,
+  sc-target: List String,
+  sc-compiler: Option String,
+  sc-runtime-abi: List String,
+}
+
+data PkgLink = {
+  pl-libs: List String,
+  pl-frameworks: List String,
+  pl-pkgconfig: List (String, Option String),
+  pl-raw-ldflags: List String,
+}
+
+data SelectEntry = {
+  se-when: SelectCond,
+  se-modules: List PackageModule,
+  se-link: PkgLink,
+}
+
+data PackageDep = {
+  pd-name: String,
+  pd-version: Option String,
+  pd-path: Option String,
+  pd-git: Option String,
+  pd-rev: Option String,
+}
+
+data PackageManifest = {
+  pkg-schema: Nat,
+  pkg-name: String,
+  pkg-version: String,
+  pkg-prelude: String,
+  pkg-license: Option String,
+  pkg-modules: List PackageModule,
+  pkg-select: List SelectEntry,
+  pkg-link: PkgLink,
+  pkg-deps: List PackageDep,
+  pkg-raw-toml: String,
+}
+
+empty-link: PkgLink
+empty-link = PkgLink [] [] [] []
+
+empty-cond: SelectCond
+empty-cond = SelectCond [] [] [] None [] None []
+
+-- ------------------------------------------------------- target facts
+
+normalize-arch: String -> String
+normalize-arch a =
+  if a == "arm64" then "aarch64"
+  else if a == "amd64" then "x86_64"
+  else a
+
+derive-libc: String -> String -> String
+derive-libc os rest =
+  if string-contains "musl" rest then "musl"
+  else if string-contains "darwin" os then "libSystem"
+  else if string-contains "windows" os then "msvc"
+  else if string-contains "wasi" os then "wasi"
+  else "glibc"
+
+derive-os: String -> String
+derive-os s =
+  if string-contains "darwin" s || string-contains "macos" s then "darwin"
+  else if string-contains "linux" s then "linux"
+  else if string-contains "windows" s || string-contains "win32" s then "windows"
+  else if string-contains "wasi" s then "wasi"
+  else if string-contains "freebsd" s then "freebsd"
+  else s
+
+target-facts-of-triple: String -> Option String -> TargetFacts
+target-facts-of-triple triple os-ver =
+  let parts = string-split-on "-" triple
+      arch-raw = case parts of a : _ -> a; [] -> "unknown"
+      arch = normalize-arch arch-raw
+      os = derive-os triple
+      libc = derive-libc os triple
+  in TargetFacts triple os arch libc os-ver "0.1.0" "1"
+
+target-facts-of: Option String -> Option String -> TargetFacts
+target-facts-of triple-opt os-ver = case triple-opt of
+  Some t | string-strip t /= "" -> target-facts-of-triple (string-strip t) os-ver
+  _ -> target-facts-of-triple host-profile.triple os-ver
+
+-- ------------------------------------------------------- validation
+
+is-pkg-name-char: Char -> Bool
+is-pkg-name-char c = is-ascii-lower c || is-ascii-digit c || c == '-' || c == '_'
+
+all-chars: (Char -> Bool) -> List Char -> Bool
+all-chars pred cs = case cs of
+  [] -> True
+  c : rest -> pred c && all-chars pred rest
+
+validate-pkg-name: String -> Result String Unit
+validate-pkg-name name =
+  let parts = string-split-on "/" name in
+  case parts of
+    [ns, pkg] ->
+      if ns == "" || pkg == "" then Err "package name must contain exactly one `/`"
+      else if all-chars is-pkg-name-char (unpack ns) && all-chars is-pkg-name-char (unpack pkg)
+           then Ok ()
+           else Err "package names use lowercase letters, digits, `-`, and `_`"
+    _ -> Err "package name must be namespace/name"
+
+safe-relative-path: String -> Result String String
+safe-relative-path p =
+  let t = string-strip p in
+  if t == "" then Err "package file path must be relative"
+  else if string-starts-with "/" t then Err "package file path must be relative"
+  else if string-contains "\\" t then Err "package file path must use `/` separators"
+  else
+    let segs = string-split-on "/" t in
+    if any (\s -> s == ".." || s == "" || s == ".") segs then
+      Err "package file path may not contain `..` or a root"
+    else Ok t
+
+parse-nat-only: String -> Option Nat
+parse-nat-only s =
+  let t = string-strip s in
+  if t == "" then None
+  else parse-nat-chars (unpack t) 0
+
+parse-nat-chars: List Char -> Nat -> Option Nat
+parse-nat-chars cs acc = case cs of
+  [] -> Some acc
+  c : rest ->
+    let code = char-code c in
+    if code >= 48 && code <= 57 then
+      parse-nat-chars rest (acc * 10 + saturating-sub code 48)
+    else None
+
+parse-semver-key: String -> Result String (List Nat)
+parse-semver-key ver =
+  let core = case string-split-on "-" (string-strip ver) of c : _ -> c; [] -> ""
+      core1 = case string-split-on "+" core of c : _ -> c; [] -> ""
+      parts = string-split-on "." core1
+  in case parts of
+    [] -> Err ("invalid version `" <> ver <> "`")
+    _ -> parse-ver-nums ver parts []
+
+parse-ver-nums: String -> List String -> List Nat -> Result String (List Nat)
+parse-ver-nums orig parts acc = case parts of
+  [] -> Ok (reverse acc)
+  p : rest -> case parse-nat-only p of
+    None -> Err ("invalid version `" <> orig <> "`")
+    Some n -> parse-ver-nums orig rest (n : acc)
+
+semver-valid: String -> Bool
+semver-valid ver = case parse-semver-key ver of
+  Ok nums -> list-length nums >= 2
+  Err _ -> False
+
+#[diverges]
+cmp-ver-keys: List Nat -> List Nat -> Ordering
+cmp-ver-keys a b = case a of
+  [] -> case b of
+    [] -> EQ
+    y : ys -> if y == 0 then cmp-ver-keys [] ys else LT
+  x : xs -> case b of
+    [] -> if x == 0 then cmp-ver-keys xs [] else GT
+    y : ys ->
+      if x < y then LT
+      else if x > y then GT
+      else cmp-ver-keys xs ys
+
+matches-comparator: String -> String -> Bool
+matches-comparator ver raw =
+  let cmp = string-strip raw in
+  case parse-semver-key ver of
+    Err _ -> False
+    Ok vkey ->
+      if cmp == "" || cmp == "*" then True
+      else if string-starts-with ">=" cmp then
+        case parse-semver-key (string-drop 2 cmp) of
+          Ok req -> case cmp-ver-keys vkey req of LT -> False; _ -> True
+          Err _ -> False
+      else if string-starts-with "<=" cmp then
+        case parse-semver-key (string-drop 2 cmp) of
+          Ok req -> case cmp-ver-keys vkey req of GT -> False; _ -> True
+          Err _ -> False
+      else if string-starts-with ">" cmp then
+        case parse-semver-key (string-drop 1 cmp) of
+          Ok req -> case cmp-ver-keys vkey req of GT -> True; _ -> False
+          Err _ -> False
+      else if string-starts-with "<" cmp then
+        case parse-semver-key (string-drop 1 cmp) of
+          Ok req -> case cmp-ver-keys vkey req of LT -> True; _ -> False
+          Err _ -> False
+      else if string-starts-with "==" cmp then
+        case parse-semver-key (string-drop 2 cmp) of
+          Ok req -> case cmp-ver-keys vkey req of EQ -> True; _ -> False
+          Err _ -> False
+      else if string-starts-with "=" cmp then
+        case parse-semver-key (string-drop 1 cmp) of
+          Ok req -> case cmp-ver-keys vkey req of EQ -> True; _ -> False
+          Err _ -> False
+      else if string-starts-with "^" cmp then
+        case parse-semver-key (string-drop 1 cmp) of
+          Ok req -> case (vkey, req) of
+            (vmaj : _, rmaj : _) ->
+              vmaj == rmaj && (case cmp-ver-keys vkey req of LT -> False; _ -> True)
+            _ -> False
+          Err _ -> False
+      else if string-starts-with "~" cmp then
+        case parse-semver-key (string-drop 1 cmp) of
+          Ok req -> case (vkey, req) of
+            (vmaj : vmin : _, rmaj : rmin : _) ->
+              vmaj == rmaj && vmin == rmin && (case cmp-ver-keys vkey req of LT -> False; _ -> True)
+            _ -> False
+          Err _ -> False
+      else case parse-semver-key cmp of
+        Ok req -> case cmp-ver-keys vkey req of EQ -> True; _ -> False
+        Err _ -> False
+
+matches-version-range: String -> String -> Bool
+matches-version-range ver range =
+  let parts = filter (\s -> s /= "") (string-split-on "," range) in
+  case parts of
+    [] -> True
+    _ -> all-strs (\p -> matches-comparator ver p) parts
+
+all-strs: (String -> Bool) -> List String -> Bool
+all-strs pred xs = case xs of
+  [] -> True
+  x : rest -> pred x && all-strs pred rest
+
+-- ------------------------------------------------------- TOML helpers
+
+strip-comment: String -> String
+strip-comment s = strip-comment-chars (unpack s) False False []
+
+strip-comment-chars: List Char -> Bool -> Bool -> List Char -> String
+strip-comment-chars cs in-dq in-sq acc = case cs of
+  [] -> pack (reverse acc)
+  c0 : rest ->
+    if c0 == '\\' && in-dq then case rest of
+      c : more -> strip-comment-chars more in-dq in-sq (c : '\\' : acc)
+      [] -> pack (reverse ('\\' : acc))
+    else if c0 == '"' && not in-sq then strip-comment-chars rest (not in-dq) in-sq ('"' : acc)
+    else if c0 == '\'' && not in-dq then strip-comment-chars rest in-dq (not in-sq) ('\'' : acc)
+    else if c0 == '#' && not in-dq && not in-sq then pack (reverse acc)
+    else strip-comment-chars rest in-dq in-sq (c0 : acc)
+
+unquote: String -> String
+unquote raw =
+  let t = string-strip raw in
+  case unpack t of
+    c : rest ->
+      if c == '"' then take-until-ch '"' rest []
+      else if c == '\'' then take-until-ch '\'' rest []
+      else t
+    [] -> t
+
+take-until-ch: Char -> List Char -> List Char -> String
+take-until-ch stop cs acc = case cs of
+  [] -> pack (reverse acc)
+  c0 : rest ->
+    if c0 == '\\' && stop == '"' then case rest of
+      c : more -> take-until-ch stop more (c : acc)
+      [] -> pack (reverse acc)
+    else if c0 == stop then pack (reverse acc)
+    else take-until-ch stop rest (c0 : acc)
+
+split-kv: String -> Option (String, String)
+split-kv raw =
+  let line = string-strip (strip-comment raw) in
+  case find-eq (unpack line) 0 of
+    None -> None
+    Some idx ->
+      let k = string-strip (string-take (nat-to-u64-clamped idx) line)
+          v = string-strip (string-drop (nat-to-u64-clamped (idx + 1)) line)
+      in if k == "" then None else Some (k, v)
+
+find-eq: List Char -> Nat -> Option Nat
+find-eq cs i = case cs of
+  [] -> None
+  c : rest -> if c == '=' then Some i else find-eq rest (i + 1)
+
+parse-str-array: String -> List String
+parse-str-array raw =
+  let t = string-strip raw
+      inner =
+        if string-starts-with "[" t && string-ends-with "]" t then
+          let len = string-length t in
+          if len >= 2 then string-drop 1 (string-take (nat-to-u64-clamped (saturating-sub len 1)) t) else ""
+        else t
+  in filter (\s -> s /= "") (map unquote (string-split-on "," inner))
+
+strip-cinch-ext: String -> String
+strip-cinch-ext p =
+  if string-ends-with ".cinch" p then
+    string-take (nat-to-u64-clamped (saturating-sub (string-length p) 6)) p
+  else p
+
+parse-inline-table: String -> List (String, String)
+parse-inline-table raw =
+  let t = string-strip raw
+      inner =
+        if string-starts-with "{" t && string-ends-with "}" t then
+          let len = string-length t in
+          if len >= 2 then string-drop 1 (string-take (nat-to-u64-clamped (saturating-sub len 1)) t) else ""
+        else t
+  in collect-kvs (string-split-on "," inner) []
+
+collect-kvs: List String -> List (String, String) -> List (String, String)
+collect-kvs parts acc = case parts of
+  [] -> reverse acc
+  p : rest -> case split-kv p of
+    None -> collect-kvs rest acc
+    Some kv -> collect-kvs rest (kv : acc)
+
+lookup-kv: String -> List (String, String) -> Option String
+lookup-kv key kvs = case kvs of
+  [] -> None
+  (k, v) : rest -> if k == key then Some v else lookup-kv key rest
+
+parse-module-inline: String -> Option PackageModule
+parse-module-inline raw =
+  let kvs = parse-inline-table raw in
+  case lookup-kv "path" kvs of
+    None -> None
+    Some praw ->
+      let p = unquote praw
+          nm = case lookup-kv "name" kvs of
+            Some nraw -> unquote nraw
+            None -> strip-cinch-ext p
+          exposed = case lookup-kv "exposed" kvs of
+            Some eraw -> string-strip eraw /= "false"
+            None -> True
+          facade = case lookup-kv "facade" kvs of
+            Some fraw -> string-strip fraw == "true"
+            None -> False
+      in Some (PackageModule nm p exposed facade)
+
+extract-inline-tables: List Char -> List Char -> Bool -> List PackageModule -> List PackageModule
+extract-inline-tables cs cur in-brace acc = case cs of
+  [] -> reverse acc
+  c : rest ->
+    if c == '{' then extract-inline-tables rest ['{'] True acc
+    else if c == '}' && in-brace then
+      let raw = pack (reverse ('}' : cur))
+          next-acc = case parse-module-inline raw of
+            Some pm -> pm : acc
+            None -> acc
+      in extract-inline-tables rest [] False next-acc
+    else if in-brace then extract-inline-tables rest (c : cur) True acc
+    else extract-inline-tables rest cur False acc
+
+parse-single-line-modules: String -> List PackageModule
+parse-single-line-modules raw =
+  let t = string-strip raw
+      inner =
+        if string-starts-with "[" t && string-ends-with "]" t then
+          let len = string-length t in
+          if len >= 2 then string-drop 1 (string-take (nat-to-u64-clamped (saturating-sub len 1)) t) else ""
+        else t
+  in if string-contains "{" inner then
+       extract-inline-tables (unpack inner) [] False []
+     else
+       map (\p -> PackageModule (strip-cinch-ext p) p True False) (parse-str-array t)
+
+parse-module-list-line: String -> Option PackageModule
+parse-module-list-line line =
+  let t = string-strip (strip-comment line)
+      clean = if string-ends-with "," t then string-take (nat-to-u64-clamped (saturating-sub (string-length t) 1)) t else t
+      clean1 = string-strip clean
+  in if string-starts-with "{" clean1 then parse-module-inline clean1
+     else if string-starts-with "\"" clean1 then
+       let p = unquote clean1 in Some (PackageModule (strip-cinch-ext p) p True False)
+     else None
+
+parse-dep-entry: String -> String -> PackageDep
+parse-dep-entry name raw =
+  let t = string-strip raw in
+  if string-starts-with "{" t then
+    let kvs = parse-inline-table t
+        ver = case lookup-kv "version" kvs of Some v -> Some (unquote v); None -> None
+        pth = case lookup-kv "path" kvs of Some v -> Some (unquote v); None -> None
+        git = case lookup-kv "git" kvs of Some v -> Some (unquote v); None -> None
+        rev = case lookup-kv "rev" kvs of Some v -> Some (unquote v); None -> None
+    in PackageDep (unquote name) ver pth git rev
+  else
+    PackageDep (unquote name) (Some (unquote t)) None None None
+
+-- --------------------------------------------------- manifest parser
+
+parse-manifest-lines:
+  List String -> String -> Bool -> PackageManifest ->
+  Option SelectEntry -> PackageManifest
+parse-manifest-lines lines section in-mods cur cur-sel = case lines of
+  [] -> finalize-sel cur cur-sel
+  raw : rest ->
+    let line = string-strip (strip-comment raw) in
+    if line == "" then parse-manifest-lines rest section in-mods cur cur-sel
+    else if line == "[[select]]" then
+      let flushed = finalize-sel cur cur-sel in
+      parse-manifest-lines rest "select" False flushed (Some (SelectEntry empty-cond [] empty-link))
+    else if string-starts-with "[" line && string-ends-with "]" line then
+      let sec = string-strip (string-drop 1 (string-take (nat-to-u64-clamped (saturating-sub (string-length line) 1)) line)) in
+      parse-manifest-lines rest sec False cur cur-sel
+    else if in-mods then
+      if line == "]" || string-starts-with "]" line then
+        parse-manifest-lines rest section False cur cur-sel
+      else case parse-module-list-line line of
+        None -> parse-manifest-lines rest section True cur cur-sel
+        Some pm ->
+          if section == "select" || section == "select.modules" then
+            let next-sel = case cur-sel of
+                  Some se -> Some (SelectEntry se.se-when (se.se-modules <> [pm]) se.se-link)
+                  None -> None
+            in parse-manifest-lines rest section True cur next-sel
+          else
+            let next-cur = PackageManifest
+                  cur.pkg-schema cur.pkg-name cur.pkg-version cur.pkg-prelude cur.pkg-license
+                  (cur.pkg-modules <> [pm]) cur.pkg-select cur.pkg-link cur.pkg-deps cur.pkg-raw-toml
+            in parse-manifest-lines rest section True next-cur cur-sel
+    else case split-kv line of
+      None -> parse-manifest-lines rest section False cur cur-sel
+      Some (k, v) ->
+        if k == "modules" && v == "[" then
+          parse-manifest-lines rest section True cur cur-sel
+        else if k == "modules" && string-starts-with "[" v && string-ends-with "]" v then
+          let pms = parse-single-line-modules v in
+          if section == "select" || section == "select.modules" then
+            let next-sel = case cur-sel of
+                  Some se -> Some (SelectEntry se.se-when (se.se-modules <> pms) se.se-link)
+                  None -> None
+            in parse-manifest-lines rest section False cur next-sel
+          else
+            let next-cur = PackageManifest
+                  cur.pkg-schema cur.pkg-name cur.pkg-version cur.pkg-prelude cur.pkg-license
+                  (cur.pkg-modules <> pms) cur.pkg-select cur.pkg-link cur.pkg-deps cur.pkg-raw-toml
+            in parse-manifest-lines rest section False next-cur cur-sel
+        else if section == "" || section == "package" then
+          let next-cur = apply-root-kv k v cur in
+          parse-manifest-lines rest section False next-cur cur-sel
+        else if section == "dependencies" then
+          let dep = parse-dep-entry k v
+              next-cur = PackageManifest
+                cur.pkg-schema cur.pkg-name cur.pkg-version cur.pkg-prelude cur.pkg-license
+                cur.pkg-modules cur.pkg-select cur.pkg-link (cur.pkg-deps <> [dep]) cur.pkg-raw-toml
+          in parse-manifest-lines rest section False next-cur cur-sel
+        else if section == "link" then
+          let next-link = apply-link-kv k v cur.pkg-link
+              next-cur = PackageManifest
+                cur.pkg-schema cur.pkg-name cur.pkg-version cur.pkg-prelude cur.pkg-license
+                cur.pkg-modules cur.pkg-select next-link cur.pkg-deps cur.pkg-raw-toml
+          in parse-manifest-lines rest section False next-cur cur-sel
+        else if section == "select.when" then
+          let next-sel = case cur-sel of
+                Some se -> Some (SelectEntry (apply-cond-kv k v se.se-when) se.se-modules se.se-link)
+                None -> None
+          in parse-manifest-lines rest section False cur next-sel
+        else if section == "select.link" then
+          let next-sel = case cur-sel of
+                Some se -> Some (SelectEntry se.se-when se.se-modules (apply-link-kv k v se.se-link))
+                None -> None
+          in parse-manifest-lines rest section False cur next-sel
+        else
+          parse-manifest-lines rest section False cur cur-sel
+
+finalize-sel: PackageManifest -> Option SelectEntry -> PackageManifest
+finalize-sel cur sel-opt = case sel-opt of
+  None -> cur
+  Some se -> PackageManifest
+    cur.pkg-schema cur.pkg-name cur.pkg-version cur.pkg-prelude cur.pkg-license
+    cur.pkg-modules (cur.pkg-select <> [se]) cur.pkg-link cur.pkg-deps cur.pkg-raw-toml
+
+apply-root-kv: String -> String -> PackageManifest -> PackageManifest
+apply-root-kv k v cur =
+  if k == "schema" then
+    let sc = case parse-nat-only v of Some n -> n; None -> cur.pkg-schema in
+    PackageManifest sc cur.pkg-name cur.pkg-version cur.pkg-prelude cur.pkg-license cur.pkg-modules cur.pkg-select cur.pkg-link cur.pkg-deps cur.pkg-raw-toml
+  else if k == "name" then
+    PackageManifest cur.pkg-schema (unquote v) cur.pkg-version cur.pkg-prelude cur.pkg-license cur.pkg-modules cur.pkg-select cur.pkg-link cur.pkg-deps cur.pkg-raw-toml
+  else if k == "version" then
+    PackageManifest cur.pkg-schema cur.pkg-name (unquote v) cur.pkg-prelude cur.pkg-license cur.pkg-modules cur.pkg-select cur.pkg-link cur.pkg-deps cur.pkg-raw-toml
+  else if k == "prelude" then
+    PackageManifest cur.pkg-schema cur.pkg-name cur.pkg-version (unquote v) cur.pkg-license cur.pkg-modules cur.pkg-select cur.pkg-link cur.pkg-deps cur.pkg-raw-toml
+  else if k == "license" then
+    PackageManifest cur.pkg-schema cur.pkg-name cur.pkg-version cur.pkg-prelude (Some (unquote v)) cur.pkg-modules cur.pkg-select cur.pkg-link cur.pkg-deps cur.pkg-raw-toml
+  else cur
+
+apply-cond-kv: String -> String -> SelectCond -> SelectCond
+apply-cond-kv k v c =
+  if k == "os" then SelectCond (parse-str-array v) c.sc-arch c.sc-libc c.sc-os-version c.sc-target c.sc-compiler c.sc-runtime-abi
+  else if k == "arch" then SelectCond c.sc-os (map normalize-arch (parse-str-array v)) c.sc-libc c.sc-os-version c.sc-target c.sc-compiler c.sc-runtime-abi
+  else if k == "libc" then SelectCond c.sc-os c.sc-arch (parse-str-array v) c.sc-os-version c.sc-target c.sc-compiler c.sc-runtime-abi
+  else if k == "os_version" then SelectCond c.sc-os c.sc-arch c.sc-libc (Some (unquote v)) c.sc-target c.sc-compiler c.sc-runtime-abi
+  else if k == "target" then SelectCond c.sc-os c.sc-arch c.sc-libc c.sc-os-version (parse-str-array v) c.sc-compiler c.sc-runtime-abi
+  else if k == "compiler" then SelectCond c.sc-os c.sc-arch c.sc-libc c.sc-os-version c.sc-target (Some (unquote v)) c.sc-runtime-abi
+  else if k == "runtime_abi" then SelectCond c.sc-os c.sc-arch c.sc-libc c.sc-os-version c.sc-target c.sc-compiler (parse-str-array v)
+  else c
+
+apply-link-kv: String -> String -> PkgLink -> PkgLink
+apply-link-kv k v l =
+  if k == "libs" then PkgLink (l.pl-libs <> parse-str-array v) l.pl-frameworks l.pl-pkgconfig l.pl-raw-ldflags
+  else if k == "frameworks" then PkgLink l.pl-libs (l.pl-frameworks <> parse-str-array v) l.pl-pkgconfig l.pl-raw-ldflags
+  else if k == "raw_ldflags" then PkgLink l.pl-libs l.pl-frameworks l.pl-pkgconfig (l.pl-raw-ldflags <> parse-str-array v)
+  else l
+
+parse-package-manifest: String -> Result String PackageManifest
+parse-package-manifest text =
+  let init = PackageManifest 1 "" "" "default" None [] [] empty-link [] text
+      parsed = parse-manifest-lines (string-lines text) "" False init None
+  in if parsed.pkg-name == "" then Err "package.toml has no `name`"
+     else if parsed.pkg-version == "" then Err "package.toml has no `version`"
+     else Ok parsed
+
+-- ---------------------------------------------------- select matching
+
+list-matches: List String -> String -> Bool
+list-matches allowed actual = case allowed of
+  [] -> True
+  _ -> elem actual allowed
+
+cond-matches: SelectCond -> TargetFacts -> Bool
+cond-matches c f =
+  list-matches c.sc-os f.tf-os
+  && list-matches c.sc-arch f.tf-arch
+  && list-matches c.sc-libc f.tf-libc
+  && list-matches c.sc-target f.tf-triple
+  && list-matches c.sc-runtime-abi f.tf-runtime-abi
+  && (case c.sc-os-version of
+        None -> True
+        Some req -> case f.tf-os-version of
+          None -> False
+          Some actual -> matches-version-range actual req)
+  && (case c.sc-compiler of
+        None -> True
+        Some req -> matches-version-range f.tf-compiler req)
+
+format-cond-keys: SelectCond -> String
+format-cond-keys c =
+  let p1 = case c.sc-os of [] -> []; xs -> ["os=" <> string-join xs "|"]
+      p2 = case c.sc-arch of [] -> []; xs -> ["arch=" <> string-join xs "|"]
+      p3 = case c.sc-libc of [] -> []; xs -> ["libc=" <> string-join xs "|"]
+      p4 = case c.sc-os-version of None -> []; Some v -> ["os_version " <> v]
+      p5 = case c.sc-target of [] -> []; xs -> ["target=" <> string-join xs "|"]
+      all-p = p1 <> p2 <> p3 <> p4 <> p5
+  in case all-p of
+    [] -> "always"
+    xs -> string-join xs ", "
+
+-- -------------------------------------------------- identity & info
+
+json-str-arr: List String -> Json
+json-str-arr xs = case xs of
+  [] -> JArrEnd
+  s : rest -> JArr (JStr s) (json-str-arr rest)
+
+manifest-modules-json: List PackageModule -> Json
+manifest-modules-json ms = case ms of
+  [] -> JArrEnd
+  m : rest ->
+    let obj = JObj "name" (JStr m.pm-name)
+                (JObj "path" (JStr m.pm-path)
+                  (JObj "exposed" (JBool m.pm-exposed)
+                    (JObj "facade" (JBool m.pm-facade) JObjEnd)))
+    in JArr obj (manifest-modules-json rest)
+
+manifest-to-json: PackageManifest -> Json
+manifest-to-json m =
+  JObj "name" (JStr m.pkg-name)
+    (JObj "schema" (JNum (nat-to-i64-safe m.pkg-schema))
+      (JObj "version" (JStr m.pkg-version)
+        (JObj "prelude" (JStr m.pkg-prelude)
+          (JObj "modules" (manifest-modules-json m.pkg-modules) JObjEnd))))
+
+nat-to-i64-safe: Nat -> Int
+nat-to-i64-safe n = nat-to-int n
+
+pkg-module-names: PackageManifest -> List String
+pkg-module-names m = map (\pm -> (pm: PackageModule).pm-name) m.pkg-modules
+
+pkg-source-paths: PackageManifest -> List String
+pkg-source-paths m = map (\pm -> (pm: PackageModule).pm-path) m.pkg-modules
+
+cmp-file-pair: (String, Bytes) -> (String, Bytes) -> Ordering
+cmp-file-pair a b = case (a, b) of
+  ((pa, _), (pb, _)) ->
+    let c = string-compare pa pb in
+    if c < 0 then LT
+    else if c > 0 then GT
+    else EQ
+
+compute-package-identity: PackageManifest -> List (String, Bytes) -> String
+compute-package-identity m files =
+  let canon = case string-from-bytes (ordered-json-bytes (manifest-to-json m)) of
+        Some s -> s
+        None -> m.pkg-name <> "@" <> m.pkg-version
+      sorted = sort-by cmp-file-pair files
+      rows = map (\pair -> case pair of (p, bs) -> p <> "\t" <> sha256-hex bs) sorted
+      payload = "package\n" <> canon <> "\n" <> string-join rows "\n"
+  in "sha256:" <> sha256-hex (string-to-bytes payload)
+
+format-module-line: PackageModule -> String
+format-module-line m =
+  let exp-tag = if m.pm-exposed then "" else " (internal)"
+      fac-tag = if m.pm-facade then " (facade)" else ""
+  in "  " <> m.pm-name <> exp-tag <> fac-tag <> " from " <> m.pm-path
+
+format-select-lines: TargetFacts -> Nat -> List SelectEntry -> (List String, List PackageModule, PkgLink)
+format-select-lines facts idx entries = case entries of
+  [] -> ([], [], empty-link)
+  se : rest ->
+    let applies = cond-matches se.se-when facts
+        state = if applies then "applies" else "does not apply"
+        raw-note = case se.se-link.pl-raw-ldflags of [] -> ""; _ -> ", raw link words"
+        line = "  " <> nat-to-string idx <> ": " <> format-cond-keys se.se-when
+               <> " (" <> state <> ", " <> nat-to-string (list-length se.se-modules)
+               <> " module(s))" <> raw-note
+        (more-lines, more-mods, more-link) = format-select-lines facts (idx + 1) rest
+        added-mods = if applies then se.se-modules else []
+        merged-link =
+          if applies then
+            PkgLink (se.se-link.pl-libs <> more-link.pl-libs)
+                    (se.se-link.pl-frameworks <> more-link.pl-frameworks)
+                    (se.se-link.pl-pkgconfig <> more-link.pl-pkgconfig)
+                    (se.se-link.pl-raw-ldflags <> more-link.pl-raw-ldflags)
+          else more-link
+    in (line : more-lines, added-mods <> more-mods, merged-link)
+
+format-pkg-info: PackageManifest -> TargetFacts -> String
+format-pkg-info m facts =
+  let (sel-lines, sel-mods, sel-link) = format-select-lines facts 0 m.pkg-select
+      all-mods = m.pkg-modules <> sel-mods
+      all-libs = m.pkg-link.pl-libs <> sel-link.pl-libs
+      all-raw = m.pkg-link.pl-raw-ldflags <> sel-link.pl-raw-ldflags
+      hdr = m.pkg-name <> " " <> m.pkg-version <> "\n"
+            <> "target: " <> facts.tf-triple <> "\n"
+            <> (case facts.tf-os-version of None -> ""; Some v -> "target version: " <> v <> "\n")
+            <> "schema: " <> nat-to-string m.pkg-schema <> "\n"
+            <> "prelude: " <> m.pkg-prelude <> "\n"
+            <> format-manifest-license-lines m.pkg-raw-toml
+      mod-sec = "modules:\n" <> string-join (map format-module-line all-mods) "\n" <> "\n"
+      sel-sec = case sel-lines of
+        [] -> "select: no conditions\n"
+        xs -> "select:\n" <> string-join xs "\n" <> "\n"
+      link-sec = case all-libs of
+        [] -> "link: nothing\n"
+        xs -> "link: " <> string-join (map (\l -> "-l" <> l) xs) " " <> "\n"
+      raw-sec = case all-raw of
+        [] -> ""
+        xs -> "raw link words: " <> string-join xs " " <> " (the consuming project must consent)\n"
+  in hdr <> mod-sec <> sel-sec <> link-sec <> raw-sec

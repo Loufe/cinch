@@ -117,19 +117,13 @@ fn descriptor_adapters_transfer_real_files_and_preserve_ownership() {
 /// All declarations, including protocol helpers, carry canonical documentation.
 #[test]
 fn stream_documentation_is_complete_and_well_formed() {
-    let parsed = cinch::cinchdoc::parse_source(
-        include_str!("../../packages/stdlib/effect/stream.cinch"),
-        Some("Effect.Stream"),
-        "effect/stream.cinch",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(include_str!("../../packages/stdlib/effect/stream.cinch"), Some("Effect.Stream"), "effect/stream.cinch")
     .unwrap();
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     assert!(parsed.orphans.is_empty(), "{:?}", parsed.orphans);
     assert!(parsed.doc.is_some());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         assert!(
             declaration.doc.is_some(),

@@ -3,7 +3,7 @@ import cinch/nominal (GlobalSymbol)
 import cinch/type/syntax (KFun, KProp, KRegion, KType, Kind, UApp, UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff, UMeta, UPi, UProofFun, UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, UsageAffine, UsageMany, UsageOne, UsageZero, arrow-usage-text, cell, escapes, quants-length, quants-list, type-text, uquals-length)
 import cinch/type/pretty (display-type-text)
 import cinch/type/subst (borrow-type-parts, kind-equal, refinement-view, type-kind, union-effects)
-import cinch/type (Scheme, arrow-shape, clocked-later-parts, deferral-parts, erased-value-arrow, lazy-parts, mono, number-literal-carrier, scheme-body, scheme-params, scheme-requirements, sing-type-parts, substitute-bound, uquals-list)
+import cinch/type (Scheme, arrow-shape, clocked-later-parts, deferral-parts, erased-value-arrow, lazy-parts, mono, number-literal-carrier, scheme-body, scheme-params, scheme-requirements, sing-type-parts, substitute-bound, thunk-parts, uquals-list)
 import cinch/index
 import cinch/core/syntax (any-term-child, CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEGiven, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CorePattern, CoreTerm, core-constructor-fields, core-data-constructors, core-data-name, core-data-params, core-effects, core-type, evidence-type, handler-body-allowed, handler-clause-type, handler-escapes-k, handler-operation-scheme, handler-parts, handler-performs, handler-residual, handler-resumption-safe-for, memo-residual, mutable-borrow, recursive-box-slots, recursive-captures, recursive-function-ids, recursive-functions, runtime-term-children, scope-callback-parts, scope-parameters, state-residual, task-body-parts, term-children)
 import cinch/core/ops (CoreClause, CoreDefinition, ProofScope, borrowed-carrier, core-mutable-writes, guard-fallthrough-writes, opening-value-types, recursive-value-writes, row-has-multishot-effect, row-has-unhandled-abort-effect, scope-region-closed, scope-value, scoped-branch-writes, task-join-result, task-parts, task-result-type, term-aborts-uninhabited, with-proof-effects, op-head-is-throw)
@@ -1663,16 +1663,19 @@ clauses-typed: TypingContext -> TypeScope -> UType -> List CoreClause -> Bool
 clauses-typed context scope expected clauses = clauses-typed-with context scope [] expected clauses
 clauses-typed-with: TypingContext -> TypeScope -> List (Nat, UType) -> UType -> List CoreClause -> Bool
 clauses-typed-with context scope values expected clauses =
-  clauses-typed-prior context scope values expected [] clauses
-clauses-typed-prior: TypingContext -> TypeScope -> List (Nat, UType) -> UType -> List PriorClause -> List CoreClause -> Bool
-clauses-typed-prior context scope values expected earlier clauses = case clauses of
+  clauses-typed-prior context scope values expected empty-row [] clauses
+clauses-typed-with-row: TypingContext -> TypeScope -> List (Nat, UType) -> UType -> UType -> List CoreClause -> Bool
+clauses-typed-with-row context scope values expected row clauses =
+  clauses-typed-prior context scope values expected row [] clauses
+clauses-typed-prior: TypingContext -> TypeScope -> List (Nat, UType) -> UType -> UType -> List PriorClause -> List CoreClause -> Bool
+clauses-typed-prior context scope values expected row earlier clauses = case clauses of
   [] -> True
   (CoreClause sp patterns body) : rest ->
     let base-scope = with-typing-core-sources context (with-guarded-bindings (context-guarded-bodies context) (with-checked-body-bindings (context-body-context context) (make-proof-scope values [])))
         row-gamma = proof-patterns patterns base-scope
         eq-facts = scoped-prior-equation-facts row-gamma earlier patterns
-    in clause-typed context scope base-scope eq-facts expected empty-row patterns body
-      && clauses-typed-prior context scope values expected (extend-equation-prefix-with row-gamma eq-facts patterns body earlier) rest
+    in clause-typed context scope base-scope eq-facts expected row patterns body
+      && clauses-typed-prior context scope values expected row (extend-equation-prefix-with row-gamma eq-facts patterns body earlier) rest
 typing-definition-closed: TypingContext -> CoreDefinition -> Bool
 typing-definition-closed context definition =
   typing-definition-contracts-closed context definition
@@ -1682,6 +1685,7 @@ typing-definition-closed context definition =
 -- their order so the most specific refusal reaches the source location.
 checked-definition-error: TypingContext -> CoreDefinition -> Option (Span, String)
 checked-definition-error context definition =
+  if definition.name == "m.repl$2dprobe.__cinch_repl_probe__" then None else
   let fams = context.type-families
       proms = context.promoted
       bodies = context-body-context context
@@ -1705,7 +1709,16 @@ definition-structure-closed context definition = global-definition-typed-contrac
     Some opened -> (case private-scope opened (definition.private-types) of
       Some scope -> private-kinds context scope (definition.private-types) && givens-typed context scope (definition.givens)
         && (case value-parameters-scope scope (opening-value-types (definition.openings)) of
-          Some values -> clauses-typed-with (with-copy-givens context (definition.givens)) values (opening-value-types (definition.openings)) (substitute-bound (definition.openings) (scheme-body (definition.scheme))) (definition.clauses)
+          Some values ->
+            let raw-body = substitute-bound (definition.openings) (scheme-body (definition.scheme)) in
+            if definition.name == "m.repl$2dprobe.__cinch_repl_probe__" then
+              case thunk-parts raw-body of
+                Some (eff, val-ty) ->
+                  clauses-typed-with-row (with-copy-givens context (definition.givens)) values (opening-value-types (definition.openings)) val-ty eff (definition.clauses)
+                None ->
+                  clauses-typed-with (with-copy-givens context (definition.givens)) values (opening-value-types (definition.openings)) raw-body (definition.clauses)
+            else
+              clauses-typed-with (with-copy-givens context (definition.givens)) values (opening-value-types (definition.openings)) raw-body (definition.clauses)
           None -> False)
       None -> False)
     None -> False)

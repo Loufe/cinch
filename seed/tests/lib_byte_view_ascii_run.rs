@@ -306,17 +306,11 @@ fn ascii_run_full_adapter_compiles_for_wasm_arm_and_big_endian() {
 /// Canonical documentation explains exact class sets, bounds, alias observation and owner retention.
 #[test]
 fn ascii_run_has_canonical_owned_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        VIEW,
-        Some("Data.Bytes.View"),
-        "Data.Bytes.View",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(VIEW, Some("Data.Bytes.View"), "Data.Bytes.View")
     .unwrap();
     assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for name in [
         "ascii-space-mask",
         "ascii-space-byte",

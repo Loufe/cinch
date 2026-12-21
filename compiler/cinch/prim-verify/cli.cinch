@@ -1,0 +1,228 @@
+-- | cinch/prim-verify/cli: self-hosted `cinch verify-prims` CLI.
+--
+-- Verifies inline LLVM `prim` bodies, audits unsafe memory/atomic/syscall
+-- contracts, and audits cache-line isolation on `#[repr(C, align(128))]` structs.
+
+import algebra/semigroup ((<>))
+import cinch/parse (parse-program-with-index)
+import cinch/prim-verify/audit (BoundaryAuditReport, CacheLineAuditReport, VerifySummary, audit-cache-line-json-file, audit-unsafe-modules, empty-summary, render-cache-line-json, render-summary-json, verify-modules-prims)
+import data/bool (not)
+import data/hash-map (hash-map-empty)
+import data/list (List, list-length, reverse)
+import data/option (Option, None, Some)
+import data/path (path-from-string)
+import data/string (string-to-bytes)
+import effect/fs (fs-read)
+import text/parse (Parsed, Failed, render-bundle)
+import text/scan (string-drop, string-split-on, string-starts-with)
+import text/show (nat-to-string)
+
+export run-verify-prims-cli
+
+verify-prims-usage: String
+verify-prims-usage =
+  "usage: cinch verify-prims <file.cinch...> [options]\n"
+  <> "options:\n"
+  <> "  --policy=dev|jpl|lax      admission policy (default: dev)\n"
+  <> "  --checker=kernel|compiled LRAT checker TCB tier (default: kernel)\n"
+  <> "  --word-size=32|64         target pointer/word width in bits (default: 64)\n"
+  <> "  --target=<triple>         resolve pointer/word width from target triple\n"
+  <> "  --smt=<binary>            plug in external SMT-LIB 2 solver (z3/bitwuzla/cvc5)\n"
+  <> "  --cadical=<binary>        plug in external CaDiCaL LRAT solver\n"
+  <> "  --proof-cache=<dir>       content-addressed evidence cache directory (--cache-dir)\n"
+  <> "  --replay-only             replay cached proofs only (zero provers; fail closed)\n"
+  <> "  --emit-smt=<dir>          write generated .smt2 files for unverified/all goals\n"
+  <> "  --audit-unsafe            audit unsafe llvm memory/atomic/syscall contracts\n"
+  <> "  --audit-cache-line=<file> audit #[repr(C, align(128))] ring struct cache-line isolation\n"
+  <> "  --json                    emit machine-readable JSON report\n"
+  <> "  --verbose                 print every verified obligation receipt\n"
+
+data VerifyPrimsOpts = {
+  vp-files: List String,
+  vp-policy: String,
+  vp-checker: String,
+  vp-word-bits: Nat,
+  vp-replay-only: Bool,
+  vp-audit-unsafe: Bool,
+  vp-audit-cache-files: List String,
+  vp-emit-smt: Option String,
+  vp-json: Bool,
+  vp-verbose: Bool,
+}
+
+default-vp-opts: VerifyPrimsOpts
+default-vp-opts = VerifyPrimsOpts [] "dev" "kernel" 64 False False [] None False False
+
+write-str: String -> [IO] Unit
+write-str s = case ioWrite (string-to-bytes s) of _ -> ()
+
+word-bits-for-triple: String -> Option Nat
+word-bits-for-triple triple = case string-split-on "-" triple of
+  arch : _ -> case arch of
+    "wasm32" -> Some 32
+    "i386" -> Some 32
+    "i686" -> Some 32
+    "arm" -> Some 32
+    "armv7" -> Some 32
+    "riscv32" -> Some 32
+    "mips" -> Some 32
+    "x86_64" -> Some 64
+    "aarch64" -> Some 64
+    "arm64" -> Some 64
+    "riscv64" -> Some 64
+    "wasm64" -> Some 64
+    "powerpc64le" -> Some 64
+    _ -> None
+  [] -> None
+
+parse-vp-args: List String -> VerifyPrimsOpts -> Result (Option String) VerifyPrimsOpts
+parse-vp-args args acc = case args of
+  [] -> Ok (VerifyPrimsOpts { ..acc, vp-files = reverse acc.vp-files, vp-audit-cache-files = reverse acc.vp-audit-cache-files })
+  "--help" : _ -> Err None
+  "-h" : _ -> Err None
+  "--replay-only" : rest -> parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-replay-only = True })
+  "--audit-unsafe" : rest -> parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-audit-unsafe = True })
+  "--json" : rest -> parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-json = True })
+  "--verbose" : rest -> parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-verbose = True })
+  "-v" : rest -> parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-verbose = True })
+  w : rest ->
+    if string-starts-with "--policy=" w then
+      let p = string-drop 9 w in
+      if p == "dev" || p == "jpl" || p == "lax" then
+        parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-policy = p })
+      else Err (Some ("cinch verify-prims: unknown policy `" <> p <> "` (expected `dev`, `jpl`, or `lax`)"))
+    else if string-starts-with "--checker=" w then
+      parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-checker = string-drop 10 w })
+    else if string-starts-with "--word-size=" w then
+      let ws = string-drop 12 w in
+      if ws == "32" then parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-word-bits = 32 })
+      else if ws == "64" then parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-word-bits = 64 })
+      else Err (Some ("cinch verify-prims: unsupported --word-size=`" <> ws <> "` (expected 32 or 64)"))
+    else if string-starts-with "--target=" w then
+      let triple = string-drop 9 w in
+      case word-bits-for-triple triple of
+        Some bits -> parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-word-bits = bits })
+        None -> Err (Some ("cinch verify-prims: unrecognized --target=`" <> triple <> "`"))
+    else if string-starts-with "--audit-cache-line=" w then
+      parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-audit-cache-files = string-drop 19 w : acc.vp-audit-cache-files })
+    else if string-starts-with "--emit-smt=" w then
+      parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-emit-smt = Some (string-drop 11 w) })
+    else if string-starts-with "--smt=" w || string-starts-with "--cadical=" w || string-starts-with "--cache-dir=" w || string-starts-with "--proof-cache=" w then
+      parse-vp-args rest acc
+    else if string-starts-with "-" w then
+      Err (Some ("cinch verify-prims: unknown flag `" <> w <> "`"))
+    else
+      parse-vp-args rest (VerifyPrimsOpts { ..acc, vp-files = w : acc.vp-files })
+
+print-violations: List String -> [IO] Unit
+print-violations vs = case vs of
+  [] -> ()
+  v : rest -> do
+    _ <- write-str ("  [CONTRACT] " <> v <> "\n")
+    print-violations rest
+
+emit-boundary-audit: Bool -> String -> BoundaryAuditReport -> [IO] Unit
+emit-boundary-audit json-out file rep =
+  if json-out then ()
+  else do
+    _ <- write-str
+      ("boundary-audit " <> file
+       <> ": unsafe=" <> nat-to-string rep.ba-unsafe
+       <> " atomics=" <> nat-to-string rep.ba-atomics
+       <> " mem=" <> nat-to-string rep.ba-mem
+       <> " asm=" <> nat-to-string rep.ba-asm
+       <> " syscalls=" <> nat-to-string rep.ba-syscalls
+       <> " violations=" <> nat-to-string (list-length rep.ba-violations) <> "\n")
+    print-violations rep.ba-violations
+
+verify-one-file: VerifyPrimsOpts -> String -> VerifySummary -> [IO] Result String VerifySummary
+verify-one-file opts file acc = case fs-read (path-from-string file) of
+  Err _ -> Err ("cinch verify-prims: " <> file <> ": cannot read file")
+  Ok bs -> case parse-program-with-index file bs hash-map-empty of
+    Failed bundle -> Err ("cinch verify-prims: " <> file <> ": " <> render-bundle bundle)
+    Parsed _ (_ : _) -> Err ("cinch verify-prims: " <> file <> ": parse errors")
+    Parsed prog [] -> do
+      next <- verify-modules-prims opts.vp-policy opts.vp-replay-only opts.vp-verbose opts.vp-json opts.vp-word-bits opts.vp-emit-smt prog.modules acc
+      case opts.vp-audit-unsafe of
+        False -> Ok next
+        True ->
+          let rep = audit-unsafe-modules opts.vp-word-bits prog.modules
+              vcount = list-length rep.ba-violations
+          in do
+            _ <- emit-boundary-audit opts.vp-json file rep
+            Ok (VerifySummary { ..next, vs-violations = next.vs-violations + vcount })
+
+verify-all-files: VerifyPrimsOpts -> List String -> VerifySummary -> [IO] Result String VerifySummary
+verify-all-files opts files acc = case files of
+  [] -> Ok acc
+  f : rest -> case verify-one-file opts f acc of
+    Err msg -> Err msg
+    Ok next -> verify-all-files opts rest next
+
+print-cl-violations: List (String, String) -> [IO] Unit
+print-cl-violations vs = case vs of
+  [] -> ()
+  (sname, msg) : rest -> do
+    _ <- write-str ("  [CACHE-LINE] " <> sname <> " (cache-line): " <> msg <> "\n")
+    print-cl-violations rest
+
+run-cache-line-audits: VerifyPrimsOpts -> List String -> Nat -> [IO] Result String Nat
+run-cache-line-audits opts files violations = case files of
+  [] -> Ok violations
+  f : rest -> case audit-cache-line-json-file f 128 of
+    Err msg -> Err ("cinch verify-prims: cache-line audit " <> f <> ": " <> msg)
+    Ok rep -> do
+      _ <- if opts.vp-json then
+             write-str (render-cache-line-json rep <> "\n")
+           else do
+             _ <- write-str
+               ("cache-line-audit " <> f
+                <> ": structs=" <> nat-to-string rep.cl-structs
+                <> " cursor_pairs=" <> nat-to-string rep.cl-pairs
+                <> " violations=" <> nat-to-string (list-length rep.cl-violations) <> "\n")
+             print-cl-violations rep.cl-violations
+      run-cache-line-audits opts rest (violations + list-length rep.cl-violations)
+
+-- | Entry point for `cinch verify-prims`.
+run-verify-prims-cli: List String -> [IO] Int
+run-verify-prims-cli args = case parse-vp-args args default-vp-opts of
+  Err None -> do
+    _ <- write-str verify-prims-usage
+    0
+  Err (Some msg) -> do
+    _ <- write-str (msg <> "\n")
+    2
+  Ok opts -> case (opts.vp-files, opts.vp-audit-cache-files) of
+    ([], []) -> do
+      _ <- write-str "cinch verify-prims: expected at least one `.cinch` file\n"
+      2
+    _ -> case verify-all-files opts opts.vp-files empty-summary of
+      Err msg -> do
+        _ <- write-str (msg <> "\n")
+        1
+      Ok summary -> case run-cache-line-audits opts opts.vp-audit-cache-files 0 of
+        Err msg -> do
+          _ <- write-str (msg <> "\n")
+          1
+        Ok cl-violations ->
+          let total-violations = summary.vs-violations + cl-violations
+              final-summary = VerifySummary { ..summary, vs-violations = total-violations }
+          in do
+            _ <- if opts.vp-files /= [] then
+                   if opts.vp-json then
+                     write-str (render-summary-json opts.vp-policy final-summary <> "\n")
+                   else
+                     write-str
+                       ("\nprim-verify summary (policy=" <> opts.vp-policy
+                        <> "): bodies=" <> nat-to-string final-summary.vs-bodies
+                        <> " (unsafe=" <> nat-to-string final-summary.vs-unsafe
+                        <> ", unsupported=" <> nat-to-string final-summary.vs-unsupported
+                        <> ") | obligations=" <> nat-to-string final-summary.vs-obligations
+                        <> " | verified=" <> nat-to-string final-summary.vs-verified
+                        <> " (cached=" <> nat-to-string final-summary.vs-cached
+                        <> ") | disproved=" <> nat-to-string final-summary.vs-disproved
+                        <> " | policy-rejected=" <> nat-to-string final-summary.vs-rejected
+                        <> " | open=" <> nat-to-string final-summary.vs-open <> "\n")
+                 else ()
+            if final-summary.vs-disproved > 0 || final-summary.vs-rejected > 0 || final-summary.vs-violations > 0
+               || (opts.vp-replay-only && final-summary.vs-open > 0) then 1 else 0

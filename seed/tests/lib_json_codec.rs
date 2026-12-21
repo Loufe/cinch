@@ -391,11 +391,11 @@ fn json_codec_declarations_have_canonical_documentation() {
             include_str!("../../packages/stdlib/text/json/binary32.cinch"),
         ),
     ] {
-        let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+        let parsed = common::stage3_cli::doc_extract(source, Some(name), name).unwrap();
         assert!(parsed.doc.is_some());
         assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration
                 .doc

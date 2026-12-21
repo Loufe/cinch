@@ -147,19 +147,13 @@ fn rust_owned_byte_construction_o2_releases_temporary_owners() {
 /// Every private and public implementation declaration has canonical owned documentation.
 #[test]
 fn owned_byte_construction_declarations_have_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        BUILD,
-        Some("Data.Bytes.Build"),
-        "Data.Bytes.Build",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(BUILD, Some("Data.Bytes.Build"), "Data.Bytes.Build")
     .unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc

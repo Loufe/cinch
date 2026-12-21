@@ -2,7 +2,7 @@
 use cinch::check::StageMode;
 use cinch::core::TargetProfile;
 use cinch::driver::{base_package, DriverOptions, Mode};
-use cinch::lsp::{parse_json, Json};
+use cinch::json_util::{parse_json, Json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

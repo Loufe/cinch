@@ -158,7 +158,7 @@ fn formal_model_m2_ring_sync_machine_verifies_uncapped_zero_violations() {
 
     // 2. CLI `cinch model inspect <Spec.cinch> RingSyncMachine --json --model-fail-on-capped`
     //    with `CINCH_MODEL_FAIL_ON_CAPPED=1`
-    let inspect_out = Command::new(cinch_bin)
+    let inspect_out = Command::new(common::stage3_cli::stage3_compiler())
         .args(["model", "inspect", &spec_str, "RingSyncMachine", "--json"])
         .env("CINCH_MODEL_FAIL_ON_CAPPED", "1")
         .output()
@@ -290,7 +290,7 @@ fn spsc_ring_header_passes_cache_line_isolation_audit() {
         rep.violations
     );
 
-    let cinch_bin = env!("CARGO_BIN_EXE_cinch");
+    let cinch_bin = common::stage3_cli::stage3_compiler();
     let cli_out = Command::new(cinch_bin)
         .arg("verify-prims")
         .arg(format!("--audit-cache-line={}", cinchif_path.display()))

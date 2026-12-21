@@ -189,11 +189,11 @@ fn fnv128_declarations_have_canonical_documentation() {
     let source = include_str!("../../packages/stdlib/text/fnv.cinch");
     assert!(!source.to_lowercase().contains("golang"));
     let parsed =
-        cinch::cinchdoc::parse_source(source, Some("Text.Fnv"), "Text.Fnv", None, false).unwrap();
+        common::stage3_cli::doc_extract(source, Some("Text.Fnv"), "Text.Fnv").unwrap();
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc

@@ -1,0 +1,130 @@
+-- | cinch/pipeline/project: reusable multi-file project loader.
+--
+-- Resolves `import <mod>` declarations against a list of search roots
+-- (project dir, `CINCH_BASE`, `CINCH_STDLIB`, `packages/stdlib`), skipping
+-- modules already satisfied by admitted checked interfaces, and returns a
+-- single topologically ordered `Program` (`deps <> entry-modules`).
+
+import algebra/semigroup ((<>))
+import cinch/ast (Decl, DImport, Module, Program, decls-of, module-decls)
+import cinch/load (LoadedInterface)
+import data/bool (not)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (List, foldl, reverse)
+import data/option (Option, None, Some)
+import data/path (path-from-string, path-join, path-to-string)
+import effect/fs (fs-read)
+import text/parse (Bundle, Failed, ParseOutcome, Parsed, render-bundle)
+import text/scan (string-ends-with)
+
+export index-interface-names, load-project-program, extract-module-imports, find-module-source
+
+index-interface-names: List LoadedInterface -> HashMap String Unit
+index-interface-names ifaces =
+  foldl (\acc iface -> hash-map-insert ((iface: LoadedInterface).name) () acc) hash-map-empty ifaces
+
+collect-import-names: List Decl -> List String -> List String
+collect-import-names decls acc = case decls of
+  [] -> reverse acc
+  d : rest -> case d of
+    DImport _ mod-name _ _ _ _ _ -> collect-import-names rest (mod-name : acc)
+    _ -> collect-import-names rest acc
+
+extract-module-imports: Module -> List String
+extract-module-imports m = collect-import-names (module-decls m) []
+
+extract-program-imports: List Module -> List String
+extract-program-imports mods = case mods of
+  [] -> []
+  m : rest -> extract-module-imports m <> extract-program-imports rest
+
+has-key: HashMap String Unit -> String -> Bool
+has-key m k = case hash-map-lookup k m of
+  Some _ -> True
+  None -> False
+
+find-module-source: List String -> String -> [IO] Option (String, Bytes)
+find-module-source roots mod-name = case roots of
+  [] -> None
+  root : rest ->
+    let rel = if string-ends-with ".cinch" mod-name then mod-name else mod-name <> ".cinch"
+        full = path-to-string (path-join (path-from-string root) (path-from-string rel))
+    in case fs-read (path-from-string full) of
+      Ok bs -> Some (full, bs)
+      Err _ -> find-module-source rest mod-name
+
+rename-modules: String -> List Module -> List Module
+rename-modules mod-name mods = case mods of
+  [] -> []
+  m : rest ->
+    Module { span = m.span, name = mod-name, decls = m.decls } : rename-modules mod-name rest
+
+#[diverges]
+load-import-list:
+  List String ->
+  HashMap String Unit ->
+  (String -> Bytes -> ParseOutcome Program) ->
+  List String ->
+  HashMap String Unit ->
+  List Module ->
+  [IO] Result String (HashMap String Unit, List Module)
+load-import-list roots known parse-fn names visited acc = case names of
+  [] -> Ok (visited, acc)
+  nm : rest ->
+    if has-key known nm || has-key visited nm then
+      load-import-list roots known parse-fn rest visited acc
+    else
+      load-one-import roots known parse-fn nm rest visited acc
+
+#[diverges]
+load-one-import:
+  List String ->
+  HashMap String Unit ->
+  (String -> Bytes -> ParseOutcome Program) ->
+  String ->
+  List String ->
+  HashMap String Unit ->
+  List Module ->
+  [IO] Result String (HashMap String Unit, List Module)
+load-one-import roots known parse-fn mod-name rest visited acc =
+  case find-module-source roots mod-name of
+    None ->
+      -- Defer missing module errors to name resolution for accurate spans.
+      load-import-list roots known parse-fn rest (hash-map-insert mod-name () visited) acc
+    Some (full-path, bs) -> case parse-fn full-path bs of
+      Failed bundle -> Err (render-bundle bundle)
+      Parsed _ (_ : _) -> Err (full-path <> ": parse errors")
+      Parsed dep-prog [] ->
+        let renamed = rename-modules mod-name dep-prog.modules
+            next-visited = hash-map-insert mod-name () visited
+            sub-imports = extract-program-imports renamed
+        in do
+          res <- load-import-list roots known parse-fn sub-imports next-visited acc
+          case res of
+            Err msg -> Err msg
+            Ok (vis1, acc1) ->
+              load-import-list roots known parse-fn rest vis1 (acc1 <> renamed)
+
+-- | Load `entry-path` along with all transitive source imports not already
+-- satisfied by `known-ifaces`, returning `(entry-bytes, merged-program)`.
+load-project-program:
+  String ->
+  List String ->
+  HashMap String Unit ->
+  (String -> Bytes -> ParseOutcome Program) ->
+  [IO] Result (String, Int) (Bytes, Program)
+load-project-program entry-path search-roots known-ifaces parse-fn =
+  case fs-read (path-from-string entry-path) of
+    Err _ -> Err ("bootstrap.project: cannot read `" <> entry-path <> "`", 1)
+    Ok src -> case parse-fn entry-path src of
+      Failed bundle -> Err (render-bundle bundle, 2)
+      Parsed prog [] ->
+        let entry-mods = prog.modules
+            init-vis = foldl (\v m -> hash-map-insert ((m: Module).name) () v) hash-map-empty entry-mods
+            imports = extract-program-imports entry-mods
+        in do
+          res <- load-import-list search-roots known-ifaces parse-fn imports init-vis []
+          case res of
+            Err msg -> Err (msg, 2)
+            Ok (_, deps) -> Ok (src, Program prog.span (deps <> entry-mods))
+      Parsed _ errs -> Err (render-bundle (Bundle entry-path src errs), 2)

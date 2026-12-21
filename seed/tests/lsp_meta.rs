@@ -7,8 +7,39 @@
 //! assert that the unverifiable one is withheld rather than offered.
 
 mod common;
-use cinch::lsp::{parse_json, Json, LspServer};
+use cinch::json_util::{parse_json, Json};
+use common::stage3_cli::Stage3LspClient;
 use std::path::{Path, PathBuf};
+
+struct LspServer(Stage3LspClient);
+
+impl LspServer {
+    fn new() -> Self {
+        Self(Stage3LspClient::spawn())
+    }
+
+    fn handle(&mut self, body: &str) -> Vec<String> {
+        let parsed = parse_json(body).expect("valid JSON-RPC request");
+        let is_request = parsed.get("id").is_some();
+        let method = parsed.get("method").and_then(Json::as_str).unwrap_or("");
+        self.0.send_raw(body);
+        let mut out = Vec::new();
+        if is_request {
+            while let Some(msg) = self.0.recv_raw() {
+                let is_resp = parse_json(&msg).ok().and_then(|j| j.get("id").cloned()).is_some();
+                out.push(msg);
+                if is_resp {
+                    break;
+                }
+            }
+        } else if method == "textDocument/didOpen" || method == "textDocument/didChange" {
+            if let Some(msg) = self.0.recv_raw() {
+                out.push(msg);
+            }
+        }
+        out
+    }
+}
 
 /// A scratch copy of the fixture project, so a check's `build/` output never
 /// lands in the source tree.

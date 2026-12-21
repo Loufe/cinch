@@ -1,0 +1,240 @@
+-- | cinch/repl/runtime: native runtime-backed IO probe fallback.
+--
+-- When the pure `cinch/eval` interpreter cannot evaluate an expression
+-- (foreign calls, `[IO]` operations, `fs-write`, etc.), write a temporary
+-- workspace containing the project `.cinch` sources, `ReplSession.cinch`,
+-- and `ReplProbe.cinch`, then invoke `<compiler> run <probe>` with
+-- `cwd = root` and `CINCH_STORE = runtime-store`.
+
+import algebra/semigroup ((<>))
+import cinch/type/syntax (UApp, UCon, UFun, UFunEff, UMeta, UPi, UProofFun, UQual, URefine, URow, USigma, UType, UVia, UForall, UBound, URigid, UIndex, UTuple)
+import data/bool (not)
+import data/list (List, elem, map, reverse)
+import data/option (Option, None, Some)
+import data/path (path-from-string, path-join, path-to-string)
+import data/string (string-from-bytes, string-join, string-to-bytes)
+import effect/fs (FileKind, FileIsDirectory, FileMeta, file-meta-kind, fs-list, fs-metadata, fs-read, fs-write)
+import effect/process (command, process-run)
+import text/scan (string-drop, string-ends-with, string-lines, string-split-on, string-starts-with, string-strip)
+import text/show (nat-to-string)
+
+export RuntimePrint, PrintShow, PrintUnit, PrintBytes, PrintOpaque
+export classify-runtime-print, run-runtime-probe
+
+foreign import ccall "cinch.runtime.fsMkdir" raw-mkdir: Bytes -> Bool -> I64
+
+data RuntimePrint
+  | PrintShow: RuntimePrint
+  | PrintUnit: RuntimePrint
+  | PrintBytes: RuntimePrint
+  | PrintOpaque: RuntimePrint
+
+classify-runtime-print: UType -> Option RuntimePrint
+classify-runtime-print ty = case ty of
+  UVia inner _ -> classify-runtime-print inner
+  UCon name _ ->
+    if name == "Int" || name == "Nat" || name == "Bool" || name == "Char" || name == "String"
+       || name == "data/string.String" || name == "data/char.Char"
+    then Some PrintShow
+    else if name == "Unit" then Some PrintUnit
+    else if name == "Bytes" || name == "data/bytes.Bytes" then Some PrintBytes
+    else Some PrintOpaque
+  UFun _ _ -> None
+  UFunEff _ _ _ -> None
+  UPi _ _ _ _ _ -> None
+  UProofFun _ _ _ -> None
+  UMeta _ _ -> None
+  URigid _ _ _ _ -> None
+  UBound _ _ _ -> None
+  UForall _ _ -> None
+  UQual _ body -> classify-runtime-print body
+  URefine _ _ carrier _ -> classify-runtime-print carrier
+  UIndex carrier _ -> classify-runtime-print carrier
+  USigma _ _ _ _ -> Some PrintOpaque
+  URow _ -> None
+  UApp _ _ -> Some PrintOpaque
+  UTuple _ -> Some PrintOpaque
+  _ -> None
+
+indent-block: String -> String -> String
+indent-block pad block =
+  string-join (map (\l -> pad <> l) (string-lines block)) "\n"
+
+collect-session-imports: List String -> List String -> List String -> List String
+collect-session-imports entries seen acc = case entries of
+  [] -> reverse acc
+  entry : rest ->
+    let (seen1, acc1) = collect-imports-lines (string-lines entry) seen acc in
+    collect-session-imports rest seen1 acc1
+
+collect-imports-lines: List String -> List String -> List String -> (List String, List String)
+collect-imports-lines lines seen acc = case lines of
+  [] -> (seen, acc)
+  line : rest ->
+    let t = string-strip line in
+    if string-starts-with "import " t then
+      let body = string-strip (string-drop 7 t)
+          mod-name = case string-split-on " " body of w : _ -> w; [] -> body
+      in if mod-name /= "" && not (elem mod-name seen) then
+           collect-imports-lines rest (mod-name : seen) (("  import " <> body) : acc)
+         else collect-imports-lines rest seen acc
+    else collect-imports-lines rest seen acc
+
+ensure-dir: String -> Unit
+ensure-dir d =
+  if d == "" || d == "." then ()
+  else case raw-mkdir (string-to-bytes d) True of _ -> ()
+
+skip-dir-name: String -> Bool
+skip-dir-name nm =
+  nm == "target" || nm == ".git" || nm == "node_modules"
+  || nm == "build" || nm == "dist" || nm == ".devenv"
+
+#[diverges]
+copy-cinch-tree: String -> String -> [IO] Unit
+copy-cinch-tree src-dir dst-dir = case fs-list (path-from-string src-dir) of
+  Err _ -> ()
+  Ok names -> copy-entries src-dir dst-dir names
+
+#[diverges]
+copy-one-dir: String -> String -> String -> String -> List String -> [IO] Unit
+copy-one-dir src-dir dst-dir sp dp rest = do
+  let _ = ensure-dir dp
+  _ <- copy-cinch-tree sp dp
+  copy-entries src-dir dst-dir rest
+
+copy-one-file: String -> String -> [IO] Unit
+copy-one-file sp dp = case fs-read (path-from-string sp) of
+  Err _ -> ()
+  Ok bs -> case fs-write (path-from-string dp) bs of
+    _ -> ()
+
+#[diverges]
+copy-one-file-and-continue: String -> String -> String -> String -> List String -> [IO] Unit
+copy-one-file-and-continue src-dir dst-dir sp dp rest = do
+  _ <- copy-one-file sp dp
+  copy-entries src-dir dst-dir rest
+
+#[diverges]
+copy-entry-meta: String -> String -> String -> String -> String -> FileMeta -> List String -> [IO] Unit
+copy-entry-meta src-dir dst-dir nm sp dp fmeta rest =
+  case file-meta-kind fmeta of
+    FileIsDirectory ->
+      if skip-dir-name nm then copy-entries src-dir dst-dir rest
+      else copy-one-dir src-dir dst-dir sp dp rest
+    _ ->
+      if string-ends-with ".cinch" nm then
+        copy-one-file-and-continue src-dir dst-dir sp dp rest
+      else copy-entries src-dir dst-dir rest
+
+#[diverges]
+copy-entry: String -> String -> String -> List String -> [IO] Unit
+copy-entry src-dir dst-dir nm rest =
+  let sp = path-to-string (path-join (path-from-string src-dir) (path-from-string nm))
+      dp = path-to-string (path-join (path-from-string dst-dir) (path-from-string nm))
+  in case fs-metadata (path-from-string sp) of
+    Err _ -> copy-entries src-dir dst-dir rest
+    Ok fmeta -> copy-entry-meta src-dir dst-dir nm sp dp fmeta rest
+
+#[diverges]
+copy-entries: String -> String -> List String -> [IO] Unit
+copy-entries src-dir dst-dir names = case names of
+  [] -> ()
+  nm : rest ->
+    if nm == "." || nm == ".." then copy-entries src-dir dst-dir rest
+    else copy-entry src-dir dst-dir nm rest
+
+strip-trailing-newlines: String -> String
+strip-trailing-newlines s =
+  let lines = string-lines s in
+  string-join lines "\n"
+
+build-probe-body: RuntimePrint -> String -> String
+build-probe-body mode expr =
+  let indented = indent-block "        " expr in
+  case mode of
+    PrintShow ->
+      "    do\n      value <- (\n" <> indented <> "\n      )\n"
+      <> "      _ <- ioWrite (string-to-bytes (string-concat (show value) \"\\n\"))\n"
+      <> "      0"
+    PrintUnit ->
+      "    do\n      _ <- (\n" <> indented <> "\n      )\n"
+      <> "      _ <- ioWrite (string-to-bytes \"()\\n\")\n"
+      <> "      0"
+    PrintBytes ->
+      "    do\n      value <- (\n" <> indented <> "\n      )\n"
+      <> "      _ <- ioWrite value\n"
+      <> "      _ <- ioWrite (string-to-bytes \"\\n\")\n"
+      <> "      0"
+    PrintOpaque ->
+      "    do\n      val <- (\n" <> indented <> "\n      )\n"
+      <> "      let _ = ignore val\n"
+      <> "      _ <- ioWrite (string-to-bytes \"<value>\\n\")\n"
+      <> "      0"
+
+write-extra-files: String -> List (String, String) -> [IO] Unit
+write-extra-files ws extras = case extras of
+  [] -> ()
+  (rel, src) : rest -> do
+    let dst = path-to-string (path-join (path-from-string ws) (path-from-string rel))
+    _ <- case fs-write (path-from-string dst) (string-to-bytes src) of _ -> ()
+    write-extra-files ws rest
+
+-- | Run a runtime-backed probe using `<compiler> run <probe>` with `cwd = root`.
+run-runtime-probe:
+  String ->
+  String ->
+  String ->
+  Nat ->
+  String ->
+  List String ->
+  List (String, String) ->
+  String ->
+  String ->
+  RuntimePrint ->
+  [IO] Option String
+run-runtime-probe compiler root runtime-store seq session-src entries extra-files expr scheme mode =
+  do
+    ws <- case process-run (command (path-from-string "mktemp") ["-d", "/tmp/cinch-repl-probe-XXXXXX"]) "" of
+      Ok (0, bs) -> case string-from-bytes bs of
+        Some s -> string-strip s
+        None -> "/tmp/cinch-repl-probe-" <> nat-to-string seq
+      _ -> "/tmp/cinch-repl-probe-" <> nat-to-string seq
+    let probe-store = ws <> "/store"
+        _ = ensure-dir ws
+        _ = ensure-dir probe-store
+        session-path = path-to-string (path-join (path-from-string ws) (path-from-string "ReplSession.cinch"))
+        probe-path = path-to-string (path-join (path-from-string ws) (path-from-string "ReplProbe.cinch"))
+        base-imports = collect-session-imports entries [] []
+        has-show = elem "  import text/show" base-imports
+        extra-show = if has-show then [] else ["  import text/show"]
+        all-imports = base-imports <> extra-show <> ["  import repl-session"]
+        probe-src =
+          "module repl-probe\n"
+          <> string-join all-imports "\n"
+          <> "\n\n  main: [IO] Int\n  main =\n"
+          <> build-probe-body mode expr
+          <> "\n"
+    _ <- copy-cinch-tree root ws
+    _ <- write-extra-files ws extra-files
+    _ <- case fs-write (path-from-string session-path) (string-to-bytes session-src) of _ -> ()
+    _ <- case fs-write (path-from-string probe-path) (string-to-bytes probe-src) of _ -> ()
+    let sh-cmd = command (path-from-string "/bin/sh")
+          [ "-c"
+          , "cd \"$1\" && CINCH_STORE=\"$2\" \"$3\" run \"$4\""
+          , "_"
+          , root
+          , probe-store
+          , compiler
+          , probe-path
+          ]
+    res <- process-run sh-cmd ""
+    _ <- case process-run (command (path-from-string "rm") ["-rf", ws]) "" of _ -> ()
+    case res of
+      Ok (code, out-bs) ->
+        if code == 0 then
+          case string-from-bytes out-bs of
+            Some text -> Some (strip-trailing-newlines text <> ": " <> scheme)
+            None -> None
+        else None
+      _ -> None

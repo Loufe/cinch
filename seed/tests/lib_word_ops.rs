@@ -266,11 +266,11 @@ fn word_machine_proof_ordering_preserves_signedness() {
 fn word_operation_declarations_have_canonical_documentation() {
     let source = include_str!("../../packages/stdlib/data/word.cinch");
     let parsed =
-        cinch::cinchdoc::parse_source(source, Some("Data.Word"), "Data.Word", None, false).unwrap();
+        common::stage3_cli::doc_extract(source, Some("Data.Word"), "Data.Word").unwrap();
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc

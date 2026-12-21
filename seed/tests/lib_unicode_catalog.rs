@@ -54,12 +54,12 @@ fn unicode_catalog_declarations_have_canonical_documentation() {
         ("Data.Unicode.Range", include_str!("../../packages/stdlib/data/unicode/range.cinch")),
         ("Data.Unicode.Names", include_str!("../../packages/stdlib/data/unicode/names.cinch")),
     ] {
-        let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+        let parsed = common::stage3_cli::doc_extract(source, Some(name), name).unwrap();
         assert!(parsed.doc.is_some());
         assert!(parsed.diagnostics.is_empty());
         assert!(parsed.orphans.is_empty());
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration.doc.as_ref().unwrap_or_else(|| panic!("missing docs: {}", declaration.id));
             assert!(!doc.legacy);

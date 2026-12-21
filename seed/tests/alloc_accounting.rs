@@ -266,7 +266,7 @@ fn build_external_drop_probe(
     frontend: &common::external_frontend::Frontend, dir: &Path, probe: &Path, exe: &Path, clang: &str,
 ) {
     use cinch::driver::Mode;
-    use cinch::lsp::{parse_json, Json};
+    use cinch::json_util::{parse_json, Json};
     use common::external_frontend::drive;
     use sha2::{Digest, Sha256};
 

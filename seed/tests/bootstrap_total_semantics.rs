@@ -118,9 +118,9 @@ fn compiled_cinch_method_facts_require_the_actual_selected_implementation() {
         let folder = dir.join(if wanted { "ordinary" } else { "changed" }); std::fs::create_dir_all(&folder).unwrap();
         let rows = interfaces.iter().filter(|i| i.module != "Main").map(|iface| {
             let path = folder.join(format!("{}.cinchif", iface.module)); std::fs::write(&path, iface.to_json()).unwrap();
-            cinch::lsp::Json::Arr(vec![cinch::lsp::Json::Str(iface.module.clone()), cinch::lsp::Json::Str(iface.iface_hash()), cinch::lsp::Json::Str(path.display().to_string())])
+            cinch::json_util::Json::Arr(vec![cinch::json_util::Json::Str(iface.module.clone()), cinch::json_util::Json::Str(iface.iface_hash()), cinch::json_util::Json::Str(path.display().to_string())])
         }).collect();
-        let manifest = cinch::lsp::Json::obj(vec![("schema", cinch::lsp::Json::Num(1.0)), ("interfaces", cinch::lsp::Json::Arr(rows))]);
+        let manifest = cinch::json_util::Json::obj(vec![("schema", cinch::json_util::Json::Num(1.0)), ("interfaces", cinch::json_util::Json::Arr(rows))]);
         std::fs::write(dir.join("interfaces.json"), manifest.to_text()).unwrap();
         std::fs::write(dir.join("expect-comparison.txt"), if wanted { "actual numeric comparison" } else { "" }).unwrap();
         let output = std::process::Command::new(&exe).current_dir(&dir)

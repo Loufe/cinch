@@ -78,13 +78,13 @@ fn engine_sim_registered_in_stdlib_package_manifest_and_documented() {
 
     common::assert_documented("engine/sim/faults", ENGINE_SIM_FAULTS);
     // Verify Engine.Sim module & declaration docs (`sim-disk-crash-power-loss!`
-    // carries a trailing `!` which cinchdoc's regex scanner does not include in
+    // carries a trailing `!` which the doc extractor scanner does not include in
     // signature names, so allow that single known declaration quirk).
-    let parsed = cinch::cinchdoc::parse_source(ENGINE_SIM, Some("engine/sim"), "engine/sim", None, false).unwrap();
+    let parsed = common::stage3_cli::doc_extract(ENGINE_SIM, Some("engine/sim"), "engine/sim").unwrap();
     assert!(parsed.doc.is_some(), "Engine.Sim: missing module documentation");
     assert!(parsed.diagnostics.is_empty(), "Engine.Sim: {:?}", parsed.diagnostics);
     let mut decls = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut decls);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut decls);
     for decl in decls {
         if decl.name == "sim-disk-crash-power-loss" {
             continue;

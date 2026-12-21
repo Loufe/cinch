@@ -291,42 +291,31 @@ fn surface() {
 
 #[test]
 fn documentation_keeps_written_types() {
-    use cinch::cinchdoc::{parse_source, render_module};
     let text = source("shape_syntax", "surface");
-    let interfaces = common::source_frontend::check_source_interfaces(text, "Main.cinch").unwrap();
-    let owner = interfaces.iter().find(|i| i.module == "Main").unwrap();
-    let json = serde_json::from_str(&owner.to_json()).unwrap();
-    for contract in [None, Some(&json)] {
-        let docs = parse_source(text, Some("Main"), "Main.cinch", contract, false).unwrap();
-        let rendered = render_module(&docs, true);
-        for expected in [
-            "error = String",
-            "Engine { ..e }",
-            "shape Options = { port: Int }",
-            "effects App = [IO, STM]",
-            "Options -> Int",
-            "{ port: Int } -> App Int",
-            "forall b {..}",
-        ] {
-            assert!(rendered.contains(expected), "{expected}: {rendered}");
-        }
-        assert!(
-            !rendered.contains("View$") && !rendered.contains("source$"),
-            "{rendered}"
-        );
-        assert!(docs.orphans.is_empty(), "{:?}", docs.orphans);
+    let docs = common::stage3_cli::doc_extract(text, Some("Main"), "Main.cinch").unwrap();
+    let rendered = common::stage3_cli::doc_render(text, "Main.cinch").unwrap();
+    for expected in [
+        "error = String",
+        "Engine { ..e }",
+        "shape Options = { port: Int }",
+        "effects App = [IO, STM]",
+        "Options -> Int",
+        "{ port: Int } -> App Int",
+        "forall b {..}",
+    ] {
+        assert!(rendered.contains(expected), "{expected}: {rendered}");
     }
+    assert!(
+        !rendered.contains("View$") && !rendered.contains("source$"),
+        "{rendered}"
+    );
+    assert!(docs.orphans.is_empty(), "{:?}", docs.orphans);
 }
 
 #[test]
 fn checked_documentation_recovers_slot_labels() {
-    use cinch::cinchdoc::{parse_source, render_module};
     let text = source("named_type_parameters", "positional_layout");
-    let interfaces = common::source_frontend::check_source_interfaces(text, "Main.cinch").unwrap();
-    let owner = interfaces.iter().find(|i| i.module == "Main").unwrap();
-    let json = serde_json::from_str(&owner.to_json()).unwrap();
-    let docs = parse_source(text, Some("Main"), "Main.cinch", Some(&json), false).unwrap();
-    let rendered = render_module(&docs, true);
+    let rendered = common::stage3_cli::doc_render(text, "Main.cinch").unwrap();
     assert!(
         rendered.contains("left = Int") && rendered.contains("right = Int"),
         "{rendered}"
