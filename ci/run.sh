@@ -54,6 +54,7 @@ for step in "$@"; do
       npm run verify:hoogle
     ) ;;
     hosting) nix eval --json .#hostingCheck ;;
+    hosting-vm) nix build -L --no-link .#checks.x86_64-linux.community-vm ;;
     publication-tests) cargo test --offline --manifest-path tools/cinch-bootstrap/Cargo.toml --test nightly_tests ;;
     *) echo "Unknown CI step: $step" >&2; exit 2 ;;
   esac

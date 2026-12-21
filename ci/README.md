@@ -16,6 +16,7 @@ on x86_64 Linux, arm64 Linux and arm64 macOS.
 | `//:registry` | Registry suite, requires loopback sockets |
 | `//:website` | Installer and ignore tests, Astro check, build and audits |
 | `//:hosting` | NixOS evaluation with fixture hardware and forum settings |
+| `//:hosting-vm` | Boot a disposable x86_64 Linux guest twice on a KVM builder |
 | `//:web` | Registry, website and hosting |
 | `//:ci` | Package and web for the current host |
 | `//:publication-tests` | Offline tests for the publication tool |

@@ -25,3 +25,18 @@ Keep the server identity, credentials and generated hardware file out of Git.
 5. For updates copy only the reviewed modules to /etc/nixos, retaining the
    generated hardware file and public key. Use nixos-rebuild test before switch.
    Follow ../README.md for the forum. Keep DNS unchanged until the host is ready.
+
+## Disposable guest test
+
+Run `ci/buck hosting-vm` from the root with an x86_64 Linux KVM builder,
+or use `nix build -L --no-link .#checks.x86_64-linux.community-vm` directly.
+The Website workflow has a manual VM input. Keep the refresh input off.
+The VM requires a builder that advertises kvm and nixos-test. It runs outside
+the normal CI target so routine checks work without virtualization.
+
+The test boots NixOS with the same base and Discourse modules. It uses
+nixpkgs' test CA, a local hostname, a disposable public key and synthetic
+secrets. It checks SSH settings, file modes, the HTTP redirect, HTTPS health,
+admin login and upload persistence across a shutdown and second boot.
+It does not run nixos-infect, contact OVH, send external mail, obtain public
+certificates or test the VPS bootloader. Never deploy this test fixture.

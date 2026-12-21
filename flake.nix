@@ -97,6 +97,9 @@
         };
     in
     {
+      checks.x86_64-linux.community-vm = import ./infra/ovh/vm.nix {
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      };
       hostingCheck = {
         base = import ./infra/ovh/check.nix { nixpkgs = nixpkgs.outPath; };
         community = import ./infra/check.nix { nixpkgs = nixpkgs.outPath; };
