@@ -52,7 +52,7 @@ main = 0
 
 Pass `--target <triple>` to `check`, `emit-ir`, `emit-object`, `build`, or `run` to select any of the 38 supported target triples (36 OS and architecture targets plus `wasm32-unknown-unknown` and `wasm64-unknown-unknown`).
 
-Both the Rust seed (`seed/`) and the self-hosted compiler (`compiler/`) support `check`, `emit-ir`, and `emit-object` across all 38 triples from any host. Type widths, `#[when(...)]` branch selection over Step-1 `meta/target`, and the emitted LLVM `target triple` and `target datalayout` derive exclusively from `--target`. Conditional `#[when(...)]` attributes filter declarations during Step 1 using `meta/target` fields (`target/os`, `target/arch`, `target/word_size`, `target/features`), whereas `when Available <Cap>` clauses select hardware-specific bodies inside `prim` blocks.
+`check`, `emit ir`, and `emit object` support all 38 triples from any host. Type widths, `#[when(...)]` branch selection over `meta/target`, and the emitted LLVM `target triple` and `target datalayout` derive exclusively from `--target`. Conditional `#[when(...)]` attributes filter declarations using `meta/target` fields (`target/os`, `target/arch`, `target/word_size`, `target/features`), whereas `when Available <Cap>` clauses select hardware-specific bodies inside `prim` blocks.
 
 ## Platform compatibility matrix
 

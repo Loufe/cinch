@@ -1,27 +1,34 @@
 # 1. Build and run your first program
 
-Cinch is a strict functional language: every top-level declaration carries an explicit type, and the compiler verifies types before generating machine code. In this chapter you build the compiler, write a small program in `main.cinch`, and run the commands the rest of the book uses:
+Cinch is a strict functional language: every top-level declaration carries an explicit type, and the compiler verifies types before generating machine code. In this chapter you install the compiler, write a small program in `main.cinch`, and run the commands the rest of the book uses:
 
 ```sh
-cargo build --manifest-path seed/Cargo.toml && \
-  cinch check main.cinch && \
+cinch check main.cinch && \
   cinch run main.cinch && \
   cinch build main.cinch -o answer
 ```
 
-Prerequisites: a terminal, a checkout of the Cinch repository, Rust with Cargo to build the compiler, and `clang` on `PATH` to link native executables. Every chapter after this one assumes `cinch` is on `PATH`.
+Prerequisites: a terminal, a text editor, and `clang` on `PATH` to link native executables. Every chapter after this one assumes `cinch` is on `PATH`.
 
-# Build the compiler
+# Install the compiler
 
-From the repository root, build `cinch` and add it to `PATH`:
+Install the latest prebuilt compiler binary on Apple Silicon macOS or Linux (x86-64, ARM64):
 
 ```sh
-cargo build --manifest-path seed/Cargo.toml && \
-  export PATH="$PWD/seed/target/debug:$PATH" && \
+curl --proto '=https' --tlsv1.2 -fsSL https://cinch.systems/install.sh | sh
+```
+
+This verifies the download's SHA-256 checksum and installs `cinch` to `~/.local/bin/cinch` (manual downloads are also available on the [downloads page](https://cinch.systems/downloads/)).
+
+If you prefer to build from a checkout of the repository instead, build the self-hosted Stage 3 compiler and add it to `PATH`:
+
+```sh
+tooling/bootstrap.sh build --stage 3 && \
+  export PATH="$PWD/build/bootstrap/stage3:$PATH" && \
   cinch --help
 ```
 
-`cinch --help` prints the available commands. This tutorial relies on `check` (typechecks without linking), `run` (compiles and executes in one step), `build` (writes an executable you start yourself), and `emit-ir` (prints the generated LLVM IR).
+`cinch --help` prints the available commands. This tutorial relies on `check` (typechecks without linking), `run` (compiles and executes in one step), `build` (writes an executable you start yourself), and `emit ir` (prints the generated LLVM IR).
 
 `clang` must be on `PATH` for `build` and `run`, because Cinch emits LLVM IR and links it against the runtime. `check` never invokes the linker. If `clang` is missing or broken, `check` still succeeds while `build` reports:
 

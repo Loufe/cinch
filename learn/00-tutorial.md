@@ -6,7 +6,7 @@ This 25-chapter tutorial teaches you how to build native executables in Cinch, f
 
 # Prerequisites
 
-You need a terminal, a text editor, a Rust toolchain with Cargo, and a `clang` linker on `PATH`. [Chapter 1](01-first-program.md) walks through building the compiler and running your first binary.
+You need a terminal, a text editor, and `clang` on `PATH` to link native executables. [Chapter 1](01-first-program.md) walks through installing `cinch` (or building it from source) and running your first binary.
 
 # How to use the book
 

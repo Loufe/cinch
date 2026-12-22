@@ -53,35 +53,22 @@ curl --proto '=https' --tlsv1.2 -fsSL https://cinch.systems/install.sh | sh
 
 This verifies the SHA-256 checksum, installs `cinch` to `~/.local/bin/cinch`, and avoids macOS browser quarantine. Manual downloads and checksums are also available on the [downloads page](https://cinch.systems/downloads/).
 
-### Full bootstrapped build
+### Build from source
 
-The full build produces the self-hosted compiler. You need Rust with Cargo and `clang` 19 or newer; the `devenv` shell supplies these plus LLVM, Tree-sitter, and Node 24. Enter the shell and run the four-stage bootstrap ladder:
-
-```sh
-devenv shell
-
-# Rust seed (Stage 0) -> Stage 1 -> Stage 2 -> Stage 3, with fixed-point checks.
-# The verified self-hosted compiler is written to build/bootstrap/stage3/cinch.
-tooling/bootstrap.sh check
-```
-
-To build through Stage 3 without the fixed-point check, run `tooling/bootstrap.sh build --stage 3`; `tooling/bootstrap.sh build --stage 0|1|2` builds a shorter prefix. See [tooling/README.md](tooling/README.md) for PGO, shared cache, and per-stage options.
-
-### Rust seed build
-
-For a quick compiler build without the bootstrap ladder, useful when working on `seed/` or running examples:
+To build the self-hosted Stage 3 compiler from source, you need Rust with Cargo and `clang` 19 or newer (`devenv shell` supplies these along with LLVM, Tree-sitter, and Node 24):
 
 ```sh
 devenv shell
 
-cargo build --manifest-path seed/Cargo.toml --bin cinch
-export PATH="$PWD/seed/target/debug:$PATH"
+# Builds the self-hosted compiler at build/bootstrap/stage3/cinch:
+tooling/bootstrap.sh build --stage 3
+export PATH="$PWD/build/bootstrap/stage3:$PATH"
 
 cinch check examples/compiler/fib.cinch
 cinch run examples/compiler/fib.cinch
 ```
 
-If the toolchain is already installed, skip `devenv shell` in either path. Next, work through [Chapter 1: Build and run your first program](learn/01-first-program.md).
+If the toolchain is already installed, skip `devenv shell`. To also run the full fixed-point verification check, use `tooling/bootstrap.sh check` (see [tooling/README.md](tooling/README.md) for caching and build options). Next, work through [Chapter 1: Build and run your first program](learn/01-first-program.md).
 
 Common commands:
 

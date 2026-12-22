@@ -2,7 +2,7 @@
 
 Every type in a program has a source-level definition, yet storing every small struct or optional value as a heap-allocated object wastes memory and pointer chases. Cinch separates a declaration's **source type** from its **physical memory layout**: you write ordinary algebraic data types, records, refinements, and polymorphic functions, and the compiler chooses the most compact native representation that preserves soundness, reference counting, and module boundaries.
 
-This chapter covers the full layout pipeline shared by the Rust seed (`seed/`) and the self-hosted compiler (`compiler/`). It starts with how the compiler classifies values and packs closed sums or small records into single machine words, then covers inline value structs, call-boundary unboxing, and the 64-bit header layout on the heap.
+This chapter covers the full value-layout pipeline: how the compiler classifies values and packs closed sums or small records into single machine words, inline value structs, call-boundary unboxing, and the 64-bit header layout on the heap.
 
 For C ABI layout rules, padding, alignment, `#[repr(transparent)]`, and foreign boundary marshaling (`#[byval]` and `#[sret]`), see [Type layout and runtime representation](24-type-layout.md). For the complete `#[repr(...)]` and `#[unpack]` attribute index, see [Attributes and pragmas](23-attributes-and-pragmas.md).
 

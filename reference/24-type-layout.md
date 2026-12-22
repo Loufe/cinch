@@ -623,7 +623,7 @@ Returning `Option` or `Result` from tight loops would normally allocate a fresh 
 
 - **Exact reference counting:** When a caller matches an unboxed CSR return (including wildcard branches that discard a counted payload), the compiler inserts exact Perceus retain/release operations on the payload registers without boxing the outer constructor.
 - **Escaping and higher-order uses:** When a CSR-eligible function passes as a first-class closure or its result escapes into a heap container, its standard C-ABI wrapper boxes the `{ tag, payload... }` aggregate transparently.
-- **Inspecting the ABI:** `cinch emit-ir` shows `{ i8, i64 }` or `{ i8, i64, i64 }` worker signatures (`#cc` in the Rust seed, `#csr` in the self-hosted compiler) alongside the boxed wrapper.
+- **Inspecting the ABI:** `cinch emit ir` shows `{ i8, i64 }` or `{ i8, i64, i64 }` worker signatures (`#csr`) alongside the boxed wrapper.
 
 See [rewrites and optimization](12-rewrites-and-optimization.md#constructed-product-and-sum-results) for how CSR complements Constructed Product Results (CPR) and fusion.
 

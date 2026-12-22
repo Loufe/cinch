@@ -4,17 +4,23 @@ The `cinch` command-line driver compiles, checks, tests, and packages Cinch prog
 
 # Installation
 
-Standalone nightly binaries for Linux (x86-64, ARM64) and Apple Silicon macOS are published on the [downloads page](/downloads/).
-
-To build the seed compiler from source:
+Install the latest prebuilt compiler binary for Apple Silicon macOS or Linux (x86-64, ARM64):
 
 ```sh
-cargo build --manifest-path seed/Cargo.toml && \
-  export PATH="$PWD/seed/target/debug:$PATH" && \
+curl --proto '=https' --tlsv1.2 -fsSL https://cinch.systems/install.sh | sh
+```
+
+The installer verifies the SHA-256 checksum and places `cinch` in `~/.local/bin/cinch`. Standalone nightly binaries and checksums are also published on the [downloads page](/downloads/).
+
+To build the self-hosted Stage 3 compiler from a source checkout:
+
+```sh
+tooling/bootstrap.sh build --stage 3 && \
+  export PATH="$PWD/build/bootstrap/stage3:$PATH" && \
   cinch check examples/compiler/fib.cinch
 ```
 
-Building from source requires Rust, `clang` 19 or newer on `PATH` (or via `CINCH_CLANG`), and `tree-sitter`. Native `build` and `run` commands compile the runtime crate (`seed/runtime`) on demand and link `libcinchruntime.a`, rebuilding automatically when runtime sources change.
+Building from source requires Rust, `clang` 19 or newer on `PATH` (or via `CINCH_CLANG`), and `tree-sitter`. Native `build` and `run` commands link against `libcinchruntime.a` automatically.
 
 # Commands
 
@@ -387,6 +393,6 @@ Compiled executables read runtime tuning variables (such as `CINCH_HEAP_LIMIT`, 
 
 # Current boundaries
 
-- **JIT**: Not compiled into the default binary; build with `cargo build --manifest-path seed/Cargo.toml --features jit`.
+- **JIT**: Available when the toolchain is built with LLVM ORC JIT support (`--features jit`).
 - **Cross-target bundles**: <span class="support-tag support-tag--partial">Partial</span> `check`, `emit-ir`, and `emit-object` work for all five triples on any host; native cross `build` needs a target `--runtime-archive` and cross `CINCH_CLANG`, while `wasm32-unknown-unknown` builds its own runtime archive and runs under Node.
 - **Live hotpatch watch & native bundles**: Supported on native targets via `cinch hotpatch bundle|watch|rollback` and `effect/evolution`. Cross-target distributable bundles remain <span class="support-tag support-tag--planned">Coming soon</span>.
