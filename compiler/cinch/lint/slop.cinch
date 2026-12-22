@@ -1,0 +1,455 @@
+-- | cinch/lint/slop: Pillar 4 (`slop/*`) AI-slop, silent failure swallowing,
+-- verification/totality dodges, passthrough wrappers, unwired machines, and
+-- structural clone guardrails (`design/lint-and-deslop.md` §6).
+
+import algebra/semigroup ((<>))
+import cinch/ast (
+  DForeign, DFun, DGeneratedGroup, DMachine, Decl, EAlt, EApp, EBin, ECase,
+  ECon, EDo, EIf, EList, ELitInt, ELitStr, EProject, EUnit, EVar, Expr,
+  MkMachineSyntax, PCon, PVar, PWild, Pat, alts-of, decls-of, expr-span,
+  exprs-of, module-decls, pats-of
+)
+import cinch/lint/context (
+  FnSummary, LintContext, LintUnit, SumAdtInfo, collect-expr-calls, last-seg,
+  resolve-callees
+)
+import cinch/lint/perf (fold-exprs)
+import cinch/lint/types (LintFinding, SevError, SevHint, SevWarning)
+import cinch/report/picture (Architectural, Suggested)
+import data/bool (not)
+import data/hash-map as hash-map
+import data/hash-map (HashMap)
+import data/list as list
+import data/list (List, any, elem, filter, foldl, map, reverse)
+import data/option (Option, None, Some)
+import text/lex/token (Span)
+import text/scan (
+  join, string-contains, string-ends-with, string-starts-with
+)
+import text/show (nat-to-string)
+
+export check-slop-pack
+
+check-slop-pack: LintContext -> List LintFinding
+check-slop-pack ctx =
+  list/concat-map (check-unit-slop ctx) ctx.lctx-units
+    <> check-structural-clones ctx
+
+check-unit-slop: LintContext -> LintUnit -> List LintFinding
+check-unit-slop ctx u =
+  let ds = module-decls u.lu-ast
+  in check-impure-kernel ctx u ds
+       <> check-unwired-machines ctx u ds
+       <> check-fn-level-slop ctx u
+       <> check-decls-slop ctx u ds
+
+-- 4. `slop/impure-kernel`: `*/kernel` module declaring I/O effects or `foreign import`.
+check-impure-kernel: LintContext -> LintUnit -> List Decl -> List LintFinding
+check-impure-kernel ctx u ds =
+  if not (string-ends-with "/kernel" u.lu-module || u.lu-module == "kernel") then []
+  else
+    let ffi-fs = list/filter-map (\d -> case d of
+          DForeign sp _ _ _ fname _ ->
+            Some (LintFinding
+              { lf-code = "slop/impure-kernel"
+              , lf-pack = "slop"
+              , lf-severity = SevError
+              , lf-policy = Architectural
+              , lf-file = u.lu-display-file
+              , lf-module = u.lu-module
+              , lf-span = sp
+              , lf-key = u.lu-module <> "::foreign(" <> fname <> ")"
+              , lf-message = "sans-I/O kernel module `" <> u.lu-module <> "` declares `foreign import` `" <> fname <> "`"
+              , lf-guidance = "keep `*/kernel` modules 100% pure sans-I/O state transitions"
+              , lf-picture = None
+              , lf-fix = None
+              })
+          _ -> None) ds
+        eff-fs = list/filter-map (\fn ->
+          if fn.fs-module /= u.lu-module then None
+          else
+            let bad = filter (\e -> e == "IO" || e == "Fs" || e == "Net" || e == "Db" || e == "Http" || e == "Clock" || e == "Process") fn.fs-effects
+            in case bad of
+              [] -> None
+              _ ->
+                Some (LintFinding
+                  { lf-code = "slop/impure-kernel"
+                  , lf-pack = "slop"
+                  , lf-severity = SevError
+                  , lf-policy = Architectural
+                  , lf-file = fn.fs-file
+                  , lf-module = fn.fs-module
+                  , lf-span = fn.fs-span
+                  , lf-key = fn.fs-qual
+                  , lf-message = "sans-I/O kernel function `" <> fn.fs-name <> "` carries runtime I/O effects `[" <> join ", " bad <> "]`"
+                  , lf-guidance = "return explicit command/event values from `*/kernel` and interpret I/O in the outer driver"
+                  , lf-picture = None
+                  , lf-fix = None
+                  })) ctx.lctx-functions
+    in ffi-fs <> eff-fs
+
+-- 6. `slop/unwired-machine`: `machine` spec whose actions never reach a sibling kernel/runtime module.
+check-unwired-machines: LintContext -> LintUnit -> List Decl -> List LintFinding
+check-unwired-machines ctx u ds =
+  if list/length ctx.lctx-units < 2 then []
+  else list/filter-map (\d -> case d of
+    DMachine sp mname (MkMachineSyntax _ _ actions _ _ _ _ _) | actions /= [] ->
+      let wired = any (\act ->
+            let local-q = u.lu-module <> "::" <> act
+            in case hash-map/lookup local-q ctx.lctx-fn-map of
+              None -> True
+              Some fn ->
+                any (\call ->
+                  string-contains "/" call
+                    || any (\tgt -> not (string-starts-with (u.lu-module <> "::") tgt))
+                         (resolve-callees u.lu-module call ctx.lctx-fn-map ctx.lctx-fns-by-short)) fn.fs-direct-calls) actions
+      in if wired then None
+         else Some (LintFinding
+           { lf-code = "slop/unwired-machine"
+           , lf-pack = "slop"
+           , lf-severity = SevWarning
+           , lf-policy = Architectural
+           , lf-file = u.lu-display-file
+           , lf-module = u.lu-module
+           , lf-span = sp
+           , lf-key = u.lu-module <> "::machine(" <> mname <> ")"
+           , lf-message = "`machine " <> mname <> "` defines standalone simulated transition actions not wired to any sibling kernel/runtime module"
+           , lf-guidance = "extract sans-I/O state transitions into an executable `*/kernel` module shared by both the shipped runtime and `machine` spec"
+           , lf-picture = None
+           , lf-fix = None
+           })
+    _ -> None) ds
+
+-- 3. `slop/passthrough-wrapper`, 5. `slop/totality-dodge`, 7. `slop/stringly-error`, 8. `slop/bool-blindness`.
+check-fn-level-slop: LintContext -> LintUnit -> List LintFinding
+check-fn-level-slop ctx u =
+  let is-test = string-contains "test" u.lu-module || string-contains "tests/" u.lu-display-file
+      mod-fns = filter (\fn -> fn.fs-module == u.lu-module) ctx.lctx-functions
+  in list/concat-map (\fn ->
+       let f-pass =
+             case fn.fs-passthrough of
+               Some tgt | u.lu-module /= "prelude" && resolve-callees fn.fs-module tgt ctx.lctx-fn-map ctx.lctx-fns-by-short /= [] ->
+                 [LintFinding
+                   { lf-code = "slop/passthrough-wrapper"
+                   , lf-pack = "slop"
+                   , lf-severity = SevHint
+                   , lf-policy = Architectural
+                   , lf-file = fn.fs-file
+                   , lf-module = fn.fs-module
+                   , lf-span = fn.fs-span
+                   , lf-key = fn.fs-qual
+                   , lf-message = "`" <> fn.fs-name <> "` forwards its arguments verbatim to `" <> tgt <> "` without adding domain abstraction"
+                   , lf-guidance = "call or re-export `" <> tgt <> "` directly"
+                   , lf-picture = None
+                   , lf-fix = None
+                   }]
+               _ -> []
+           f-dodge =
+             if any (\a -> a == "trust-contract" || string-starts-with "trust-contract:" a) fn.fs-attrs then
+               [LintFinding
+                 { lf-code = "slop/totality-dodge"
+                 , lf-pack = "slop"
+                 , lf-severity = SevWarning
+                 , lf-policy = Architectural
+                 , lf-file = fn.fs-file
+                 , lf-module = fn.fs-module
+                 , lf-span = fn.fs-span
+                 , lf-key = fn.fs-qual <> "::trust-contract"
+                 , lf-message = "`#[trust-contract]` on `" <> fn.fs-name <> "` bypasses proof discharge"
+                 , lf-guidance = "discharge the obligation via `by bv_decide`, refinement proof, or inductive lemma"
+                 , lf-picture = None
+                 , lf-fix = None
+                 }]
+             else []
+           f-str =
+             if fn.fs-exported && fn.fs-returns-string-err && not is-test && not (string-contains "cli" u.lu-module) then
+               [LintFinding
+                 { lf-code = "slop/stringly-error"
+                 , lf-pack = "slop"
+                 , lf-severity = SevHint
+                 , lf-policy = Architectural
+                 , lf-file = fn.fs-file
+                 , lf-module = fn.fs-module
+                 , lf-span = fn.fs-span
+                 , lf-key = fn.fs-qual
+                 , lf-message = "exported function `" <> fn.fs-name <> "` returns `Result String ...` (stringly-typed error boundary)"
+                 , lf-guidance = "define a structured sum type for domain errors"
+                 , lf-picture = None
+                 , lf-fix = None
+                 }]
+             else []
+           f-bool =
+             if fn.fs-bool-params >= 2 && not fn.fs-instance-method then
+               [LintFinding
+                 { lf-code = "slop/bool-blindness"
+                 , lf-pack = "slop"
+                 , lf-severity = SevHint
+                 , lf-policy = Architectural
+                 , lf-file = fn.fs-file
+                 , lf-module = fn.fs-module
+                 , lf-span = fn.fs-span
+                 , lf-key = fn.fs-qual
+                 , lf-message = "`" <> fn.fs-name <> "` takes " <> nat-to-string fn.fs-bool-params <> " positional `Bool` parameters"
+                 , lf-guidance = "replace positional `Bool` flags with self-documenting two-variant domain sum types or an options record"
+                 , lf-picture = None
+                 , lf-fix = None
+                 }]
+             else []
+       in f-pass <> f-dodge <> f-str <> f-bool) mod-fns
+
+-- 1. `slop/sentinel-swallow`, 2. `slop/catchall-closed-adt`, 9. `slop/reinvented-stdlib`,
+-- 10. `slop/leftover-debug-output`, 11. `slop/duplicate-do-sequence`.
+check-decls-slop: LintContext -> LintUnit -> List Decl -> List LintFinding
+check-decls-slop ctx u ds =
+  let is-test-or-cli = u.lu-module == "Main" || string-contains "cli" u.lu-module || string-contains "test" u.lu-module || string-contains "tests/" u.lu-display-file || string-contains "examples/" u.lu-display-file
+      (findings, do-sigs) = check-decls-slop-loop ctx u is-test-or-cli ds [] []
+      dup-dos = emit-dup-do-findings u do-sigs []
+  in findings <> dup-dos
+
+#[diverges]
+check-decls-slop-loop:
+  LintContext -> LintUnit -> Bool -> List Decl -> List LintFinding -> List (String, String, Span) ->
+  (List LintFinding, List (String, String, Span))
+check-decls-slop-loop ctx u is-test-cli ds acc do-acc = case ds of
+  [] -> (reverse acc, reverse do-acc)
+  DGeneratedGroup _ owner _ inner : rest ->
+    if owner == "__cinch_derive_req__" then check-decls-slop-loop ctx u is-test-cli rest acc do-acc
+    else check-decls-slop-loop ctx u is-test-cli (decls-of inner <> rest) acc do-acc
+  DFun sp fname clauses : rest ->
+    let reinv = case clauses of [(ps, body)] -> check-reinvented-stdlib u fname ps body sp; _ -> []
+        (c-fs, c-dos) = foldl (\(fa, da) (_, body) ->
+          fold-exprs (\(fa2, da2) e ->
+            case e of
+              ECase csp _ alts-sp ->
+                (reverse (check-case-slop ctx u fname (alts-of alts-sp) csp) <> fa2, da2)
+              EDo dsp stmts-sp ->
+                let stmts = exprs-of stmts-sp
+                in if list/length stmts >= 3 then
+                     let sig = summarize-do-stmts stmts
+                     in if list/length (data/string/unpack sig) >= 18 then (fa2, (sig, fname, dsp) : da2) else (fa2, da2)
+                   else (fa2, da2)
+              EApp asp (EVar _ hname) _ | not is-test-cli ->
+                let short = last-seg hname
+                in if short == "dbg" || short == "debug-print" || short == "trace-println" || short == "todo" || short == "unimplemented" then
+                     (LintFinding
+                       { lf-code = "slop/leftover-debug-output"
+                       , lf-pack = "slop"
+                       , lf-severity = SevWarning
+                       , lf-policy = Architectural
+                       , lf-file = u.lu-display-file
+                       , lf-module = u.lu-module
+                       , lf-span = asp
+                       , lf-key = u.lu-module <> "::" <> fname <> "::" <> short
+                       , lf-message = "leftover debug/placeholder call `" <> hname <> "` in library function `" <> fname <> "`"
+                       , lf-guidance = "remove debug instrumentation / placeholder stub before shipping"
+                       , lf-picture = None
+                       , lf-fix = None
+                       } : fa2, da2)
+                   else (fa2, da2)
+              _ -> (fa2, da2)) (fa, da) body) (reverse reinv <> acc, do-acc) clauses
+    in check-decls-slop-loop ctx u is-test-cli rest c-fs c-dos
+  _ : rest -> check-decls-slop-loop ctx u is-test-cli rest acc do-acc
+
+check-case-slop: LintContext -> LintUnit -> String -> List (Pat, Expr) -> Span -> List LintFinding
+check-case-slop ctx u fname alts sp =
+  let swallow-fs = list/filter-map (\(p, body) -> case p of
+        PCon _ cname args
+          | last-seg cname == "Err"
+            && list/all (\a -> case a of PWild _ -> True; _ -> False) (pats-of args)
+            && is-sentinel-default? body ->
+            Some (LintFinding
+              { lf-code = "slop/sentinel-swallow"
+              , lf-pack = "slop"
+              , lf-severity = SevWarning
+              , lf-policy = Architectural
+              , lf-file = u.lu-display-file
+              , lf-module = u.lu-module
+              , lf-span = expr-span body
+              , lf-key = u.lu-module <> "::" <> fname <> "::err-sentinel"
+              , lf-message = "`Err _ -> ...` in `" <> fname <> "` silently discards the error payload into a default/empty sentinel"
+              , lf-guidance = "propagate the `Err`, map it into a domain error, or handle failure explicitly"
+              , lf-picture = None
+              , lf-fix = None
+              })
+        _ -> None) alts
+      matched-ctors = list/filter-map (\(p, _) -> case p of PCon _ cn _ -> Some (last-seg cn); _ -> None) alts
+      has-wild = any (\(p, _) -> case p of PWild _ -> True; _ -> False) alts
+      catchall-fs =
+        if has-wild then
+          case matched-ctors of
+            first-c : _ ->
+              case hash-map/lookup first-c ctx.lctx-ctor-to-adt of
+                Some adt | not adt.sai-is-open && list/length adt.sai-ctors >= 3 && list/length adt.sai-ctors <= 8 ->
+                  let missing = filter (\c -> not (elem c matched-ctors)) adt.sai-ctors
+                  in if missing /= [] && list/length missing <= 3 then
+                       [LintFinding
+                         { lf-code = "slop/catchall-closed-adt"
+                         , lf-pack = "slop"
+                         , lf-severity = SevHint
+                         , lf-policy = Suggested
+                         , lf-file = u.lu-display-file
+                         , lf-module = u.lu-module
+                         , lf-span = sp
+                         , lf-key = u.lu-module <> "::" <> fname <> "::catchall(" <> adt.sai-type-name <> ")"
+                         , lf-message = "catch-all `_ ->` on closed sum type `" <> adt.sai-type-name <> "` hides unhandled constructor(s): " <> join ", " missing
+                         , lf-guidance = "match closed domain sum constructors explicitly so adding a new variant fails exhaustiveness checking"
+                         , lf-picture = None
+                         , lf-fix = None
+                         }]
+                     else []
+                _ -> []
+            [] -> []
+        else []
+  in swallow-fs <> catchall-fs
+
+is-sentinel-default?: Expr -> Bool
+is-sentinel-default? e = case e of
+  ELitStr _ "" -> True
+  EList _ xs -> exprs-of xs == []
+  EUnit _ -> True
+  EApp _ (EVar _ h) inner -> (last-seg h == "Ok" || last-seg h == "pure") && is-sentinel-default? inner
+  ECon _ h args -> (last-seg h == "Ok") && (case exprs-of args of [inner] -> is-sentinel-default? inner; _ -> False)
+  _ -> False
+
+check-reinvented-stdlib: LintUnit -> String -> List Pat -> Expr -> Span -> List LintFinding
+check-reinvented-stdlib u fname ps body sp =
+  if string-starts-with "data/" u.lu-module || string-contains "packages/stdlib/" u.lu-display-file then []
+  else if list/length ps == 2 then
+    case body of
+      ECase _ _ alts-sp ->
+        case alts-of alts-sp of
+          [(PCon _ c1 a1, EVar _ rv), (PCon _ c2 a2, _)]
+            | last-seg c1 == "Some" && last-seg c2 == "None" && pats-of a2 == []
+              && (case pats-of a1 of [PVar _ pv] -> pv == rv; _ -> False) ->
+              [LintFinding
+                { lf-code = "slop/reinvented-stdlib"
+                , lf-pack = "slop"
+                , lf-severity = SevHint
+                , lf-policy = Suggested
+                , lf-file = u.lu-display-file
+                , lf-module = u.lu-module
+                , lf-span = sp
+                , lf-key = u.lu-module <> "::" <> fname <> "::option-from"
+                , lf-message = "helper `" <> fname <> "` re-implements `data/option.from` (`from default opt`)"
+                , lf-guidance = "reuse `data/option (from)` instead of defining local unwrapping helpers"
+                , lf-picture = None
+                , lf-fix = None
+                }]
+          _ -> []
+      _ -> []
+  else []
+
+summarize-do-stmts: List Expr -> String
+summarize-do-stmts stmts =
+  join ";" (map (\st ->
+    let (calls, _) = collect-expr-calls st [] 0
+    in join "+" calls) stmts)
+
+emit-dup-do-findings: LintUnit -> List (String, String, Span) -> List String -> List LintFinding
+emit-dup-do-findings u items seen = case items of
+  [] -> []
+  (sig, fn1, sp1) : rest ->
+    if elem sig seen then emit-dup-do-findings u rest seen
+    else
+      let peers = filter (\(s2, fn2, _) -> s2 == sig && fn2 /= fn1) rest
+      in case peers of
+        [] -> emit-dup-do-findings u rest (sig : seen)
+        _ ->
+          let fnames = fn1 : map (\(_, f, _) -> f) peers
+          in LintFinding
+               { lf-code = "slop/duplicate-do-sequence"
+               , lf-pack = "slop"
+               , lf-severity = SevHint
+               , lf-policy = Architectural
+               , lf-file = u.lu-display-file
+               , lf-module = u.lu-module
+               , lf-span = sp1
+               , lf-key = u.lu-module <> "::dup-do(" <> join "," fnames <> ")"
+               , lf-message = "identical multi-step `do` sequence repeated across functions: " <> join ", " fnames
+               , lf-guidance = "extract the shared effect sequence into a single domain helper"
+               , lf-picture = None
+               , lf-fix = None
+               } : emit-dup-do-findings u rest (sig : seen)
+
+-- 12. `slop/structural-clone`: alpha-normalized AST skeleton matching across functions (`>= 8` nodes).
+check-structural-clones: LintContext -> List LintFinding
+check-structural-clones ctx =
+  let shapes = list/concat-map (\u ->
+        if string-contains "test" u.lu-module || string-contains "tests/" u.lu-display-file then []
+        else collect-unit-shapes u (module-decls u.lu-ast) []) ctx.lctx-units
+  in emit-clone-groups shapes []
+
+collect-unit-shapes: LintUnit -> List Decl -> List (String, String, String, String, Span) -> List (String, String, String, String, Span)
+collect-unit-shapes u ds acc = case ds of
+  [] -> reverse acc
+  DFun sp fname [(ps, body)] : rest | ps /= [] ->
+    let (env, _) = bind-pats-alpha ps [] 1
+        (fp, nodes) = alpha-expr body env 0
+    in if nodes >= 8 then
+         collect-unit-shapes u rest ((fp, u.lu-display-file, u.lu-module, u.lu-module <> "::" <> fname, sp) : acc)
+       else collect-unit-shapes u rest acc
+  _ : rest -> collect-unit-shapes u rest acc
+
+bind-pats-alpha: List Pat -> List (String, Nat) -> Nat -> (List (String, Nat), Nat)
+bind-pats-alpha ps env nxt = case ps of
+  [] -> (env, nxt)
+  PVar _ n : rest -> bind-pats-alpha rest ((n, nxt) : env) (nxt + 1)
+  _ : rest -> bind-pats-alpha rest env nxt
+
+#[diverges]
+alpha-expr: Expr -> List (String, Nat) -> Nat -> (String, Nat)
+alpha-expr e env n =
+  let n1 = n + 1
+  in case e of
+    EVar _ v ->
+      (case list/lookup v env of
+        Some idx -> ("$v" <> nat-to-string idx, n1)
+        None -> ("V(" <> v <> ")", n1))
+    ECon _ c _ -> ("C(" <> c <> ")", n1)
+    ELitInt _ i -> ("I(" <> i <> ")", n1)
+    ELitStr _ s -> ("S(" <> s <> ")", n1)
+    EUnit _ -> ("U", n1)
+    EApp _ f a ->
+      let (sf, n2) = alpha-expr f env n1
+          (sa, n3) = alpha-expr a env n2
+      in ("A(" <> sf <> "," <> sa <> ")", n3)
+    EBin _ op l r ->
+      let (sl, n2) = alpha-expr l env n1
+          (sr, n3) = alpha-expr r env n2
+      in ("B(" <> op <> "," <> sl <> "," <> sr <> ")", n3)
+    EIf _ c t f ->
+      let (sc, n2) = alpha-expr c env n1
+          (st, n3) = alpha-expr t env n2
+          (sf, n4) = alpha-expr f env n3
+      in ("If(" <> sc <> "," <> st <> "," <> sf <> ")", n4)
+    EProject _ x fld ->
+      let (sx, n2) = alpha-expr x env n1
+      in ("P(" <> sx <> "." <> fld <> ")", n2)
+    _ -> ("O", n1)
+
+emit-clone-groups: List (String, String, String, String, Span) -> List String -> List LintFinding
+emit-clone-groups items seen = case items of
+  [] -> []
+  (fp, file, mname, qual, sp) : rest ->
+    if elem fp seen then emit-clone-groups rest seen
+    else
+      let peers = filter (\(fp2, _, _, q2, _) -> fp2 == fp && q2 /= qual) rest
+      in case peers of
+        [] -> emit-clone-groups rest (fp : seen)
+        _ ->
+          let peer-names = map (\(_, _, _, q, _) -> q) peers
+              all-names = qual : peer-names
+          in LintFinding
+               { lf-code = "slop/structural-clone"
+               , lf-pack = "slop"
+               , lf-severity = SevHint
+               , lf-policy = Architectural
+               , lf-file = file
+               , lf-module = mname
+               , lf-span = sp
+               , lf-key = "clone{" <> join "," all-names <> "}"
+               , lf-message = "`" <> qual <> "` is an alpha-equivalent structural clone of " <> join ", " peer-names
+               , lf-guidance = "consolidate duplicate alpha-equivalent implementations into one shared function"
+               , lf-picture = None
+               , lf-fix = None
+               } : emit-clone-groups rest (fp : seen)

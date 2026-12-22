@@ -1,0 +1,445 @@
+-- | cinch/lint/perf: Pillar 2 (`perf/*`, `sql/*`, `test/*`) interprocedural
+-- runtime hazards, N+1 query detection, quadratic loops, resource-scope guards,
+-- SQL traps, and deterministic test hygiene (`design/lint-and-deslop.md` §5).
+
+import algebra/semigroup ((<>))
+import cinch/ast (
+  DFun, DGeneratedGroup, DImport, DMeta, Decl, EAlt, EApp, EArg, EBin, ECase,
+  ECon, EDo, EIf, ELam, ELet, ELetRec, EList, ELitStr, ELocalGroup, Expr,
+  MetaTest, PCons, PCon, PVar, Pat, decls-of, expr-span, exprs-of, module-decls
+)
+import cinch/lint/context (
+  FnSummary, LintContext, LintUnit, collect-expr-calls, is-builtin-io-hazard?,
+  is-clock-or-sleep-call?, last-seg, resolve-callees
+)
+import cinch/lint/types (LintFinding, SevError, SevHint, SevWarning)
+import cinch/report/picture (Architectural, PicCallTree, SafeAuto, Suggested)
+import data/bool (not)
+import data/hash-map as hash-map
+import data/list as list
+import data/list (List, any, elem, filter, foldl, map, reverse)
+import data/option (Option, None, Some)
+import text/lex/token (Span)
+import text/scan (
+  string-contains, string-ends-with, string-starts-with
+)
+
+export check-perf-pack, fold-exprs
+
+check-perf-pack: LintContext -> List LintFinding
+check-perf-pack ctx =
+  list/concat-map (check-unit-perf ctx) ctx.lctx-units
+
+check-unit-perf: LintContext -> LintUnit -> List LintFinding
+check-unit-perf ctx u =
+  let ds = module-decls u.lu-ast
+  in check-test-imports u ds <> check-decls-perf ctx u ds []
+
+check-test-imports: LintUnit -> List Decl -> List LintFinding
+check-test-imports u ds =
+  if string-contains "test" u.lu-module || string-contains "tests/" u.lu-display-file then []
+  else check-test-imports-loop u ds []
+
+check-test-imports-loop: LintUnit -> List Decl -> List LintFinding -> List LintFinding
+check-test-imports-loop u ds acc = case ds of
+  [] -> reverse acc
+  DImport sp tgt _ _ _ _ _ : rest ->
+    let bad = string-starts-with "tests/" tgt || string-ends-with "/tests" tgt || string-ends-with "/test-helpers" tgt || string-contains "/test/" tgt
+        next =
+          if bad then
+            LintFinding
+              { lf-code = "test/no-test-module-imports"
+              , lf-pack = "test"
+              , lf-severity = SevError
+              , lf-policy = Architectural
+              , lf-file = u.lu-display-file
+              , lf-module = u.lu-module
+              , lf-span = sp
+              , lf-key = u.lu-module <> "->" <> tgt
+              , lf-message = "production module `" <> u.lu-module <> "` imports test module `" <> tgt <> "`"
+              , lf-guidance = "move shared domain fixtures or helpers into a non-test module"
+              , lf-picture = None
+              , lf-fix = None
+              } : acc
+          else acc
+    in check-test-imports-loop u rest next
+  DGeneratedGroup _ _ _ inner : rest ->
+    check-test-imports-loop u (decls-of inner <> rest) acc
+  _ : rest -> check-test-imports-loop u rest acc
+
+#[diverges]
+check-decls-perf: LintContext -> LintUnit -> List Decl -> List LintFinding -> List LintFinding
+check-decls-perf ctx u ds acc = case ds of
+  [] -> reverse acc
+  DGeneratedGroup _ owner _ inner : rest ->
+    if owner == "__cinch_derive_req__" then check-decls-perf ctx u rest acc
+    else check-decls-perf ctx u (decls-of inner <> rest) acc
+  DMeta sp (MetaTest _ tname body) : rest ->
+    let f1 = check-test-clock ctx u tname body sp
+    in check-decls-perf ctx u rest (reverse f1 <> acc)
+  DFun sp fname clauses : rest ->
+    let qual = u.lu-module <> "::" <> fname
+        fattrs = case hash-map/lookup qual ctx.lctx-fn-map of Some fn -> fn.fs-attrs; None -> []
+        f-focus =
+          if any (\a -> a == "focus" || a == "only" || a == "fit" || a == "fdescribe") fattrs || fname == "fit" || fname == "fdescribe" || string-starts-with "focus-test-" fname then
+            [LintFinding
+              { lf-code = "test/no-focused-test"
+              , lf-pack = "test"
+              , lf-severity = SevError
+              , lf-policy = SafeAuto
+              , lf-file = u.lu-display-file
+              , lf-module = u.lu-module
+              , lf-span = sp
+              , lf-key = qual
+              , lf-message = "focused test `" <> fname <> "` silently skips the rest of the test suite in CI"
+              , lf-guidance = "remove `#[focus]` / `#[only]` before committing"
+              , lf-picture = None
+              , lf-fix = None
+              }]
+          else []
+        is-test = any (\a -> a == "test" || a == "property") fattrs
+          || ((string-contains "test" u.lu-module || string-contains "tests/" u.lu-display-file) && string-starts-with "test-" fname)
+        is-hot = any (\a -> a == "hot-path" || a == "no-alloc" || a == "fip") fattrs
+        clause-findings = list/concat-map (\(ps, body) ->
+          let t-clk = if is-test then check-test-clock ctx u fname body sp else []
+              h-alloc = if is-hot then check-hot-allocs u fname body else []
+              n1 = check-n-plus-one ctx u fname ps body
+              qcat = check-quadratic-concat u fname ps body
+              misc = check-expr-perf-hazards u fname body
+          in t-clk <> h-alloc <> n1 <> qcat <> misc) clauses
+    in check-decls-perf ctx u rest (reverse (f-focus <> clause-findings) <> acc)
+  _ : rest -> check-decls-perf ctx u rest acc
+
+check-test-clock: LintContext -> LintUnit -> String -> Expr -> Span -> List LintFinding
+check-test-clock ctx u fname body sp =
+  let (calls, _) = collect-expr-calls body [] 0
+      hits = foldl (\acc call ->
+        if is-clock-or-sleep-call? call then
+          (call, 1, "real wall-clock / sleep") : acc
+        else
+          let tgts = resolve-callees u.lu-module call ctx.lctx-fn-map ctx.lctx-fns-by-short
+          in foldl (\a2 tgt ->
+               case hash-map/lookup tgt ctx.lctx-hazards of
+                 None -> a2
+                 Some hs -> foldl (\a3 (k, path) ->
+                   if k == "clock-sleep" || k == "Clock" then (call, 1, "transitively reaches " <> path) : a3
+                   else a3) a2 hs) acc tgts) [] calls
+  in case hits of
+    [] -> []
+    _ ->
+      [LintFinding
+        { lf-code = "test/real-clock-or-sleep"
+        , lf-pack = "test"
+        , lf-severity = SevWarning
+        , lf-policy = Architectural
+        , lf-file = u.lu-display-file
+        , lf-module = u.lu-module
+        , lf-span = sp
+        , lf-key = u.lu-module <> "::" <> fname
+        , lf-message = "test `" <> fname <> "` depends on real wall-clock time or thread sleep"
+        , lf-guidance = "supply deterministic simulated time (`handle ... with SimClock` or `effect/det`)"
+        , lf-picture = Some (PicCallTree ("test " <> fname) (reverse hits))
+        , lf-fix = None
+        }]
+
+check-hot-allocs: LintUnit -> String -> Expr -> List LintFinding
+check-hot-allocs u fname body =
+  reverse (fold-exprs (\acc e -> case e of
+    EList sp xs | exprs-of xs /= [] ->
+      LintFinding
+        { lf-code = "perf/uneliminated-abstraction"
+        , lf-pack = "perf"
+        , lf-severity = SevWarning
+        , lf-policy = Architectural
+        , lf-file = u.lu-display-file
+        , lf-module = u.lu-module
+        , lf-span = sp
+        , lf-key = u.lu-module <> "::" <> fname <> "::list-alloc"
+        , lf-message = "boxed `List` allocation inside `#[hot-path]`/`#[no-alloc]` function `" <> fname <> "`"
+        , lf-guidance = "use unboxed loops, `Array` slices, or stream fusion in hot-path kernels"
+        , lf-picture = None
+        , lf-fix = None
+        } : acc
+    _ -> acc) [] body)
+
+check-n-plus-one: LintContext -> LintUnit -> String -> List Pat -> Expr -> List LintFinding
+check-n-plus-one ctx u fname ps body =
+  let hof-findings = reverse (fold-exprs (\acc e ->
+        let (head-opt, args) = unwind-curried e []
+        in case (head-opt, args) of
+          (Some hname, cb : _) ->
+            let short = last-seg hname
+                is-hof = short == "map" || short == "for-each" || short == "traverse" || short == "for" || short == "filter-map" || short == "concat-map" || short == "foldl" || short == "foldr"
+            in if not is-hof then acc
+               else
+                 let cb-expr = if short == "for" then (case args of _ : second : _ -> second; _ -> cb) else cb
+                     haz = find-io-hazards ctx u.lu-module cb-expr
+                 in case haz of
+                   [] -> acc
+                   _ ->
+                     LintFinding
+                       { lf-code = "perf/n-plus-one"
+                       , lf-pack = "perf"
+                       , lf-severity = SevWarning
+                       , lf-policy = Architectural
+                       , lf-file = u.lu-display-file
+                       , lf-module = u.lu-module
+                       , lf-span = expr-span e
+                       , lf-key = u.lu-module <> "::" <> fname <> "::" <> short
+                       , lf-message = "potential N+1 query/RPC inside `" <> short <> "` traversal in `" <> fname <> "`"
+                       , lf-guidance = "batch IDs up front (e.g. `WHERE id = ANY($1)` or bulk RPC) outside the traversal"
+                       , lf-picture = Some (PicCallTree (fname <> " -> " <> short <> " callback") haz)
+                       , lf-fix = None
+                       } : acc
+          _ -> acc) [] body)
+      (all-calls, _) = collect-expr-calls body [] 0
+      self-rec = elem fname all-calls && (any pat-has-cons? ps || body-has-cons-case? body)
+      rec-findings =
+        if not self-rec then []
+        else
+          let non-self = foldl (\acc call ->
+                if call == fname then acc
+                else if is-builtin-io-hazard? call then (call, 1, "per-element I/O query") : acc
+                else
+                  let tgts = resolve-callees u.lu-module call ctx.lctx-fn-map ctx.lctx-fns-by-short
+                  in foldl (\a2 tgt ->
+                       if tgt == u.lu-module <> "::" <> fname then a2
+                       else case hash-map/lookup tgt ctx.lctx-hazards of
+                         None -> a2
+                         Some hs -> foldl (\a3 (k, leaf) ->
+                           if k == "Db" || k == "Http" || k == "db-query" || k == "rpc" || k == "io-call"
+                           then (call, 1, k <> " via " <> leaf) : a3 else a3) a2 hs) acc tgts) [] all-calls
+          in case non-self of
+            [] -> []
+            _ ->
+              [LintFinding
+                { lf-code = "perf/n-plus-one"
+                , lf-pack = "perf"
+                , lf-severity = SevWarning
+                , lf-policy = Architectural
+                , lf-file = u.lu-display-file
+                , lf-module = u.lu-module
+                , lf-span = expr-span body
+                , lf-key = u.lu-module <> "::" <> fname <> "::rec"
+                , lf-message = "recursive loop `" <> fname <> "` performs unbatched query/RPC per element (N+1 hazard)"
+                , lf-guidance = "collect element keys in a pure pass and issue one batched query/RPC"
+                , lf-picture = Some (PicCallTree ("recursive loop " <> fname) (reverse non-self))
+                , lf-fix = None
+                }]
+  in hof-findings <> rec-findings
+
+find-io-hazards: LintContext -> String -> Expr -> List (String, Nat, String)
+find-io-hazards ctx mod-name expr =
+  let (calls, _) = collect-expr-calls expr [] 0
+  in reverse (foldl (\acc call ->
+       if is-builtin-io-hazard? call then (call, 1, "direct I/O query/RPC") : acc
+       else
+         let tgts = resolve-callees mod-name call ctx.lctx-fn-map ctx.lctx-fns-by-short
+         in foldl (\a2 tgt ->
+              case hash-map/lookup tgt ctx.lctx-hazards of
+                None -> a2
+                Some hs -> foldl (\a3 (k, leaf) ->
+                  if k == "Db" || k == "Http" || k == "db-query" || k == "rpc" || k == "io-call"
+                  then (call, 1, k <> " via " <> leaf) : a3 else a3) a2 hs) acc tgts) [] calls)
+
+pat-has-cons?: Pat -> Bool
+pat-has-cons? p = case p of
+  PCons _ _ _ -> True
+  PCon _ n _ -> last-seg n == "Cons"
+  _ -> False
+
+body-has-cons-case?: Expr -> Bool
+body-has-cons-case? body =
+  fold-exprs (\found e -> found || (case e of
+    EAlt _ pat _ _ -> pat-has-cons? pat
+    _ -> False)) False body
+
+unwind-curried: Expr -> List Expr -> (Option String, List Expr)
+unwind-curried e acc = case e of
+  EApp _ f a -> unwind-curried f (a : acc)
+  cinch/ast/EVar _ n -> (Some n, acc)
+  _ -> (None, acc)
+
+check-quadratic-concat: LintUnit -> String -> List Pat -> Expr -> List LintFinding
+check-quadratic-concat u fname ps body =
+  let pnames = list/filter-map (\p -> case p of PVar _ n -> Some n; _ -> None) ps
+  in if pnames == [] then []
+     else reverse (fold-exprs (\acc e ->
+       let (head-opt, args) = unwind-curried e []
+       in case head-opt of
+         Some h | h == fname && any (is-left-accum? pnames) args ->
+           LintFinding
+             { lf-code = "perf/quadratic-concat"
+             , lf-pack = "perf"
+             , lf-severity = SevWarning
+             , lf-policy = Suggested
+             , lf-file = u.lu-display-file
+             , lf-module = u.lu-module
+             , lf-span = expr-span e
+             , lf-key = u.lu-module <> "::" <> fname
+             , lf-message = "O(n^2) left-associated accumulator append (`acc <> ...`) in recursive function `" <> fname <> "`"
+             , lf-guidance = "accumulate in reverse (`x : acc`) with `list/reverse` at the base case, or stream into `text/string-builder`"
+             , lf-picture = None
+             , lf-fix = None
+             } : acc
+         _ -> acc) [] body)
+
+is-left-accum?: List String -> Expr -> Bool
+is-left-accum? pnames arg = case arg of
+  EBin _ "<>" (cinch/ast/EVar _ v) _ -> elem v pnames
+  _ ->
+    let (hopt, args) = unwind-curried arg []
+    in case (hopt, args) of
+      (Some h, cinch/ast/EVar _ v : _ : []) ->
+        let s = last-seg h
+        in (s == "append" || s == "snoc") && elem v pnames
+      _ -> False
+
+check-expr-perf-hazards: LintUnit -> String -> Expr -> List LintFinding
+check-expr-perf-hazards u fname body =
+  reverse (fold-exprs (\acc e -> case e of
+    ELitStr sp lit ->
+      if (string-contains "SELECT " lit || string-contains "WHERE " lit || string-contains "select " lit || string-contains "where " lit)
+         && (string-contains "= NULL" lit || string-contains "!= NULL" lit || string-contains "<> NULL" lit || string-contains "= null" lit) then
+        LintFinding
+          { lf-code = "sql/null-equality-trap"
+          , lf-pack = "sql"
+          , lf-severity = SevError
+          , lf-policy = Suggested
+          , lf-file = u.lu-display-file
+          , lf-module = u.lu-module
+          , lf-span = sp
+          , lf-key = u.lu-module <> "::" <> fname <> "::sql-null"
+          , lf-message = "SQL `= NULL` / `!= NULL` / `<> NULL` always evaluates to UNKNOWN"
+          , lf-guidance = "use `IS NULL` or `IS NOT NULL` (or `IS NOT DISTINCT FROM`)"
+          , lf-picture = None
+          , lf-fix = None
+          } : acc
+      else acc
+    _ ->
+      let (hopt, args) = unwind-curried e []
+      in case hopt of
+        None -> acc
+        Some hname ->
+          let short = last-seg hname
+              sp = expr-span e
+              acc1 =
+                if (short == "nub" || hname == "list/nub" || hname == "data/list/nub") && args /= [] then
+                  LintFinding
+                    { lf-code = "perf/quadratic-nub"
+                    , lf-pack = "perf"
+                    , lf-severity = SevWarning
+                    , lf-policy = Suggested
+                    , lf-file = u.lu-display-file
+                    , lf-module = u.lu-module
+                    , lf-span = sp
+                    , lf-key = u.lu-module <> "::" <> fname <> "::nub"
+                    , lf-message = "`list/nub` uses O(n^2) equality scans"
+                    , lf-guidance = "prefer O(n log n) `list/ord-nub` or O(n) `set/from-list`"
+                    , lf-picture = None
+                    , lf-fix = None
+                    } : acc
+                else acc
+              is-scope = short == "transact" || short == "with-transaction" || short == "with-pool" || short == "with-conn" || short == "with-lock" || short == "with-file"
+              acc2 =
+                if is-scope && (case reverse args of last-a : _ -> is-guarded-noop? last-a; [] -> False) then
+                  LintFinding
+                    { lf-code = "perf/hoist-guard-out-of-resource-scope"
+                    , lf-pack = "perf"
+                    , lf-severity = SevWarning
+                    , lf-policy = Suggested
+                    , lf-file = u.lu-display-file
+                    , lf-module = u.lu-module
+                    , lf-span = sp
+                    , lf-key = u.lu-module <> "::" <> fname <> "::hoist-guard(" <> short <> ")"
+                    , lf-message = "`" <> short <> "` acquires a resource scope before evaluating an outer guard that short-circuits to `pure`"
+                    , lf-guidance = "hoist the pure `if`/`when` guard outside `" <> short <> "`"
+                    , lf-picture = None
+                    , lf-fix = None
+                    } : acc1
+                else acc1
+              acc3 =
+                if (short == "is-some" || short == "is-none") && (case args of [inner] -> calls-db-fetch? inner; _ -> False) then
+                  LintFinding
+                    { lf-code = "sql/use-exists-over-get"
+                    , lf-pack = "sql"
+                    , lf-severity = SevHint
+                    , lf-policy = Suggested
+                    , lf-file = u.lu-display-file
+                    , lf-module = u.lu-module
+                    , lf-span = sp
+                    , lf-key = u.lu-module <> "::" <> fname <> "::exists-over-get"
+                    , lf-message = "`" <> short <> "` over a full row fetch materializes and discards columns"
+                    , lf-guidance = "use `SELECT EXISTS (SELECT 1 FROM ...)` (`db/exists?`) instead"
+                    , lf-picture = None
+                    , lf-fix = None
+                    } : acc2
+                else acc2
+          in acc3) [] body)
+
+is-guarded-noop?: Expr -> Bool
+is-guarded-noop? e = case e of
+  EIf _ _ t f -> is-pure-noop? t || is-pure-noop? f
+  ELam _ _ b -> is-guarded-noop? b
+  _ ->
+    let (hopt, args) = unwind-curried e []
+    in case (hopt, args) of
+      (Some h, [_, _]) ->
+        let s = last-seg h
+        in s == "when" || s == "unless"
+      _ -> False
+
+is-pure-noop?: Expr -> Bool
+is-pure-noop? e =
+  let (hopt, args) = unwind-curried e []
+  in case (hopt, args) of
+    (Some h, [_]) ->
+      let s = last-seg h
+      in s == "pure" || s == "return" || s == "Ok"
+    _ -> False
+
+calls-db-fetch?: Expr -> Bool
+calls-db-fetch? e =
+  let (hopt, _) = unwind-curried e []
+  in case hopt of
+    Some h ->
+      (string-starts-with "db/" h || string-starts-with "sql/" h || string-starts-with "repo/" h)
+        && (let s = last-seg h in s == "get" || s == "find" || s == "select" || s == "fetch" || s == "query-one")
+    None -> False
+
+#[diverges]
+fold-exprs: (a -> Expr -> a) -> a -> Expr -> a
+fold-exprs step acc expr =
+  let a0 = step acc expr
+  in case expr of
+    EApp _ f x -> fold-exprs step (fold-exprs step a0 f) x
+    EBin _ _ l r -> fold-exprs step (fold-exprs step a0 l) r
+    cinch/ast/ENeg _ x -> fold-exprs step a0 x
+    cinch/ast/EAnn _ x _ -> fold-exprs step a0 x
+    cinch/ast/ETypeApp _ x _ -> fold-exprs step a0 x
+    cinch/ast/EProject _ x _ -> fold-exprs step a0 x
+    ELam _ _ b -> fold-exprs step a0 b
+    ELet _ bs b -> fold-exprs step (fold-exprs step a0 bs) b
+    ELetRec _ bs b -> fold-exprs step (fold-exprs step a0 bs) b
+    cinch/ast/ELetScope _ b -> fold-exprs step a0 b
+    ELocalGroup _ bs b -> fold-exprs step (fold-exprs step a0 bs) b
+    cinch/ast/EBinding _ _ rhs rest -> fold-exprs step (fold-exprs step a0 rhs) rest
+    cinch/ast/ELocalStrict _ _ rhs rest -> fold-exprs step (fold-exprs step a0 rhs) rest
+    cinch/ast/ELocalMemo _ _ rhs rest -> fold-exprs step (fold-exprs step a0 rhs) rest
+    EIf _ c t f -> fold-exprs step (fold-exprs step (fold-exprs step a0 c) t) f
+    ECase _ s alts -> fold-exprs step (fold-exprs step a0 s) alts
+    EAlt _ _ body rest -> fold-exprs step (fold-exprs step a0 body) rest
+    cinch/ast/ETuple _ xs -> fold-exprs step a0 xs
+    EList _ xs -> fold-exprs step a0 xs
+    ECon _ _ xs -> fold-exprs step a0 xs
+    EDo _ xs -> fold-exprs step a0 xs
+    cinch/ast/EBind _ _ rhs -> fold-exprs step a0 rhs
+    cinch/ast/EDoLet _ _ grp -> fold-exprs step a0 grp
+    EArg _ x rest -> fold-exprs step (fold-exprs step a0 x) rest
+    cinch/ast/ERecord _ _ fs -> fold-exprs step a0 fs
+    cinch/ast/ERecordField _ _ v rest -> fold-exprs step (fold-exprs step a0 v) rest
+    cinch/ast/ERecordInit _ _ vopt rest ->
+      let a1 = case vopt of Some v -> fold-exprs step a0 v; None -> a0
+      in fold-exprs step a1 rest
+    cinch/ast/ERecordSpread _ sv rest -> fold-exprs step (fold-exprs step a0 sv) rest
+    _ -> a0

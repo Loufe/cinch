@@ -107,8 +107,7 @@ pub fn render_picture(pic: &DiagPicture) -> String {
                     };
                     out.push_str(&format!("  │   {from_m}\n{arrow}▼ {to_m}{tag}\n  └───┘"));
                 } else {
-                    let next_m = &edges[idx + 1].1;
-                    let is_cut = *from_m == min_cut.0 && *next_m == min_cut.1;
+                    let is_cut = *from_m == min_cut.0 && *to_m == min_cut.1;
                     let tag = if is_cut {
                         format!("  ◀━━ minimum cut ({weight} ref(s))")
                     } else {

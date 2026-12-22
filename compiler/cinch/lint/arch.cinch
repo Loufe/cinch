@@ -1,0 +1,450 @@
+-- | cinch/lint/arch: Pillar 1 (`arch/*`) Ousterhoutian deep-module architecture
+-- and `deslop` checks in the self-hosted compiler (`design/lint-and-deslop.md` §4).
+
+import algebra/semigroup ((<>))
+import cinch/ast (
+  DFun, DGeneratedGroup, DImport, DInstance, DModuleProfile, Decl, EAlt, EApp,
+  EArg, EBin, ECase, EDo, EIf, ELam, ELet, ELetRec, ELocalGroup, EProject,
+  ERecord, ERecordField, ERecordInit, ERecordSpread, ETuple, EList, Expr,
+  Module, decls-of, module-decls
+)
+import cinch/lint/context (
+  FnSummary, LintContext, LintUnit, RecordInfo, collect-exported-names,
+  last-seg, resolve-callees
+)
+import cinch/lint/types (
+  CodemodFix, FixLineReplace, LintFinding, SevError, SevHint, SevWarning,
+  held-in-mind-limit
+)
+import cinch/report/picture (
+  Architectural, DiagPicture, PicBar, PicCycle, PicDepthBars, PicSpread, Suggested
+)
+import data/bool (not)
+import data/hash-map as hash-map
+import data/hash-map (HashMap)
+import data/list as list
+import data/list (List, any, elem, filter, foldl, map, reverse)
+import data/option (Option, None, Some)
+import text/lex/token (Span)
+import text/scan (
+  join, string-contains, string-ends-with, string-split-on, string-starts-with
+)
+import text/show (nat-to-string)
+
+export check-arch-pack
+
+check-arch-pack: LintContext -> List LintFinding
+check-arch-pack ctx =
+  let cyc-findings = check-sibling-cycles ctx
+      tangle-findings = check-definition-tangles ctx
+      leak-findings = check-field-leaks ctx
+      per-unit = list/concat-map (check-unit-arch ctx) ctx.lctx-units
+  in cyc-findings <> tangle-findings <> leak-findings <> per-unit
+
+check-unit-arch: LintContext -> LintUnit -> List LintFinding
+check-unit-arch ctx u =
+  check-shallow-module ctx u
+    <> check-imports-and-frontiers ctx u
+    <> check-missing-export-list u
+    <> check-module-and-dir-budgets u
+    <> check-fn-complexity ctx u
+
+has-module-scc-attr?: List Decl -> Bool
+has-module-scc-attr? ds = case ds of
+  [] -> False
+  DGeneratedGroup _ owner payload _ : rest | owner == "__cinch_mod_attr__" ->
+    string-starts-with "module-scc(" payload || has-module-scc-attr? rest
+  DModuleProfile _ prof : rest ->
+    string-contains "module-scc" prof || has-module-scc-attr? rest
+  _ : rest -> has-module-scc-attr? rest
+
+collect-mod-imports: List Decl -> List (Span, String, List String, Option String, List Expr)
+collect-mod-imports ds = case ds of
+  [] -> []
+  DImport sp path items alias _ _ args : rest ->
+    (sp, path, items, alias, args) : collect-mod-imports rest
+  DGeneratedGroup _ _ _ inner : rest ->
+    collect-mod-imports (decls-of inner <> rest)
+  _ : rest -> collect-mod-imports rest
+
+-- 1. `arch/sibling-cycle`: mutual intra-package module import cycles + minimum-weight cut.
+check-sibling-cycles: LintContext -> List LintFinding
+check-sibling-cycles ctx =
+  let adj = foldl (\acc u ->
+        let ds = module-decls u.lu-ast
+        in if has-module-scc-attr? ds then acc
+           else
+             let imps = collect-mod-imports ds
+                 edges = list/filter-map (\(_, tgt, items, _, _) ->
+                   if tgt /= u.lu-module && elem tgt ctx.lctx-pkg-modules then
+                     let w = case items of [] -> 1; _ -> list/length items
+                     in Some (tgt, w)
+                   else None) imps
+             in hash-map/insert u.lu-module edges acc) hash-map/empty ctx.lctx-units
+      unit-map = foldl (\acc u -> hash-map/insert u.lu-module u acc) hash-map/empty ctx.lctx-units
+  in find-mutual-cycles ctx.lctx-pkg-modules adj unit-map [] []
+
+find-mutual-cycles:
+  List String ->
+  HashMap String (List (String, Nat)) ->
+  HashMap String LintUnit ->
+  List String ->
+  List LintFinding ->
+  List LintFinding
+find-mutual-cycles mods adj unit-map seen acc = case mods of
+  [] -> reverse acc
+  m : rest ->
+    let out-edges = case hash-map/lookup m adj of Some es -> es; None -> []
+        (seen1, acc1) = foldl (\(sn, fs) (nbr, w1) ->
+          let key = if m < nbr then "{" <> m <> "," <> nbr <> "}" else "{" <> nbr <> "," <> m <> "}"
+          in if elem key sn then (sn, fs)
+             else case lookup-edge-weight nbr m adj of
+               None -> (sn, fs)
+               Some w2 ->
+                 let cut = if w1 <= w2 then (m, nbr) else (nbr, m)
+                     pic = PicCycle [(m, nbr, w1), (nbr, m, w2)] cut
+                     (file, sp) = case hash-map/lookup m unit-map of
+                       Some u -> (u.lu-display-file, (u.lu-ast: Module).span)
+                       None -> (m <> ".cinch", Span 0 0 1 1)
+                     finding = LintFinding
+                       { lf-code = "arch/sibling-cycle"
+                       , lf-pack = "arch"
+                       , lf-severity = SevWarning
+                       , lf-policy = Architectural
+                       , lf-file = file
+                       , lf-module = m
+                       , lf-span = sp
+                       , lf-key = key
+                       , lf-message = "circular dependency across sibling modules: " <> m <> " <-> " <> nbr
+                       , lf-guidance = "extract shared data contracts into a leaf `*/types` module or invert `" <> (case cut of (ca, cb) -> ca <> "` -> `" <> cb) <> "` (minimum cut)"
+                       , lf-picture = Some pic
+                       , lf-fix = None
+                       }
+                 in (key : sn, finding : fs)) (seen, acc) out-edges
+    in find-mutual-cycles rest adj unit-map seen1 acc1
+
+lookup-edge-weight: String -> String -> HashMap String (List (String, Nat)) -> Option Nat
+lookup-edge-weight from-m to-m adj = case hash-map/lookup from-m adj of
+  None -> None
+  Some es -> list/lookup to-m es
+
+-- 2. `arch/tangle`: mutually recursive definition components > `held-in-mind-limit` (7).
+check-definition-tangles: LintContext -> List LintFinding
+check-definition-tangles ctx =
+  let mutuals = list/filter (\fn ->
+        let count = list/length (filter (\raw ->
+              any (\tgt ->
+                tgt /= fn.fs-qual && fn-calls-back? tgt fn.fs-qual ctx) (resolve-callees fn.fs-module raw ctx.lctx-fn-map ctx.lctx-fns-by-short)) fn.fs-direct-calls)
+        in count > held-in-mind-limit) ctx.lctx-functions
+  in map (\fn ->
+       LintFinding
+         { lf-code = "arch/tangle"
+         , lf-pack = "arch"
+         , lf-severity = SevWarning
+         , lf-policy = Architectural
+         , lf-file = fn.fs-file
+         , lf-module = fn.fs-module
+         , lf-span = fn.fs-span
+         , lf-key = "{" <> fn.fs-qual <> "}"
+         , lf-message = "mutually recursive definition tangle at `" <> fn.fs-name <> "` exceeds cognitive limit (" <> nat-to-string held-in-mind-limit <> ")"
+         , lf-guidance = "break the mutual cycle via a data-driven dispatch table or stratified pass boundary"
+         , lf-picture = Some (PicCycle [(fn.fs-qual, fn.fs-qual, 1)] (fn.fs-qual, fn.fs-qual))
+         , lf-fix = None
+         }) mutuals
+
+fn-calls-back?: String -> String -> LintContext -> Bool
+fn-calls-back? callee-qual caller-qual ctx = case hash-map/lookup callee-qual ctx.lctx-fn-map of
+  None -> False
+  Some cfn ->
+    any (\raw -> elem caller-qual (resolve-callees cfn.fs-module raw ctx.lctx-fn-map ctx.lctx-fns-by-short)) cfn.fs-direct-calls
+
+-- 3. `arch/field-leak`: external `.field` projections across >= 2 external modules on non-DTO records.
+check-field-leaks: LintContext -> List LintFinding
+check-field-leaks ctx =
+  let rec-map = foldl (\acc r -> hash-map/insert r.ri-qual r acc) hash-map/empty ctx.lctx-records
+      uses = foldl (\acc u ->
+        let projs = collect-decl-projections (module-decls u.lu-ast) []
+        in foldl (\a (fld, sp) ->
+             case hash-map/lookup fld ctx.lctx-field-owners of
+               Some [rqual] ->
+                 case hash-map/lookup rqual rec-map of
+                   Some rec | not rec.ri-is-dto && rec.ri-owner-mod /= u.lu-module && not (string-ends-with "/types" rec.ri-owner-mod) && not (string-ends-with "/syntax" rec.ri-owner-mod) ->
+                     record-field-use (rqual <> "." <> fld) rqual fld u.lu-module u.lu-display-file sp a
+                   _ -> a
+               _ -> a) acc projs) [] ctx.lctx-units
+  in list/filter-map (\(key, rqual, fld, file, sp, callers) ->
+       if list/length callers < 2 then None
+       else case hash-map/lookup rqual rec-map of
+         None -> None
+         Some rec ->
+           let kept = filter (\f -> f /= fld) rec.ri-fields
+           in Some (LintFinding
+             { lf-code = "arch/field-leak"
+             , lf-pack = "arch"
+             , lf-severity = SevWarning
+             , lf-policy = Architectural
+             , lf-file = file
+             , lf-module = rec.ri-owner-mod
+             , lf-span = sp
+             , lf-key = key
+             , lf-message = "internal field `" <> rec.ri-type-name <> "." <> fld <> "` is projected directly across " <> nat-to-string (list/length callers) <> " external modules"
+             , lf-guidance = "export `" <> rec.ri-type-name <> "` abstractly and keep domain representation invariants inside `" <> rec.ri-owner-mod <> "`"
+             , lf-picture = Some (PicSpread rec.ri-type-name fld callers [] kept)
+             , lf-fix = None
+             })) uses
+
+record-field-use:
+  String -> String -> String -> String -> String -> Span ->
+  List (String, String, String, String, Span, List (String, Nat)) ->
+  List (String, String, String, String, Span, List (String, Nat))
+record-field-use key rqual fld caller-mod file sp entries = case entries of
+  [] -> [(key, rqual, fld, file, sp, [(caller-mod, 1)])]
+  (ek, er, ef, efile, esp, callers) : rest ->
+    if ek == key then
+      (ek, er, ef, efile, esp, bump-caller caller-mod callers) : rest
+    else
+      (ek, er, ef, efile, esp, callers) : record-field-use key rqual fld caller-mod file sp rest
+
+bump-caller: String -> List (String, Nat) -> List (String, Nat)
+bump-caller m cs = case cs of
+  [] -> [(m, 1)]
+  (cm, n) : rest -> if cm == m then (cm, n + 1) : rest else (cm, n) : bump-caller m rest
+
+#[diverges]
+collect-decl-projections: List Decl -> List (String, Span) -> List (String, Span)
+collect-decl-projections ds acc = case ds of
+  [] -> reverse acc
+  DFun _ _ clauses : rest ->
+    let acc1 = foldl (\a (_, body) -> collect-expr-projections body a) acc clauses
+    in collect-decl-projections rest acc1
+  DInstance _ _ _ _ _ inner : rest ->
+    collect-decl-projections (decls-of inner <> rest) acc
+  DGeneratedGroup _ _ _ inner : rest ->
+    collect-decl-projections (decls-of inner <> rest) acc
+  _ : rest -> collect-decl-projections rest acc
+
+#[diverges]
+collect-expr-projections: Expr -> List (String, Span) -> List (String, Span)
+collect-expr-projections expr acc = case expr of
+  EProject sp x fld -> collect-expr-projections x ((fld, sp) : acc)
+  EApp _ f a -> collect-expr-projections a (collect-expr-projections f acc)
+  EBin _ _ l r -> collect-expr-projections r (collect-expr-projections l acc)
+  ELam _ _ b -> collect-expr-projections b acc
+  ELet _ bs b -> collect-expr-projections b (collect-expr-projections bs acc)
+  ELetRec _ bs b -> collect-expr-projections b (collect-expr-projections bs acc)
+  ELocalGroup _ bs b -> collect-expr-projections b (collect-expr-projections bs acc)
+  EIf _ c t f -> collect-expr-projections f (collect-expr-projections t (collect-expr-projections c acc))
+  ECase _ s alts -> collect-expr-projections alts (collect-expr-projections s acc)
+  EAlt _ _ body rest -> collect-expr-projections rest (collect-expr-projections body acc)
+  ETuple _ xs -> collect-expr-projections xs acc
+  EList _ xs -> collect-expr-projections xs acc
+  EDo _ xs -> collect-expr-projections xs acc
+  EArg _ x rest -> collect-expr-projections rest (collect-expr-projections x acc)
+  ERecord _ _ fs -> collect-expr-projections fs acc
+  ERecordField _ _ v rest -> collect-expr-projections rest (collect-expr-projections v acc)
+  ERecordInit _ _ vopt rest ->
+    let a1 = case vopt of Some v -> collect-expr-projections v acc; None -> acc
+    in collect-expr-projections rest a1
+  ERecordSpread _ sv rest -> collect-expr-projections rest (collect-expr-projections sv acc)
+  _ -> acc
+
+-- 4. `arch/shallow-module`: `shown > 7 && hidden <= shown` working functions.
+check-shallow-module: LintContext -> LintUnit -> List LintFinding
+check-shallow-module ctx u =
+  let m = u.lu-module
+  in if m == "Main" || m == "prelude" || string-ends-with "/types" m || string-ends-with "/syntax" m || string-ends-with "/names" m || string-contains "test" m then
+       []
+     else
+       let mod-fns = filter (\fn -> fn.fs-module == m && not fn.fs-instance-method && fn.fs-passthrough == None) ctx.lctx-functions
+           shown = list/length (filter (\fn -> fn.fs-exported) mod-fns)
+           hidden = list/length (filter (\fn -> not fn.fs-exported) mod-fns)
+       in if shown > held-in-mind-limit && hidden <= shown then
+            [LintFinding
+              { lf-code = "arch/shallow-module"
+              , lf-pack = "arch"
+              , lf-severity = SevHint
+              , lf-policy = Architectural
+              , lf-file = u.lu-display-file
+              , lf-module = m
+              , lf-span = (u.lu-ast: Module).span
+              , lf-key = m
+              , lf-message = "shallow module `" <> m <> "` exposes " <> nat-to-string shown <> " working functions while hiding only " <> nat-to-string hidden
+              , lf-guidance = "narrow the public export surface behind fewer deep entry points or split pure vocabulary types into `*/types`"
+              , lf-picture = Some (PicDepthBars shown hidden held-in-mind-limit)
+              , lf-fix = None
+              }]
+          else []
+
+-- 5. `arch/internal-frontier`, 7. `arch/wide-import-closure`, 12. `arch/canonical-import-alias`.
+check-imports-and-frontiers: LintContext -> LintUnit -> List LintFinding
+check-imports-and-frontiers ctx u =
+  let ds = module-decls u.lu-ast
+      imps = collect-mod-imports ds
+      is-test = string-contains "test" u.lu-module || string-contains "tests/" u.lu-display-file
+      intra-count = list/length (filter (\(_, tgt, _, _, _) -> elem tgt ctx.lctx-pkg-modules) imps)
+      imp-findings = list/concat-map (\(sp, tgt, _, alias-opt, args) ->
+        let frontier-f =
+              if not is-test && string-contains "/internal" tgt then
+                case string-split-on "/internal" tgt of
+                  owner : _ | u.lu-module /= owner && not (string-starts-with (owner <> "/") u.lu-module) ->
+                    [LintFinding
+                      { lf-code = "arch/internal-frontier"
+                      , lf-pack = "arch"
+                      , lf-severity = SevError
+                      , lf-policy = Architectural
+                      , lf-file = u.lu-display-file
+                      , lf-module = u.lu-module
+                      , lf-span = sp
+                      , lf-key = u.lu-module <> "->" <> tgt
+                      , lf-message = "module `" <> u.lu-module <> "` crosses internal package frontier by importing `" <> tgt <> "`"
+                      , lf-guidance = "import the public facade `" <> owner <> "` instead of `" <> tgt <> "`"
+                      , lf-picture = None
+                      , lf-fix = None
+                      }]
+                  _ -> []
+              else []
+            alias-f =
+              case (alias-opt, args) of
+                (Some al, []) ->
+                  let tail = last-seg tgt
+                  in if tail /= "" && al /= tail then
+                       [LintFinding
+                         { lf-code = "arch/canonical-import-alias"
+                         , lf-pack = "arch"
+                         , lf-severity = SevHint
+                         , lf-policy = Suggested
+                         , lf-file = u.lu-display-file
+                         , lf-module = u.lu-module
+                         , lf-span = sp
+                         , lf-key = u.lu-module <> "::import-as(" <> tgt <> "=>" <> al <> ")"
+                         , lf-message = "non-canonical import alias `as " <> al <> "` for `" <> tgt <> "` (expected `as " <> tail <> "`)"
+                         , lf-guidance = "use canonical module qualifier `" <> tail <> "` (`import " <> tgt <> " as " <> tail <> "`)"
+                         , lf-picture = None
+                         , lf-fix = Some (FixLineReplace u.lu-display-file 1 ("as " <> al) ("as " <> tail) ("use canonical qualifier `" <> tail <> "`"))
+                         }]
+                     else []
+                _ -> []
+        in frontier-f <> alias-f) imps
+      wide-f =
+        if intra-count > 12 && u.lu-module /= "Main" && not (string-ends-with "pipeline" u.lu-module) then
+          [LintFinding
+            { lf-code = "arch/wide-import-closure"
+            , lf-pack = "arch"
+            , lf-severity = SevWarning
+            , lf-policy = Architectural
+            , lf-file = u.lu-display-file
+            , lf-module = u.lu-module
+            , lf-span = (u.lu-ast: Module).span
+            , lf-key = u.lu-module <> "::<=12"
+            , lf-message = "module `" <> u.lu-module <> "` imports " <> nat-to-string intra-count <> " sibling package modules (limit: 12)"
+            , lf-guidance = "narrow direct dependencies or split driver orchestration from domain logic"
+            , lf-picture = Some (PicBar "imports" intra-count 12 "intra-pkg modules")
+            , lf-fix = None
+            }]
+        else []
+  in imp-findings <> wide-f
+
+-- 6. `arch/missing-export-list`.
+check-missing-export-list: LintUnit -> List LintFinding
+check-missing-export-list u =
+  let ds = module-decls u.lu-ast
+      has-main = any (\d -> case d of DFun _ "main" _ -> True; _ -> False) ds
+  in if u.lu-module == "Main" || has-main || string-contains "test" u.lu-module || string-contains "tests/" u.lu-display-file || string-contains "examples/" u.lu-display-file then
+       []
+     else case collect-exported-names ds of
+       None | ds /= [] ->
+         [LintFinding
+           { lf-code = "arch/missing-export-list"
+           , lf-pack = "arch"
+           , lf-severity = SevWarning
+           , lf-policy = Architectural
+           , lf-file = u.lu-display-file
+           , lf-module = u.lu-module
+           , lf-span = (u.lu-ast: Module).span
+           , lf-key = u.lu-module
+           , lf-message = "library module `" <> u.lu-module <> "` has no explicit `export` declaration"
+           , lf-guidance = "declare an explicit `export ...` surface at the top of the module"
+           , lf-picture = None
+           , lf-fix = None
+           }]
+       _ -> []
+
+-- 8. `arch/long-module` (> 2,000 LOC) & 9. `arch/wide-directory` (> 15 siblings).
+check-module-and-dir-budgets: LintUnit -> List LintFinding
+check-module-and-dir-budgets u =
+  let long-f =
+        if u.lu-line-count > 2000 then
+          [LintFinding
+            { lf-code = "arch/long-module"
+            , lf-pack = "arch"
+            , lf-severity = SevWarning
+            , lf-policy = Architectural
+            , lf-file = u.lu-display-file
+            , lf-module = u.lu-module
+            , lf-span = (u.lu-ast: Module).span
+            , lf-key = u.lu-module
+            , lf-message = "module `" <> u.lu-module <> "` is " <> nat-to-string u.lu-line-count <> " lines long (budget: 2,000 LOC)"
+            , lf-guidance = "split cohesive submodules before appending further logic"
+            , lf-picture = Some (PicBar "LOC" u.lu-line-count 2000 "lines")
+            , lf-fix = None
+            }]
+        else []
+      wide-f =
+        if u.lu-dir-siblings > 15 then
+          [LintFinding
+            { lf-code = "arch/wide-directory"
+            , lf-pack = "arch"
+            , lf-severity = SevHint
+            , lf-policy = Architectural
+            , lf-file = u.lu-display-file
+            , lf-module = u.lu-module
+            , lf-span = Span 0 0 1 1
+            , lf-key = "dir::" <> u.lu-dir-path
+            , lf-message = "directory `" <> u.lu-dir-path <> "` contains " <> nat-to-string u.lu-dir-siblings <> " sibling `.cinch` files (limit: 15)"
+            , lf-guidance = "group related modules into focused subpackages"
+            , lf-picture = Some (PicBar "siblings" u.lu-dir-siblings 15 "modules")
+            , lf-fix = None
+            }]
+        else []
+  in long-f <> wide-f
+
+-- 10. `arch/long-function` (> 80 LOC) & 11. `arch/many-params` (> 5 explicit params).
+check-fn-complexity: LintContext -> LintUnit -> List LintFinding
+check-fn-complexity ctx u =
+  let mod-fns = filter (\fn -> fn.fs-module == u.lu-module) ctx.lctx-functions
+  in list/concat-map (\fn ->
+       let lf =
+             if fn.fs-line-count > 80 then
+               [LintFinding
+                 { lf-code = "arch/long-function"
+                 , lf-pack = "arch"
+                 , lf-severity = SevHint
+                 , lf-policy = Architectural
+                 , lf-file = fn.fs-file
+                 , lf-module = fn.fs-module
+                 , lf-span = fn.fs-span
+                 , lf-key = fn.fs-qual
+                 , lf-message = "function `" <> fn.fs-name <> "` spans " <> nat-to-string fn.fs-line-count <> " lines (guideline: <= 80 LOC)"
+                 , lf-guidance = "decompose dispatch arms or pipeline stages into named helpers"
+                 , lf-picture = Some (PicBar "fn LOC" fn.fs-line-count 80 "lines")
+                 , lf-fix = None
+                 }]
+             else []
+           pf =
+             if fn.fs-param-count > 5 && not fn.fs-instance-method then
+               [LintFinding
+                 { lf-code = "arch/many-params"
+                 , lf-pack = "arch"
+                 , lf-severity = SevHint
+                 , lf-policy = Architectural
+                 , lf-file = fn.fs-file
+                 , lf-module = fn.fs-module
+                 , lf-span = fn.fs-span
+                 , lf-key = fn.fs-qual
+                 , lf-message = "function `" <> fn.fs-name <> "` takes " <> nat-to-string fn.fs-param-count <> " explicit parameters (guideline: <= 5)"
+                 , lf-guidance = "bundle cohesive context parameters into a domain record"
+                 , lf-picture = Some (PicBar "params" fn.fs-param-count 5 "args")
+                 , lf-fix = None
+                 }]
+             else []
+       in lf <> pf) mod-fns

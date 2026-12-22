@@ -70,6 +70,8 @@ fn main() {
         Some("build") => (Mode::Build, &args[1..]),
         Some("run") => (Mode::Run, &args[1..]),
         Some("fmt") => exit(cinch::fmt::cli(&args[1..])),
+        Some("lint") => exit(cinch::lint::cli(&args[1..])),
+        Some("fix") => exit(cinch::lint::fix_cli(&args[1..])),
         Some("base-artifact") => exit(cinch::base_artifact::cli(&args[1..])),
         Some("jit") => {
             #[cfg(all(feature = "jit", any(target_os = "macos", target_os = "linux")))]
