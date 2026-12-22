@@ -18,14 +18,15 @@ import cinch/resolve (build-scope)
 import cinch/resolve/scope (Binding, GlobalId, Scoped, View, binding-symbol, collect-implicit-ctors, global-name, import-views, module-order, own-bindings, reference-names)
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import data/bool as bool
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
 import data/list as list
 import text/lex (span-start)
 import text/lex/token (Span)
 import text/scan (string-starts-with, string-contains, string-drop)
+import text/show (nat-to-string)
 
 export NamedSymbol (..), NameUse (..), MethodSite (..), ImportScope (..), ModuleIdentity (..), IdentityIndex (..)
-export index-identities, symbol-spellings, span-offset, offset-u64, diagnostic-text, module-symbol, is-global-symbol, module-identity, shared-module?
+export index-identities, field-symbol, symbol-spellings, span-offset, offset-u64, diagnostic-text, module-symbol, is-global-symbol, module-identity, shared-module?
 
 -- A visible spelling and the global symbol it names.
 data NamedSymbol = {
@@ -74,6 +75,8 @@ data ModuleIdentity = {
   -- Symbols a later platform module declares under a name an earlier one
   -- already supplies. They never meet in one build.
   mi-alternates: HashMap String Bool,
+  -- Modules imported only on some targets.
+  mi-platforms: list/List String,
 }
 
 data IdentityIndex = {
@@ -122,6 +125,11 @@ shared-module? root path =
 
 -- ---------------------------------------------------------------- uses
 
+-- The use a field name in type position reports, where `#` keeps it apart
+-- from every global symbol.
+field-symbol: String
+field-symbol = "#field"
+
 use: Span -> String -> list/List NameUse -> list/List NameUse
 use sp name acc = NameUse (span-offset sp) name (if is-global-symbol name || string-starts-with "#" name then name else "") : acc
 
@@ -138,6 +146,9 @@ type-uses ty acc = case ty of
   TProj s x n -> type-uses x acc
   TInfix s op a b -> type-uses b (type-uses a acc)
   TRefined s a b -> type-uses b (type-uses a acc)
+  -- `OffsetOf Record field` names a field, not a type.
+  TApp s (TName at name) (TArg first record (TArg second (TName field-at field) more)) | name == "OffsetOf" ->
+    NameUse (span-offset field-at) field field-symbol : type-uses record acc
   TApp s a b -> type-uses b (type-uses a acc)
   TFun s a b -> type-uses b (type-uses a acc)
   TFunEff s a e b -> type-uses b (type-uses e (type-uses a acc))
@@ -323,9 +334,57 @@ import-row v = ImportScope v.path v.qualifier v.only (list/map named-of v.select
 own-owners: String -> list/List Binding -> HashMap String (String, String) -> HashMap String (String, String)
 own-owners home rows acc = list/foldl (\seen b -> hash-map-insert (binding-symbol b) (home, (b: Binding).name) seen) acc rows
 
+-- What a `#[when(...)]` declaration defines. A signature and its clauses
+-- are separate declarations of one name.
+conditional-key: Decl -> Option String
+conditional-key d = case d of
+  DConditional s guards (DImport at path mods alias members hidden args) -> None
+  DConditional s guards (DSig at name t) -> Some ("sig " <> name)
+  DConditional s guards inner -> decl-name inner
+  other -> None
+
+conditional-counts: list/List Decl -> HashMap String Nat
+conditional-counts decls = list/foldl (\acc d -> case conditional-key d of
+  None -> acc
+  Some key -> hash-map-insert key (case hash-map-lookup key acc of Some n -> n + 1; None -> 1) acc) hash-map-empty decls
+
+-- The compiler keeps one platform's declarations before it resolves names.
+-- Variant `n` keeps the nth definition of every conditional name, or its
+-- last, so that the variants together resolve every body.
+platform-variant: Nat -> HashMap String Nat -> list/List Decl -> HashMap String Nat -> list/List Decl
+platform-variant n counts decls seen = case decls of
+  [] -> []
+  d : rest -> case (conditional-key d, d) of
+    (Some key, DConditional s guards inner) ->
+      let place = case hash-map-lookup key seen of Some at -> at; None -> 0
+          total = case hash-map-lookup key counts of Some count -> count; None -> 1
+          wanted = if n < total then n else saturating-sub total 1
+          more = platform-variant n counts rest (hash-map-insert key (place + 1) seen)
+      in if place == wanted then inner : more else more
+    (_, DConditional s guards (DImport at path mods alias members hidden args)) -> d : platform-variant n counts rest seen
+    (_, DConditional s guards inner) -> inner : platform-variant n counts rest seen
+    _ -> d : platform-variant n counts rest seen
+
+numbers-below: Nat -> list/List Nat -> list/List Nat
+numbers-below n acc = if n == 0 then acc else let last = saturating-sub n 1 in numbers-below last (last : acc)
+
+-- Uses found only in later variants, after those of the first.
+variant-uses: list/List NameUse -> list/List (list/List NameUse) -> list/List NameUse
+variant-uses first others = case others of
+  [] -> first
+  next : rest ->
+    let known = list/foldl (\acc use -> hash-map-insert (nat-to-string (use: NameUse).use-at) True acc) hash-map-empty first
+    in variant-uses (first <> list/filter (\use -> bool/not (member? (nat-to-string (use: NameUse).use-at) known)) next) rest
+
 resolve-one: HashMap String Bool -> Bool -> Resolving -> (WorkspaceModule, ParseResult, Module) -> Resolving
 resolve-one sources shared st (file, parsed, written) =
-  let m = Module written.span written.name (decl-spine written.span (first-platforms st.rs-done (module-decls written) hash-map-empty))
+  let written-decls = module-decls written
+      counts = conditional-counts written-decls
+      variant = \n -> Module written.span written.name (decl-spine written.span (first-platforms st.rs-done (platform-variant n counts written-decls hash-map-empty) hash-map-empty))
+      variants = list/foldl (\most (key, count) -> if count > most then count else most) 1 (hash-map-to-list counts)
+      later-uses = list/map (\n -> let (body-scope, _, _) = build-scope sources (variant (n + 1)) st.rs-done [] [] []
+        in list/reverse (list/foldl decl-uses [] body-scope.body)) (numbers-below (saturating-sub variants 1) [])
+      m = variant 0
       home = m.name
       decls = module-decls m
       (scoped, homes, errors) = build-scope sources m st.rs-done [] [] []
@@ -337,13 +396,16 @@ resolve-one sources shared st (file, parsed, written) =
         (list/map import-row views)
         (list/map named-of (collect-implicit-ctors decls st.rs-done))
         (list/map named-of scoped.surface)
-        (list/reverse (list/foldl decl-uses [] scoped.body))
+        (variant-uses (list/reverse (list/foldl decl-uses [] scoped.body)) later-uses)
         (list/concat-map (method-sites owners) scoped.body)
         (list/concat-map (bundle-rows home) decls)
         errors
         shared
         (case hash-map-lookup "prelude" st.rs-done of Some _ -> True; None -> False)
-        (platform-alternates st.rs-done (module-decls written) hash-map-empty hash-map-empty)
+        (platform-alternates st.rs-done written-decls hash-map-empty hash-map-empty)
+        (list/filter-map (\d -> case d of
+          DConditional s guards (DImport at path mods alias members hidden args) -> Some path
+          other -> None) written-decls)
   in Resolving (if shared then hash-map-insert home scoped st.rs-done else st.rs-done) owners (row : st.rs-out)
 
 data Parsed = {

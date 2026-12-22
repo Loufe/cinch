@@ -141,6 +141,8 @@ data Scan = {
   sc-imports: list/List Span,
   sc-methods: list/List MethodSite,
   sc-out: list/List Site,
+  -- Inside a `quote-instance` template, whose members are not yet methods.
+  sc-quoted: Bool,
 }
 
 data Facts = {
@@ -175,6 +177,12 @@ chunk-methods at rest methods = case methods of
   _ ->
     let next = case list/find chunk-head? rest of Some t -> Some (token-at t); None -> None
     in list/filter (\m -> at <= (m: MethodSite).method-at && (case next of Some stop -> m.method-at < stop; None -> True)) methods
+
+-- `name pattern = ...`, read up to the end of its line.
+defines-here?: U64 -> list/List TokenView -> Bool
+defines-here? line-no rest = case rest of
+  t : more | token/line t.token-view-span == line-no -> t.token-view-spelling == "=" || defines-here? line-no more
+  _ -> False
 
 owner-of: Facts -> String -> (String, String)
 owner-of facts symbol = case hash-map-lookup symbol facts.fa-owners of Some pair -> pair; None -> ("", "")
@@ -222,18 +230,29 @@ site-of facts st at-margin line-first t rest =
       method = if line-first then list/find (\m -> (m: MethodSite).method-label == name) st.sc-methods else None
   in if st.sc-export-module then make ExportModuleSite (if qualifier == "" then name else qualifier <> "/" <> name)
      else if st.sc-prev-kind == "projdot" || st.sc-prev-kind == "opticdot" then make FieldSite ""
+     else if list/any (\use -> (use: NameUse).use-symbol == field-symbol) (uses-at (span-offset last) facts.fa-uses) then make FieldSite ""
      else if qualifier == "" && label-position? st rest then make (if pun-position? rest then PunSite else FieldSite) ""
      else case method of
        Some m -> make DeclSite m.method-symbol
        None ->
          let (symbol, sure) = symbol-of facts st chain qualifier name
          in if symbol == "" then []
-            else make-with (if qualifier == "" && declares? facts st at-margin line-first symbol then DeclSite else RefSite) symbol sure
+            else make-with (if qualifier == "" && (declares? facts st at-margin line-first symbol
+                              || st.sc-quoted && line-first && defines-here? (token/line last) rest)
+                            then DeclSite else RefSite) symbol sure
 
 relocate: U64 -> TokenView -> TokenView
 relocate base t =
   let sp = t.token-view-span
   in TokenView t.token-view-kind t.token-view-spelling t.token-view-text (Span (wrapping-add-u64 (span-start sp) base) (wrapping-add-u64 (span-end sp) base) 1 2) t.token-view-virtual
+
+-- The attributes whose arguments are Cinch terms or types. In the others a
+-- word is the attribute's own: `test` in `#[cfg(test)]` is no function.
+term-attributes: list/List String
+term-attributes =
+  [ "decreases", "invariant", "liveness", "recurrence", "stable", "safety", "measure", "refines", "deadlock-free"
+  , "weight", "derive", "specialize", "simp"
+  ]
 
 -- Attribute text is one token. Lex its interior in place so a measure such
 -- as `#[decreases(bytes/len b - i)]` is renamed like any other expression.
@@ -244,8 +263,9 @@ attribute-sites facts chunk t =
       interior = string-drop 2 (string-take (offset-u64 (saturating-sub (string/length text) 1)) text)
       tokens = list/map (relocate (wrapping-add-u64 (span-start t.token-view-span) 2)) (live-tokens (tokens-of-source (to-bytes interior)))
       quiet = Facts hash-map-empty facts.fa-binders facts.fa-layers facts.fa-home facts.fa-owners []
-      found = scan quiet tokens (Scan chunk "" 0 [] "" "" None False [] [] [])
-  in list/map (\s -> Site AttributeSite (s: Site).site-chain s.site-last s.site-qualifier s.site-name s.site-symbol chunk False) found
+      found = scan quiet tokens (Scan chunk "" 0 [] "" "" None False [] [] [] False)
+      named = case tokens of head : _ -> list/elem head.token-view-spelling term-attributes; [] -> False
+  in if bool/not named then [] else list/map (\s -> Site AttributeSite (s: Site).site-chain s.site-last s.site-qualifier s.site-name s.site-symbol chunk False) found
 
 scan: Facts -> list/List TokenView -> Scan -> list/List Site
 scan facts tokens st = case tokens of
@@ -262,9 +282,9 @@ step facts st0 t rest =
       line-first = line-no /= st0.sc-line
       at-margin = chunk-head? t
       imports = drop-past at st0.sc-imports
-      st = if at-margin then Scan at s line-no [] "" "" None False imports (chunk-methods at rest facts.fa-methods) st0.sc-out
-           else Scan st0.sc-chunk st0.sc-head line-no st0.sc-brackets st0.sc-prev st0.sc-prev-kind st0.sc-chain st0.sc-export-module imports st0.sc-methods st0.sc-out
-      move = \chain exporting out -> Scan st.sc-chunk st.sc-head line-no (brackets-after t st.sc-brackets) s kind chain exporting imports st.sc-methods out
+      st = if at-margin then Scan at s line-no [] "" "" None False imports (chunk-methods at rest facts.fa-methods) st0.sc-out False
+           else Scan st0.sc-chunk st0.sc-head line-no st0.sc-brackets st0.sc-prev st0.sc-prev-kind st0.sc-chain st0.sc-export-module imports st0.sc-methods st0.sc-out st0.sc-quoted
+      move = \chain exporting out -> Scan st.sc-chunk st.sc-head line-no (brackets-after t st.sc-brackets) s kind chain exporting imports st.sc-methods out (st.sc-quoted || s == "quote-instance")
   in if inside-import? at imports then move None False st.sc-out
      else if kind == "attr" || kind == "inner-attr" then move None False (list/reverse (attribute-sites facts st.sc-chunk t) <> st.sc-out)
      else if kind == "qualslash" then move st.sc-chain st.sc-export-module st.sc-out
@@ -294,4 +314,4 @@ classify index layers m =
       binders = collect-binders uses tokens 0 hash-map-empty
       imports = list/map (\iv -> statement-span (iv: ImportView).import-span tokens) (module-imports m.mi-parsed)
       facts = Facts uses binders layers m.mi-name index.ii-owners m.mi-methods
-  in SiteMap (scan facts tokens (Scan 0 "" 0 [] "" "" None False imports [] [])) binders
+  in SiteMap (scan facts tokens (Scan 0 "" 0 [] "" "" None False imports [] [] False)) binders

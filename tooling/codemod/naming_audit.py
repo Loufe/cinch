@@ -93,6 +93,8 @@ RESERVED_KEYWORDS = {
 STAGING_TYPES = {
     "Code", "Syntax", "SyntaxBinding", "TypeSyntax", "PackedCode",
     "Declarations", "Name",
+    # Refused by the seed compiler, which gives them their own meaning.
+    "Type", "Task", "Rule", "Query",
 }
 
 # Type names the language provides in every module. They resolve before any
@@ -1015,7 +1017,8 @@ def prefix_tag_match(tokens: List[str], tags: Set[Tuple[str, ...]], end_idx: int
     return end_idx >= 1 and tuple(tokens[:end_idx]) in tags
 
 
-def value_candidate(name: str, tags: Set[Tuple[str, ...]]) -> str:
+def value_candidate(name: str, tags: Set[Tuple[str, ...]], own: str) -> str:
+    """The name without its tag. `own` is the module's last path segment."""
     if not re.match(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*!?$", name):
         return name
     if name.startswith("with-"):
@@ -1077,12 +1080,13 @@ def value_candidate(name: str, tags: Set[Tuple[str, ...]]) -> str:
         if tuple(tokens[:k]) in tags:
             return finish(tokens[k:])
 
-    # 3. one single-token tag trailing or embedded
-    single_tags = {t[0] for t in tags if len(t) == 1}
-    if len(tokens) >= 2 and tokens[-1] in single_tags and tokens[-1] not in PROTECTED_SUFFIXES:
+    # 3. the module's own name trailing or embedded (`list/sum-list`). Words
+    # of declared type names are not tags here: in `status-bad-request` or
+    # `is-finite-f64` they are what the name says.
+    if len(tokens) >= 2 and tokens[-1] == own and own not in PROTECTED_SUFFIXES:
         return finish(tokens[:-1])
     for idx in range(1, len(tokens) - 1):
-        if tokens[idx] in single_tags:
+        if tokens[idx] == own:
             return finish(tokens[:idx] + tokens[idx + 1 :])
     return name
 
@@ -1228,6 +1232,21 @@ def resolve_group(
             m.changed = False
         if m.retry in RESERVED_KEYWORDS:
             m.retry = m.name
+    # A name that moves must not land on a sibling's old spelling, even when
+    # that sibling moves too: code written before the rename would then still
+    # resolve, to a different declaration.
+    originals = {m.name for m in members}
+    for m in members:
+        if not m.renameable or m.pinned:
+            continue
+        if m.retry != m.name and m.retry in originals:
+            m.retry = m.name
+        if m.candidate != m.name and m.candidate in originals:
+            unchanged_collisions.append(
+                f"{namespace_label}: {m.name} would take over the name {m.candidate}"
+            )
+            m.candidate = m.retry
+            m.changed = m.candidate != m.name
     while True:
         groups: Dict[str, List[Member]] = defaultdict(list)
         for m in members:
@@ -1373,6 +1392,7 @@ def audit_modules(modules: List[Module]) -> AuditResult:
         mod_name = mod.module_name
         path_kebab, path_pascal, _segments = module_path_tags(mod)
         full_kebab = kebab_tags_for_mod(mod)
+        own_name = mod_name.rsplit("/", 1)[-1]
         full_pascal, path_pascal_only = pascal_tags_for_mod(mod)
 
         # Meta tables and rules are named by facts and lints as data, so
@@ -1389,7 +1409,7 @@ def audit_modules(modules: List[Module]) -> AuditResult:
             vd = mod.values[vname]
             if vname in special_handled[mod_name]:
                 continue
-            if vname in special_kept[mod_name] or vname in meta_named or value_candidate(vname, full_kebab) in type_params:
+            if vname in special_kept[mod_name] or vname in meta_named or value_candidate(vname, full_kebab, own_name) in type_params:
                 value_members.append(
                     Member("value", "value", vname, None, vname, vname, False, False)
                 )
@@ -1408,8 +1428,8 @@ def audit_modules(modules: List[Module]) -> AuditResult:
                     Member("value", "value", vname, None, cand, retry, True, True, True)
                 )
             else:
-                cand = value_candidate(vname, full_kebab)
-                retry = value_candidate(vname, path_kebab)
+                cand = value_candidate(vname, full_kebab, own_name)
+                retry = value_candidate(vname, path_kebab, own_name)
                 value_members.append(
                     Member("value", "value", vname, None, cand, retry, True, cand != vname)
                 )
