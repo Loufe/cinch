@@ -18,7 +18,6 @@ pub mod ast;
 pub mod cabi;
 pub(crate) mod cancellable;
 pub mod check;
-pub mod cli_hierarchy;
 pub mod coalesce;
 pub mod codegen;
 pub mod core_facts;
@@ -28,7 +27,6 @@ pub mod grind;
 pub mod core;
 pub mod source_carriers;
 pub mod driver;
-pub mod fmt;
 pub mod ifaceopt;
 pub mod instantiate;
 pub mod interface;
@@ -47,8 +45,6 @@ pub mod known;
 pub mod lambda_set;
 pub mod layout;
 pub mod lexer;
-pub mod lint;
-pub mod lint_baseline;
 pub mod loopmeta;
 pub mod manifest;
 pub mod meta_dataflow;
@@ -59,7 +55,6 @@ mod property_laws;
 mod native_wire;
 pub mod omega;
 pub mod parser;
-pub mod picture;
 pub mod mvar;
 pub mod pkg;
 pub mod prim_verify;
@@ -96,6 +91,8 @@ pub mod wide;
 pub mod total;
 pub mod syntax;
 
+use std::fmt;
+
 /// A compile-time diagnostic with an optional source position.
 #[derive(Clone, Debug)]
 pub struct Error {
@@ -113,8 +110,8 @@ impl Error {
     }
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.span {
             Some(span) => write!(f, "{}: {}", span, self.message),
             None => write!(f, "{}", self.message),

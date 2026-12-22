@@ -43,22 +43,7 @@ fn main() {
         mi_option_set(3, 0);
         mi_option_set(15, 0);
     }
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<String> = match cinch::cli_hierarchy::preprocess_seed_argv(&raw_args) {
-        cinch::cli_hierarchy::CliPreAction::Help(text) => {
-            print!("{text}");
-            exit(0);
-        }
-        cinch::cli_hierarchy::CliPreAction::Version(text) => {
-            print!("{text}");
-            exit(0);
-        }
-        cinch::cli_hierarchy::CliPreAction::Error(msg) => {
-            eprint!("{msg}");
-            exit(2);
-        }
-        cinch::cli_hierarchy::CliPreAction::Normalized(norm) => norm,
-    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(error) = cinch::base_artifact::validate_selection() {
         eprintln!("cinch: {error}");
         exit(1);
@@ -69,9 +54,6 @@ fn main() {
         Some("emit-object") => (Mode::EmitObject, &args[1..]),
         Some("build") => (Mode::Build, &args[1..]),
         Some("run") => (Mode::Run, &args[1..]),
-        Some("fmt") => exit(cinch::fmt::cli(&args[1..])),
-        Some("lint") => exit(cinch::lint::cli(&args[1..])),
-        Some("fix") => exit(cinch::lint::fix_cli(&args[1..])),
         Some("base-artifact") => exit(cinch::base_artifact::cli(&args[1..])),
         Some("jit") => {
             #[cfg(all(feature = "jit", any(target_os = "macos", target_os = "linux")))]
@@ -522,68 +504,6 @@ fn main() {
                     Some(level) => opts.opt_level = Some(level),
                     None => {
                         eprintln!("cinch: --opt-level needs 0, 1, 2 or 3");
-                        exit(2);
-                    }
-                }
-            }
-            "--opt-level-soft" => {
-                i += 1;
-                match rest.get(i).and_then(|level| level.parse::<u8>().ok()).filter(|level| *level <= 3) {
-                    Some(level) => {
-                        if matches!(mode, Mode::Build | Mode::Run | Mode::EmitObject) {
-                            opts.opt_level = Some(level);
-                        }
-                    }
-                    None => {
-                        eprintln!("cinch: optimization level needs 0, 1, 2 or 3");
-                        exit(2);
-                    }
-                }
-            }
-            "--core-only" => opts.core_only = true,
-            "--core-out" => {
-                i += 1;
-                match rest.get(i) {
-                    Some(p) => opts.core_out = Some(PathBuf::from(p)),
-                    None => {
-                        eprintln!("cinch: --core-out needs a path");
-                        exit(2);
-                    }
-                }
-            }
-            "--lint" => opts.lint_enabled = true,
-            "--warn-lint" => {
-                i += 1;
-                match rest.get(i) {
-                    Some(rule) => {
-                        opts.lint_enabled = true;
-                        opts.lint_warn.push(rule.clone());
-                    }
-                    None => {
-                        eprintln!("cinch: -W needs a lint code or pack");
-                        exit(2);
-                    }
-                }
-            }
-            "--deny-lint" => {
-                i += 1;
-                match rest.get(i) {
-                    Some(rule) => {
-                        opts.lint_enabled = true;
-                        opts.lint_deny.push(rule.clone());
-                    }
-                    None => {
-                        eprintln!("cinch: -D needs a lint code or pack");
-                        exit(2);
-                    }
-                }
-            }
-            "--allow-lint" => {
-                i += 1;
-                match rest.get(i) {
-                    Some(rule) => opts.lint_allow.push(rule.clone()),
-                    None => {
-                        eprintln!("cinch: -A needs a lint code or pack");
                         exit(2);
                     }
                 }

@@ -6935,14 +6935,6 @@ pub struct DriverOptions {
     pub no_query_cache: bool,
     /// `--format text|sarif`: output format for compiler/meta diagnostics.
     pub format: OutputFormat,
-    /// `--lint`: run built-in lint packs (`arch`, `perf`, `idiom`, `slop`) during `check`.
-    pub lint_enabled: bool,
-    /// `-W <pack|code>`: promote specified lint rule or pack to warning.
-    pub lint_warn: Vec<String>,
-    /// `-D <pack|code>`: deny specified lint rule or pack as hard compile error.
-    pub lint_deny: Vec<String>,
-    /// `-A <pack|code>`: allow/suppress specified lint rule or pack.
-    pub lint_allow: Vec<String>,
     pub program_args: Vec<String>,
 }
 
@@ -7041,31 +7033,7 @@ pub fn driver_opts(
     opts: &DriverOptions,
 ) -> Result<i32> {
     let profile = target_profile(opts)?;
-    let code = driver_with_profile_opts(mode, stage_mode_from_env(), path, out, &profile, opts)?;
-    if code == 0 && opts.lint_enabled {
-        let mut lint_args = vec![path.to_string_lossy().to_string()];
-        for w in &opts.lint_warn {
-            lint_args.push("--warn-lint".to_string());
-            lint_args.push(w.clone());
-        }
-        for d in &opts.lint_deny {
-            lint_args.push("--deny-lint".to_string());
-            lint_args.push(d.clone());
-        }
-        for a in &opts.lint_allow {
-            lint_args.push("--allow-lint".to_string());
-            lint_args.push(a.clone());
-        }
-        if matches!(opts.format, OutputFormat::Sarif) {
-            lint_args.push("--format".to_string());
-            lint_args.push("sarif".to_string());
-        }
-        let lint_code = crate::lint::cli(&lint_args);
-        if lint_code != 0 && !opts.lint_deny.is_empty() {
-            return Err(Error::plain("lint check failed under `-D` / `--deny-lint`"));
-        }
-    }
-    Ok(code)
+    driver_with_profile_opts(mode, stage_mode_from_env(), path, out, &profile, opts)
 }
 
 /// Apply the stack allocation pass (design/stack-allocation.md) to a

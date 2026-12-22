@@ -7890,23 +7890,6 @@ impl Checker {
             }
         }
         flat.extend(row_decls);
-        let pkg_lint_cfg: Option<crate::lint_baseline::LintConfig> = self
-            .module_files
-            .get(&module)
-            .and_then(|file_path| {
-                let mut cur = std::path::Path::new(file_path).parent()?;
-                loop {
-                    let cand = cur.join("package.toml");
-                    if cand.is_file() {
-                        let txt = std::fs::read_to_string(&cand).ok()?;
-                        return Some(crate::lint_baseline::parse_package_lint_config(&txt));
-                    }
-                    cur = cur.parent()?;
-                }
-            });
-        let effective_lint_cfg = pkg_lint_cfg
-            .clone()
-            .unwrap_or_else(crate::lint_baseline::LintConfig::default);
         let mut insert_lint_attr =
             |attr_name: &str, raw: &str, attr_span: ast::Span, target: Option<String>| -> Result<()> {
                 let parts = crate::meta_driver::split_attr_args(raw);
@@ -7931,22 +7914,6 @@ impl Checker {
                 }
                 for code in codes {
                     if attr_name == "allow" {
-                        if effective_lint_cfg.is_inline_allow_forbidden(&code) {
-                            return Err(Error::at(
-                                attr_span,
-                                format!(
-                                    "E-LINT-FORBIDDEN-ALLOW: inline `#[allow({code})]` is forbidden by `[lints].forbid_inline_allow`; fix the finding or record legacy debt in `.cinch-lint.baseline`"
-                                ),
-                            ));
-                        }
-                        if effective_lint_cfg.require_allow_reason && reason.is_none() {
-                            return Err(Error::at(
-                                attr_span,
-                                format!(
-                                    "E-LINT-ALLOW-REASON: `#[allow({code})]` requires a justification (`#[allow({code}, reason = \"...\")]`)"
-                                ),
-                            ));
-                        }
                         self.meta_state
                             .allow_lint_details
                             .insert((code.clone(), target.clone()), (reason.clone(), attr_span));
