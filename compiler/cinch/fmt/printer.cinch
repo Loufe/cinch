@@ -16,28 +16,45 @@ import cinch/fmt/doc as doc
 import cinch/fmt/doc (Doc)
 import cinch/parse (parse-program)
 import cinch/parse/island (SyntaxIslandRow, extract-program-syntax-islands, mask-island-source)
-import cinch/soa/index (u64-to-nat-clamped)
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import data/bool as bool
+import data/bytes as bytes
 import data/hash-map as hash-map
 import data/hash-map (HashMap, empty, insert-nat, lookup-nat)
 import data/list as list
 import data/list (List, map, reverse, sort-by)
+import data/nat (saturating-sub)
 import data/option (Option, None, Some)
 import data/ordering (Ordering, EQ, GT, LT)
 import data/result (Result, Err, Ok)
 import data/string as string
-import data/string (to-bytes)
+import data/string (from-bytes, to-bytes)
 import text/lex as lex
 import text/lex (
   LToken, Lexed, Tokens, Fail, Span, Token,
   TAttr, TChar, TColon, TCon, TEOF, TFloat, TInnerAttr, TInt, TLArrowOpt,
   TOp, TOpticDot, TPrimFrag, TProjDot, TPunct, TQualSlash, TStr, TTickName, TTickType, TVar, TWord,
-  col, end, line, lt-span, source, start, token, virtual
+  bytes-slice, lt-span, lt-token, lt-virtual, source, span-end, span-line, span-start
 )
 import text/parse (Failed, Parsed, render-bundle)
 import text/scan (join, string-contains, string-ends-with, string-lines, string-split-on, string-starts-with, string-strip)
 
 export format-source-checked, is-negative-refuse-source?
+
+token: LToken -> Token
+token t = lt-token t
+
+virtual: LToken -> Bool
+virtual t = lt-virtual t
+
+line: Span -> U64
+line sp = span-line sp
+
+start: Span -> U64
+start sp = span-start sp
+
+end: Span -> U64
+end sp = span-end sp
 
 is-negative-refuse-source?: String -> Bool
 is-negative-refuse-source? raw =
@@ -72,22 +89,150 @@ data TopChunk = {
   tc-blanks: Nat,
 }
 
+b-get: Bytes -> Nat -> Nat
+b-get bs i = if i < bytes/len bs then bytes/get bs i else 0
+
+#[diverges]
+skip-str-bytes: Bytes -> Nat -> Nat -> Nat
+skip-str-bytes bs i n =
+  if i >= n then n
+  else
+    let b = b-get bs i
+    in if b == 92 then skip-str-bytes bs (if i + 2 <= n then i + 2 else n) n
+       else if b == 34 then i + 1
+       else skip-str-bytes bs (i + 1) n
+
+#[diverges]
+skip-lf-bytes: Bytes -> Nat -> Nat -> Nat
+skip-lf-bytes bs i n =
+  if i >= n then n
+  else if b-get bs i == 10 then i
+  else skip-lf-bytes bs (i + 1) n
+
+#[diverges]
+skip-blk-comment-bytes: Bytes -> Nat -> Nat -> Nat -> Nat
+skip-blk-comment-bytes bs i n depth =
+  if i >= n || depth == 0 then i
+  else if i + 1 < n && b-get bs i == 123 && b-get bs (i + 1) == 45 then
+    skip-blk-comment-bytes bs (i + 2) n (depth + 1)
+  else if i + 1 < n && b-get bs i == 45 && b-get bs (i + 1) == 125 then
+    skip-blk-comment-bytes bs (i + 2) n (saturating-sub depth 1)
+  else
+    skip-blk-comment-bytes bs (i + 1) n depth
+
+#[diverges]
+has-non-ascii-code?: Bytes -> Nat -> Nat -> Bool
+has-non-ascii-code? bs i n =
+  if i >= n then False
+  else
+    let b = b-get bs i
+    in if b == 34 then has-non-ascii-code? bs (skip-str-bytes bs (i + 1) n) n
+       else if i + 1 < n && b == 45 && b-get bs (i + 1) == 45 then
+         has-non-ascii-code? bs (skip-lf-bytes bs (i + 2) n) n
+       else if i + 1 < n && b == 123 && b-get bs (i + 1) == 45 then
+         has-non-ascii-code? bs (skip-blk-comment-bytes bs (i + 2) n 1) n
+       else if b >= 128 then True
+       else has-non-ascii-code? bs (i + 1) n
+
+unicode-math-mask3: Nat -> Nat -> Nat -> Option (Nat, Nat, Nat)
+unicode-math-mask3 b0 b1 b2 =
+  if b0 /= 226 then None
+  else if b1 == 136 && (b2 == 128 || b2 == 131) then Some (102, 95, 97) -- ∀, ∃ -> f_a
+  else if (b1 == 134 && (b2 == 146 || b2 == 148 || b2 == 144))
+       || (b1 == 135 && b2 == 146)
+       || (b1 == 136 && (b2 == 163 || b2 == 167 || b2 == 168))
+       || (b1 == 137 && (b2 == 160 || b2 == 164 || b2 == 165))
+  then Some (126, 45, 62) -- →, ↔, ←, ⇒, ∣, ∧, ∨, ≠, ≤, ≥ -> ~->
+  else None
+
+unicode-math-mask2: Nat -> Nat -> Option (Nat, Nat)
+unicode-math-mask2 b0 b1 =
+  if (b0 == 195 && b1 == 151) || (b0 == 194 && b1 == 172)
+  then Some (126, 42) -- ×, ¬ -> ~*
+  else None
+
+b-set: Bytes -> Nat -> Nat -> Unit
+b-set dst i v =
+  if i < bytes/len dst && v <= 255 then bytes/set dst i v else ()
+
+#[diverges]
+copy-range-bytes: Bytes -> Bytes -> Nat -> Nat -> Unit
+copy-range-bytes src dst i end =
+  if i >= end then ()
+  else
+    let _ = b-set dst i (b-get src i)
+    in copy-range-bytes src dst (i + 1) end
+
+#[diverges]
+mask-math-loop: Bytes -> Bytes -> Nat -> Nat -> Unit
+mask-math-loop src dst i n =
+  if i >= n then ()
+  else
+    let b0 = b-get src i
+    in if b0 == 34 then
+         let end = skip-str-bytes src (i + 1) n
+             _ = copy-range-bytes src dst i end
+         in mask-math-loop src dst end n
+       else if i + 1 < n && b0 == 45 && b-get src (i + 1) == 45 then
+         let end = skip-lf-bytes src (i + 2) n
+             _ = copy-range-bytes src dst i end
+         in mask-math-loop src dst end n
+       else if i + 1 < n && b0 == 123 && b-get src (i + 1) == 45 then
+         let end = skip-blk-comment-bytes src (i + 2) n 1
+             _ = copy-range-bytes src dst i end
+         in mask-math-loop src dst end n
+       else if i + 2 < n then
+         case unicode-math-mask3 b0 (b-get src (i + 1)) (b-get src (i + 2)) of
+           Some (m0, m1, m2) ->
+             let _ = b-set dst i m0
+                 _ = b-set dst (i + 1) m1
+                 _ = b-set dst (i + 2) m2
+             in mask-math-loop src dst (i + 3) n
+           None ->
+             case unicode-math-mask2 b0 (b-get src (i + 1)) of
+               Some (m0, m1) ->
+                 let _ = b-set dst i m0
+                     _ = b-set dst (i + 1) m1
+                 in mask-math-loop src dst (i + 2) n
+               None ->
+                 let _ = b-set dst i b0
+                 in mask-math-loop src dst (i + 1) n
+       else if i + 1 < n then
+         case unicode-math-mask2 b0 (b-get src (i + 1)) of
+           Some (m0, m1) ->
+             let _ = b-set dst i m0
+                 _ = b-set dst (i + 1) m1
+             in mask-math-loop src dst (i + 2) n
+           None ->
+             let _ = b-set dst i b0
+             in mask-math-loop src dst (i + 1) n
+       else
+         b-set dst i b0
+
+mask-unicode-math-bytes: Bytes -> Bytes
+mask-unicode-math-bytes bs =
+  let n = bytes/len bs
+  in if bool/not (has-non-ascii-code? bs 0 n) then bs
+     else
+       let out = bytes/new n
+           _ = mask-math-loop bs out 0 n
+       in out
+
 format-source-checked: String -> String -> Result String String
 format-source-checked path raw-src =
   let src = normalize-crlf raw-src
   in if string-strip src == "" then Ok ""
      else case parse-program path (to-bytes src) of
        Failed bundle -> Err ("parse error: " <> render-bundle bundle)
-       Parsed _ (_ : _) -> Err ("parse error in `" <> path <> "`")
-       Parsed orig-prog [] ->
-         case source (mask-island-source (to-bytes src)) of
-           Fail _ msg -> Err ("lex error: " <> msg)
+       Parsed orig-prog _ ->
+         case source (mask-unicode-math-bytes (mask-island-source (to-bytes src))) of
+           Fail _ _ -> Err ("lex error in `" <> path <> "`")
            Tokens all-toks ->
              let real-toks = list/filter (\t -> bool/not (virtual t) && bool/not (is-eof-tok? (token t))) all-toks
                  formatted = format-buffer src orig-prog real-toks
              in case verify-ast-roundtrip path src orig-prog formatted of
                Err drift -> Err drift
-               Ok () -> Ok formatted
+               Ok _ -> Ok formatted
 
 is-eof-tok?: Token -> Bool
 is-eof-tok? tk = case tk of
@@ -140,11 +285,42 @@ is-protected-tok? tk = case tk of
   TInnerAttr _ -> True
   _ -> False
 
-index-tokens-by-line: List LToken -> List Nat -> (HashMap Nat (List LToken), HashMap Nat Bool)
-index-tokens-by-line toks line-starts =
+#[diverges]
+mark-prim-and-heredoc-ranges: String -> List LToken -> HashMap Nat Bool -> HashMap Nat Bool
+mark-prim-and-heredoc-ranges src toks prot = case toks of
+  [] -> prot
+  t1 : rest ->
+    let prot-hd = case (token t1, rest) of
+          (TStr _, t2 : _) ->
+            let raw-tok = slice-src-bytes src (tok-start-offset t1) (tok-end-offset t1)
+                l1 = tok-start-line t1
+                l2 = tok-start-line t2
+            in if string-starts-with "<<" raw-tok && l2 > l1
+               then mark-range l1 (saturating-sub l2 1) prot
+               else prot
+          (TStr _, []) ->
+            let raw-tok = slice-src-bytes src (tok-start-offset t1) (tok-end-offset t1)
+                l1 = tok-start-line t1
+                total-lns = list/length-nat (string-lines src)
+            in if string-starts-with "<<" raw-tok && total-lns >= l1
+               then mark-range l1 total-lns prot
+               else prot
+          _ -> prot
+    in case rest of
+      t2 : t3 : after ->
+        case (token t1, token t2, token t3) of
+          (TPunct "{", TPrimFrag _, TPunct "}") ->
+            let l-open = tok-start-line t1
+                l-close = tok-start-line t3
+            in mark-prim-and-heredoc-ranges src after (mark-range l-open l-close prot-hd)
+          _ -> mark-prim-and-heredoc-ranges src rest prot-hd
+      _ -> mark-prim-and-heredoc-ranges src rest prot-hd
+
+index-tokens-by-line: String -> List LToken -> List Nat -> (HashMap Nat (List LToken), HashMap Nat Bool)
+index-tokens-by-line src toks line-starts =
   let step = \(by-ln, prot) t ->
         let ln = tok-start-line t
-            end-ln = line-of-byte line-starts (if tok-end-offset t > 0 then tok-end-offset t - 1 else 0)
+            end-ln = line-of-byte line-starts (saturating-sub (tok-end-offset t) 1)
             prev = case lookup-nat ln by-ln of Some xs -> xs; None -> []
             by-ln1 = insert-nat ln (t : prev) by-ln
             is-frag = case token t of TPrimFrag _ -> True; _ -> False
@@ -153,7 +329,8 @@ index-tokens-by-line toks line-starts =
                     else prot
         in (by-ln1, prot1)
       (raw-map, prot-map) = list/foldl step (empty, empty) toks
-  in (raw-map, prot-map)
+      prot-map2 = mark-prim-and-heredoc-ranges src toks prot-map
+  in (raw-map, prot-map2)
 
 tokens-on-line: HashMap Nat (List LToken) -> Nat -> List LToken
 tokens-on-line tbl ln = case lookup-nat ln tbl of
@@ -207,13 +384,23 @@ tok-bracket-delta tk = case tk of
 line-bracket-delta: List LToken -> Int
 line-bracket-delta ts = list/foldl (\acc t -> acc + tok-bracket-delta (token t)) 0 ts
 
+leading-indent-width: String -> Nat
+leading-indent-width s =
+  let trimmed-end = trim-trailing-ws s
+      trimmed = trim-leading-ws trimmed-end
+  in saturating-sub (string/byte-length trimmed-end) (string/byte-length trimmed)
+
+starts-with-ctor-bar?: String -> Bool
+starts-with-ctor-bar? trimmed =
+  string-starts-with "| " trimmed || trimmed == "|"
+
 #[diverges]
-next-nonblank-indented?: List String -> Bool
-next-nonblank-indented? lines = case lines of
+next-nonblank-indented?: Nat -> List String -> Bool
+next-nonblank-indented? base-ind lines = case lines of
   [] -> False
   l : rest ->
-    if trim-trailing-ws l == "" then next-nonblank-indented? rest
-    else string-starts-with " " l || string-starts-with "\t" l
+    if trim-trailing-ws l == "" then next-nonblank-indented? base-ind rest
+    else leading-indent-width l > base-ind || starts-with-ctor-bar? (trim-leading-ws l)
 
 #[diverges]
 take-verbatim-off: List String -> List String -> (List String, List String)
@@ -237,36 +424,37 @@ take-multiline-block-comment lines ln prot acc = case lines of
          take-multiline-block-comment rest (ln + 1) prot acc1
 
 #[diverges]
-take-decl-continuation: List String -> Nat -> Int -> HashMap Nat (List LToken) -> HashMap Nat Bool -> List (Nat, String) -> (List (Nat, String), List String, Nat)
-take-decl-continuation lines ln balance by-ln prot acc = case lines of
+take-decl-continuation: Nat -> List String -> Nat -> Int -> HashMap Nat (List LToken) -> HashMap Nat Bool -> List (Nat, String) -> (List (Nat, String), List String, Nat)
+take-decl-continuation base-ind lines ln balance by-ln prot acc = case lines of
   [] -> (reverse acc, [], ln)
   cur : rest ->
     let cur-trim = trim-trailing-ws cur
     in if is-protected-line? prot ln then
          let d = line-bracket-delta (tokens-on-line by-ln ln)
-         in take-decl-continuation rest (ln + 1) (balance + d) by-ln prot ((ln, cur) : acc)
+         in take-decl-continuation base-ind rest (ln + 1) (balance + d) by-ln prot ((ln, cur) : acc)
        else if cur-trim == "" then
-         if balance > 0 || next-nonblank-indented? rest then
-           take-decl-continuation rest (ln + 1) balance by-ln prot ((ln, cur) : acc)
+         if balance > 0 || next-nonblank-indented? base-ind rest then
+           take-decl-continuation base-ind rest (ln + 1) balance by-ln prot ((ln, cur) : acc)
          else
            (reverse acc, lines, ln)
        else
-         let is-col1 = bool/not (string-starts-with " " cur) && bool/not (string-starts-with "\t" cur)
-         in if is-col1 && balance <= 0 then
+         let cur-ind = leading-indent-width cur
+             trimmed = trim-leading-ws cur-trim
+         in if cur-ind <= base-ind && balance <= 0 && bool/not (starts-with-ctor-bar? trimmed) then
               (reverse acc, lines, ln)
             else
               let d = line-bracket-delta (tokens-on-line by-ln ln)
-              in take-decl-continuation rest (ln + 1) (balance + d) by-ln prot ((ln, cur) : acc)
+              in take-decl-continuation base-ind rest (ln + 1) (balance + d) by-ln prot ((ln, cur) : acc)
 
 format-buffer: String -> Program -> List LToken -> String
 format-buffer src prog real-toks =
   let lines = string-lines src
       line-starts = build-line-starts lines 0 1 []
-      (by-ln, prot0) = index-tokens-by-line real-toks line-starts
+      (by-ln, prot0) = index-tokens-by-line src real-toks line-starts
       prot1 = mark-block-comment-lines lines 1 False prot0
-      islands = extract-program-syntax-islands (to-bytes src) prog
+      islands = extract-program-syntax-islands prog
       prot = list/foldl (\acc row ->
-        let sp = (row: SyntaxIslandRow).sir-span
+        let sp = (row: SyntaxIslandRow).span
             l0 = u64-nat (line sp)
             l1 = line-of-byte line-starts (u64-nat (end sp))
         in mark-range l0 l1 acc) prot1 islands
@@ -286,7 +474,7 @@ segment-lines src lines ln pending-blanks attached att-blanks skip-next by-ln pr
             [] -> acc
             _ ->
               let rev-att = reverse attached
-                  banner = case rev-att of first : _ -> is-banner-comment-line? first; [] -> False
+                  banner = case rev-att of first : _ -> is-banner-comment-line? first; _ -> False
               in TopChunk (ChComment (join "\n" rev-att) banner) att-blanks : acc
       in reverse final-acc
     raw-line : rest ->
@@ -298,7 +486,7 @@ segment-lines src lines ln pending-blanks attached att-blanks skip-next by-ln pr
              [] -> segment-lines src rest (ln + 1) (pending-blanks + 1) [] 0 skip-next by-ln prot imp-map exp-map acc
              _ ->
                let rev-att = reverse attached
-                   banner = case rev-att of first : _ -> is-banner-comment-line? first; [] -> False
+                   banner = case rev-att of first : _ -> is-banner-comment-line? first; _ -> False
                    ch = TopChunk (ChComment (join "\n" rev-att) banner) att-blanks
                in segment-lines src rest (ln + 1) 1 [] 0 False by-ln prot imp-map exp-map (ch : acc)
          else if is-fmt-off-line? trimmed && bool/not protected? then
@@ -313,7 +501,7 @@ segment-lines src lines ln pending-blanks attached att-blanks skip-next by-ln pr
                  [] -> (acc, pending-blanks)
                  _ ->
                    let rev-att = reverse attached
-                       banner = case rev-att of first : _ -> is-banner-comment-line? first; [] -> False
+                       banner = case rev-att of first : _ -> is-banner-comment-line? first; _ -> False
                    in (TopChunk (ChComment (join "\n" rev-att) banner) att-blanks : acc, 1)
                ch = TopChunk (ChInnerAttr trimmed-end) bl
            in segment-lines src rest (ln + 1) 0 [] 0 False by-ln prot imp-map exp-map (ch : acc1)
@@ -332,7 +520,8 @@ segment-lines src lines ln pending-blanks attached att-blanks skip-next by-ln pr
            let decl-blanks = case attached of [] -> pending-blanks; _ -> att-blanks
                leading = reverse attached
                init-bal = line-bracket-delta (tokens-on-line by-ln ln)
-               (cont, after, next-ln) = take-decl-continuation rest (ln + 1) init-bal by-ln prot [(ln, raw-line)]
+               base-ind = leading-indent-width raw-line
+               (cont, after, next-ln) = take-decl-continuation base-ind rest (ln + 1) init-bal by-ln prot [(ln, raw-line)]
                raw-decl-lines = map (\(_, l) -> l) cont
            in if skip-next then
                 let ch = TopChunk (ChVerbatim (join "\n" (leading <> raw-decl-lines))) decl-blanks
@@ -360,14 +549,14 @@ build-decl-chunk src start-ln indexed-lines raw-lines leading blanks by-ln prot 
   case lookup-nat start-ln imp-map of
     Some imp-decl | bool/not (has-interior-comments? raw-lines) && bool/not (has-when-or-special-import? raw-lines) ->
       let open-nl = list/length-nat raw-lines > 1
-            && (case raw-lines of first : _ -> string-ends-with "(" (trim-trailing-ws first); [] -> False)
+            && (case raw-lines of first : _ -> string-ends-with "(" (trim-trailing-ws first); _ -> False)
       in case format-ast-import imp-decl leading open-nl of
         Some fi -> TopChunk (ChImport fi) blanks
         None -> build-general-or-record src start-ln indexed-lines raw-lines leading blanks by-ln prot
     _ -> case lookup-nat start-ln exp-map of
       Some exp-decl | bool/not (has-interior-comments? raw-lines) ->
         let open-nl = list/length-nat raw-lines > 1
-              && (case raw-lines of first : _ -> trim-trailing-ws first == "export"; [] -> False)
+              && (case raw-lines of first : _ -> trim-trailing-ws first == "export"; _ -> False)
         in case format-ast-export exp-decl open-nl of
           Some rendered -> TopChunk (ChExport leading rendered) blanks
           None -> build-general-or-record src start-ln indexed-lines raw-lines leading blanks by-ln prot
@@ -402,13 +591,16 @@ render-ident-or-op name =
     Some c | (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' -> name
     _ -> "(" <> name <> ")"
 
+str-ord: String -> String -> Ordering
+str-ord a b = if a < b then LT else if a > b then GT else EQ
+
 cmp-member-items: String -> String -> Ordering
 cmp-member-items a b =
   let ra = member-cat-rank a
       rb = member-cat-rank b
   in if ra < rb then LT
      else if ra > rb then GT
-     else string/compare a b
+     else str-ord a b
 
 dedup-adj: List String -> List String
 dedup-adj xs = case xs of
@@ -416,30 +608,41 @@ dedup-adj xs = case xs of
   [x] -> [x]
   a : b : rest -> if a == b then dedup-adj (b : rest) else a : dedup-adj (b : rest)
 
+#[diverges]
+wrap-paren-items: List String -> String -> List String -> List String
+wrap-paren-items items cur acc = case items of
+  [] -> case cur of "" -> reverse acc; _ -> reverse (cur : acc)
+  it : rest ->
+    let piece = case rest of [] -> it; _ -> it <> ","
+    in if cur == "" then
+         wrap-paren-items rest ("  " <> piece) acc
+       else if string/length cur + 1 + string/length piece <= 100 then
+         wrap-paren-items rest (cur <> " " <> piece) acc
+       else
+         wrap-paren-items rest ("  " <> piece) (cur : acc)
+
 render-paren-list: String -> List String -> String -> Bool -> String
 render-paren-list open-pfx items close-sfx force-multi =
-  let item-docs = map doc/text items
-  in if force-multi && list/length-nat items > 1 then
-       let body = doc/join-with (doc/text "," <> doc/hardline) item-docs
-       in doc/render (doc/text open-pfx <> doc/nest 2 (doc/hardline <> body) <> doc/hardline <> doc/text close-sfx)
+  let single = open-pfx <> join ", " items <> close-sfx
+  in if (bool/not force-multi || list/length-nat items <= 1) && string/length single <= 100 then
+       single
      else
-       let body = doc/join-with (doc/text "," <> doc/line) item-docs
-       in doc/render (doc/group (doc/text open-pfx <> doc/nest 2 (doc/softline <> body) <> doc/softline <> doc/text close-sfx))
+       join "\n" ([open-pfx] <> wrap-paren-items items "" [] <> [close-sfx])
 
 format-ast-import: Decl -> List String -> Bool -> Option FormattedImport
 format-ast-import d leading force-multi = case d of
   DImport _ path mods alias members hidden args ->
-    if mods /= [] || args /= [] then None
-    else if hidden /= [] then
+    if bool/not (list/is-empty mods) || bool/not (list/is-empty args) then None
+    else if bool/not (list/is-empty hidden) then
       let items = dedup-adj (sort-by cmp-member-items (map render-ident-or-op hidden))
           sfx = case alias of Some a -> ") as " <> a; None -> ")"
           rendered = render-paren-list ("import " <> path <> " hiding (") items sfx force-multi
           al-str = case alias of Some a -> a; None -> ""
       in Some (FormattedImport path al-str 2 leading rendered)
-    else if members /= [] then
+    else if bool/not (list/is-empty members) then
       let fulls = list/filter-map (\(m, ao) ->
             if ao == None && string-ends-with " (..)" m
-            then Some (string/slice m 0 (string/byte-length m - 5))
+            then Some (string/slice m 0 (saturating-sub (string/length m) 5))
             else None) members
           kept = list/filter-map (\(m, ao) ->
             if ao == None && list/elem m fulls then None
@@ -523,7 +726,7 @@ ensure-trailing-comma raw formatted =
   if extract-comments raw /= [] then formatted
   else if string-ends-with "," formatted then formatted
   else if string-ends-with ";" formatted then
-    string/slice formatted 0 (string/byte-length formatted - 1) <> ","
+    string/slice formatted 0 (saturating-sub (string/length formatted) 1) <> ","
   else formatted <> ","
 
 #[diverges]
@@ -548,7 +751,7 @@ try-format-record-decl src indexed-lines by-ln prot =
   case drop-trailing-blanks (reverse indexed-lines) of
     [] -> None
     (last-ln, last-raw) : rev-before ->
-      if string-strip last-raw /= "}" || rev-before == [] then None
+      if string-strip last-raw /= "}" || list/is-empty rev-before then None
       else case reverse rev-before of
         [] -> None
         (first-ln, first-raw) : interior ->
@@ -560,7 +763,7 @@ try-format-record-decl src indexed-lines by-ln prot =
                  None -> None
                  Some [] ->
                    let head = format-line-tokens src first-raw first-ts 0
-                       without-brace = trim-trailing-ws (string/slice head 0 (string/byte-length head - 1))
+                       without-brace = trim-trailing-ws (string/slice head 0 (saturating-sub (string/length head) 1))
                    in Some (without-brace <> " {}")
                  Some fields ->
                    let head = format-line-tokens src first-raw first-ts 0
@@ -575,10 +778,12 @@ classify-sig-or-fun: List LToken -> (Option String, Option String)
 classify-sig-or-fun ts = case ts of
   t1 : t2 : rest -> case (token t1, token t2) of
     (TVar name, TColon) -> (Some name, None)
+    (TVar name, TOp ":") -> if has-eq-or-pipe? ts then (None, Some name) else (Some name, None)
     (TVar name, _) -> if has-eq-or-pipe? ts then (None, Some name) else (None, None)
     (TPunct "(", TOp op) -> (case rest of
       t3 : t4 : _ -> (case (token t3, token t4) of
         (TPunct ")", TColon) -> (Some op, None)
+        (TPunct ")", TOp ":") -> (Some op, None)
         (TPunct ")", _) -> (None, Some op)
         _ -> (None, None))
       _ -> (None, None))
@@ -601,7 +806,7 @@ format-general-lines src is-first is-sum prev-blank lines by-ln prot acc = case 
            if prev-blank then format-general-lines src False is-sum True rest by-ln prot acc
            else format-general-lines src False is-sum True rest by-ln prot ("" : acc)
          else
-           let orig-indent = string/byte-length trimmed-end - string/byte-length trimmed
+           let orig-indent = saturating-sub (string/byte-length trimmed-end) (string/byte-length trimmed)
            in if is-comment-only-line? trimmed then
                 let line-out = string/repeat orig-indent " " <> trimmed
                 in format-general-lines src False is-sum False rest by-ln prot (line-out : acc)
@@ -635,21 +840,28 @@ format-line-tokens src raw-line toks target-indent =
     [] -> trim-trailing-ws raw-line
     _ ->
       let pad = string/repeat target-indent " "
-          last-tok = case reverse toks of t : _ -> t; [] -> head-fallback toks
+          last-tok = case reverse toks of t : _ -> t; _ -> head-fallback toks
           -- Trailing comment on `raw-line` after the last token on this line:
           line-tail = extract-trailing-line-comment raw-line
       in pad <> render-toks-loop src None toks 0 <> line-tail
 
 head-fallback: List LToken -> LToken
-head-fallback ts = case ts of t : _ -> t; [] -> lex/mk-ltoken (Span 0 0 1 1) False TEOF
+head-fallback ts = case ts of t : _ -> t; _ -> lex/mk-ltoken (Span 0 0 1 1) False TEOF
 
 extract-trailing-line-comment: String -> String
 extract-trailing-line-comment raw-line =
   case extract-comments raw-line of
     [] -> ""
     cs ->
-      let last-c = case reverse cs of c : _ -> c; [] -> ""
+      let last-c = case reverse cs of c : _ -> c; _ -> ""
       in if string-starts-with "--" last-c then " " <> last-c else ""
+
+slice-src-bytes: String -> Nat -> Nat -> String
+slice-src-bytes src st en =
+  if en <= st then ""
+  else case from-bytes (bytes-slice (to-bytes src) (nat-to-u64-clamped st) (nat-to-u64-clamped en)) of
+    Some s -> s
+    None -> ""
 
 #[diverges]
 render-toks-loop: String -> Option LToken -> List LToken -> Int -> String
@@ -658,24 +870,37 @@ render-toks-loop src prev-opt toks brace-depth = case toks of
   curr : rest ->
     let st = tok-start-offset curr
         en = tok-end-offset curr
-        tok-txt = string/slice src st (if en >= st then en - st else 0)
+        tok-txt = slice-src-bytes src st en
         bd1 = case token curr of
           TPunct "{" -> brace-depth + 1
           TPunct "}" -> if brace-depth > 0 then brace-depth - 1 else 0
           _ -> brace-depth
     in case rest of
       [] -> tok-txt
-      next : after ->
-        let next-st = tok-start-offset next
-            gap-raw = if next-st > en then string/slice src en (next-st - en) else ""
-            gap-trim = string-strip gap-raw
-            was-adj = next-st == en
-            after-next = case after of a : _ -> Some a; [] -> None
-            sep =
-              if gap-trim /= "" then " " <> gap-trim <> " "
-              else if needs-space-between? prev-opt curr next after-next was-adj bd1 then " "
-              else ""
-        in tok-txt <> sep <> render-toks-loop src (Some curr) rest bd1
+      next0 : after0 ->
+        -- `text/lex` emits `(TPunct "$", TPunct "(")` and `(TWord "letrec", TWord "let")`
+        -- sharing the exact same 2-byte / 6-byte span `[st..en]`:
+        if tok-start-offset next0 == st && tok-end-offset next0 == en && is-punct-eq? (token curr) "$" && is-punct-eq? (token next0) "(" then
+          render-toks-loop src prev-opt rest brace-depth
+        else
+          let rest-eff =
+                if tok-start-offset next0 == st && tok-end-offset next0 == en
+                   && (case (token curr, token next0) of (TWord "letrec", TWord "let") -> True; _ -> False)
+                then after0
+                else rest
+          in case rest-eff of
+            [] -> tok-txt
+            next : after ->
+              let next-st = tok-start-offset next
+                  gap-raw = slice-src-bytes src en next-st
+                  gap-trim = string-strip gap-raw
+                  was-adj = next-st == en
+                  after-next = case after of a : _ -> Some a; _ -> None
+                  sep =
+                    if gap-trim /= "" then " " <> gap-trim <> " "
+                    else if needs-space-between? prev-opt curr next after-next was-adj bd1 then " "
+                    else ""
+              in tok-txt <> sep <> render-toks-loop src (Some curr) rest-eff bd1
 
 is-op-or-dollar?: Token -> Bool
 is-op-or-dollar? tk = case tk of
@@ -723,6 +948,7 @@ needs-space-between? prev-opt curr next after-opt was-adj brace-depth =
       nt = token next
   in if is-tight-left-or-right? ct nt then False
      else if was-adj && is-punct-eq? nt "!" then False
+     else if was-adj && is-punct-eq? nt "$" && (case after-opt of Some a -> is-punct-eq? (token a) "("; None -> False) then False
      else if was-adj && (is-punct-eq? ct "!" || is-punct-eq? ct "@" || is-punct-eq? ct "~" || is-punct-eq? ct "..") then False
      else if is-punct-eq? ct "\\" then False
      else if is-punct-eq? ct "(" && is-op-or-dollar? nt && (case after-opt of Some a -> is-punct-eq? (token a) ")"; None -> False) then False
@@ -777,24 +1003,24 @@ is-tight-left-or-right? ct nt =
 
 data AssembledBlock
   | ABVerbatim: String -> Nat -> AssembledBlock
-  | ABInnerAttr: String -> AssembledBlock
+  | ABInnerAttr: String -> Nat -> AssembledBlock
   | ABComment: String -> Bool -> Nat -> AssembledBlock
-  | ABImports: List String -> AssembledBlock
-  | ABExport: Nat -> String -> AssembledBlock
-  | ABRecord: Nat -> String -> AssembledBlock
-  | ABDecl: Option String -> Option String -> Bool -> Nat -> String -> AssembledBlock
+  | ABImports: Nat -> List String -> AssembledBlock
+  | ABExport: Bool -> Nat -> String -> AssembledBlock
+  | ABRecord: Bool -> Nat -> String -> AssembledBlock
+  | ABDecl: Option String -> Option String -> Bool -> Bool -> Nat -> String -> AssembledBlock
 
 cmp-fi: FormattedImport -> FormattedImport -> Ordering
 cmp-fi a b =
-  case string/compare a.fi-path b.fi-path of
+  case str-ord a.fi-path b.fi-path of
     LT -> LT
     GT -> GT
-    EQ -> case string/compare a.fi-alias b.fi-alias of
+    EQ -> case str-ord a.fi-alias b.fi-alias of
       LT -> LT
       GT -> GT
       EQ -> if a.fi-rank < b.fi-rank then LT
             else if a.fi-rank > b.fi-rank then GT
-            else string/compare a.fi-rendered b.fi-rendered
+            else str-ord a.fi-rendered b.fi-rendered
 
 #[diverges]
 take-import-para: List TopChunk -> List FormattedImport -> (List FormattedImport, List TopChunk)
@@ -802,7 +1028,7 @@ take-import-para chunks acc = case chunks of
   [] -> (reverse acc, [])
   ch : rest -> case ch.tc-kind of
     ChImport fi ->
-      if acc /= [] && ch.tc-blanks > 0 then (reverse acc, chunks)
+      if bool/not (list/is-empty acc) && ch.tc-blanks > 0 then (reverse acc, chunks)
       else take-import-para rest (fi : acc)
     _ -> (reverse acc, chunks)
 
@@ -824,41 +1050,53 @@ coalesce-blocks chunks acc = case chunks of
       let (para, after) = take-import-para chunks []
           sorted = sort-by cmp-fi para
           lines = dedup-render-imports sorted [] []
-      in coalesce-blocks after (ABImports lines : acc)
+      in coalesce-blocks after (ABImports ch.tc-blanks lines : acc)
     ChVerbatim t -> coalesce-blocks rest (ABVerbatim t ch.tc-blanks : acc)
-    ChInnerAttr t -> coalesce-blocks rest (ABInnerAttr t : acc)
+    ChInnerAttr t -> coalesce-blocks rest (ABInnerAttr t ch.tc-blanks : acc)
     ChComment t banner -> coalesce-blocks rest (ABComment t banner ch.tc-blanks : acc)
     ChExport lead fmt ->
-      let bb = case lead of first : _ | is-banner-comment-line? first -> ch.tc-blanks; _ -> 0
-      in coalesce-blocks rest (ABExport bb (join "\n" (lead <> [fmt])) : acc)
+      let is-ban = case lead of first : _ -> is-banner-comment-line? first; _ -> False
+      in coalesce-blocks rest (ABExport is-ban ch.tc-blanks (join "\n" (lead <> [fmt])) : acc)
     ChRecord lead fmt ->
-      let bb = case lead of first : _ | is-banner-comment-line? first -> ch.tc-blanks; _ -> 0
-      in coalesce-blocks rest (ABRecord bb (join "\n" (lead <> [fmt])) : acc)
+      let is-ban = case lead of first : _ -> is-banner-comment-line? first; _ -> False
+      in coalesce-blocks rest (ABRecord is-ban ch.tc-blanks (join "\n" (lead <> [fmt])) : acc)
     ChDecl lead sn fnm body ->
-      let bb = case lead of first : _ | is-banner-comment-line? first -> ch.tc-blanks; _ -> 0
-      in coalesce-blocks rest (ABDecl sn fnm (lead /= []) bb (join "\n" (lead <> [body])) : acc)
+      let is-ban = case lead of first : _ -> is-banner-comment-line? first; _ -> False
+      in coalesce-blocks rest (ABDecl sn fnm (lead /= []) is-ban ch.tc-blanks (join "\n" (lead <> [body])) : acc)
 
 block-text: AssembledBlock -> String
 block-text blk = case blk of
   ABVerbatim t _ -> t
-  ABInnerAttr t -> t
+  ABInnerAttr t _ -> t
   ABComment t _ _ -> t
-  ABImports ls -> join "\n" ls
-  ABExport _ t -> t
-  ABRecord _ t -> t
-  ABDecl _ _ _ _ t -> t
+  ABImports _ ls -> join "\n" ls
+  ABExport _ _ t -> t
+  ABRecord _ _ t -> t
+  ABDecl _ _ _ _ _ t -> t
+
+curr-banner-and-blanks: AssembledBlock -> (Bool, Nat)
+curr-banner-and-blanks blk = case blk of
+  ABVerbatim _ bl -> (False, bl)
+  ABInnerAttr _ bl -> (False, bl)
+  ABComment _ ban bl -> (ban, bl)
+  ABImports bl _ -> (False, bl)
+  ABExport ban bl _ -> (ban, bl)
+  ABRecord ban bl _ -> (ban, bl)
+  ABDecl _ _ _ ban bl _ -> (ban, bl)
 
 blanks-between: AssembledBlock -> AssembledBlock -> Nat
 blanks-between prev curr = case (prev, curr) of
-  (ABInnerAttr _, ABInnerAttr _) -> 0
-  (ABDecl (Some sn) _ _ _ _, ABDecl _ (Some fnm) False _ _) | sn == fnm -> 0
-  (ABDecl _ (Some f1) _ _ _, ABDecl _ (Some f2) False _ _) | f1 == f2 -> 0
-  (_, ABComment _ True bl) | bl >= 2 -> 2
-  (_, ABExport bb _) | bb >= 2 -> 2
-  (_, ABRecord bb _) | bb >= 2 -> 2
-  (_, ABDecl _ _ _ bb _) | bb >= 2 -> 2
-  (_, ABVerbatim _ 0) -> 0
-  _ -> 1
+  (ABInnerAttr _ _, ABInnerAttr _ _) -> 0
+  (ABDecl (Some sn) _ _ _ _ _, ABDecl _ (Some fnm) False _ _ _) | sn == fnm -> 0
+  (ABDecl _ (Some f1) _ _ _ _, ABDecl _ (Some f2) False _ _ _) | f1 == f2 -> 0
+  (ABImports _ _, _) ->
+    let (ban, bl) = curr-banner-and-blanks curr
+    in if ban && bl >= 2 then 2 else 1
+  _ ->
+    let (ban, bl) = curr-banner-and-blanks curr
+    in if ban && bl >= 2 then 2
+       else if bl == 0 then 0
+       else 1
 
 #[diverges]
 join-blocks: List AssembledBlock -> String

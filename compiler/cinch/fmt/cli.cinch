@@ -9,23 +9,24 @@
 import algebra/semigroup ((<>))
 import cinch/fmt/printer (format-source-checked, is-negative-refuse-source?)
 import data/bool as bool
-import data/bytes (bytes-data, len-i64)
-import data/list as list
+import data/bytes (len-i64)
+import data/bytes as bytes
 import data/list (List, reverse)
-import data/option (Option, None, Some)
-import data/path as path
+import data/list as list
+import data/machine (wrapping-add-i64, wrapping-sub-i64)
+import data/option (None, Option, Some)
 import data/path (from-string, to-string)
-import data/result (Result, Err, Ok)
+import data/path as path
+import data/result (Err, Ok, Result)
 import data/string (from-bytes, to-bytes)
+import effect/fs (IsDirectory, IsFile, file-meta-kind, metadata, read, rename, write)
 import effect/fs as fs
-import effect/fs (IsDirectory, IsFile, kind, metadata, read, rename, write)
 import effect/process (command, run)
+import prim/sys as sys
 import text/scan (string-drop, string-ends-with, string-lines, string-starts-with, string-strip)
 import text/show (nat-to-string)
 
 export run-fmt-cli, fmt-help-text, format-source-checked
-
-foreign import ccall "write" c-write-fd: I32 -> I64 -> I64 -> [IO] I64
 
 fmt-help-text: String
 fmt-help-text =
@@ -39,13 +40,21 @@ fmt-help-text =
   <> "  --assume-filename <path>  Diagnostic filename for --stdin (default: <stdin>.cinch)\n"
   <> "  -h, --help                Show this help message\n"
 
+#[diverges]
+write-fd-loop: I64 -> Bytes -> I64 -> [IO] Unit
+write-fd-loop fd buf i =
+  let len = len-i64 buf in
+  if i >= len then ()
+  else case sys/write fd buf i (wrapping-sub-i64 len i) of
+    Err _ -> ()
+    Ok 0 -> ()
+    Ok n -> write-fd-loop fd buf (wrapping-add-i64 i n)
+
 write-out: String -> [IO] Unit
 write-out s = case ioWrite (to-bytes s) of _ -> ()
 
 write-err: String -> [IO] Unit
-write-err msg =
-  let bs = to-bytes (msg <> "\n")
-  in case c-write-fd 2 (bytes-data bs) (len-i64 bs) of _ -> ()
+write-err msg = write-fd-loop 2 (to-bytes (msg <> "\n")) 0
 
 data FmtOpts = {
   fo-check: Bool,
@@ -88,12 +97,22 @@ parse-fmt-args args acc = case args of
     else
       parse-fmt-args rest (FmtOpts acc.fo-check acc.fo-stdin acc.fo-diff acc.fo-assume (w : acc.fo-paths))
 
+is-bootstrap-generated-file?: String -> Bool
+is-bootstrap-generated-file? p =
+  string-ends-with "cinch/runtime-abi.cinch" p
+    || string-ends-with "cinch/runtime-artifact.cinch" p
+    || string-ends-with "cinch/host.cinch" p
+    || string-ends-with "cinch/epoch.cinch" p
+
 #[diverges]
 collect-cinch-files: String -> List String -> [IO] List String
 collect-cinch-files root acc = case metadata (from-string root) of
   Err _ -> acc
-  Ok m -> case kind m of
-    IsFile -> if string-ends-with ".cinch" root then root : acc else acc
+  Ok m -> case file-meta-kind m of
+    IsFile ->
+      if string-ends-with ".cinch" root && bool/not (is-bootstrap-generated-file? root)
+      then root : acc
+      else acc
     IsDirectory -> (case fs/list (from-string root) of
       Err _ -> acc
       Ok names -> fold-dir-entries root names acc)
@@ -126,7 +145,7 @@ discover-diff-files rev-opt =
   in case run (command (from-string "git") git-args) "" of
     Ok (0, bs) -> case from-bytes bs of
       Some txt ->
-        let candidates = list/filter (\l -> string-ends-with ".cinch" l) (list/map string-strip (string-lines txt))
+        let candidates = list/filter (\l -> string-ends-with ".cinch" l && bool/not (is-bootstrap-generated-file? l)) (list/map string-strip (string-lines txt))
         in filter-existing candidates []
       None -> Ok []
     _ -> Err "git diff failed"
@@ -138,12 +157,20 @@ filter-existing paths acc = case paths of
     ex <- path-exists? p
     filter-existing rest (if ex then p : acc else acc)
 
+#[diverges]
+read-stdin-u8s: List U8 -> [IO] List U8
+read-stdin-u8s acc = case ioRead 1 of
+  None -> reverse acc
+  Some b ->
+    if 0 < bytes/len b then read-stdin-u8s (bytes/get-u8 b 0 : acc)
+    else reverse acc
+
 read-stdin-all: [IO] Result String String
-read-stdin-all = case run (command (from-string "/bin/cat") []) "" of
-  Ok (0, bs) -> case from-bytes bs of
+read-stdin-all = do
+  u8s <- read-stdin-u8s []
+  case from-bytes (bytes/from-u8s u8s) of
     Some s -> Ok s
     None -> Err "invalid UTF-8 on stdin"
-  _ -> Err "failed to read stdin"
 
 atomic-write-file: String -> String -> [IO] Result String Unit
 atomic-write-file target content =

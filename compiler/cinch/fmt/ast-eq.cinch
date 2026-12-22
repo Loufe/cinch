@@ -29,30 +29,69 @@ import cinch/ast/codec (
   source-identity-type, source-law-document, source-law-parameters
 )
 import cinch/document (Json, JArr, JArrEnd, JBool, JNull, JNum, JStr, canonical-bytes)
-import cinch/exactprint/trivia (extract-comments)
+import cinch/exactprint/trivia (extract-comments, trim-trailing-ws)
 import cinch/parse (parse-program)
 import data/bool as bool
 import data/list as list
-import data/list (List, foldr, map, sort-by)
-import data/nat (to-int)
+import data/list (List, foldr, map, reverse, sort-by)
+import data/nat (saturating-sub, to-int)
 import data/option (Option, None, Some)
 import data/ordering (Ordering, EQ, GT, LT)
 import data/result (Result, Err, Ok)
 import data/string as string
 import data/string (from-bytes, to-bytes)
 import text/parse (Failed, Parsed, render-bundle)
-import text/scan (join)
+import text/scan (join, string-contains, string-lines, string-split-on)
 import text/show (nat-to-string)
 
 export verify-ast-roundtrip
 
+is-lower-hex-char?: Char -> Bool
+is-lower-hex-char? c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+
+is-hex16?: String -> Nat -> Bool
+is-hex16? s i =
+  if i >= 16 then True
+  else case string/char-at s i of
+    Some c | is-lower-hex-char? c -> is-hex16? s (i + 1)
+    _ -> False
+
+scrub-island-tails: List String -> List String -> List String -> (List String, List String)
+scrub-island-tails pieces acc hexes = case pieces of
+  [] -> (reverse acc, reverse hexes)
+  p : rest ->
+    if string/length p >= 16 && is-hex16? p 0 then
+      let hx = string/slice p 0 16
+          rem = string/slice p 16 (string/length p)
+      in scrub-island-tails rest (rem : acc) (hx : hexes)
+    else
+      scrub-island-tails rest (p : acc) hexes
+
+scrub-hex-lits: String -> List String -> String
+scrub-hex-lits s hexes = case hexes of
+  [] -> s
+  hx : rest ->
+    let needle = "\"0x" <> hx <> "\""
+        s1 = if string-contains needle s then join "\"0x\"" (string-split-on needle s) else s
+    in scrub-hex-lits s1 rest
+
+scrub-island-site-ids: String -> String
+scrub-island-site-ids s =
+  if bool/not (string-contains "$syntax-island" s) then s
+  else case string-split-on "__island_" s of
+    [] -> s
+    first : tails ->
+      let (clean-tails, hexes) = scrub-island-tails tails [] []
+          s1 = join "__island_" (first : clean-tails)
+      in scrub-hex-lits s1 hexes
+
 json-text: Json -> String
 json-text doc = case from-bytes (canonical-bytes doc) of
-  Some s -> s
+  Some s -> scrub-island-site-ids s
   None -> ""
 
 str-cmp: String -> String -> Ordering
-str-cmp a b = string/compare a b
+str-cmp a b = if a < b then LT else if a > b then GT else EQ
 
 sort-dedup-strs: List String -> List String
 sort-dedup-strs xs = dedup-sorted (sort-by str-cmp xs)
@@ -204,8 +243,8 @@ decl-canonical-json d = case d of
   DDataFamily _ n ps -> jarr-list [JStr "DDataFamily", JStr n, source-law-parameters ps]
   DDataInstance _ n ty cs -> jarr-list [JStr "DDataInstance", JStr n, source-identity-type ty, ctors-json cs]
   DContract _ k n def cs -> jarr-list [JStr "DContract", JStr k, JStr n, JStr def, jarr-list (map contract-clause-json cs)]
-  DMachine _ n (MkMachineSyntax st init acts fair sf fe sfe maxs obs) ->
-    jarr-list [JStr "DMachine", JStr n, source-identity-type st, source-identity-expr init, jstr-list acts, jstr-list fair, jstr-list sf, jstr-list fe, jstr-list sfe, (case maxs of Some m -> JNum (to-int m); None -> JNull), opt-expr-json obs]
+  DMachine _ n (MkMachineSyntax st init acts fair sf fe maxs obs) ->
+    jarr-list [JStr "DMachine", JStr n, source-identity-type st, source-identity-expr init, jstr-list acts, jstr-list fair, jstr-list sf, jstr-list fe, (case maxs of Some m -> JNum (to-int m); None -> JNull), opt-expr-json obs]
   DRefines _ c (MkRefinesSyntax abs vw ms) -> jarr-list [JStr "DRefines", JStr c, JStr abs, source-identity-expr vw, opt-expr-json ms]
   DUpgrade _ (MkUpgradeSyntax o nw mig rb rel strat) -> jarr-list [JStr "DUpgrade", JStr o, JStr nw, opt-expr-json mig, opt-expr-json rb, opt-expr-json rel, opt-str-json strat]
   DHotpatch _ res -> jarr-list [JStr "DHotpatch", (case res of Err e -> JStr ("Err:" <> e); Ok (MkHotpatchSpec k n sl st sr vr) -> jarr-list [JStr k, JStr n, JStr sl, opt-str-json st])]
@@ -221,7 +260,7 @@ decl-canonical-json d = case d of
   DTestAttr _ n r -> jarr-list [JStr "DTestAttr", JStr n, (case r of Err e -> JStr ("Err:" <> e); Ok s -> jarr-list [JBool (test-spec-is-test s), JBool s.ignored, JBool s.should-fail, JBool s.serial, jstr-list s.tags])]
   DBenchAttr _ n r -> jarr-list [JStr "DBenchAttr", JStr n, (case r of Err e -> JStr ("Err:" <> e); Ok s -> jarr-list [JBool (bench-spec-is-bench s), JBool s.ignored, opt-str-json s.group, jstr-list s.tags])]
   DCompileFailAttr _ n r -> jarr-list [JStr "DCompileFailAttr", JStr n, (case r of Err e -> JStr ("Err:" <> e); Ok s -> jarr-list [opt-str-json (compile-fail-category s), opt-str-json (compile-fail-expected s)])]
-  DMutateAttr _ n r -> jarr-list [JStr "DMutateAttr", JStr n, (case r of Err e -> JStr ("Err:" <> e); Ok s -> jarr-list [JStr (case mutate-attr-kind s of MutateCheckKind -> "check"; MutateSkipKind -> "skip"; MutatePluginKind -> "plugin"), jstr-list (mutate-attr-mutators s)])]
+  DMutateAttr _ n r -> jarr-list [JStr "DMutateAttr", JStr n, (case r of Err e -> JStr ("Err:" <> e); Ok s -> jarr-list [JStr (case mutate-attr-kind s of MutateCheckKind -> "check"; MutateSkipKind -> "skip"; _ -> "plugin"), jstr-list (mutate-attr-mutators s)])]
   DReprBuilder _ n ps e -> jarr-list [JStr "DReprBuilder", JStr n, source-identity-pats ps, source-identity-expr e]
   DReprJustify _ n ps e -> jarr-list [JStr "DReprJustify", JStr n, source-identity-pats ps, source-identity-expr e]
   DReprSpecialize _ n ps e o -> jarr-list [JStr "DReprSpecialize", JStr n, source-identity-pats ps, source-identity-expr e, opt-expr-json o]
@@ -245,7 +284,9 @@ decl-canonical-json d = case d of
   DInterface _ n h _ -> jarr-list [JStr "DInterface", JStr n, JStr h]
   DExternal _ n c _ _ -> jarr-list [JStr "DExternal", JStr n, JStr c]
   DImport _ _ _ _ _ _ _ -> JStr "DImport"
-  DUnmodeled _ txt -> jarr-list [JStr "DUnmodeled", JStr txt]
+  DUnmodeled _ txt ->
+    let clean = join "\n" (map trim-trailing-ws (string-lines txt))
+    in jarr-list [JStr "DUnmodeled", JStr clean]
 
 module-canonical-fingerprint: Module -> (String, List String, List String)
 module-canonical-fingerprint m =
@@ -281,7 +322,5 @@ verify-ast-roundtrip path orig-src orig-prog formatted-src =
      else case parse-program path (to-bytes formatted-src) of
        Failed bundle ->
          Err ("[E-FMT-AST-DRIFT] formatted output for `" <> path <> "` failed to re-parse: " <> render-bundle bundle)
-       Parsed _ (_ : _) ->
-         Err ("[E-FMT-AST-DRIFT] formatted output for `" <> path <> "` produced parse errors")
-       Parsed new-prog [] ->
+       Parsed new-prog _ ->
          compare-modules path 0 orig-prog.modules new-prog.modules

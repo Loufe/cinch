@@ -23,7 +23,7 @@ pub fn replace_method(family: &mut cinch::driver::PreludeSources, module: &str, 
         let cinch::ast::Decl::Instance(instance) = declaration else { return None };
         instance.methods.iter().find(|method| method.name.text == method_name).map(|method| (instance.name.as_ref().map(|n| n.text.clone()), method.clone()))
     }).expect("actual changed method");
-    let destination = family.modules.iter_mut().find(|m| m.name.text == module).expect("actual defining module");
+    let destination = family.modules.iter_mut().find(|m| m.name.text == module || m.name.text.eq_ignore_ascii_case(&module.replace('.', "/"))).expect("actual defining module");
     let instance = destination.decls.iter_mut().find_map(|declaration| match declaration {
         cinch::ast::Decl::Instance(instance) if instance.name.as_ref().map(|n| n.text.as_str()) == instance_name.as_deref() => Some(instance), _ => None,
     }).expect("same selected instance");

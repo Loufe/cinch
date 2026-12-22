@@ -11,13 +11,14 @@ import cinch/lint/types (
 import data/bool as bool
 import data/list as list
 import data/list (List, map, reverse, sort-by)
+import data/nat (saturating-sub)
 import data/option (Option, None, Some)
 import data/ordering (Ordering, EQ, GT, LT)
 import data/path as path
 import data/path (from-string, to-string)
 import data/string as string
 import effect/fs as fs
-import effect/fs (IsDirectory, kind, metadata)
+import effect/fs (IsDirectory, file-meta-kind, metadata)
 import text/scan (
   join, string-contains, string-drop, string-ends-with, string-lines,
   string-split-on, string-starts-with, string-strip
@@ -38,7 +39,7 @@ lint-pattern-matches? pat code =
   if pat == "*" || pat == "all" || pat == "warnings" then True
   else if pat == code then True
   else if string-ends-with "/*" pat then
-    let pfx = string/slice pat 0 (string/byte-length pat - 1)
+    let pfx = string/slice pat 0 (saturating-sub (string/length pat) 1)
     in string-starts-with pfx code
   else
     string-starts-with (pat <> "/") code
@@ -78,12 +79,15 @@ split-first-space s = case string-split-on " " s of
     let key = string-strip (join " " rest)
     in if key == "" then None else Some (code, key)
 
+str-ord: String -> String -> Ordering
+str-ord a b = if a < b then LT else if a > b then GT else EQ
+
 cmp-baseline: BaselineEntry -> BaselineEntry -> Ordering
 cmp-baseline a b =
-  case string/compare a.be-code b.be-code of
+  case str-ord a.be-code b.be-code of
     LT -> LT
     GT -> GT
-    EQ -> string/compare a.be-key b.be-key
+    EQ -> str-ord a.be-key b.be-key
 
 dedup-baseline: List BaselineEntry -> List BaselineEntry
 dedup-baseline xs = case xs of
@@ -108,7 +112,7 @@ extract-brace-set: String -> Option (String, List String)
 extract-brace-set key =
   case string-split-on ":{" key of
     [tag, rest] | string-ends-with "}" rest ->
-      let inner = string/slice rest 0 (string/byte-length rest - 1)
+      let inner = string/slice rest 0 (saturating-sub (string/length rest) 1)
           elems = list/filter (\x -> x /= "") (map string-strip (string-split-on "," inner))
       in if elems == [] then None else Some (tag, elems)
     _ -> None
@@ -203,7 +207,7 @@ take-odd-quotes parts in-q acc = case parts of
 first-quoted: String -> Option String
 first-quoted raw = case extract-toml-quoted-list raw of
   s : _ -> Some s
-  [] -> None
+  _ -> None
 
 toml-rhs-bool: String -> Option Bool
 toml-rhs-bool line = case string-split-on "=" line of
@@ -283,10 +287,10 @@ discover-lint-rule-files root =
   let rules-dir = if root == "." || root == "" then "lint-rules" else to-string (path/join (from-string root) (from-string "lint-rules"))
   in case metadata (from-string rules-dir) of
     Err _ -> []
-    Ok m -> case kind m of
+    Ok m -> case file-meta-kind m of
       IsDirectory -> (case fs/list (from-string rules-dir) of
         Err _ -> []
         Ok names ->
-          let cinch-names = sort-by string/compare (list/filter (\n -> string-ends-with ".cinch" n) names)
+          let cinch-names = sort-by str-ord (list/filter (\n -> string-ends-with ".cinch" n) names)
           in map (\n -> to-string (path/join (from-string rules-dir) (from-string n))) cinch-names)
       _ -> []

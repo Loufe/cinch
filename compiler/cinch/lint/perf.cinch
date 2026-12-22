@@ -3,9 +3,10 @@
 -- SQL traps, and deterministic test hygiene (`design/lint-and-deslop.md` §5).
 
 import algebra/semigroup ((<>))
+import cinch/ast as ast
 import cinch/ast (
   DFun, DGeneratedGroup, DImport, DMeta, Decl, EAlt, EApp, EArg, EBin, ECase,
-  ECon, EDo, EIf, ELam, ELet, ELetRec, EList, ELitStr, ELocalGroup, Expr,
+  ECon, EDo, EIf, ELam, ELet, ELetRec, EList, ELitStr, ELocalGroup, EVar, Expr,
   MetaTest, PCons, PCon, PVar, Pat, decls-of, expr-span, exprs-of, module-decls
 )
 import cinch/lint/context (
@@ -40,6 +41,7 @@ check-test-imports u ds =
   if string-contains "test" u.lu-module || string-contains "tests/" u.lu-display-file then []
   else check-test-imports-loop u ds []
 
+#[diverges]
 check-test-imports-loop: LintUnit -> List Decl -> List LintFinding -> List LintFinding
 check-test-imports-loop u ds acc = case ds of
   [] -> reverse acc
@@ -145,7 +147,7 @@ check-test-clock ctx u fname body sp =
 check-hot-allocs: LintUnit -> String -> Expr -> List LintFinding
 check-hot-allocs u fname body =
   reverse (fold-exprs (\acc e -> case e of
-    EList sp xs | exprs-of xs /= [] ->
+    EList sp xs | not (list/is-empty (exprs-of xs)) ->
       LintFinding
         { lf-code = "perf/uneliminated-abstraction"
         , lf-pack = "perf"
@@ -170,7 +172,8 @@ check-n-plus-one ctx u fname ps body =
           (Some hname, cb : _) ->
             let short = last-seg hname
                 is-hof = short == "map" || short == "for-each" || short == "traverse" || short == "for" || short == "filter-map" || short == "concat-map" || short == "foldl" || short == "foldr"
-            in if not is-hof then acc
+                expected-arity = if short == "foldl" || short == "foldr" then 3 else 2
+            in if not is-hof || list/length-nat args /= expected-arity then acc
                else
                  let cb-expr = if short == "for" then (case args of _ : second : _ -> second; _ -> cb) else cb
                      haz = find-io-hazards ctx u.lu-module cb-expr
@@ -257,7 +260,7 @@ body-has-cons-case? body =
 unwind-curried: Expr -> List Expr -> (Option String, List Expr)
 unwind-curried e acc = case e of
   EApp _ f a -> unwind-curried f (a : acc)
-  cinch/ast/EVar _ n -> (Some n, acc)
+  EVar _ n -> (Some n, acc)
   _ -> (None, acc)
 
 check-quadratic-concat: LintUnit -> String -> List Pat -> Expr -> List LintFinding
@@ -286,11 +289,11 @@ check-quadratic-concat u fname ps body =
 
 is-left-accum?: List String -> Expr -> Bool
 is-left-accum? pnames arg = case arg of
-  EBin _ "<>" (cinch/ast/EVar _ v) _ -> elem v pnames
+  EBin _ "<>" (EVar _ v) _ -> elem v pnames
   _ ->
     let (hopt, args) = unwind-curried arg []
     in case (hopt, args) of
-      (Some h, cinch/ast/EVar _ v : _ : []) ->
+      (Some h, EVar _ v : _ : []) ->
         let s = last-seg h
         in (s == "append" || s == "snoc") && elem v pnames
       _ -> False
@@ -324,7 +327,7 @@ check-expr-perf-hazards u fname body =
           let short = last-seg hname
               sp = expr-span e
               acc1 =
-                if (short == "nub" || hname == "list/nub" || hname == "data/list/nub") && args /= [] then
+                if (short == "nub" || hname == "list/nub" || hname == "data/list/nub") && not (list/is-empty args) then
                   LintFinding
                     { lf-code = "perf/quadratic-nub"
                     , lf-pack = "perf"
@@ -342,7 +345,7 @@ check-expr-perf-hazards u fname body =
                 else acc
               is-scope = short == "transact" || short == "with-transaction" || short == "with-pool" || short == "with-conn" || short == "with-lock" || short == "with-file"
               acc2 =
-                if is-scope && (case reverse args of last-a : _ -> is-guarded-noop? last-a; [] -> False) then
+                if is-scope && (case reverse args of last-a : _ -> is-guarded-noop? last-a; _ -> False) then
                   LintFinding
                     { lf-code = "perf/hoist-guard-out-of-resource-scope"
                     , lf-pack = "perf"
@@ -407,39 +410,38 @@ calls-db-fetch? e =
         && (let s = last-seg h in s == "get" || s == "find" || s == "select" || s == "fetch" || s == "query-one")
     None -> False
 
-#[diverges]
 fold-exprs: (a -> Expr -> a) -> a -> Expr -> a
 fold-exprs step acc expr =
   let a0 = step acc expr
   in case expr of
     EApp _ f x -> fold-exprs step (fold-exprs step a0 f) x
     EBin _ _ l r -> fold-exprs step (fold-exprs step a0 l) r
-    cinch/ast/ENeg _ x -> fold-exprs step a0 x
-    cinch/ast/EAnn _ x _ -> fold-exprs step a0 x
-    cinch/ast/ETypeApp _ x _ -> fold-exprs step a0 x
-    cinch/ast/EProject _ x _ -> fold-exprs step a0 x
+    ast/ENeg _ x -> fold-exprs step a0 x
+    ast/EAnn _ x _ -> fold-exprs step a0 x
+    ast/ETypeApp _ x _ -> fold-exprs step a0 x
+    ast/EProject _ x _ -> fold-exprs step a0 x
     ELam _ _ b -> fold-exprs step a0 b
     ELet _ bs b -> fold-exprs step (fold-exprs step a0 bs) b
     ELetRec _ bs b -> fold-exprs step (fold-exprs step a0 bs) b
-    cinch/ast/ELetScope _ b -> fold-exprs step a0 b
+    ast/ELetScope _ b -> fold-exprs step a0 b
     ELocalGroup _ bs b -> fold-exprs step (fold-exprs step a0 bs) b
-    cinch/ast/EBinding _ _ rhs rest -> fold-exprs step (fold-exprs step a0 rhs) rest
-    cinch/ast/ELocalStrict _ _ rhs rest -> fold-exprs step (fold-exprs step a0 rhs) rest
-    cinch/ast/ELocalMemo _ _ rhs rest -> fold-exprs step (fold-exprs step a0 rhs) rest
+    ast/EBinding _ _ rhs rest -> fold-exprs step (fold-exprs step a0 rhs) rest
+    ast/ELocalStrict _ _ rhs rest -> fold-exprs step (fold-exprs step a0 rhs) rest
+    ast/ELocalMemo _ _ rhs rest -> fold-exprs step (fold-exprs step a0 rhs) rest
     EIf _ c t f -> fold-exprs step (fold-exprs step (fold-exprs step a0 c) t) f
     ECase _ s alts -> fold-exprs step (fold-exprs step a0 s) alts
     EAlt _ _ body rest -> fold-exprs step (fold-exprs step a0 body) rest
-    cinch/ast/ETuple _ xs -> fold-exprs step a0 xs
+    ast/ETuple _ xs -> fold-exprs step a0 xs
     EList _ xs -> fold-exprs step a0 xs
     ECon _ _ xs -> fold-exprs step a0 xs
     EDo _ xs -> fold-exprs step a0 xs
-    cinch/ast/EBind _ _ rhs -> fold-exprs step a0 rhs
-    cinch/ast/EDoLet _ _ grp -> fold-exprs step a0 grp
+    ast/EBind _ _ rhs -> fold-exprs step a0 rhs
+    ast/EDoLet _ _ grp -> fold-exprs step a0 grp
     EArg _ x rest -> fold-exprs step (fold-exprs step a0 x) rest
-    cinch/ast/ERecord _ _ fs -> fold-exprs step a0 fs
-    cinch/ast/ERecordField _ _ v rest -> fold-exprs step (fold-exprs step a0 v) rest
-    cinch/ast/ERecordInit _ _ vopt rest ->
+    ast/ERecord _ _ fs -> fold-exprs step a0 fs
+    ast/ERecordField _ _ v rest -> fold-exprs step (fold-exprs step a0 v) rest
+    ast/ERecordInit _ _ vopt rest ->
       let a1 = case vopt of Some v -> fold-exprs step a0 v; None -> a0
       in fold-exprs step a1 rest
-    cinch/ast/ERecordSpread _ sv rest -> fold-exprs step (fold-exprs step a0 sv) rest
+    ast/ERecordSpread _ sv rest -> fold-exprs step (fold-exprs step a0 sv) rest
     _ -> a0

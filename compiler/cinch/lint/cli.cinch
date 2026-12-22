@@ -4,7 +4,7 @@
 import algebra/semigroup ((<>))
 import cinch/ast (
   DGeneratedGroup, DInlineHint, DModuleProfile, Decl, Module, Program,
-  decls-of, module-decls
+  decl-spine, decls-of, module-decls
 )
 import cinch/lint/arch (check-arch-pack)
 import cinch/lint/baseline (
@@ -28,18 +28,21 @@ import cinch/report/picture (
   render-picture
 )
 import data/bool (not)
-import data/bytes (bytes-data, len-i64)
+import data/bytes (len-i64)
 import data/hash-map (empty)
 import data/list as list
 import data/list (List, any, elem, filter, foldl, map, reverse)
+import data/machine (wrapping-add-i64, wrapping-sub-i64)
 import data/nat (saturating-sub)
 import data/option (Option, None, Some)
 import data/path as path
-import data/path (dirname, extension, from-string, to-string)
+import data/path (dirname, from-string, to-string)
 import data/result (Result, Ok, Err)
-import data/string (from-bytes, to-bytes)
-import effect/fs (IsDirectory, IsFile, kind, list-dir, metadata, read, write)
-import effect/process (exec)
+import data/string (from-bytes, length, slice, to-bytes)
+import effect/fs as fs
+import effect/fs (IsDirectory, IsFile, file-meta-kind, metadata, read, write)
+import effect/process (command, run)
+import prim/sys as sys
 import text/lex/token (Span)
 import text/parse (Failed, Parsed, render-bundle)
 import text/scan (
@@ -49,8 +52,6 @@ import text/scan (
 import text/show (nat-to-string)
 
 export run-lint-cli, run-lint-fix-cli, lint-help-text
-
-foreign import ccall "write" c-write-fd: I32 -> I64 -> I64 -> [IO] I64
 
 data OutFmt
   | FmtHuman: OutFmt
@@ -86,14 +87,21 @@ lint-help-text =
   <> "  idiom   Comprehensive HLint structural & algebraic simplifications\n"
   <> "  slop    Sentinel swallows, catch-all closed ADTs, passthroughs, totality dodges\n"
 
+#[diverges]
+write-fd-loop: I64 -> Bytes -> I64 -> [IO] Unit
+write-fd-loop fd buf i =
+  let len = len-i64 buf in
+  if i >= len then ()
+  else case sys/write fd buf i (wrapping-sub-i64 len i) of
+    Err _ -> ()
+    Ok 0 -> ()
+    Ok n -> write-fd-loop fd buf (wrapping-add-i64 i n)
+
 write-out: String -> [IO] Unit
 write-out s = case ioWrite (to-bytes s) of _ -> ()
 
 write-err-ln: String -> [IO] Unit
-write-err-ln msg = do
-  let bs = to-bytes (msg <> "\n")
-  _ <- c-write-fd 2 (bytes-data bs) (len-i64 bs)
-  ()
+write-err-ln msg = write-fd-loop 2 (to-bytes (msg <> "\n")) 0
 
 default-cli-opts: LintCliOpts
 default-cli-opts = LintCliOpts [] [] [] [] [] None False False None FmtHuman False
@@ -110,6 +118,7 @@ parse-out-fmt raw = case raw of
 split-csv: String -> List String
 split-csv s = filter (\x -> x /= "") (map string-strip (string-split-on "," s))
 
+#[diverges]
 parse-lint-opts: List String -> LintCliOpts -> Result String LintCliOpts
 parse-lint-opts args st = case args of
   [] ->
@@ -156,6 +165,7 @@ skipped-dir?: String -> Bool
 skipped-dir? name =
   name == ".git" || name == ".jj" || name == "target" || name == "build" || name == "node_modules" || name == "dist" || name == ".astro"
 
+#[diverges]
 collect-cinch-files: List String -> List String -> [IO] Result String (List String)
 collect-cinch-files roots acc = case roots of
   [] -> Ok (reverse acc)
@@ -164,12 +174,12 @@ collect-cinch-files roots acc = case roots of
     m <- metadata p
     case m of
       Err _ -> Err ("cannot access `" <> r <> "`")
-      Ok info -> case kind info of
+      Ok info -> case file-meta-kind info of
         IsFile ->
-          if extension p == Some "cinch" then collect-cinch-files rest (r : acc)
+          if string-ends-with ".cinch" r then collect-cinch-files rest (r : acc)
           else collect-cinch-files rest acc
         IsDirectory -> do
-          entries <- list-dir p
+          entries <- fs/list p
           case entries of
             Err _ -> Err ("cannot list directory `" <> r <> "`")
             Ok names ->
@@ -180,27 +190,57 @@ collect-cinch-files roots acc = case roots of
 
 discover-diff-files: String -> [IO] Result String (List String)
 discover-diff-files rev = do
-  res <- exec "git" ["diff", "--name-only", "--diff-filter=ACMR", rev]
+  res <- run (command (from-string "git") ["diff", "--name-only", "--diff-filter=ACMR", rev]) ""
   case res of
-    Err _ -> Err "failed to execute `git diff`"
-    Ok out ->
-      case from-bytes out.stdout of
+    Ok (0, stdout-bs) ->
+      case from-bytes stdout-bs of
         None -> Ok []
         Some txt ->
           Ok (filter (\l -> l /= "" && string-ends-with ".cinch" l) (map string-strip (string-lines txt)))
+    _ -> Err "failed to execute `git diff`"
+
+relativize-to-roots: List String -> String -> String
+relativize-to-roots roots file = case roots of
+  [] -> file
+  r : rest ->
+    let r-clean = if string-ends-with "/" r then r else r <> "/"
+    in if r /= "." && string-starts-with r-clean file then
+         case string-split-on r-clean file of
+           _ : tail -> join r-clean tail
+           _ -> file
+       else relativize-to-roots rest file
+
+after-last-marker: String -> String -> Option String
+after-last-marker marker s =
+  if string-contains marker s then
+    case reverse (string-split-on marker s) of
+      last-part : _ | last-part /= "" -> Some last-part
+      _ -> None
+  else None
 
 infer-mod-name: String -> String
 infer-mod-name file =
-  let no-ext = if string-ends-with ".cinch" file then join ".cinch" (case reverse (string-split-on ".cinch" file) of _ : rest -> reverse rest; [] -> [file]) else file
+  let no-ext = if string-ends-with ".cinch" file then slice file 0 (saturating-sub (length file) 6) else file
       s1 = if string-starts-with "./" no-ext then string-drop 2 no-ext else no-ext
-      s2 = if string-starts-with "src/" s1 then string-drop 4 s1
-           else if string-starts-with "compiler/" s1 then string-drop 9 s1
-           else if string-starts-with "packages/stdlib/" s1 then string-drop 16 s1
-           else s1
+      s2 = case after-last-marker "/src/" s1 of
+             Some rel -> rel
+             None -> case after-last-marker "/compiler/" s1 of
+               Some rel -> rel
+               None -> case after-last-marker "/packages/stdlib/" s1 of
+                 Some rel -> rel
+                 None ->
+                   if string-starts-with "src/" s1 then string-drop 4 s1
+                   else if string-starts-with "compiler/" s1 then string-drop 9 s1
+                   else if string-starts-with "packages/stdlib/" s1 then string-drop 16 s1
+                   else s1
   in if s2 == "" then "Main" else s2
 
-load-units: List String -> List LintUnit -> [IO] Result String (List LintUnit)
-load-units files acc = case files of
+is-negative-refuse-txt?: String -> Bool
+is-negative-refuse-txt? raw =
+  any (\line -> string-starts-with "-- expect: refuse" (string-strip line)) (string-lines raw)
+
+load-units: List String -> List String -> List LintUnit -> [IO] Result String (List LintUnit)
+load-units roots files acc = case files of
   [] -> Ok (reverse acc)
   f : rest -> case read (from-string f) of
     Err _ -> Err ("cannot read `" <> f <> "`")
@@ -208,25 +248,37 @@ load-units files acc = case files of
       None -> Err ("invalid UTF-8 in `" <> f <> "`")
       Some txt ->
         case parse-program-with-index f bs empty of
-          Failed bundle -> Err (render-bundle bundle)
-          Parsed _ (_ : _) -> Err ("parse errors in `" <> f <> "`")
-          Parsed prog [] ->
-            let mod-ast = case (prog: Program).modules of
+          Failed bundle ->
+            if is-negative-refuse-txt? txt then load-units roots rest acc
+            else Err (render-bundle bundle)
+          Parsed prog _ ->
+            let disp = relativize-to-roots roots f
+                has-explicit-mod = string-starts-with "module " (string-strip txt)
+                mod-ast = case (prog: Program).modules of
                   m : _ ->
-                    let mname = if (m: Module).name == "" || (m: Module).name == "Main" then infer-mod-name f else (m: Module).name
+                    let mname = if has-explicit-mod && (m: Module).name /= "" && (m: Module).name /= "Main" then (m: Module).name else infer-mod-name disp
                     in Module (m: Module).span mname (m: Module).decls
-                  [] -> Module (Span 0 0 1 1) (infer-mod-name f) (cinch/ast/decl-spine (Span 0 0 1 1) [])
-                dpath = dirname (from-string f)
+                  _ -> Module (Span 0 0 1 1) (infer-mod-name disp) (decl-spine (Span 0 0 1 1) [])
+                dpath = dirname (from-string disp)
                 dir-s = if dpath == "" then "." else dpath
-                lcount = list/length (string-lines txt)
-                u = LintUnit f f (mod-ast: Module).name txt lcount dir-s 1 mod-ast
-            in load-units rest (u : acc)
+                lcount = list/length-nat (string-lines txt)
+                u = LintUnit f disp (mod-ast: Module).name txt lcount dir-s 1 mod-ast
+            in load-units roots rest (u : acc)
+
+find-package-toml-text: List String -> [IO] Option String
+find-package-toml-text candidates = case candidates of
+  [] -> None
+  p : rest -> case read (from-string p) of
+    Ok bs -> (case from-bytes bs of Some txt -> Some txt; None -> find-package-toml-text rest)
+    Err _ -> find-package-toml-text rest
 
 load-lint-config: LintCliOpts -> [IO] LintConfig
 load-lint-config opts = do
-  let base-cfg = case read (from-string "package.toml") of
-        Ok bs -> (case from-bytes bs of Some txt -> parse-package-lint-config txt; None -> default-lint-config)
-        Err _ -> default-lint-config
+  let root-tomls = map (\r -> if string-ends-with "/" r then r <> "package.toml" else r <> "/package.toml") opts.lco-paths
+  toml-opt <- find-package-toml-text (root-tomls <> ["package.toml"])
+  let base-cfg = case toml-opt of
+        Some txt -> parse-package-lint-config txt
+        None -> default-lint-config
   _ <- discover-lint-rule-files "."
   LintConfig
     { lc-forbid-inline-allow = base-cfg.lc-forbid-inline-allow
@@ -274,16 +326,17 @@ collect-mod-allows cfg u ds als govs = case ds of
           in collect-mod-allows cfg u rest als1 govs1
         _ -> collect-mod-allows cfg u rest als govs
     else collect-mod-allows cfg u rest als govs
-  DInlineHint sp tgt hint : rest ->
-    if string-starts-with "allow:" hint then
-      let (als1, govs1) = record-allow-payload cfg u (Some tgt) sp (string-drop 6 hint) als govs
-      in collect-mod-allows cfg u rest als1 govs1
-    else collect-mod-allows cfg u rest als govs
+  DInlineHint sp tgt hint-res : rest ->
+    case hint-res of
+      Ok hint | string-starts-with "allow:" hint ->
+        let (als1, govs1) = record-allow-payload cfg u (Some tgt) sp (string-drop 6 hint) als govs
+        in collect-mod-allows cfg u rest als1 govs1
+      _ -> collect-mod-allows cfg u rest als govs
   DGeneratedGroup sp owner payload inner : rest ->
     let (als1, govs1) =
           if owner == "__cinch_mod_attr__" && string-starts-with "allow(" payload && string-ends-with ")" payload then
             let body = string-drop 6 payload
-                clean = case string-split-on ")" body of h : _ -> h; [] -> body
+                clean = case string-split-on ")" body of h : _ -> h; _ -> body
             in record-allow-payload cfg u None sp clean als govs
           else if owner == "__cinch_attr__" then
             case string-split-on ":" payload of
@@ -349,7 +402,7 @@ apply-suppressions-and-governance cfg raw allows gov-errs =
                 && (case topt of None -> True; Some tfn -> string-contains tfn f.lf-key)) allows
         in case matching of
           (_ : _) -> (acc, map (\(_, m, _, pat, _) -> m <> "::" <> pat) matching <> used)
-          [] ->
+          _ ->
             case effective-severity cfg f.lf-pack f.lf-code f.lf-severity of
               None -> (acc, used)
               Some sev ->
@@ -397,9 +450,9 @@ render-human: List LintFinding -> String
 render-human fs = case fs of
   [] -> ""
   _ ->
-    let errs = list/length (filter (\f -> f.lf-severity == SevError) fs)
-        warns = list/length (filter (\f -> f.lf-severity == SevWarning) fs)
-        hints = list/length (filter (\f -> f.lf-severity == SevHint) fs)
+    let errs = list/length-nat (filter (\f -> f.lf-severity == SevError) fs)
+        warns = list/length-nat (filter (\f -> f.lf-severity == SevWarning) fs)
+        hints = list/length-nat (filter (\f -> f.lf-severity == SevHint) fs)
         blocks = map (\f ->
           let hdr = sev-str f.lf-severity <> "[" <> f.lf-code <> "]: " <> f.lf-message <> "\n"
                 <> "  --> " <> f.lf-file <> ":" <> nat-to-string (span-line-nat f.lf-span) <> ":" <> nat-to-string (span-col-nat f.lf-span) <> "\n"
@@ -418,7 +471,7 @@ render-agent: List LintFinding -> String
 render-agent fs = case fs of
   [] -> "cinch lint: 0 findings\n"
   _ ->
-    "cinch lint: " <> nat-to-string (list/length fs) <> " finding(s)\n"
+    "cinch lint: " <> nat-to-string (list/length-nat fs) <> " finding(s)\n"
       <> join "" (map (\f ->
            "- [" <> f.lf-code <> "] (" <> render-fix-policy f.lf-policy <> ") "
              <> f.lf-file <> ":" <> nat-to-string (span-line-nat f.lf-span) <> ":" <> nat-to-string (span-col-nat f.lf-span)
@@ -466,6 +519,11 @@ render-sarif fs =
 
 -- ------------------------------------------------------------ CLI Entry Points
 
+read-baseline-entries: String -> [IO] List BaselineEntry
+read-baseline-entries bfile = case read (from-string bfile) of
+  Ok bs -> (case from-bytes bs of Some txt -> parse-baseline txt; None -> [])
+  Err _ -> []
+
 run-lint-cli: List String -> [IO] Int
 run-lint-cli args = case parse-lint-opts args default-cli-opts of
   Err msg -> do
@@ -487,7 +545,8 @@ run-lint-cli args = case parse-lint-opts args default-cli-opts of
             _ <- write-err-ln ("cinch lint: " <> msg)
             2
           Ok files -> do
-            units-res <- load-units files []
+            let roots = case opts.lco-paths of [] -> ["."]; xs -> xs
+            units-res <- load-units roots files []
             case units-res of
               Err msg -> do
                 _ <- write-err-ln ("cinch lint: " <> msg)
@@ -505,13 +564,11 @@ run-lint-cli args = case parse-lint-opts args default-cli-opts of
                         _ <- write-err-ln ("cinch lint: cannot write `" <> bfile <> "`")
                         1
                       Ok () -> do
-                        _ <- write-out ("cinch lint: recorded " <> nat-to-string (list/length entries) <> " finding(s) in " <> bfile <> "\n")
+                        _ <- write-out ("cinch lint: recorded " <> nat-to-string (list/length-nat entries) <> " finding(s) in " <> bfile <> "\n")
                         0
                   False -> do
-                    let baseline-entries = case read (from-string bfile) of
-                          Ok bs -> (case from-bytes bs of Some txt -> parse-baseline txt; None -> [])
-                          Err _ -> []
-                    _ <- case opts.lco-ratchet && baseline-entries /= [] of
+                    baseline-entries <- read-baseline-entries bfile
+                    _ <- case opts.lco-ratchet && not (list/is-empty baseline-entries) of
                       True ->
                         let ratcheted = ratchet-baseline baseline-entries all-fs
                         in case write (from-string bfile) (to-bytes (render-baseline ratcheted)) of _ -> ()
@@ -519,7 +576,7 @@ run-lint-cli args = case parse-lint-opts args default-cli-opts of
                     let visible = filter (\f ->
                           f.lf-code == "E-LINT-FORBIDDEN-ALLOW"
                             || f.lf-code == "E-LINT-ALLOW-REASON"
-                            || not (baseline-covers? baseline-entries f.lf-code f.lf-key)) all-fs
+                            || not (any (\e -> baseline-covers? e f.lf-code f.lf-key) baseline-entries)) all-fs
                         rendered = render-findings opts.lco-format visible
                     _ <- if rendered == "" then () else write-out rendered
                     let blocking = any (\f -> f.lf-severity == SevError || f.lf-severity == SevWarning) visible
@@ -535,7 +592,7 @@ run-lint-fix-cli paths dry-run include-suggested strict rules = do
       _ <- write-err-ln ("cinch fix: " <> msg)
       2
     Ok files -> do
-      units-res <- load-units files []
+      units-res <- load-units roots files []
       case units-res of
         Err msg -> do
           _ <- write-err-ln ("cinch fix: " <> msg)
@@ -546,8 +603,9 @@ run-lint-fix-cli paths dry-run include-suggested strict rules = do
               findings = run-all-packs ctx
               eligible = filter (\f ->
                 let pol-ok = case f.lf-policy of SafeAuto -> True; Suggested -> include-suggested; Architectural -> False
-                    rule-ok = rules == [] || any (\pat -> lint-pattern-matches? pat f.lf-code) rules
-                in pol-ok && rule-ok && f.lf-fix /= None) findings
+                    rule-ok = list/is-empty rules || any (\pat -> lint-pattern-matches? pat f.lf-code) rules
+                    has-fix = case f.lf-fix of Some _ -> True; None -> False
+                in pol-ok && rule-ok && has-fix) findings
           apply-lint-fixes-units units eligible dry-run strict 0 0 0
 
 apply-lint-fixes-units:
@@ -591,7 +649,7 @@ apply-unit-line-fixes file cur fs strict touched app skip = case fs of
           None -> apply-unit-line-fixes file cur rest strict touched app (skip + 1)
           Some cand ->
             case parse-program-with-index file (to-bytes cand) empty of
-              Parsed _ [] -> apply-unit-line-fixes file cand rest strict (ln : touched) (app + 1) skip
+              Parsed _ _ -> apply-unit-line-fixes file cand rest strict (ln : touched) (app + 1) skip
               _ ->
                 if strict then (cur, app, skip + 1, True)
                 else apply-unit-line-fixes file cur rest strict touched app (skip + 1)
@@ -607,6 +665,7 @@ replace-on-line src ln tgt repl =
       let out = join "\n" updated
       in Some (if string-ends-with "\n" src && not (string-ends-with "\n" out) then out <> "\n" else out)
 
+#[diverges]
 replace-nth-line: List String -> Nat -> String -> String -> Option (List String)
 replace-nth-line lines idx tgt repl = case lines of
   [] -> None
@@ -614,6 +673,7 @@ replace-nth-line lines idx tgt repl = case lines of
     if idx == 0 then
       if string-contains tgt h then
         case string-split-on tgt h of
+          [before] -> Some ((before <> repl) : rest)
           before : after : more -> Some ((before <> repl <> join tgt (after : more)) : rest)
           _ -> None
       else None

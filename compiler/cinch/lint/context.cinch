@@ -4,7 +4,7 @@
 import algebra/semigroup ((<>))
 import cinch/ast (
   DClass, DData, DExport, DForeign, DFun, DGeneratedGroup, DImport, DInlineHint,
-  DInstance, DMeta, DModuleProfile, DOpenData, DRecord, DSig, Decl, EAlt, EApp,
+  DInstance, DMeta, DModuleProfile, DOpenData, DRecord, DSig, DTestAttr, Decl, EAlt, EApp,
   EArg, EBin, EBind, EBinding, ECase, ECon, EDo, EDoLet, EIf, ELam, ELet, ELetRec,
   ELetScope, EList, ELitFloat, ELitInt, ELitStr, ELitSym, ELocalGroup, ELocalMemo,
   ELocalStrict, ENeg, EProject, ERecord, ERecordField, ERecordInit, ERecordSpread,
@@ -22,7 +22,8 @@ import data/list as list
 import data/list (List, any, elem, filter, foldl, map, reverse)
 import data/nat (saturating-sub)
 import data/option (Option, None, Some)
-import text/lex (col, line)
+import data/result (Ok, Err)
+import text/lex (span-col, span-line)
 import text/lex/token (Span)
 import text/scan (
   join, string-contains, string-drop, string-ends-with, string-lines,
@@ -98,10 +99,10 @@ data LintContext = {
 }
 
 span-line-nat: Span -> Nat
-span-line-nat sp = u64-to-nat-clamped (line sp)
+span-line-nat sp = u64-to-nat-clamped (span-line sp)
 
 span-col-nat: Span -> Nat
-span-col-nat sp = u64-to-nat-clamped (col sp)
+span-col-nat sp = u64-to-nat-clamped (span-col sp)
 
 last-seg: String -> String
 last-seg s = last-seg-loop (string-split-on "/" s) s
@@ -155,13 +156,14 @@ index-all-units units recs fowners sums cmap fns fmap fshort = case units of
 collect-exported-names: List Decl -> Option (List String)
 collect-exported-names ds = collect-exports-loop ds False []
 
+#[diverges]
 collect-exports-loop: List Decl -> Bool -> List String -> Option (List String)
 collect-exports-loop ds seen acc = case ds of
   [] -> if seen then Some (reverse acc) else None
   DExport _ _ items : rest ->
     let more = foldl (\a it -> case it of
-          ExportName _ segs -> (case reverse segs of h : _ -> h : a; [] -> a)
-          ExportFull _ segs -> (case reverse segs of h : _ -> h : a; [] -> a)
+          ExportName _ segs -> (case reverse segs of h : _ -> h : a; _ -> a)
+          ExportFull _ segs -> (case reverse segs of h : _ -> h : a; _ -> a)
           ExportModule _ _ -> a) acc items
     in collect-exports-loop rest True more
   DGeneratedGroup _ _ _ inner : rest ->
@@ -180,8 +182,12 @@ collect-mod-sigs ds acc = case ds of
 collect-mod-decl-attrs: List Decl -> HashMap String (List String) -> HashMap String (List String)
 collect-mod-decl-attrs ds acc = case ds of
   [] -> acc
-  DInlineHint _ tgt hint : rest ->
+  DTestAttr _ tgt _ : rest ->
     let prev = case hash-map/lookup tgt acc of Some xs -> xs; None -> []
+    in collect-mod-decl-attrs rest (hash-map/insert tgt ("test" : prev) acc)
+  DInlineHint _ tgt hint-res : rest ->
+    let prev = case hash-map/lookup tgt acc of Some xs -> xs; None -> []
+        hint = case hint-res of Ok s -> s; Err e -> e
     in collect-mod-decl-attrs rest (hash-map/insert tgt (hint : prev) acc)
   DGeneratedGroup _ owner payload inner : rest ->
     let acc1 =
@@ -268,7 +274,7 @@ collect-mod-fns u ds exp-opt sigs attrs-map in-inst fns fmap fshort = case ds of
         (calls, max-ln) = foldl (\(cs, mx) (_, body) ->
           collect-expr-calls body cs mx) ([], span-line-nat sp) clauses
         ln-span = saturating-sub max-ln (span-line-nat sp) + 1
-        clause-arity = case clauses of (ps, _) : _ -> list/length ps; [] -> 0
+        clause-arity = case clauses of (ps, _) : _ -> list/length-nat ps; _ -> 0
         passthrough = case clauses of [(ps, body)] -> detect-passthrough ps body; _ -> None
         fattrs = case hash-map/lookup fname attrs-map of Some xs -> xs; None -> []
         (sig-arity, effs, has-lin, has-flt, bool-ps, str-err) =
@@ -284,13 +290,13 @@ collect-mod-fns u ds exp-opt sigs attrs-map in-inst fns fmap fshort = case ds of
 
 detect-passthrough: List Pat -> Expr -> Option String
 detect-passthrough ps body =
-  if ps == [] then None
+  if list/is-empty ps then None
   else case all-var-pats ps [] of
     None -> None
     Some pnames ->
       let (head-opt, args) = unwind-app body []
       in case head-opt of
-        Some target | list/length args == list/length pnames && args-match-vars args pnames ->
+        Some target | list/length-nat args == list/length-nat pnames && args-match-vars args pnames ->
           Some target
         _ -> None
 
@@ -355,7 +361,7 @@ type-is-result-string? ty = case ty of
   TApp _ (TName _ n) args | last-seg n == "Result" ->
     (case type-args-of args of
       err-ty : _ -> type-is-named? err-ty "String"
-      [] -> False)
+      _ -> False)
   _ -> False
 
 #[diverges]
@@ -530,7 +536,7 @@ all-pure-spine? sp = list/all is-syntactically-pure? (exprs-of sp)
 render-atomic-expr: Expr -> Option String
 render-atomic-expr expr = case expr of
   EVar _ n -> Some n
-  ECon _ n args | exprs-of args == [] -> Some n
+  ECon _ n args | list/is-empty (exprs-of args) -> Some n
   ELitInt _ n -> Some n
   ELitStr _ s | not (string-contains "\"" s) && not (string-contains "\n" s) -> Some ("\"" <> s <> "\"")
   ELitSym _ s -> Some ("'" <> s)

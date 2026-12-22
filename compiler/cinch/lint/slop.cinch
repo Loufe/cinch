@@ -22,6 +22,7 @@ import data/hash-map (HashMap)
 import data/list as list
 import data/list (List, any, elem, filter, foldl, map, reverse)
 import data/option (Option, None, Some)
+import data/string (unpack)
 import text/lex/token (Span)
 import text/scan (
   join, string-contains, string-ends-with, string-starts-with
@@ -91,7 +92,7 @@ check-impure-kernel ctx u ds =
 -- 6. `slop/unwired-machine`: `machine` spec whose actions never reach a sibling kernel/runtime module.
 check-unwired-machines: LintContext -> LintUnit -> List Decl -> List LintFinding
 check-unwired-machines ctx u ds =
-  if list/length ctx.lctx-units < 2 then []
+  if list/length-nat ctx.lctx-units < 2 then []
   else list/filter-map (\d -> case d of
     DMachine sp mname (MkMachineSyntax _ _ actions _ _ _ _ _) | actions /= [] ->
       let wired = any (\act ->
@@ -224,9 +225,9 @@ check-decls-slop-loop ctx u is-test-cli ds acc do-acc = case ds of
                 (reverse (check-case-slop ctx u fname (alts-of alts-sp) csp) <> fa2, da2)
               EDo dsp stmts-sp ->
                 let stmts = exprs-of stmts-sp
-                in if list/length stmts >= 3 then
+                in if list/length-nat stmts >= 3 then
                      let sig = summarize-do-stmts stmts
-                     in if list/length (data/string/unpack sig) >= 18 then (fa2, (sig, fname, dsp) : da2) else (fa2, da2)
+                     in if list/length-nat (unpack sig) >= 18 then (fa2, (sig, fname, dsp) : da2) else (fa2, da2)
                    else (fa2, da2)
               EApp asp (EVar _ hname) _ | not is-test-cli ->
                 let short = last-seg hname
@@ -279,9 +280,9 @@ check-case-slop ctx u fname alts sp =
           case matched-ctors of
             first-c : _ ->
               case hash-map/lookup first-c ctx.lctx-ctor-to-adt of
-                Some adt | not adt.sai-is-open && list/length adt.sai-ctors >= 3 && list/length adt.sai-ctors <= 8 ->
+                Some adt | not adt.sai-is-open && list/length-nat adt.sai-ctors >= 3 && list/length-nat adt.sai-ctors <= 8 ->
                   let missing = filter (\c -> not (elem c matched-ctors)) adt.sai-ctors
-                  in if missing /= [] && list/length missing <= 3 then
+                  in if missing /= [] && list/length-nat missing <= 3 then
                        [LintFinding
                          { lf-code = "slop/catchall-closed-adt"
                          , lf-pack = "slop"
@@ -302,10 +303,11 @@ check-case-slop ctx u fname alts sp =
         else []
   in swallow-fs <> catchall-fs
 
+#[diverges]
 is-sentinel-default?: Expr -> Bool
 is-sentinel-default? e = case e of
   ELitStr _ "" -> True
-  EList _ xs -> exprs-of xs == []
+  EList _ xs -> list/is-empty (exprs-of xs)
   EUnit _ -> True
   EApp _ (EVar _ h) inner -> (last-seg h == "Ok" || last-seg h == "pure") && is-sentinel-default? inner
   ECon _ h args -> (last-seg h == "Ok") && (case exprs-of args of [inner] -> is-sentinel-default? inner; _ -> False)
@@ -314,12 +316,12 @@ is-sentinel-default? e = case e of
 check-reinvented-stdlib: LintUnit -> String -> List Pat -> Expr -> Span -> List LintFinding
 check-reinvented-stdlib u fname ps body sp =
   if string-starts-with "data/" u.lu-module || string-contains "packages/stdlib/" u.lu-display-file then []
-  else if list/length ps == 2 then
+  else if list/length-nat ps == 2 then
     case body of
       ECase _ _ alts-sp ->
         case alts-of alts-sp of
           [(PCon _ c1 a1, EVar _ rv), (PCon _ c2 a2, _)]
-            | last-seg c1 == "Some" && last-seg c2 == "None" && pats-of a2 == []
+            | last-seg c1 == "Some" && last-seg c2 == "None" && list/is-empty (pats-of a2)
               && (case pats-of a1 of [PVar _ pv] -> pv == rv; _ -> False) ->
               [LintFinding
                 { lf-code = "slop/reinvented-stdlib"
@@ -345,6 +347,7 @@ summarize-do-stmts stmts =
     let (calls, _) = collect-expr-calls st [] 0
     in join "+" calls) stmts)
 
+#[diverges]
 emit-dup-do-findings: LintUnit -> List (String, String, Span) -> List String -> List LintFinding
 emit-dup-do-findings u items seen = case items of
   [] -> []
@@ -382,7 +385,7 @@ check-structural-clones ctx =
 collect-unit-shapes: LintUnit -> List Decl -> List (String, String, String, String, Span) -> List (String, String, String, String, Span)
 collect-unit-shapes u ds acc = case ds of
   [] -> reverse acc
-  DFun sp fname [(ps, body)] : rest | ps /= [] ->
+  DFun sp fname [(ps, body)] : rest | not (list/is-empty ps) ->
     let (env, _) = bind-pats-alpha ps [] 1
         (fp, nodes) = alpha-expr body env 0
     in if nodes >= 8 then
@@ -427,6 +430,7 @@ alpha-expr e env n =
       in ("P(" <> sx <> "." <> fld <> ")", n2)
     _ -> ("O", n1)
 
+#[diverges]
 emit-clone-groups: List (String, String, String, String, Span) -> List String -> List LintFinding
 emit-clone-groups items seen = case items of
   [] -> []

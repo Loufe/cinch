@@ -58,11 +58,12 @@ has-module-scc-attr? ds = case ds of
     string-contains "module-scc" prof || has-module-scc-attr? rest
   _ : rest -> has-module-scc-attr? rest
 
+#[diverges]
 collect-mod-imports: List Decl -> List (Span, String, List String, Option String, List Expr)
 collect-mod-imports ds = case ds of
   [] -> []
-  DImport sp path items alias _ _ args : rest ->
-    (sp, path, items, alias, args) : collect-mod-imports rest
+  DImport sp path _ alias members _ args : rest ->
+    (sp, path, map (\(m, _) -> m) members, alias, args) : collect-mod-imports rest
   DGeneratedGroup _ _ _ inner : rest ->
     collect-mod-imports (decls-of inner <> rest)
   _ : rest -> collect-mod-imports rest
@@ -77,7 +78,7 @@ check-sibling-cycles ctx =
              let imps = collect-mod-imports ds
                  edges = list/filter-map (\(_, tgt, items, _, _) ->
                    if tgt /= u.lu-module && elem tgt ctx.lctx-pkg-modules then
-                     let w = case items of [] -> 1; _ -> list/length items
+                     let w = case items of [] -> 1; _ -> list/length-nat items
                      in Some (tgt, w)
                    else None) imps
              in hash-map/insert u.lu-module edges acc) hash-map/empty ctx.lctx-units
@@ -132,7 +133,7 @@ lookup-edge-weight from-m to-m adj = case hash-map/lookup from-m adj of
 check-definition-tangles: LintContext -> List LintFinding
 check-definition-tangles ctx =
   let mutuals = list/filter (\fn ->
-        let count = list/length (filter (\raw ->
+        let count = list/length-nat (filter (\raw ->
               any (\tgt ->
                 tgt /= fn.fs-qual && fn-calls-back? tgt fn.fs-qual ctx) (resolve-callees fn.fs-module raw ctx.lctx-fn-map ctx.lctx-fns-by-short)) fn.fs-direct-calls)
         in count > held-in-mind-limit) ctx.lctx-functions
@@ -173,7 +174,7 @@ check-field-leaks ctx =
                    _ -> a
                _ -> a) acc projs) [] ctx.lctx-units
   in list/filter-map (\(key, rqual, fld, file, sp, callers) ->
-       if list/length callers < 2 then None
+       if list/length-nat callers < 2 then None
        else case hash-map/lookup rqual rec-map of
          None -> None
          Some rec ->
@@ -187,7 +188,7 @@ check-field-leaks ctx =
              , lf-module = rec.ri-owner-mod
              , lf-span = sp
              , lf-key = key
-             , lf-message = "internal field `" <> rec.ri-type-name <> "." <> fld <> "` is projected directly across " <> nat-to-string (list/length callers) <> " external modules"
+             , lf-message = "internal field `" <> rec.ri-type-name <> "." <> fld <> "` is projected directly across " <> nat-to-string (list/length-nat callers) <> " external modules"
              , lf-guidance = "export `" <> rec.ri-type-name <> "` abstractly and keep domain representation invariants inside `" <> rec.ri-owner-mod <> "`"
              , lf-picture = Some (PicSpread rec.ri-type-name fld callers [] kept)
              , lf-fix = None
@@ -256,8 +257,8 @@ check-shallow-module ctx u =
        []
      else
        let mod-fns = filter (\fn -> fn.fs-module == m && not fn.fs-instance-method && fn.fs-passthrough == None) ctx.lctx-functions
-           shown = list/length (filter (\fn -> fn.fs-exported) mod-fns)
-           hidden = list/length (filter (\fn -> not fn.fs-exported) mod-fns)
+           shown = list/length-nat (filter (\fn -> fn.fs-exported) mod-fns)
+           hidden = list/length-nat (filter (\fn -> not fn.fs-exported) mod-fns)
        in if shown > held-in-mind-limit && hidden <= shown then
             [LintFinding
               { lf-code = "arch/shallow-module"
@@ -281,7 +282,7 @@ check-imports-and-frontiers ctx u =
   let ds = module-decls u.lu-ast
       imps = collect-mod-imports ds
       is-test = string-contains "test" u.lu-module || string-contains "tests/" u.lu-display-file
-      intra-count = list/length (filter (\(_, tgt, _, _, _) -> elem tgt ctx.lctx-pkg-modules) imps)
+      intra-count = list/length-nat (filter (\(_, tgt, _, _, _) -> elem tgt ctx.lctx-pkg-modules) imps)
       imp-findings = list/concat-map (\(sp, tgt, _, alias-opt, args) ->
         let frontier-f =
               if not is-test && string-contains "/internal" tgt then
@@ -352,7 +353,7 @@ check-missing-export-list u =
   in if u.lu-module == "Main" || has-main || string-contains "test" u.lu-module || string-contains "tests/" u.lu-display-file || string-contains "examples/" u.lu-display-file then
        []
      else case collect-exported-names ds of
-       None | ds /= [] ->
+       None | not (list/is-empty ds) ->
          [LintFinding
            { lf-code = "arch/missing-export-list"
            , lf-pack = "arch"

@@ -21,23 +21,23 @@ import cinch/report (render-diagnostic)
 import cinch/report/picture (DecodedDiagNotes, FixPolicy, SafeAuto, Suggested, Architectural, decode-cinch-notes, parse-fix-policy)
 import cinch/resolve (resolve-program-with)
 import data/bool (not)
-import data/bytes (bytes-data, len-i64)
+import data/bytes (len-i64)
 import data/hash-map (empty)
 import data/list as list
 import data/list (List, lookup, map, reverse)
+import data/machine (wrapping-add-i64, wrapping-sub-i64)
 import data/option (Option, None, Some)
 import data/path as path
 import data/path (dirname, from-string, to-string)
 import data/result (Result, Ok, Err)
 import data/string (from-bytes, pack, to-bytes, unpack)
 import effect/fs (read, write)
+import prim/sys as sys
 import text/parse (Parsed, Failed, render-bundle)
 import text/scan (join, string-contains, string-ends-with, string-lines, string-split-on, string-starts-with, string-strip)
 import text/show (nat-to-string)
 
 export FixSummary (..), FixCliOpts (..), parse-fix-cli-opts, run-fix-cli
-
-foreign import ccall "write" c-write-fd: I32 -> I64 -> I64 -> [IO] I64
 
 data FixSummary = {
   fix-applied: Nat,
@@ -64,13 +64,22 @@ data FileEdit = {
   fe-line: Nat,
 }
 
+#[diverges]
+write-fd-loop: I64 -> Bytes -> I64 -> [IO] Unit
+write-fd-loop fd buf i =
+  let len = len-i64 buf in
+  if i >= len then ()
+  else case sys/write fd buf i (wrapping-sub-i64 len i) of
+    Err _ -> ()
+    Ok 0 -> ()
+    Ok n -> write-fd-loop fd buf (wrapping-add-i64 i n)
+
 write-str: String -> [IO] Unit
 write-str s = case ioWrite (to-bytes s) of _ -> ()
 
 write-err: String -> [IO] Int
 write-err msg = do
-  let bs = to-bytes (msg <> "\n")
-  _ <- c-write-fd 2 (bytes-data bs) (len-i64 bs)
+  _ <- write-fd-loop 2 (to-bytes (msg <> "\n")) 0
   1
 
 parse-fix-cli-opts: List String -> Result String FixCliOpts
@@ -79,9 +88,9 @@ parse-fix-cli-opts args =
 
 parse-opts-loop: List String -> FixCliOpts -> Result String FixCliOpts
 parse-opts-loop args st = case args of
-  [] -> case st.fco-paths of
-    [] -> Err "usage: cinch fix [paths...] [--dry-run] [--suggested] [--rule <code|pack>] [--strict]"
-    _ -> Ok (FixCliOpts st.fco-strict st.fco-dry-run st.fco-include-suggested (reverse st.fco-rules) (reverse st.fco-paths))
+  [] ->
+    let ps = case st.fco-paths of [] -> ["."]; xs -> reverse xs
+    in Ok (FixCliOpts st.fco-strict st.fco-dry-run st.fco-include-suggested (reverse st.fco-rules) ps)
   "--strict" : rest ->
     parse-opts-loop rest (FixCliOpts True st.fco-dry-run st.fco-include-suggested st.fco-rules st.fco-paths)
   "--dry-run" : rest ->
@@ -273,9 +282,8 @@ merge-docs-loop docs acc = case docs of
     m : _ -> Ok (Program (m: Module).span (reverse acc))
   (p, text) : rest ->
     case parse-program-with-index p (to-bytes text) empty of
-      Parsed prog [] -> merge-docs-loop rest (reverse (prog: Program).modules <> acc)
+      Parsed prog _ -> merge-docs-loop rest (reverse (prog: Program).modules <> acc)
       Failed bundle -> Err (render-bundle bundle)
-      Parsed _ _ -> Err ("parse errors in `" <> p <> "`")
 
 filter-non-meta: List Decl -> List Decl
 filter-non-meta ds = case ds of

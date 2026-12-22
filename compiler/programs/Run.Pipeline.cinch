@@ -55,13 +55,16 @@ import cinch/cli/hierarchy (CliPreOutcome, CliShowHelp, CliShowVersion, CliBadAr
 import cinch/fmt/cli (run-fmt-cli)
 import cinch/lint/cli (run-lint-cli)
 import cinch/target (TargetProfile, configured-profile, configure-platform, host-profile, profile-of-triple, profile-with-prim-verify, profile-with-jpl, profile-with-proof-cache, profile-with-replay-only, profile-with-deny-todo, valid-prim-verify-mode)
+import data/bytes (len-i64)
 import data/list (reverse)
+import data/machine (wrapping-add-i64, wrapping-sub-i64)
 import data/path (Path, from-string)
 import data/string as string
 import data/string (from-bytes, slice)
 import effect/env as env
 import effect/fs (read, write, metadata)
 import effect/process (command)
+import prim/sys as sys
 import text/args (ArgSpec, FlagSpec, ValueSpec, OptVal, opt-name, opt-value, options, parse)
 import text/parse (Parsed, Failed)
 import text/scan (string-starts-with, string-ends-with, string-drop, string-split-on, string-strip)
@@ -677,6 +680,16 @@ cli-help-text =
 mutate-usage-text: String
 mutate-usage-text = "usage: cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] [--runtime PATH] [--clang PATH] <file.cinch>\n"
 
+#[diverges]
+write-stderr-loop: Bytes -> I64 -> [IO] Unit
+write-stderr-loop buf i =
+  let len = len-i64 buf in
+  if i >= len then ()
+  else case sys/write 2 buf i (wrapping-sub-i64 len i) of
+    Err _ -> ()
+    Ok 0 -> ()
+    Ok n -> write-stderr-loop buf (wrapping-add-i64 i n)
+
 run-words: core/List String -> [IO] Int
 run-words raw-ws = case preprocess-cli-words raw-ws of
   CliShowHelp txt -> do
@@ -685,7 +698,9 @@ run-words raw-ws = case preprocess-cli-words raw-ws of
   CliShowVersion -> do
     _ <- ioWrite (to-bytes cli-version-text)
     0
-  CliBadArgs msg -> bad-args-with msg
+  CliBadArgs msg -> do
+    _ <- write-stderr-loop (to-bytes msg) 0
+    pipeline-bad-args
   CliReady norm-ws -> run-ready-words norm-ws
 
 run-ready-words: core/List String -> [IO] Int
@@ -776,7 +791,7 @@ run-ready-words norm-ws = case norm-ws of
                     "codemod" : more -> run-fix-codemod-cli more
                     _ -> run-fix-cli rest
                   SubFmt rest -> run-fmt-cli rest
-                  SubLint rest -> run-lint-cli rest
+                  SubLint rest -> run-lint-cli (extract-lint-flags flag-words [] <> rest)
                   SubCheckOne rest -> case rest of
                     [source] -> do
                       default-inputs <- resolve-default-base opts.manifest opts.object-config
@@ -784,9 +799,9 @@ run-ready-words norm-ws = case norm-ws of
                       rc <- case default-inputs of
                         (Some m, _) -> compile-manifest-profile-mode-tuned tuning opts.inlining opts.reclaim wanted TypesOnly m source diag-p diag-p diag-p
                         (None, _) -> compile-source-profile-mode-tuned tuning opts.inlining opts.reclaim wanted TypesOnly source diag-p diag-p diag-p
-                      case rc == 0 && has-lint-flags? leading of
+                      case rc == 0 && has-lint-flags? flag-words of
                         True ->
-                          let lint-flags = extract-lint-flags leading []
+                          let lint-flags = extract-lint-flags flag-words []
                           in run-lint-cli (lint-flags <> [source])
                         False -> rc
                     _ -> bad-args-with bad-args-msg

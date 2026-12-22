@@ -9,10 +9,11 @@ import algebra/semigroup ((<>))
 import data/bool as bool
 import data/list as list
 import data/list (List)
-import data/nat (saturating-sub)
+import data/nat (checked-div, saturating-sub)
+import data/option (None, Some)
 import data/string as string
 import text/show (nat-to-string)
-import text/string-builder (Builder, push-str, with-string-builder)
+import text/string-builder (Builder, sb-push-str, with-string-builder)
 
 export FixPolicy (..), DiagPicture (..), DecodedDiagNotes (..)
 export render-fix-policy, parse-fix-policy, render-picture, decode-cinch-notes
@@ -21,6 +22,10 @@ data FixPolicy
   | SafeAuto: FixPolicy
   | Suggested: FixPolicy
   | Architectural: FixPolicy
+
+instance Eq_FixPolicy: Eq FixPolicy
+  (==) a b = render-fix-policy a == render-fix-policy b
+  (/=) a b = render-fix-policy a /= render-fix-policy b
 
 render-fix-policy: FixPolicy -> String
 render-fix-policy p = case p of
@@ -55,7 +60,9 @@ data DiagPicture
 bar-cells: Nat -> Nat -> Nat -> String
 bar-cells value scale width =
   let denom = if scale == 0 then 1 else scale
-      filled-raw = (value * width) / denom
+      filled-raw = case checked-div (value * width) denom of
+        Some q -> q
+        None -> 0
       filled = if filled-raw > width then width else if value > 0 && filled-raw == 0 then 1 else filled-raw
       empty-n = saturating-sub width filled
   in string/repeat filled "█" <> string/repeat empty-n "░"
@@ -74,28 +81,28 @@ render-cycle-edges (cut-a, cut-b) edges sb = case edges of
         tag = if is-cut
               then "  ◀━━ minimum cut (" <> nat-to-string weight <> " ref(s))"
               else " (" <> nat-to-string weight <> " ref(s))"
-        sb1 = push-str sb ("  │   " <> from-m <> "\n")
-        sb2 = push-str sb1 (arrow <> "▼ " <> to-m <> tag <> "\n")
-    in push-str sb2 "  └───┘"
+        sb1 = sb-push-str sb ("  │   " <> from-m <> "\n")
+        sb2 = sb-push-str sb1 (arrow <> "▼ " <> to-m <> tag <> "\n")
+    in sb-push-str sb2 "  └───┘"
   (from-m, to-m, weight) : rest ->
     let is-cut = from-m == cut-a && to-m == cut-b
         tag = if is-cut
               then "  ◀━━ minimum cut (" <> nat-to-string weight <> " ref(s))"
               else " (" <> nat-to-string weight <> " ref(s))"
         stem = if is-cut then "  ┃   ▼" else "  │   ▼"
-        sb1 = push-str sb ("  │   " <> from-m <> tag <> "\n")
-        sb2 = push-str sb1 (stem <> "\n")
+        sb1 = sb-push-str sb ("  │   " <> from-m <> tag <> "\n")
+        sb2 = sb-push-str sb1 (stem <> "\n")
     in render-cycle-edges (cut-a, cut-b) rest sb2
 
 render-spread-callers: String -> List (String, Nat) -> Bool -> Builder %1 -> Builder
 render-spread-callers header callers is-first sb = case callers of
-  [] -> push-str sb ("  " <> header <> " ◀━━ (0 external modules)")
+  [] -> sb-push-str sb ("  " <> header <> " ◀━━ (0 external modules)")
   [(m, cnt)] ->
     if is-first then
-      push-str sb ("  " <> header <> " ◀━━ " <> nat-to-string cnt <> "× " <> m)
+      sb-push-str sb ("  " <> header <> " ◀━━ " <> nat-to-string cnt <> "× " <> m)
     else
       let pad = string/repeat (string/length header) " "
-      in push-str sb ("  " <> pad <> "   ┗━ " <> nat-to-string cnt <> "× " <> m)
+      in sb-push-str sb ("  " <> pad <> "   ┗━ " <> nat-to-string cnt <> "× " <> m)
   (m, cnt) : rest ->
     let line-s =
           if is-first then
@@ -103,7 +110,7 @@ render-spread-callers header callers is-first sb = case callers of
           else
             let pad = string/repeat (string/length header) " "
             in "  " <> pad <> "   ┣━ " <> nat-to-string cnt <> "× " <> m <> "\n"
-    in render-spread-callers header rest False (push-str sb line-s)
+    in render-spread-callers header rest False (sb-push-str sb line-s)
 
 join-commas: List String -> String
 join-commas xs = case xs of
@@ -116,10 +123,10 @@ render-call-children kids sb = case kids of
   [] -> sb
   [(callee, cnt, note)] ->
     let sfx = if note == "" then "" else " (" <> note <> ")"
-    in push-str sb ("    └─▶ " <> nat-to-string cnt <> "× " <> callee <> sfx)
+    in sb-push-str sb ("    └─▶ " <> nat-to-string cnt <> "× " <> callee <> sfx)
   (callee, cnt, note) : rest ->
     let sfx = if note == "" then "" else " (" <> note <> ")"
-        sb1 = push-str sb ("    ├─▶ " <> nat-to-string cnt <> "× " <> callee <> sfx <> "\n")
+        sb1 = sb-push-str sb ("    ├─▶ " <> nat-to-string cnt <> "× " <> callee <> sfx <> "\n")
     in render-call-children rest sb1
 
 render-picture: DiagPicture -> String
@@ -128,32 +135,32 @@ render-picture pic = with-string-builder 256 (\sb -> case pic of
     case edges of
       [] -> sb
       (first-from, _, _) : _ ->
-        let sb1 = push-str sb ("  ┌─▶ " <> first-from <> "\n")
+        let sb1 = sb-push-str sb ("  ┌─▶ " <> first-from <> "\n")
         in render-cycle-edges cut edges sb1
   PicSpread owner field callers siblings kept ->
     let hdr = owner <> "." <> field
         sb1 = render-spread-callers hdr callers True sb
         sb2 = case siblings of
           [] -> sb1
-          _ -> push-str sb1 ("\n  also leaked: " <> join-commas siblings)
+          _ -> sb-push-str sb1 ("\n  also leaked: " <> join-commas siblings)
         sb3 = case kept of
           [] -> sb2
-          _ -> push-str sb2 ("\n  kept private: " <> join-commas kept)
+          _ -> sb-push-str sb2 ("\n  kept private: " <> join-commas kept)
     in sb3
   PicDepthBars shown hidden threshold ->
     let top = if shown > hidden then (if shown > threshold then shown else threshold) else (if hidden > threshold then hidden else threshold)
         shown-bar = bar-cells shown top 20
         hidden-bar = bar-cells hidden top 20
         verdict = if shown > threshold && hidden <= shown then "  ◀━━ shallow interface (> " <> nat-to-string threshold <> " held-in-mind)" else ""
-        sb1 = push-str sb ("  shown   " <> shown-bar <> "  " <> nat-to-string shown <> " exported working fn(s)" <> verdict <> "\n")
-    in push-str sb1 ("  hidden  " <> hidden-bar <> "  " <> nat-to-string hidden <> " internal working fn(s)")
+        sb1 = sb-push-str sb ("  shown   " <> shown-bar <> "  " <> nat-to-string shown <> " exported working fn(s)" <> verdict <> "\n")
+    in sb-push-str sb1 ("  hidden  " <> hidden-bar <> "  " <> nat-to-string hidden <> " internal working fn(s)")
   PicBar label actual limit unit ->
     let scale = if actual > limit then actual else limit
         bar = bar-cells actual scale 20
         sfx = if unit == "" then "" else " " <> unit
-    in push-str sb ("  " <> pad-right 10 label <> " " <> bar <> "  " <> nat-to-string actual <> " / " <> nat-to-string limit <> sfx)
+    in sb-push-str sb ("  " <> pad-right 10 label <> " " <> bar <> "  " <> nat-to-string actual <> " / " <> nat-to-string limit <> sfx)
   PicCallTree root kids ->
-    let sb1 = push-str sb ("  " <> root <> "\n")
+    let sb1 = sb-push-str sb ("  " <> root <> "\n")
     in render-call-children kids sb1)
 
 data DecodedDiagNotes = {
