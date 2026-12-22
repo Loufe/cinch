@@ -1,55 +1,70 @@
-
-import data/hash-map as hash-map
-import text/lex as lex
-import data/char as char
-import data/string as string
-import cinch/ast as ast
-import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
+import algebra/semigroup
+import category/foldable (foldr)
 import cinch/ast
-import cinch/parse/witness (witness-source)
+import cinch/ast as ast
 import cinch/document (JStr)
+import cinch/nominal (definition-member)
+import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size)
+import cinch/parse/boundary (scan-quoted, skip-block-comment, skip-line-comment)
+import cinch/parse/decl (DeriveExpandState, JsonDeriveOptions, parse-block, parse-json-attr-bool)
+import cinch/parse/decl (parse-json-attr-casing, submodule-marker-owner, unquote-json-attr-str)
+import cinch/parse/expr (parse-expr, parse-record-expr-fields)
+import cinch/parse/island (
+  IslandChunk, IslandHole, IslandText, SyntaxIslandRow, extract-module-syntax-islands,
+  extract-program-syntax-islands, mask-island-source
+)
+import cinch/parse/pragma (
+  derive-marker-owner, json-marker-owner, parse-csv-nonempty, parse-fields-with-evidence
+)
+import cinch/parse/shapes (derive-lib)
+import cinch/parse/shapes (lower-shapes)
+import cinch/parse/token (
+  Fix, attach-module-hotpatch-name, is-boundary-tok, recover-decl, take-region
+)
+import cinch/parse/token (hotpatch-attribute, indexed-module-scope-fixes, is-word-t)
+import cinch/parse/token (module-fix-errors, profile-attribute, scan-fixities-table, slice-src)
+import cinch/parse/token-soa (
+  TokenTable, module-eof, module-tokens, split-top-level-module-ranges-soa, token-table-from-list
+)
+import cinch/parse/token-soa (TokenSlice, declaration-end, token-at, tokens-before, tslice-all)
+import cinch/parse/type (PBad, POk, Ps, is-punct-t)
+import cinch/parse/type (parse-path)
+import cinch/parse/type (sp-of)
+import cinch/parse/witness (witness-source)
 import cinch/report
-import text/lex (span-start, span-col, TVar, TWord, TPunct, TAttr, TInnerAttr, TEOF, LToken, lt-token, Tokens, Fail, error-message, source-slice)
-import text/lex/token (Span)
-import text/parse (ErrorBundle, Outcome, Parsed, Failed, Bundle, EFail)
-import text/scan (string-index-of, string-take, string-drop, string-strip, string-split-on, string-starts-with, string-ends-with)
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import data/array as array
 import data/bool
 import data/bytes
 import data/char hiding (code)
+import data/char as char
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
 import data/list hiding (foldr)
 import data/machine (bit-and-u64, bit-or-u64, checked-u64-to-i64, eq-u64, wrapping-add-u64)
 import data/nat
-import data/option (Option, None, Some)
-import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, sb-finish, slice)
-import text/show (nat-to-string, char-string)
-import algebra/semigroup
-import data/hash-map (HashMap)
-import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size)
-import cinch/parse/type (PBad, POk, Ps, is-punct-t)
-import cinch/parse/type (parse-path)
-import cinch/parse/type (sp-of)
-import category/foldable (foldr)
-import cinch/parse/token-soa (TokenSlice, tslice-all, token-at, tokens-before, declaration-end)
-import cinch/parse/boundary (skip-line-comment, skip-block-comment, scan-quoted)
-import cinch/parse/token-soa (TokenTable, token-table-from-list, module-eof, module-tokens, split-top-level-module-ranges-soa)
-import cinch/parse/token (Fix, attach-module-hotpatch-name, recover-decl, take-region, is-boundary-tok)
-import cinch/parse/token (hotpatch-attribute, indexed-module-scope-fixes, is-word-t)
-import cinch/parse/token (module-fix-errors, profile-attribute, scan-fixities-table, slice-src)
-import cinch/parse/shapes (lower-shapes)
-import cinch/parse/expr (parse-expr, parse-record-expr-fields)
-import cinch/parse/island (
-  IslandChunk, IslandHole, IslandText, SyntaxIslandRow,
-  extract-module-syntax-islands, extract-program-syntax-islands, mask-island-source
+import data/option (None, Option, Some)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-finish, sb-is-empty, sb-len, sb-new, slice
 )
-import cinch/parse/pragma (derive-marker-owner, json-marker-owner, parse-csv-nonempty, parse-fields-with-evidence)
-import cinch/parse/decl (DeriveExpandState, JsonDeriveOptions, parse-block, parse-json-attr-bool)
-import cinch/nominal (definition-member)
-import cinch/parse/shapes (derive-lib)
-import cinch/parse/decl (parse-json-attr-casing, submodule-marker-owner, unquote-json-attr-str)
+import data/string as string
+import text/lex (
+  Fail, LToken, TAttr, TEOF, TInnerAttr, TPunct, TVar, TWord, Tokens, error-message, lt-token,
+  source-slice, span-col, span-start
+)
+import text/lex as lex
+import text/lex/token (Span)
+import text/parse (Bundle, EFail, ErrorBundle, Failed, Outcome, Parsed)
+import text/scan (
+  string-drop, string-ends-with, string-index-of, string-split-on, string-starts-with, string-strip,
+  string-take
+)
+import text/show (char-string, nat-to-string)
 
 export derive-format-type-text, parse-program, parse-program-with, parse-program-with-index
-export parse-generated-declarations, parse-program-with-index-tuned, parse-stage-declarations, parse-tree-record-fields, parse-tree-term
+export parse-generated-declarations, parse-program-with-index-tuned, parse-stage-declarations,
+  parse-tree-record-fields, parse-tree-term
 export parse-tree-value-fields
 export IslandChunk, IslandHole, IslandText, SyntaxIslandRow
 export extract-module-syntax-islands, extract-program-syntax-islands
@@ -110,20 +125,20 @@ parse-module-ranges tuning src table interfaces fix =
 
 unicode-math-alias: Nat -> Option String
 unicode-math-alias code = case code of
-  8704 -> Some "forall "   -- ∀
-  8707 -> Some "exists "   -- ∃
-  8594 -> Some "->"        -- →
-  8658 -> Some "==>"       -- ⇒
-  8596 -> Some "<->"       -- ↔
-  8804 -> Some "<="        -- ≤
-  8805 -> Some ">="        -- ≥
-  8800 -> Some "/="        -- ≠
-  8743 -> Some "&&"        -- ∧
-  8744 -> Some "||"        -- ∨
-  172 -> Some "Not "       -- ¬
-  8592 -> Some "<-"        -- ←
-  8739 -> Some "%|"        -- ∣
-  215 -> Some "*"          -- ×
+  8704 -> Some "forall " -- ∀
+  8707 -> Some "exists " -- ∃
+  8594 -> Some "->" -- →
+  8658 -> Some "==>" -- ⇒
+  8596 -> Some "<->" -- ↔
+  8804 -> Some "<=" -- ≤
+  8805 -> Some ">=" -- ≥
+  8800 -> Some "/=" -- ≠
+  8743 -> Some "&&" -- ∧
+  8744 -> Some "||" -- ∨
+  172 -> Some "Not " -- ¬
+  8592 -> Some "<-" -- ←
+  8739 -> Some "%|" -- ∣
+  215 -> Some "*" -- ×
   _ -> None
 
 -- Keep the input slab intact unless an operator actually changes.
@@ -1119,7 +1134,7 @@ derive-expand-generic: String -> DeriveShape -> Decl
 derive-expand-generic mod-name shape = case shape of
   MkDeriveShape tname params is-rec is-nt ctors sp ->
     let info-e = derive-con-expr sp (derive-lib "data/generic.DatatypeInfo")
-          [ ELitStr sp tname
+          [ELitStr sp tname
           , ELitStr sp mod-name
           , derive-bool-expr sp is-rec
           , derive-bool-expr sp is-nt
@@ -1164,7 +1179,7 @@ derive-expand-eq shape = case shape of
         cls-ty = derive-ty-app sp (TName sp "Eq") [derive-applied-type shape]
         neq-body = EIf sp (derive-expr-app sp (EVar sp "==") [EVar sp "__x", EVar sp "__y"]) (derive-bool-expr sp False) (derive-bool-expr sp True)
     in derive-simple-inst sp ("Eq_" <> derive-sanitize-ident tname) params bounds cls-ty
-      [ DFun sp "==" [([PVar sp "__x", PVar sp "__y"], body)]
+      [DFun sp "==" [([PVar sp "__x", PVar sp "__y"], body)]
       , DFun sp "/=" [([PVar sp "__x", PVar sp "__y"], neq-body)]
       ]
 
@@ -1301,7 +1316,7 @@ derive-ctor-sum-to-json sp ctor opts = case ctor of
       derive-expr-app sp (EVar sp (derive-lib "text/json/types.object")) [derive-list-expr sp [pair-e]]
     else if mode == "two_elem_array" then
       derive-json-val-array sp
-        [ derive-con-expr sp (derive-lib "text/json/types.VString") [ELitStr sp tag]
+        [derive-con-expr sp (derive-lib "text/json/types.VString") [ELitStr sp tag]
         , derive-ctor-payload-to-json sp ctor opts
         ]
     else
@@ -1398,7 +1413,7 @@ derive-expand-to-json shape opts = case shape of
         bounds = derive-param-bounds sp (derive-lib "text/json/types.ToJSON") used 0
         cls-ty = derive-ty-app sp (TName sp (derive-lib "text/json/types.ToJSON")) [derive-applied-type shape]
     in derive-simple-inst sp ("ToJSON_" <> derive-sanitize-ident tname) params bounds cls-ty
-      [ DFun sp (definition-member "text/json/types.to-json") [([PVar sp "__x"], jbody)]
+      [DFun sp (definition-member "text/json/types.to-json") [([PVar sp "__x"], jbody)]
       , DFun sp (definition-member "text/json/types.to-encoding") [([PVar sp "__x"], ebody)]
       ]
 
@@ -1417,7 +1432,7 @@ derive-parser-step: Span -> Expr -> Pat -> Expr -> Expr
 derive-parser-step sp p pat cont =
   let run = derive-expr-app sp (EVar sp (derive-lib "text/json/types.run-parser")) [p, EVar sp "__path"] in
   ECase sp run (alt-spine sp
-    [ (derive-con-pat sp "Err" [PVar sp "__e"], derive-con-expr sp "Err" [EVar sp "__e"])
+    [(derive-con-pat sp "Err" [PVar sp "__e"], derive-con-expr sp "Err" [EVar sp "__e"])
     , (derive-con-pat sp "Ok" [pat], cont)
     ])
 
@@ -1477,7 +1492,7 @@ derive-parse-ctor-payload sp ctor opts val-e = case ctor of
         [ELitStr sp cname, ELam sp [PVar sp "__obj"] (derive-parse-rec-from-obj sp ctor opts None "__obj"), val-e]
     else if n == 0 then
       derive-expr-app sp (EVar sp (derive-lib "text/json/types.with-array"))
-        [ ELitStr sp cname
+        [ELitStr sp cname
         , ELam sp [PVar sp "__arr"] (derive-expr-app sp (EVar sp (derive-lib "text/json/generic.expect-empty-array")) [derive-con-expr sp cname [], EVar sp "__arr"])
         , val-e
         ]
@@ -1490,7 +1505,7 @@ derive-parse-ctor-payload sp ctor opts val-e = case ctor of
       let fail-run = derive-expr-app sp (EVar sp (derive-lib "text/json/types.run-parser"))
             [derive-parser-fail sp (ELitStr sp ("expected JSON array of length " <> nat-to-string n <> " for " <> cname)), EVar sp "__path"] in
       let arr-case = ECase sp (EVar sp "__arr") (alt-spine sp
-            [ (derive-arr-pat sp 0 n, derive-parse-pos-chain sp cname 0 n)
+            [(derive-arr-pat sp 0 n, derive-parse-pos-chain sp cname 0 n)
             , (PWild sp, fail-run)
             ]) in
       let arr-parser = derive-con-expr sp (derive-lib "text/json/types.MkParser") [ELam sp [PVar sp "__path"] arr-case] in
@@ -1584,19 +1599,19 @@ derive-expand-from-json shape opts = case shape of
                 let inner = ECase sp
                       (derive-expr-app sp (EVar sp (derive-lib "text/json/generic.single-field")) [EVar sp "__obj"])
                       (alt-spine sp
-                        [ (derive-con-pat sp "Some" [PTuple sp (pat-spine sp [PVar sp "__tag", PVar sp "__val"])], derive-val-tag-dispatch sp tname ctors opts)
+                        [(derive-con-pat sp "Some" [PTuple sp (pat-spine sp [PVar sp "__tag", PVar sp "__val"])], derive-val-tag-dispatch sp tname ctors opts)
                         , (PWild sp, derive-parser-fail sp (ELitStr sp ("expected single-field JSON object for " <> tname)))
                         ]) in
                 derive-expr-app sp (EVar sp (derive-lib "text/json/types.with-object"))
                   [ELitStr sp tname, ELam sp [PVar sp "__obj"] inner, EVar sp "__v"]
               else if mode == "two_elem_array" then
                 let arr-pat = derive-con-pat sp (derive-lib "text/json/types.ArrCons")
-                      [ derive-con-pat sp (derive-lib "text/json/types.VString") [PVar sp "__tag"]
+                      [derive-con-pat sp (derive-lib "text/json/types.VString") [PVar sp "__tag"]
                       , derive-con-pat sp (derive-lib "text/json/types.ArrCons")
                           [PVar sp "__val", derive-con-pat sp (derive-lib "text/json/types.ArrNil") []]
                       ] in
                 let inner = ECase sp (EVar sp "__arr") (alt-spine sp
-                      [ (arr-pat, derive-val-tag-dispatch sp tname ctors opts)
+                      [(arr-pat, derive-val-tag-dispatch sp tname ctors opts)
                       , (PWild sp, derive-parser-fail sp (ELitStr sp ("expected 2-element [tag, contents] JSON array for " <> tname)))
                       ]) in
                 derive-expr-app sp (EVar sp (derive-lib "text/json/types.with-array"))

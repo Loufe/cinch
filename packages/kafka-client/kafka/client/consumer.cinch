@@ -2,46 +2,51 @@
 -- polling with RecordBatch v2 decoding, seek/position/ListOffsets, offset
 -- commits (OffsetCommit / OffsetFetch), and partition pause/resume.
 
-import kafka/errors as errors
-import data/mutable/var as var
-import kafka/protocol/record-batch as record-batch
-import kafka/client/group as group
-import data/list as list
-import data/string as string
 import data/bool
 import data/bytes hiding (get-u8)
 import data/core
-import data/list hiding (Nil, Cons, List)
+import data/list hiding (Cons, List, Nil)
+import data/list as list
 import data/machine
 import data/mutable/var (Var, read, write)
+import data/mutable/var as var
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import data/string as string
+import kafka/client/assignor (
+  CooperativeStickyAssignor, RangeAssignor, RoundRobinAssignor, StickyAssignor, Strategy
+)
+import kafka/client/config (ConsumerConfig, GroupConfig, LogAndRaise, Sync, validate-consumer)
+import kafka/client/group (
+  Failed, Membership, MembershipLost, RejoinPending, ReprepareRequired, Service, join-and-sync,
+  rejoin-and-sync, service-commit-async, service-event, service-guard-generation,
+  service-set-membership, service-suspend-membership, txn-metadata
+)
+import kafka/client/group as group
+import kafka/client/metadata
+import kafka/client/transaction
 import kafka/common
 import kafka/errors (ConfigurationError, NetworkError, UnknownError, mk-kafka-error)
-import kafka/protocol/primitives
-import kafka/protocol/wire as wire
-import kafka/protocol/message
-import kafka/protocol/record-batch (Record, RecordBatch, decode-record-batches)
-import kafka/protocol/version-negotiation
+import kafka/errors as errors
+import kafka/network/cluster
+import kafka/network/connection (BrokerConnection, conn-api-versions, conn-connect)
 import kafka/protocol/generated/fetch-request as FReq
 import kafka/protocol/generated/fetch-response as FResp
 import kafka/protocol/generated/list-offsets-request as LoReq
 import kafka/protocol/generated/list-offsets-response as LoResp
 import kafka/protocol/generated/offset-fetch-request as OfReq
 import kafka/protocol/generated/offset-fetch-response as OfResp
-import kafka/network/connection (BrokerConnection, conn-api-versions, conn-connect)
-import kafka/network/cluster
-import kafka/client/config (ConsumerConfig, validate-consumer, GroupConfig, Sync, LogAndRaise)
-import kafka/client/metadata
-import kafka/client/assignor (
-  Strategy, RangeAssignor, RoundRobinAssignor, StickyAssignor, CooperativeStickyAssignor)
-import kafka/client/group (
-  Membership, join-and-sync, rejoin-and-sync, txn-metadata, Service, RejoinPending, MembershipLost,
-  Failed, ReprepareRequired, service-set-membership, service-suspend-membership, service-event,
-  service-guard-generation, service-commit-async)
-import kafka/client/transaction
+import kafka/protocol/message
+import kafka/protocol/primitives
+import kafka/protocol/record-batch (Record, RecordBatch, decode-record-batches)
+import kafka/protocol/record-batch as record-batch
+import kafka/protocol/version-negotiation
+import kafka/protocol/wire as wire
 
 export Consumer, new, from-connection, connection
 export assign, assignment, subscribe
@@ -58,14 +63,12 @@ export commit-offsets-async
 data PartitionPos = {
   tp: TopicPartition,
   offset: I64,
-
 }
 data ConsumerSubscription = {
   config: GroupConfig,
   strategy: Strategy,
   membership: Membership,
   service: Service,
-
 }
 -- Hooks run only on the foreground driver, never on the heartbeat worker.
 data RebalanceHooks (r: Region) = {
@@ -73,7 +76,6 @@ data RebalanceHooks (r: Region) = {
   revoked: list/List TopicPartition -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error Unit,
   lost: list/List TopicPartition -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error Unit,
   assigned: list/List TopicPartition -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error Unit,
-
 }
 default-rebalance-hooks: forall (r: Region). RebalanceHooks r
 default-rebalance-hooks = RebalanceHooks {
@@ -89,7 +91,6 @@ data ConsumerState = {
   closed: Bool,
   owns-pool: Bool,
   subscription: Option ConsumerSubscription,
-
 }
 data Consumer (r: Region)
   | MkConsumer: ConsumerConfig -> BrokerPool r -> Var r ConsumerState -> Consumer r

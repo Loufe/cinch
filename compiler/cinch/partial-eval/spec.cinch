@@ -1,37 +1,68 @@
+import cinch/partial-eval/growth (grows)
 import data/hash-map as hash-map
 import data/list as list
-import cinch/partial-eval/growth (grows)
 
-import cinch/nominal (GlobalSymbol)
-import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEGiven, CEInstance, CENeeded, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CStructData, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEvidence, CorePattern, CoreTerm, DataLayout, UnboxedData, UnpackedRecord, ValueData, core-data-layout, core-data-name, core-effects, core-type, effect-type-scope, scheme-closed, scheme-index-scope)
+import algebra/semigroup
 import cinch/core/ops (CoreClause, CoreDefinition)
-import cinch/source-emission (SourceEmissionRequest, source-emission-transform, source-emission-specialize)
+import cinch/core/syntax (
+  CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDecision, CDischarge,
+  CEArgument, CEGiven, CEInstance, CENeeded, CErasedApply, CError, CForget, CGuard, CHandle,
+  CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs,
+  CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro,
+  CPrimitive, CProofComb, CProofRef, CProved, CQualElim, CQualIntro, CQualifiedUse,
+  CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope,
+  CSpawn, CString, CStructData, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEvidence,
+  CorePattern, CoreTerm, DataLayout, UnboxedData, UnpackedRecord, ValueData, core-data-layout,
+  core-data-name, core-effects, core-type, effect-type-scope, scheme-closed, scheme-index-scope
+)
 import cinch/instance (CoreInstance)
-import cinch/type/syntax (UPi, UApp, UCon, UFun, UFunEff, UType, mapped)
-import cinch/type/pretty (fresh-id)
+import cinch/nominal (GlobalSymbol)
+import cinch/ownership (term-use-count)
+import cinch/parallel (chunk-list, flatten-lists)
+import cinch/partial-eval/closed-loop (
+  close-loop, consume-callback, loop-candidate, propagate-aliases
+)
+import cinch/partial-eval/domain (
+  pe-alias-prefix, pe-arg-list, pe-arg-spine, pe-base, pe-discardable-with, pe-has-usage-arrow,
+  pe-is-false
+)
+import cinch/partial-eval/domain (
+  pe-is-pure-row, pe-is-true, pe-max-nat, pe-max-per-callee, pe-max-shape-depth, pe-max-shape-free
+)
+import cinch/partial-eval/domain (
+  pe-max-spec-nodes, pe-max-total-clones, pe-named, pe-pats-max-id, pe-rebuild-spine, pe-span,
+  pe-spine
+)
+import cinch/partial-eval/domain (
+  pe-term-max-id, pe-term-nodes, pe-type-closed, pe-type-tag, pe-types-closed, pe-unit-ty
+)
+import cinch/partial-eval/env (
+  PeEnv, PeTables, pe-build-method-tables, pe-build-tables, pe-empty-env, pe-env-resolve,
+  pe-evidences-no-given, pe-mentions-global, pe-term-simple-for-inline
+)
+import cinch/partial-eval/observations (fuse-observations)
+import cinch/partial-eval/online (pe-restore-call, pe-static-view, pe-term, pe-wrap-lets)
+import cinch/partial-eval/pipeline (adapter-candidate, fuse-pipeline, open-packet)
+import cinch/source-emission (
+  SourceEmissionRequest, source-emission-specialize, source-emission-transform
+)
 import cinch/type (arrow-shape, mono, scheme-body, scheme-params, scheme-requirements)
+import cinch/type/pretty (fresh-id)
+import cinch/type/syntax (UApp, UCon, UFun, UFunEff, UPi, UType, mapped)
 import data/hash-map (HashMap, empty)
 import data/list (all, any, foldl, length-nat, reverse)
-import text/show (nat-to-string)
-import text/scan (string-starts-with, string-split-on)
 import text/lex/token (Span)
-import cinch/ownership (term-use-count)
-import algebra/semigroup
-import cinch/partial-eval/domain (pe-arg-list, pe-arg-spine, pe-alias-prefix, pe-base, pe-discardable-with, pe-has-usage-arrow, pe-is-false)
-import cinch/partial-eval/domain (pe-is-pure-row, pe-is-true, pe-max-nat, pe-max-per-callee, pe-max-shape-depth, pe-max-shape-free)
-import cinch/partial-eval/domain (pe-max-spec-nodes, pe-max-total-clones, pe-named, pe-pats-max-id, pe-rebuild-spine, pe-span, pe-spine)
-import cinch/partial-eval/domain (pe-term-max-id, pe-term-nodes, pe-type-closed, pe-type-tag, pe-types-closed, pe-unit-ty)
-import cinch/partial-eval/observations (fuse-observations)
-import cinch/partial-eval/env (PeEnv, PeTables, pe-build-method-tables, pe-build-tables, pe-empty-env, pe-env-resolve, pe-evidences-no-given, pe-mentions-global, pe-term-simple-for-inline)
-import cinch/partial-eval/pipeline (adapter-candidate, fuse-pipeline, open-packet)
-import cinch/partial-eval/closed-loop (loop-candidate, close-loop, consume-callback, propagate-aliases)
-import cinch/partial-eval/online (pe-static-view, pe-restore-call, pe-term, pe-wrap-lets)
-import cinch/parallel (chunk-list, flatten-lists)
+import text/scan (string-split-on, string-starts-with)
+import text/show (nat-to-string)
 
-export PeCloneInfo (..), PeSpecState (..), pe-all-var-or-wild, pe-all-word-types, pe-defs-max-id, pe-empty-spec-state
-export pe-freshen-pat, pe-freshen-term, pe-fv-present, pe-in-string-set, pe-index-def-names, pe-index-non-word-datas, pe-index-string-set
-export pe-is-pure-arrow, pe-is-word-type, pe-lift-body-ok, pe-nat-in, pe-online-def, pe-online-defs, pe-pat-bound-ids
-export pe-pat-scope, pe-pats-bound-ids, pe-pats-scope, pe-prepend-arrows, pe-scope-lookup, pe-type-head-name
+export PeCloneInfo (..), PeSpecState (..), pe-all-var-or-wild, pe-all-word-types, pe-defs-max-id,
+  pe-empty-spec-state
+export pe-freshen-pat, pe-freshen-term, pe-fv-present, pe-in-string-set, pe-index-def-names,
+  pe-index-non-word-datas, pe-index-string-set
+export pe-is-pure-arrow, pe-is-word-type, pe-lift-body-ok, pe-nat-in, pe-online-def, pe-online-defs,
+  pe-pat-bound-ids
+export pe-pat-scope, pe-pats-bound-ids, pe-pats-scope, pe-prepend-arrows, pe-scope-lookup,
+  pe-type-head-name
 export pe-specialize-round
 
 pe-dce-term: PeTables -> CoreTerm -> CoreTerm
@@ -219,7 +250,6 @@ data PeShape = {
   free: list/List CoreTerm,
   free-tys: list/List UType,
   free-ids: list/List Nat,
-
 }
 pe-base-name: String -> String
 pe-base-name name = case string-split-on "$pe" name of
@@ -620,7 +650,6 @@ pe-redirect-self-list callee arity pos pid clone-name clone-ty free-vars xs = ca
 data PeCloneInfo = {
   clone-name: String,
   clone-ty: UType,
-
 }
 data PeSpecState = {
   deferred: HashMap String Bool,
@@ -630,7 +659,6 @@ data PeSpecState = {
   clones: list/List CoreDefinition,
   next-id: Nat,
   source-request: Option SourceEmissionRequest,
-
 }
 pe-empty-spec-state: Nat -> PeSpecState
 pe-empty-spec-state start-id = PeSpecState empty empty empty 0 [] start-id None

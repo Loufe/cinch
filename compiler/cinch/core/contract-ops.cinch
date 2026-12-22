@@ -1,40 +1,74 @@
--- Core contract operations shared by reduction and type checking.
-import data/bool as bool
-import data/list as list
-import data/string as string
-import data/int as int
-import cinch/soa/index (nat-to-u64-clamped)
-import cinch/nominal (GlobalSymbol)
+import algebra/semigroup
+import cinch/bit-vector-proof
+import cinch/body-contract
+import cinch/bytes-content
+import cinch/core/obligations (
+  const-index-int, core-bv-width, core-float-literal-word, decimal-value, integer-index-carrier,
+  mutable-fact-write, proof-local, proof-variable, valid-number-literal
+)
+import cinch/core/ops (
+  CBBoolean, CBBuffer, CBCallable, CBClosure, CBComparison, CBCondition, CBConstruct, CBNumber,
+  CBPromotedWord, CBWord, CoreBytesValue, ProofScope, TotalCoreSources, bool-type, nat-type,
+  numeric-carrier-view, scope-bodies, scope-index-valid, scope-value, structural-core-actual-pairs
+)
+import cinch/core/syntax (
+  CApply, CApplyEff, CChar, CDischarge, CEArgumentsEnd, CEInstance, CInt, CLocal, CMethod, CPAs,
+  CPConstructor, CPDone, CPField, CPInt, CPTuple, CPVar, CPWild, CUnit, CUse, CoreConstructor,
+  CoreData, CorePattern, CoreTerm, closed-type, contract-equal, core-data-constructors, core-type
+)
+import cinch/document
+import cinch/guarded
 import cinch/index
-import cinch/type/syntax (BufferLength, KFun, KType, KValue, Kind, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexConstructor, UIndexForget, UIndexMeasure, UIndexPromote, UPi, UProofFun, UPropAnd, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropNotNaN, UPropOr, UPropPositive, UQual, URefine, URequire, URow, UTuple, UType, UUsageArrow, integer-carrier, integer-literal-valid, value-kind)
-import cinch/type/subst (borrow-type-parts, core-list-element, kind-equal, refinement-view, same-shape, type-kind, typed-index-admissible, typed-index-carrier, valid-type)
-import cinch/type (Scheme, float-string-bits, mono, scheme-body, scheme-params, scheme-requirements, substitute-bound)
+import cinch/math-tactics
+import cinch/nominal (GlobalSymbol)
 import cinch/nominal (global-data-core-cons, global-data-core-nil)
 import cinch/proof
-import cinch/math-tactics
 import cinch/simp
-import cinch/total
-import cinch/total-semantics (total-numeric-reading, total-numeric-operation)
-import cinch/body-contract
-import cinch/guarded
-import cinch/document
-import data/nat (to-int, from-int, div)
-import data/int (rem)
-import data/string (byte-length, utf8-first)
-import text/lex/token (Span)
-import text/show (show)
-import text/scan (string-starts-with, string-ends-with, string-drop, string-take, string-split-on)
-import algebra/semigroup
-import data/list (all, any, find, lookup, map)
-import data/option (is-some)
+import cinch/soa/index (nat-to-u64-clamped)
 import cinch/structural hiding (SAtom)
-import cinch/bytes-content
-import cinch/bit-vector-proof
-import cinch/core/syntax (CApply, CApplyEff, CChar, CDischarge, CEArgumentsEnd, CEInstance, CInt, CLocal, CMethod, CPAs, CPConstructor, CPDone, CPField, CPInt, CPTuple, CPVar, CPWild, CUnit, CUse, CoreConstructor, CoreData, CorePattern, CoreTerm, closed-type, contract-equal, core-data-constructors, core-type)
-import cinch/core/ops (CBBoolean, CBBuffer, CBCallable, CBClosure, CBComparison, CBCondition, CBConstruct, CBNumber, CBPromotedWord, CBWord, CoreBytesValue, ProofScope, TotalCoreSources, bool-type, nat-type, numeric-carrier-view, scope-bodies, scope-index-valid, scope-value, structural-core-actual-pairs)
-import cinch/core/obligations (const-index-int, core-bv-width, core-float-literal-word, decimal-value, integer-index-carrier, mutable-fact-write, proof-local, proof-variable, valid-number-literal)
+import cinch/total
+import cinch/total-semantics (total-numeric-operation, total-numeric-reading)
+import cinch/type (
+  Scheme, float-string-bits, mono, scheme-body, scheme-params, scheme-requirements, substitute-bound
+)
+import cinch/type/subst (
+  borrow-type-parts, core-list-element, kind-equal, refinement-view, same-shape, type-kind,
+  typed-index-admissible, typed-index-carrier, valid-type
+)
+import cinch/type/syntax (
+  BufferLength, KFun, KType, KValue, Kind, UApp, UArg, UBound, UCompare, UCon, UEnd, UError,
+  UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexConstructor, UIndexForget, UIndexMeasure,
+  UIndexPromote, UPi, UProofFun, UPropAnd, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero,
+  UPropNot, UPropNotNaN, UPropOr, UPropPositive, UQual, URefine, URequire, URow, UTuple, UType,
+  UUsageArrow, integer-carrier, integer-literal-valid, value-kind
+)
+-- Core contract operations shared by reduction and type checking.
+import data/bool as bool
+import data/int (rem)
+import data/int as int
+import data/list (all, any, find, lookup, map)
+import data/list as list
+import data/nat (div, from-int, to-int)
+import data/option (is-some)
+import data/string (byte-length, utf8-first)
+import data/string as string
+import text/lex/token (Span)
+import text/scan (string-drop, string-ends-with, string-split-on, string-starts-with, string-take)
+import text/show (show)
 
-export arithmetic-index, check-goals, checked-core-method-body, constructor-app-parts, core-bisim-math-op, core-bisim-proj-field, core-bv-constructor-authorized, core-bv-instructions, core-bv-little-endian, core-bv-scalar-inputs, core-bv-scalar-patterns, core-bv-scalar-type, core-bv-vector-lines, core-bytes-runtime-carrier, core-bytes-value-type, core-primitive-source-matches, core-primitive-view, core-strict-functional-pattern, core-strict-functional-patterns, core-strict-functional-symbols, core-strict-functional-type, core-strict-functional-value, core-utype-has-bisim, eval-float-literal-predicate, is-refined-binder, exact-float-index-text, exact-integral-float-bits, exact-refined-length, facts-after-writes, forgotten-tuple-fields, guarded-call-spine, literal-spine-length, local-borrow-index, lookup-lam-bound, nullary-constructor-index, numeric-method-for-types, opaque-call-kind, checked-constructor-index, pow2-int, proof-fact-present, reflexive-equality, required-body, scope-index, scoped-numeric-method-operation, selected-method-function, simp-unfold-body, structural-core-spine, structural-core-undischarged, writes-move-nothing
+export arithmetic-index, check-goals, checked-core-method-body, constructor-app-parts,
+  core-bisim-math-op, core-bisim-proj-field, core-bv-constructor-authorized, core-bv-instructions,
+  core-bv-little-endian, core-bv-scalar-inputs, core-bv-scalar-patterns, core-bv-scalar-type,
+  core-bv-vector-lines, core-bytes-runtime-carrier, core-bytes-value-type,
+  core-primitive-source-matches, core-primitive-view, core-strict-functional-pattern,
+  core-strict-functional-patterns, core-strict-functional-symbols, core-strict-functional-type,
+  core-strict-functional-value, core-utype-has-bisim, eval-float-literal-predicate,
+  is-refined-binder, exact-float-index-text, exact-integral-float-bits, exact-refined-length,
+  facts-after-writes, forgotten-tuple-fields, guarded-call-spine, literal-spine-length,
+  local-borrow-index, lookup-lam-bound, nullary-constructor-index, numeric-method-for-types,
+  opaque-call-kind, checked-constructor-index, pow2-int, proof-fact-present, reflexive-equality,
+  required-body, scope-index, scoped-numeric-method-operation, selected-method-function,
+  simp-unfold-body, structural-core-spine, structural-core-undischarged, writes-move-nothing
 
 reflexive-equality: UType -> Bool
 reflexive-equality predicate = closed-type predicate && valid-type predicate && (case predicate of
