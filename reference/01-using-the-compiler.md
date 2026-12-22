@@ -20,7 +20,7 @@ tooling/bootstrap.sh build --stage 3 && \
   cinch check examples/compiler/fib.cinch
 ```
 
-Building from source requires Rust, `clang` 19 or newer on `PATH` (or via `CINCH_CLANG`), and `tree-sitter`. Native `build` and `run` commands link against `libcinchruntime.a` automatically.
+Building from source requires Rust, `clang` 19 or newer on `PATH` (or via `CINCH_CLANG`), and `tree-sitter`. Always use the bootstrapped binary at `build/bootstrap/stage3/cinch`—the Rust compiler in `seed/` is only an internal bootstrap seed and is not intended for direct user consumption. Native `build` and `run` commands link against `libcinchruntime.a` automatically.
 
 # Commands
 

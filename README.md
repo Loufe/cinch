@@ -68,7 +68,7 @@ cinch check examples/compiler/fib.cinch
 cinch run examples/compiler/fib.cinch
 ```
 
-If the toolchain is already installed, skip `devenv shell`. To also run the full fixed-point verification check, use `tooling/bootstrap.sh check` (see [tooling/README.md](tooling/README.md) for caching and build options). Next, work through [Chapter 1: Build and run your first program](learn/01-first-program.md).
+If the toolchain is already installed, skip `devenv shell`. To also run the full fixed-point verification check, use `tooling/bootstrap.sh check` (see [tooling/README.md](tooling/README.md) for caching and build options). Note that the Rust compiler in `seed/` is only an internal bootstrap seed for building the self-hosted compiler from scratch and is not intended for direct user consumption. Next, work through [Chapter 1: Build and run your first program](learn/01-first-program.md).
 
 Common commands:
 
@@ -101,7 +101,7 @@ See [Using the compiler](reference/01-using-the-compiler.md) for the full comman
 
 | Path | Contents |
 | --- | --- |
-| [`seed/`](seed/README.md) | Rust bootstrap compiler (Stage 0), `cinchruntime`, standard library sources, and the `cinch` CLI |
+| [`seed/`](seed/README.md) | Internal Rust bootstrap seed (Stage 0, not for end-user consumption) and the `cinchruntime` runtime crate |
 | [`compiler/`](compiler/README.md) | Self-hosted Cinch compiler, bootstrap pins, conformance notes, and verification evidence |
 | `learn/`, `reference/`, `library/` | Tutorial, compiler user's guide, and generated standard library reference |
 | `specifications/`, [`design/`](design/README.md) | Normative specifications and architecture documentation |
