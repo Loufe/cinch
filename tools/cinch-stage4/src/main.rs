@@ -219,6 +219,10 @@ fn run_build_subcommand(args: &[String]) {
         std::process::exit(1);
     }
     let (hdr, core) = check_for_codegen(&slab, &tok, &ast);
+    core.validate_byte_literals(&slab, &tok).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
     let mut ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
     let entry = build_targets::select(
         &mut ir, hdr.defs.len(), fnv1a(b"main"), mod_paths.len(), &slab, &tok,
@@ -412,6 +416,10 @@ fn run_run_subcommand(args: &[String]) {
         std::process::exit(1);
     }
     let (hdr, core) = check_for_codegen(&slab, &tok, &ast);
+    core.validate_byte_literals(&slab, &tok).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
     let mut ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
     let entry = build_targets::select(
         &mut ir, hdr.defs.len(), fnv1a(b"main"), mod_paths.len(), &slab, &tok,

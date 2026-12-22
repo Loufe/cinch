@@ -2,6 +2,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn build(case: &str, flags: &[&str], expected: Option<i32>) -> String {
+    compile(case, flags, expected.ok_or("unresolved function target"))
+}
+
+fn compile(case: &str, flags: &[&str], expected: Result<i32, &str>) -> String {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -15,14 +19,14 @@ fn build(case: &str, flags: &[&str], expected: Option<i32>) -> String {
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    if let Some(code) = expected {
+    if let Ok(code) = expected {
         assert!(out.status.success(), "{case}: {err}");
         let status = Command::new(&exe).status().unwrap();
         std::fs::remove_file(&exe).unwrap();
         assert_eq!(status.code(), Some(code), "{case}");
     } else {
         assert!(!out.status.success(), "accepted {case}");
-        assert!(err.contains("unresolved function target"), "{case}: {err}");
+        assert!(err.contains(expected.unwrap_err()), "{case}: {err}");
         assert!(!exe.exists());
     }
     String::from_utf8(out.stdout).unwrap()
@@ -118,4 +122,48 @@ fn missing_manifest_entry_names_the_import_and_emits_nothing() {
     assert!(!exe.exists());
     std::fs::remove_file(manifest).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+#[test]
+fn byte_literals_are_mutable_and_distinct_from_lists() {
+    build("byte_list", &[], Some(42));
+    build("byte_literal", &[], Some(42));
+}
+#[test]
+fn invalid_bytes_and_unsupported_llvm_buffers_do_not_emit_executables() {
+    compile("byte_bool", &[], Err("expected a U8 element"));
+    for case in ["byte_range", "byte_negative"] {
+        compile(case, &[], Err("out of range for U8"));
+    }
+    compile(
+        "byte_literal",
+        &["--release"],
+        Err("does not support byte buffers"),
+    );
+}
+/// One contiguous constant and one owned buffer, not 65,536 cons cells or
+/// individual stores. Measure compilation separately from fixture creation.
+#[cfg(not(debug_assertions))]
+#[test]
+#[ignore = "release benchmark: run with --ignored --nocapture"]
+fn large_byte_literal() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let template =
+        std::fs::read_to_string(root.join("seed/tests/cinch/stage4_build/byte_load.cinch"))
+            .unwrap();
+    let input = std::env::temp_dir().join(format!("stage4-load-{}.cinch", std::process::id()));
+    let output = input.with_extension("exe");
+    let mut elements = "255,".repeat(65_536);
+    elements.pop();
+    std::fs::write(&input, template.replace("{{elements}}", &elements)).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_cinch-stage4"))
+        .arg("build")
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(Command::new(&output).status().unwrap().code(), Some(42));
+    std::fs::remove_file(input).unwrap();
+    std::fs::remove_file(output).unwrap();
 }
