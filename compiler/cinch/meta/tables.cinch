@@ -6,7 +6,7 @@ import text/lex as lex
 import cinch/ast as ast
 import cinch/soa/index (u64-to-nat-clamped)
 import algebra/semigroup ((<>))
-import cinch/ast (DClass, DData, DFun, DGeneratedGroup, DInstance, DMeta, DOpaque, DOpenData, DRecord, DSig, DTypeFamily, DWrapperLayout, Decl, Expr, ELitStr, FactRow, MetaAttr, MetaDecl, MetaFact, MetaSnapshot, MetaTable, Module, Program, TypeExpr, TypeParam, TApp, TArg, TArgsEnd, TAttrField, TEvidenceField, TForall, TFun, TFunEff, TInfix, TList, TMultishotOp, TName, TNegate, TProj, TQuantifier, TRefined, TRow, TSigma, TTuple, TUnpackField, TUsageArrow, TUsing, TVia, decls-of, module-decls, type-args-of)
+import cinch/ast (DClass, DData, DFun, DGeneratedGroup, DInstance, DMeta, DOpaque, DOpenData, DRecord, DSig, DTypeFamily, DWrapperLayout, Decl, Expr, EApp, EArg, EBin, EBind, EDo, ELitStr, ECon, ERecord, EVar, FactRow, MetaAttr, MetaDecl, MetaFact, MetaLint, MetaRule, MetaSnapshot, MetaTable, Module, Program, TypeExpr, TypeParam, TApp, TArg, TArgsEnd, TAttrField, TEvidenceField, TForall, TFun, TFunEff, TInfix, TList, TMultishotOp, TName, TNegate, TProj, TQuantifier, TRefined, TRow, TSigma, TTuple, TUnpackField, TUsageArrow, TUsing, TVia, decls-of, module-decls, type-args-of)
 import cinch/document (Json, JArr, JArrEnd, JBool, JFloat, JNum, JNull, JObj, JObjEnd, JStr, parse-json)
 import cinch/meta/types (MetaTableStore, MetaVal, MVBool, MVCon, MVInt, MVList, MVModulePath, MVNat, MVOption, MVRecord, MVSpan, MVString, MVSymbol, MVTypeExpr, MVUnit, normalize-table-name, render-type-expr, table-insert-row)
 import cinch/parse/island (SyntaxIslandRow, extract-program-syntax-islands)
@@ -311,7 +311,85 @@ populate-reflection-tables prog store =
       s1 = populate-mods attr-schemas class-map type-owners (prog.modules) store
       s2 = populate-derive-needs class-map family-map data-map derive-reqs s1
       islands = extract-program-syntax-islands prog
-  in populate-islands islands s2
+      s3 = populate-islands islands s2
+  in populate-demand-cst-tables prog s3
+
+expr-mentions-table: String -> Expr -> Bool
+expr-mentions-table target expr = case expr of
+  EDo _ stmts -> expr-mentions-table target stmts
+  EArg _ x rest -> expr-mentions-table target x || expr-mentions-table target rest
+  EBind _ _ rhs -> expr-mentions-table target rhs
+  EApp _ f a -> expr-mentions-table target f || expr-mentions-table target a
+  EBin _ _ l r -> expr-mentions-table target l || expr-mentions-table target r
+  EVar _ n -> normalize-table-name n == target
+  ECon _ n _ -> normalize-table-name n == target
+  ERecord _ n _ -> normalize-table-name n == target
+  _ -> False
+
+prog-demands-table: String -> List Module -> Bool
+prog-demands-table target ms = any (\m -> any (\d -> case d of
+  DMeta _ (MetaRule _ _ _ _ body) -> expr-mentions-table target body
+  DMeta _ (MetaLint _ _ _ body _) -> expr-mentions-table target body
+  _ -> False) (module-decls m)) ms
+
+populate-demand-cst-tables: Program -> MetaTableStore -> MetaTableStore
+populate-demand-cst-tables prog store =
+  let ms = prog.modules
+      s1 = if prog-demands-table "meta/files" ms then populate-files-rows ms store else store
+  in if prog-demands-table "meta/cst-nodes" ms then populate-cst-rows ms s1 else s1
+
+populate-files-rows: List Module -> MetaTableStore -> MetaTableStore
+populate-files-rows ms store =
+  let sib-count = foldl (\n _ -> n + 1) 0 ms
+  in foldl (\acc m ->
+    let mname = (m: Module).name
+        fpath = mname <> ".cinch"
+        ds = module-decls m
+        max-ln = foldl (\mx d ->
+          let ln = u64-to-nat-clamped (line (ast/decl-span d))
+          in if ln > mx then ln else mx) 1 ds
+        row =
+          [ ("path", MVString fpath)
+          , ("module", MVModulePath mname)
+          , ("line_count", MVNat max-ln)
+          , ("byte_count", MVNat 0)
+          , ("dir_path", MVString ".")
+          , ("dir_sibling_count", MVNat sib-count)
+          ]
+    in table-insert-row "meta/files" row acc) store ms
+
+populate-cst-rows: List Module -> MetaTableStore -> MetaTableStore
+populate-cst-rows ms store =
+  foldl (\acc m ->
+    let mname = (m: Module).name
+    in case populate-cst-decls mname (module-decls m) 1 acc of (_, next) -> next) store ms
+
+populate-cst-decls: String -> List Decl -> Nat -> MetaTableStore -> (Nat, MetaTableStore)
+populate-cst-decls mname ds nid store = case ds of
+  [] -> (nid, store)
+  d : rest ->
+    let (kind, name, sp) = case d of
+          DData s n _ _ -> ("Data", n, s)
+          DRecord s n _ _ -> ("Data", n, s)
+          DOpaque s n _ _ -> ("OpaqueType", n, s)
+          DOpenData s n _ -> ("OpenData", n, s)
+          DClass s n _ _ -> ("Signature", n, s)
+          DInstance s n _ _ _ _ -> ("Instance", n, s)
+          DSig s n _ -> ("ValueSig", n, s)
+          DFun s n _ -> ("Value", n, s)
+          DMeta s _ -> ("Meta", "<meta>", s)
+          _ -> ("Decl", "<decl>", ast/decl-span d)
+        row =
+          [ ("module", MVModulePath mname)
+          , ("node_id", MVNat nid)
+          , ("parent_id", MVNat 0)
+          , ("kind", MVString kind)
+          , ("name", MVString name)
+          , ("line_count", MVNat 1)
+          , ("span", span-to-mv sp)
+          , ("text", MVString name)
+          ]
+    in populate-cst-decls mname rest (nid + 1) (table-insert-row "meta/cst-nodes" row store)
 
 collect-attr-schemas: List Module -> HashMap String (List String) -> HashMap String (List String)
 collect-attr-schemas ms acc0 = foldl (\acc m -> collect-attr-schema-decls (module-decls m) acc) acc0 ms
@@ -1383,7 +1461,7 @@ builtin-compiler-row-decls: Module -> Option String
 builtin-compiler-row-decls m =
   if m.name /= "meta/compiler" || has-decl-named "CompilerDiagnostic" (module-decls m) then None
   else Some (join "\n"
-    [ "export TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep (..), CompilerTypeDecl (..), CompilerInstanceDecl (..), CompilerValueDecl (..), CompilerOpenVariant (..), CompilerDeriveRequest (..), CompilerDiagnostic (..), CompilerHideSymbol (..), CompilerAllowLint (..), CompilerDenyLint (..), CompilerTest (..), CompilerArtifact (..), CompilerWrapFn (..), CompilerWrapOrder (..), MetaTypes (..), MetaFields (..), MetaCtors (..), MetaSourceInstances (..), MetaModules (..), MetaFunctions (..), MetaInstances (..), MetaResolvedInstances (..), MetaSyntaxIslands (..)"
+    [ "export TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep (..), CompilerTypeDecl (..), CompilerInstanceDecl (..), CompilerValueDecl (..), CompilerOpenVariant (..), CompilerDeriveRequest (..), CompilerDiagnostic (..), CompilerHideSymbol (..), CompilerAllowLint (..), CompilerDenyLint (..), CompilerTest (..), CompilerArtifact (..), CompilerWrapFn (..), CompilerWrapOrder (..), MetaTypes (..), MetaFields (..), MetaCtors (..), MetaSourceInstances (..), MetaModules (..), MetaFunctions (..), MetaInstances (..), MetaResolvedInstances (..), MetaSyntaxIslands (..), MetaFiles (..), MetaCstNodes (..)"
     , "data TypeDeclAst | TypeDeclAst: String -> TypeDeclAst"
     , "data InstanceDeclAst | InstanceDeclAst: String -> InstanceDeclAst"
     , "data ValueDeclAst | ValueDeclAst: String -> ValueDeclAst"
@@ -1412,4 +1490,6 @@ builtin-compiler-row-decls m =
     , "data MetaInstances = { symbol: Symbol, module: ModulePath, signature: Symbol, head_type: TypeExpr, head_ctor: Symbol, constraints: List String, is_implicit: Bool, span: Span, origin: Symbol }"
     , "data MetaResolvedInstances = { caller: Symbol, signature: Symbol, clause: String, rank: Nat }"
     , "data MetaSyntaxIslands = { site_id: Nat, fn_name: String, module: ModulePath, tag: String, tag_name: String, parts: List String, part_spans: List Span, hole_count: Nat, hole_spans: List Span, span: Span }"
+    , "data MetaFiles = { path: String, module: ModulePath, line_count: Nat, byte_count: Nat, dir_path: String, dir_sibling_count: Nat }"
+    , "data MetaCstNodes = { module: ModulePath, node_id: Nat, parent_id: Nat, kind: String, name: String, line_count: Nat, span: Span, text: String }"
     ])

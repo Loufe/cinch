@@ -22,7 +22,7 @@ import cinch/library/syntax (parse-module, tokens-of-module)
 import cinch/library/types
 import cinch/library/workspace (workspace-module-for-name)
 import cinch/meta/eval (MetaEvalState, build-fn-env, eval-meta-expr)
-import cinch/meta/types (MetaVal, MVCon, MVDeclAst, MVExprAst, MVList, MVNat, MVRecord, MVSpan, MVString, MVTypeDeclAst, MVTypeExpr, MVValueDeclAst, MetaSiteCtx, empty-table-store)
+import cinch/meta/types (MetaTableStore, MetaVal, MVCon, MVDeclAst, MVExprAst, MVList, MVNat, MVRecord, MVSpan, MVString, MVTypeDeclAst, MVTypeExpr, MVValueDeclAst, MetaSiteCtx, empty-table-store)
 import data/bool (not)
 import data/list (List, Nil, Cons, map, reverse, elem)
 import data/machine (checked-u64-to-i64, gt-u64)
@@ -35,7 +35,7 @@ import text/lex/token (Span)
 import text/scan (string-contains, string-split-on, string-starts-with, string-strip)
 
 export registered-plugins, find-registered-plugin, resolve-selected-plugin, all-selected-plugins
-export run-plugin-module, run-plugins-module, has-meta-entry
+export run-plugin-module, run-plugins-module, run-plugin-module-with-store, run-plugins-module-with-store, has-meta-entry
 
 -- ---------------------------------------------------------------- manifests
 
@@ -294,7 +294,10 @@ run-nodes st entry allow wm all-nodes nodes acc = case nodes of
       other -> Err ("plugin `" <> entry <> "` did not return a list of edits")
 
 run-plugin-module: Workspace -> SelectedPlugin -> WorkspaceModule -> Result String (List ExactEdit)
-run-plugin-module ws sel wm =
+run-plugin-module ws sel wm = run-plugin-module-with-store empty-table-store ws sel wm
+
+run-plugin-module-with-store: MetaTableStore -> Workspace -> SelectedPlugin -> WorkspaceModule -> Result String (List ExactEdit)
+run-plugin-module-with-store store ws sel wm =
   case workspace-module-for-name ws sel.selected-module of
     None -> Err ("plugin module not found: " <> sel.selected-module)
     Some plugin-wm -> case parse-module plugin-wm of
@@ -306,16 +309,19 @@ run-plugin-module ws sel wm =
           Err e -> Err ("cannot parse plugin target " <> wm.workspace-module-path)
           Ok target ->
             let fn-env = build-fn-env parsed.parse-result-program
-                st = MetaEvalState fn-env empty-table-store (MetaSiteCtx sel.selected-module (Span 0 0 1 1))
+                st = MetaEvalState fn-env store (MetaSiteCtx sel.selected-module (Span 0 0 1 1))
                 nodes = target.parse-result-concrete.concrete-nodes
             in run-nodes st sel.selected-entry sel.selected-allow wm nodes nodes []
 
 run-plugins-module: Workspace -> List SelectedPlugin -> WorkspaceModule -> Result String (List ExactEdit)
-run-plugins-module ws plugins wm = run-plugins-loop ws plugins wm []
+run-plugins-module ws plugins wm = run-plugins-module-with-store empty-table-store ws plugins wm
 
-run-plugins-loop: Workspace -> List SelectedPlugin -> WorkspaceModule -> List ExactEdit -> Result String (List ExactEdit)
-run-plugins-loop ws plugins wm acc = case plugins of
+run-plugins-module-with-store: MetaTableStore -> Workspace -> List SelectedPlugin -> WorkspaceModule -> Result String (List ExactEdit)
+run-plugins-module-with-store store ws plugins wm = run-plugins-loop store ws plugins wm []
+
+run-plugins-loop: MetaTableStore -> Workspace -> List SelectedPlugin -> WorkspaceModule -> List ExactEdit -> Result String (List ExactEdit)
+run-plugins-loop store ws plugins wm acc = case plugins of
   [] -> Ok acc
-  sel : rest -> case run-plugin-module ws sel wm of
+  sel : rest -> case run-plugin-module-with-store store ws sel wm of
     Err e -> Err e
-    Ok edits -> run-plugins-loop ws rest wm (acc <> edits)
+    Ok edits -> run-plugins-loop store ws rest wm (acc <> edits)

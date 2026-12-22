@@ -7890,23 +7890,77 @@ impl Checker {
             }
         }
         flat.extend(row_decls);
-        let mut insert_lint_attr = |attr_name: &str, raw: &str, target: Option<String>| {
-            for part in crate::meta_driver::split_attr_args(raw) {
-                let code = arg_text(part.trim()).trim().trim_matches('"').to_string();
-                if code.is_empty() {
-                    continue;
+        let pkg_lint_cfg: Option<crate::lint_baseline::LintConfig> = self
+            .module_files
+            .get(&module)
+            .and_then(|file_path| {
+                let mut cur = std::path::Path::new(file_path).parent()?;
+                loop {
+                    let cand = cur.join("package.toml");
+                    if cand.is_file() {
+                        let txt = std::fs::read_to_string(&cand).ok()?;
+                        return Some(crate::lint_baseline::parse_package_lint_config(&txt));
+                    }
+                    cur = cur.parent()?;
                 }
-                if attr_name == "allow" {
-                    self.meta_state.allow_lints.insert((code, target.clone()));
-                } else if attr_name == "deny" {
-                    self.meta_state.deny_lints.insert((code, target.clone()));
+            });
+        let effective_lint_cfg = pkg_lint_cfg
+            .clone()
+            .unwrap_or_else(crate::lint_baseline::LintConfig::default);
+        let mut insert_lint_attr =
+            |attr_name: &str, raw: &str, attr_span: ast::Span, target: Option<String>| -> Result<()> {
+                let parts = crate::meta_driver::split_attr_args(raw);
+                let mut codes: Vec<String> = Vec::new();
+                let mut reason: Option<String> = None;
+                for part in parts {
+                    let trimmed = part.trim();
+                    if let Some(rhs) = trimmed
+                        .strip_prefix("reason")
+                        .and_then(|r| r.trim_start().strip_prefix('='))
+                    {
+                        let val = rhs.trim().trim_matches('"').trim().to_string();
+                        if !val.is_empty() {
+                            reason = Some(val);
+                        }
+                        continue;
+                    }
+                    let code = arg_text(trimmed).trim().trim_matches('"').to_string();
+                    if !code.is_empty() {
+                        codes.push(code);
+                    }
                 }
-            }
-        };
+                for code in codes {
+                    if attr_name == "allow" {
+                        if effective_lint_cfg.is_inline_allow_forbidden(&code) {
+                            return Err(Error::at(
+                                attr_span,
+                                format!(
+                                    "E-LINT-FORBIDDEN-ALLOW: inline `#[allow({code})]` is forbidden by `[lints].forbid_inline_allow`; fix the finding or record legacy debt in `.cinch-lint.baseline`"
+                                ),
+                            ));
+                        }
+                        if effective_lint_cfg.require_allow_reason && reason.is_none() {
+                            return Err(Error::at(
+                                attr_span,
+                                format!(
+                                    "E-LINT-ALLOW-REASON: `#[allow({code})]` requires a justification (`#[allow({code}, reason = \"...\")]`)"
+                                ),
+                            ));
+                        }
+                        self.meta_state
+                            .allow_lint_details
+                            .insert((code.clone(), target.clone()), (reason.clone(), attr_span));
+                        self.meta_state.allow_lints.insert((code, target.clone()));
+                    } else if attr_name == "deny" {
+                        self.meta_state.deny_lints.insert((code, target.clone()));
+                    }
+                }
+                Ok(())
+            };
         for a in &all_mod_attrs {
             let an = a.name();
             if an == "allow" || an == "deny" {
-                insert_lint_attr(&an, a.args.as_deref().unwrap_or(""), Some(module.clone()));
+                insert_lint_attr(&an, a.args.as_deref().unwrap_or(""), a.span, Some(module.clone()))?;
             }
         }
         for (decl_attrs, d) in &flat {
@@ -7936,7 +7990,7 @@ impl Checker {
             for a in decl_attrs {
                 let an = a.name();
                 if an == "allow" || an == "deny" {
-                    insert_lint_attr(&an, a.args.as_deref().unwrap_or(""), target.clone());
+                    insert_lint_attr(&an, a.args.as_deref().unwrap_or(""), a.span, target.clone())?;
                 }
             }
         }
@@ -54313,6 +54367,122 @@ impl Checker {
                 }
             }
         }
+        // Demand-populate Step-1 `meta/files` and `meta/cst-nodes` when any
+        // collected `meta rule` or `meta lint` references them.
+        let mut wants_files = false;
+        let mut wants_cst = false;
+        for cr in &self.meta_state.rules {
+            let dbg = format!("{:?}", cr.body);
+            if dbg.contains("meta/files") || dbg.contains("files\"") {
+                wants_files = true;
+            }
+            if dbg.contains("meta/cst-nodes") || dbg.contains("cst-nodes\"") {
+                wants_cst = true;
+            }
+        }
+        if wants_files {
+            if let Some(files_tid) = engine.registry.id_of("meta/files") {
+                let mut dir_counts: HashMap<String, u128> = HashMap::new();
+                let mut file_rows: Vec<(String, String, u128, u128, String)> = Vec::new();
+                for (module, flat) in &self.meta_state.source_decls_snap {
+                    if self.embedded_modules.contains(module) {
+                        continue;
+                    }
+                    let fpath = self
+                        .module_files
+                        .get(module)
+                        .cloned()
+                        .unwrap_or_else(|| format!("{module}.cinch"));
+                    let dir = std::path::Path::new(&fpath)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| ".".to_string());
+                    let (lines, bytes) = std::fs::read_to_string(&fpath)
+                        .map(|txt| (txt.lines().count() as u128, txt.len() as u128))
+                        .unwrap_or_else(|_| {
+                            let max_ln = flat
+                                .iter()
+                                .map(|(_, d)| decl_name_and_kind(d).2.line() as u128)
+                                .max()
+                                .unwrap_or(1);
+                            (max_ln, 0)
+                        });
+                    *dir_counts.entry(dir.clone()).or_insert(0) += 1;
+                    file_rows.push((fpath, module.clone(), lines, bytes, dir));
+                }
+                for (fpath, module, lines, bytes, dir) in file_rows {
+                    let sibs = std::fs::read_dir(&dir)
+                        .ok()
+                        .map(|rd| {
+                            rd.filter_map(|e| e.ok())
+                                .filter(|e| {
+                                    e.path().extension().and_then(|s| s.to_str()) == Some("cinch")
+                                })
+                                .count() as u128
+                        })
+                        .unwrap_or_else(|| *dir_counts.get(&dir).unwrap_or(&1));
+                    engine.insert_fact(
+                        files_tid,
+                        &[
+                            MetaValue::String(fpath),
+                            MetaValue::ModulePath(module),
+                            MetaValue::Nat(lines),
+                            MetaValue::Nat(bytes),
+                            MetaValue::String(dir),
+                            MetaValue::Nat(sibs),
+                        ],
+                    );
+                }
+            }
+        }
+        if wants_cst {
+            if let Some(cst_tid) = engine.registry.id_of("meta/cst-nodes") {
+                for (module, flat) in &self.meta_state.source_decls_snap {
+                    if self.embedded_modules.contains(module) {
+                        continue;
+                    }
+                    let mut next_id = 1u128;
+                    for (_, d) in flat {
+                        let (dname, dkind, dspan) = decl_name_and_kind(d);
+                        let (_, (s_ln, e_ln)) = Self::decl_name_and_line_range(d);
+                        let ln_count = (e_ln.saturating_sub(s_ln) + 1) as u128;
+                        let decl_id = next_id;
+                        next_id += 1;
+                        engine.insert_fact(
+                            cst_tid,
+                            &[
+                                MetaValue::ModulePath(module.clone()),
+                                MetaValue::Nat(decl_id),
+                                MetaValue::Nat(0),
+                                MetaValue::String(dkind.to_string()),
+                                MetaValue::String(dname.clone()),
+                                MetaValue::Nat(ln_count),
+                                MetaValue::Span(dspan.line(), dspan.col()),
+                                MetaValue::String(dname),
+                            ],
+                        );
+                        if let ast::Decl::Equation { eq, .. } = d {
+                            let body_sp = eq.body.span();
+                            let body_id = next_id;
+                            next_id += 1;
+                            engine.insert_fact(
+                                cst_tid,
+                                &[
+                                    MetaValue::ModulePath(module.clone()),
+                                    MetaValue::Nat(body_id),
+                                    MetaValue::Nat(decl_id),
+                                    MetaValue::String("Expr".to_string()),
+                                    MetaValue::String(eq.name.text.clone()),
+                                    MetaValue::Nat(1),
+                                    MetaValue::Span(body_sp.line(), body_sp.col()),
+                                    MetaValue::String(String::new()),
+                                ],
+                            );
+                        }
+                    }
+                }
+            }
+        }
         // Seed `#[allow(...)]` / `#![allow(...)]` and `#[deny(...)]` annotations
         // into `compiler/AllowLint` and `compiler/DenyLint` so `meta lint` `AntiJoin`
         // queries observe them directly.
@@ -54322,13 +54492,24 @@ impl Checker {
                     Some(t) => MetaValue::Symbol(t.clone()),
                     None => MetaValue::String(String::new()),
                 };
+                let (reason_val, sp) = self
+                    .meta_state
+                    .allow_lint_details
+                    .get(&(code.clone(), target_opt.clone()))
+                    .map(|(r, s)| {
+                        (
+                            MetaValue::Option(r.as_ref().map(|txt| Box::new(MetaValue::String(txt.clone())))),
+                            *s,
+                        )
+                    })
+                    .unwrap_or((MetaValue::Option(None), ast::Span::new(1, 1)));
                 engine.insert_fact(
                     allow_tid,
                     &[
                         target_val,
                         MetaValue::String(code.clone()),
-                        MetaValue::Option(None),
-                        MetaValue::Span(1, 1),
+                        reason_val,
+                        MetaValue::Span(sp.line(), sp.col()),
                     ],
                 );
             }

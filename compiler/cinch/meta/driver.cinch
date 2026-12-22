@@ -28,7 +28,7 @@ import data/option (Option, None, Some)
 import data/result (Result, Err, Ok)
 import data/string (pack, from-bytes, to-bytes, unpack)
 import text/lex/token (Span)
-import text/scan (string-contains, string-drop, string-index-of, join, string-split-on, string-starts-with, string-strip)
+import text/scan (string-contains, string-drop, string-ends-with, string-index-of, join, string-split-on, string-starts-with, string-strip)
 
 export collect-snapshot-paths, has-meta-work, run-meta-program, run-meta-inspection, run-resolution-lints
 
@@ -77,10 +77,11 @@ run-meta-inspection prog loaded-snaps =
     let store0 = populate-reflection-tables prog empty-table-store in
     let (store1, snap-errs) = populate-snapshots prog loaded-snaps store0 in
     let quote-args-errs = check-typed-quote-args-mods (prog.modules) []
+        allow-gov-errs = check-inline-allow-governance loaded-snaps (prog.modules)
         store2 = insert-fact-decls fn-env prog store1
         store3 = run-rules-fixpoint 8 fn-env (prog.modules) store2
         cap-errs = check-manifest-capabilities loaded-snaps store3
-    in case materialize-sinks fn-env prog store3 (snap-errs <> quote-args-errs <> cap-errs) of
+    in case materialize-sinks fn-env prog store3 (snap-errs <> quote-args-errs <> allow-gov-errs <> cap-errs) of
       (updated, notes, errors) ->
         if not (any (\m -> any late-lint (module-decls m)) (updated.modules)) then (updated, store3, notes, errors)
         else let frozen = filter-map freeze-input (to-list loaded-snaps)
@@ -296,6 +297,87 @@ check-manifest-capabilities loaded-snaps store = case hash-map/lookup "__cinch_p
           let (s4, e4) = check-table-cap owned grants "compiler/Diagnostic" "diagnostics" (table-rows "compiler/Diagnostic" store) s3 e3 in
           let (_, e5) = check-table-cap owned grants "compiler/OpenVariant" "open_variants" (table-rows "compiler/OpenVariant" store) s4 e4 in
           reverse e5
+
+parse-inline-allow-policy: HashMap String Bytes -> (List String, Bool)
+parse-inline-allow-policy loaded-snaps = case hash-map/lookup "__cinch_package_toml__" loaded-snaps of
+  None -> (["arch/*", "slop/*"], False)
+  Some raw -> case from-bytes raw of
+    None -> (["arch/*", "slop/*"], False)
+    Some txt -> parse-lints-allow-lines (string-split-on "\n" txt) False ["arch/*", "slop/*"] False
+
+parse-lints-allow-lines: List String -> Bool -> List String -> Bool -> (List String, Bool)
+parse-lints-allow-lines lines in-lints forbid req-reason = case lines of
+  [] -> (forbid, req-reason)
+  raw : rest ->
+    let line = string-strip raw
+    in if line == "" || string-starts-with "#" line then parse-lints-allow-lines rest in-lints forbid req-reason
+       else if line == "[lints]" then parse-lints-allow-lines rest True forbid req-reason
+       else if string-starts-with "[" line then parse-lints-allow-lines rest False forbid req-reason
+       else if in-lints && string-starts-with "forbid_inline_allow" line && string-contains "=" line then
+         parse-lints-allow-lines rest True (extract-quoted-strings line) req-reason
+       else if in-lints && string-starts-with "require_allow_reason" line && string-contains "=" line then
+         parse-lints-allow-lines rest True forbid (string-contains "true" line)
+       else parse-lints-allow-lines rest in-lints forbid req-reason
+
+allow-pat-matches?: String -> String -> Bool
+allow-pat-matches? pat code =
+  if pat == "*" || pat == "all" || pat == code then True
+  else if string-ends-with "/*" pat then
+    let pfx = case string-split-on "/*" pat of p : _ -> p; [] -> pat
+    in string-starts-with (pfx <> "/") code
+  else string-starts-with (pat <> "/") code
+
+check-allow-payload: List String -> Bool -> Span -> String -> List Diagnostic -> List Diagnostic
+check-allow-payload forbid req-reason sp payload errs =
+  let parts = map string-strip (string-split-on "," payload)
+      has-reason = any (\p -> string-starts-with "reason" p && string-contains "=" p) parts
+      codes = filter-map (\p ->
+        if p == "" || (string-starts-with "reason" p && string-contains "=" p) then None
+        else Some (join "" (string-split-on "\"" p))) parts
+  in foldl (\acc code ->
+       if any (\pat -> allow-pat-matches? pat code) forbid then
+         Diagnostic "bootstrap.meta" sp ("E-LINT-FORBIDDEN-ALLOW: inline `#[allow(" <> code <> ")]` is forbidden by `[lints].forbid_inline_allow`; fix the finding or record legacy debt in `.cinch-lint.baseline`") : acc
+       else if req-reason && not has-reason then
+         Diagnostic "bootstrap.meta" sp ("E-LINT-ALLOW-REASON: `#[allow(" <> code <> ")]` requires a justification (`#[allow(" <> code <> ", reason = \"...\")]`)") : acc
+       else acc) errs codes
+
+#[diverges]
+check-allow-decls: List String -> Bool -> List Decl -> List Diagnostic -> List Diagnostic
+check-allow-decls forbid req-reason ds errs = case ds of
+  [] -> errs
+  ast/DModuleProfile sp prof : rest ->
+    let next =
+          if string-starts-with "mod-allow:" prof then
+            case string-split-on ":" prof of
+              _ : _ : tail -> check-allow-payload forbid req-reason sp (join ":" tail) errs
+              _ -> errs
+          else errs
+    in check-allow-decls forbid req-reason rest next
+  ast/DInlineHint sp _ hint : rest ->
+    let next =
+          if string-starts-with "allow:" hint then
+            check-allow-payload forbid req-reason sp (string-drop 6 hint) errs
+          else errs
+    in check-allow-decls forbid req-reason rest next
+  DGeneratedGroup sp owner payload inner : rest ->
+    let next =
+          if owner == "__cinch_mod_attr__" && string-starts-with "allow(" payload && string-ends-with ")" payload then
+            let body = string-drop 6 payload
+            in check-allow-payload forbid req-reason sp (case string-split-on ")" body of h : _ -> h; [] -> body) errs
+          else if owner == "__cinch_attr__" then
+            case string-split-on ":" payload of
+              _ : aname : rparts | aname == "allow" ->
+                check-allow-payload forbid req-reason sp (join ":" rparts) errs
+              _ -> errs
+          else errs
+    in if is-derive-req-stub owner then check-allow-decls forbid req-reason rest next
+       else check-allow-decls forbid req-reason (decls-of inner <> rest) next
+  _ : rest -> check-allow-decls forbid req-reason rest errs
+
+check-inline-allow-governance: HashMap String Bytes -> List Module -> List Diagnostic
+check-inline-allow-governance loaded-snaps ms =
+  let (forbid, req-reason) = parse-inline-allow-policy loaded-snaps
+  in reverse (foldl (\acc m -> check-allow-decls forbid req-reason (module-decls m) acc) [] ms)
 
 type-expr-returns-code: TypeExpr -> Bool
 type-expr-returns-code ty = case ty of
@@ -686,7 +768,7 @@ imports-meta-compiler-consumer ds = case ds of
 
 builtin-meta-compiler-import: String
 builtin-meta-compiler-import =
-  "import meta/compiler (TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep, CompilerTypeDecl, CompilerInstanceDecl, CompilerValueDecl, CompilerOpenVariant, CompilerDeriveRequest, CompilerDiagnostic, CompilerHideSymbol, CompilerAllowLint, CompilerDenyLint, CompilerTest, CompilerArtifact, CompilerWrapFn, CompilerWrapOrder, MetaTypes, MetaFields, MetaCtors, MetaSourceInstances, MetaModules, MetaFunctions, MetaInstances, MetaResolvedInstances, MetaSyntaxIslands)"
+  "import meta/compiler (TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep, CompilerTypeDecl, CompilerInstanceDecl, CompilerValueDecl, CompilerOpenVariant, CompilerDeriveRequest, CompilerDiagnostic, CompilerHideSymbol, CompilerAllowLint, CompilerDenyLint, CompilerTest, CompilerArtifact, CompilerWrapFn, CompilerWrapOrder, MetaTypes, MetaFields, MetaCtors, MetaSourceInstances, MetaModules, MetaFunctions, MetaInstances, MetaResolvedInstances, MetaSyntaxIslands, MetaFiles, MetaCstNodes)"
 
 has-emitted-instance-for: String -> List (List (String, MetaVal)) -> Bool
 has-emitted-instance-for mname rows = any (row-is-instance-for mname) rows

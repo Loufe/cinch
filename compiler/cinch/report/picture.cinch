@@ -1,0 +1,200 @@
+-- | cinch/report/picture: L0 structural topology diagnostics (`DiagPicture`)
+-- and `FixPolicy` contracts (`design/lint-and-deslop.md` §3.1).
+--
+-- Pure L0 foundation module: depends only on stdlib primitives (`data/string`,
+-- `data/list`, `text/string-builder`, `text/show`) so any compiler or lint
+-- subsystem can render Ousterhoutian box-drawing topology diagrams.
+
+import algebra/semigroup ((<>))
+import data/bool as bool
+import data/list as list
+import data/list (List)
+import data/nat (saturating-sub)
+import data/string as string
+import text/show (nat-to-string)
+import text/string-builder (Builder, push-str, with-string-builder)
+
+export FixPolicy (..), DiagPicture (..), DecodedDiagNotes (..)
+export render-fix-policy, parse-fix-policy, render-picture, decode-cinch-notes
+
+data FixPolicy
+  | SafeAuto: FixPolicy
+  | Suggested: FixPolicy
+  | Architectural: FixPolicy
+
+render-fix-policy: FixPolicy -> String
+render-fix-policy p = case p of
+  SafeAuto -> "safe-auto"
+  Suggested -> "suggested"
+  Architectural -> "architectural"
+
+parse-fix-policy: String -> FixPolicy
+parse-fix-policy raw = case raw of
+  "safe-auto" -> SafeAuto
+  "SafeAuto" -> SafeAuto
+  "suggested" -> Suggested
+  "Suggested" -> Suggested
+  _ -> Architectural
+
+-- Structural visual topologies inspired by `deslop-please`:
+-- - `PicCycle edges (cut-from, cut-to)`: directed dependency cycle with heavy
+--   highlight on the minimum-weight edge to cut.
+-- - `PicSpread owner field callers sibling-leaks kept-private`: fan-out tree
+--   showing external projections/updates of an internal record field.
+-- - `PicDepthBars shown hidden threshold`: Ousterhoutian module depth chart
+--   against Miller's `HELD_IN_MIND = 7`.
+-- - `PicBar label actual limit unit`: single capacity bar (`LOC`, `imports`, `entries`).
+-- - `PicCallTree root children`: call/effect reachability tree (`(callee, count, note)`).
+data DiagPicture
+  | PicCycle: List (String, String, Nat) -> (String, String) -> DiagPicture
+  | PicSpread: String -> String -> List (String, Nat) -> List String -> List String -> DiagPicture
+  | PicDepthBars: Nat -> Nat -> Nat -> DiagPicture
+  | PicBar: String -> Nat -> Nat -> String -> DiagPicture
+  | PicCallTree: String -> List (String, Nat, String) -> DiagPicture
+
+bar-cells: Nat -> Nat -> Nat -> String
+bar-cells value scale width =
+  let denom = if scale == 0 then 1 else scale
+      filled-raw = (value * width) / denom
+      filled = if filled-raw > width then width else if value > 0 && filled-raw == 0 then 1 else filled-raw
+      empty-n = saturating-sub width filled
+  in string/repeat filled "█" <> string/repeat empty-n "░"
+
+pad-right: Nat -> String -> String
+pad-right width s =
+  let len = string/length s
+  in if len >= width then s else s <> string/repeat (saturating-sub width len) " "
+
+render-cycle-edges: (String, String) -> List (String, String, Nat) -> Builder %1 -> Builder
+render-cycle-edges (cut-a, cut-b) edges sb = case edges of
+  [] -> sb
+  [(from-m, to-m, weight)] ->
+    let is-cut = from-m == cut-a && to-m == cut-b
+        arrow = if is-cut then "  ┃   " else "  │   "
+        tag = if is-cut
+              then "  ◀━━ minimum cut (" <> nat-to-string weight <> " ref(s))"
+              else " (" <> nat-to-string weight <> " ref(s))"
+        sb1 = push-str sb ("  │   " <> from-m <> "\n")
+        sb2 = push-str sb1 (arrow <> "▼ " <> to-m <> tag <> "\n")
+    in push-str sb2 "  └───┘"
+  (from-m, _, weight) : rest ->
+    let (_, next-m, _) = case rest of h : _ -> h; [] -> ("", "", 0)
+        is-cut = from-m == cut-a && next-m == cut-b
+        tag = if is-cut
+              then "  ◀━━ minimum cut (" <> nat-to-string weight <> " ref(s))"
+              else " (" <> nat-to-string weight <> " ref(s))"
+        stem = if is-cut then "  ┃   ▼" else "  │   ▼"
+        sb1 = push-str sb ("  │   " <> from-m <> tag <> "\n")
+        sb2 = push-str sb1 (stem <> "\n")
+    in render-cycle-edges (cut-a, cut-b) rest sb2
+
+render-spread-callers: String -> List (String, Nat) -> Bool -> Builder %1 -> Builder
+render-spread-callers header callers is-first sb = case callers of
+  [] -> push-str sb ("  " <> header <> " ◀━━ (0 external modules)")
+  [(m, cnt)] ->
+    if is-first then
+      push-str sb ("  " <> header <> " ◀━━ " <> nat-to-string cnt <> "× " <> m)
+    else
+      let pad = string/repeat (string/length header) " "
+      in push-str sb ("  " <> pad <> "   ┗━ " <> nat-to-string cnt <> "× " <> m)
+  (m, cnt) : rest ->
+    let line-s =
+          if is-first then
+            "  " <> header <> " ◀━┳━ " <> nat-to-string cnt <> "× " <> m <> "\n"
+          else
+            let pad = string/repeat (string/length header) " "
+            in "  " <> pad <> "   ┣━ " <> nat-to-string cnt <> "× " <> m <> "\n"
+    in render-spread-callers header rest False (push-str sb line-s)
+
+join-commas: List String -> String
+join-commas xs = case xs of
+  [] -> "none"
+  [x] -> x
+  x : rest -> x <> ", " <> join-commas rest
+
+render-call-children: List (String, Nat, String) -> Builder %1 -> Builder
+render-call-children kids sb = case kids of
+  [] -> sb
+  [(callee, cnt, note)] ->
+    let sfx = if note == "" then "" else " (" <> note <> ")"
+    in push-str sb ("    └─▶ " <> nat-to-string cnt <> "× " <> callee <> sfx)
+  (callee, cnt, note) : rest ->
+    let sfx = if note == "" then "" else " (" <> note <> ")"
+        sb1 = push-str sb ("    ├─▶ " <> nat-to-string cnt <> "× " <> callee <> sfx <> "\n")
+    in render-call-children rest sb1
+
+render-picture: DiagPicture -> String
+render-picture pic = with-string-builder 256 (\sb -> case pic of
+  PicCycle edges cut ->
+    case edges of
+      [] -> sb
+      (first-from, _, _) : _ ->
+        let sb1 = push-str sb ("  ┌─▶ " <> first-from <> "\n")
+        in render-cycle-edges cut edges sb1
+  PicSpread owner field callers siblings kept ->
+    let hdr = owner <> "." <> field
+        sb1 = render-spread-callers hdr callers True sb
+        sb2 = case siblings of
+          [] -> sb1
+          _ -> push-str sb1 ("\n  also leaked: " <> join-commas siblings)
+        sb3 = case kept of
+          [] -> sb2
+          _ -> push-str sb2 ("\n  kept private: " <> join-commas kept)
+    in sb3
+  PicDepthBars shown hidden threshold ->
+    let top = if shown > hidden then (if shown > threshold then shown else threshold) else (if hidden > threshold then hidden else threshold)
+        shown-bar = bar-cells shown top 20
+        hidden-bar = bar-cells hidden top 20
+        verdict = if shown > threshold && hidden <= shown then "  ◀━━ shallow interface (> " <> nat-to-string threshold <> " held-in-mind)" else ""
+        sb1 = push-str sb ("  shown   " <> shown-bar <> "  " <> nat-to-string shown <> " exported working fn(s)" <> verdict <> "\n")
+    in push-str sb1 ("  hidden  " <> hidden-bar <> "  " <> nat-to-string hidden <> " internal working fn(s)")
+  PicBar label actual limit unit ->
+    let scale = if actual > limit then actual else limit
+        bar = bar-cells actual scale 20
+        sfx = if unit == "" then "" else " " <> unit
+    in push-str sb ("  " <> pad-right 10 label <> " " <> bar <> "  " <> nat-to-string actual <> " / " <> nat-to-string limit <> sfx)
+  PicCallTree root kids ->
+    let sb1 = push-str sb ("  " <> root <> "\n")
+    in render-call-children kids sb1)
+
+data DecodedDiagNotes = {
+  ddn-key: String,
+  ddn-picture: String,
+  ddn-guidance: String,
+  ddn-policy: FixPolicy,
+  ddn-plain-notes: List String,
+}
+
+starts-with-tag: String -> String -> Bool
+starts-with-tag pfx s =
+  let plen = string/length pfx
+  in string/length s >= plen && string/slice s 0 plen == pfx
+
+drop-tag: String -> String -> String
+drop-tag pfx s =
+  let plen = string/length pfx
+  in string/slice s plen (string/length s)
+
+decode-notes-loop: List String -> String -> String -> String -> FixPolicy -> List String -> DecodedDiagNotes
+decode-notes-loop notes k pic guid pol plain = case notes of
+  [] -> DecodedDiagNotes
+    { ddn-key = k
+    , ddn-picture = pic
+    , ddn-guidance = guid
+    , ddn-policy = pol
+    , ddn-plain-notes = list/reverse plain
+    }
+  msg : rest ->
+    if starts-with-tag "@cinch:key=" msg then
+      decode-notes-loop rest (drop-tag "@cinch:key=" msg) pic guid pol plain
+    else if starts-with-tag "@cinch:picture=" msg then
+      decode-notes-loop rest k (drop-tag "@cinch:picture=" msg) guid pol plain
+    else if starts-with-tag "@cinch:guidance=" msg then
+      decode-notes-loop rest k pic (drop-tag "@cinch:guidance=" msg) pol plain
+    else if starts-with-tag "@cinch:policy=" msg then
+      decode-notes-loop rest k pic guid (parse-fix-policy (drop-tag "@cinch:policy=" msg)) plain
+    else
+      decode-notes-loop rest k pic guid pol (msg : plain)
+
+decode-cinch-notes: List String -> FixPolicy -> DecodedDiagNotes
+decode-cinch-notes notes default-pol = decode-notes-loop notes "" "" "" default-pol []

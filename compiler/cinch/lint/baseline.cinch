@@ -1,0 +1,292 @@
+-- | cinch/lint/baseline: subset-monotone `.cinch-lint.baseline`, `[lints]` /
+-- `[lints.style]` `package.toml` governance, and `lint-rules/*.cinch` discovery
+-- (`design/lint-and-deslop.md` §3.2).
+
+import algebra/semigroup ((<>))
+import cinch/lint/types (
+  AppChainStyle, BaselineEntry, ChainPreferDollar, ChainPreferPipe, ChainPreserve,
+  LintConfig, LintFinding, LintSeverity, PfAggressive, PfLambdasOnly, PfOff,
+  PointFreeStyle, SevError, SevHint, SevWarning, StyleConfig, default-lint-config
+)
+import data/bool as bool
+import data/list as list
+import data/list (List, map, reverse, sort-by)
+import data/option (Option, None, Some)
+import data/ordering (Ordering, EQ, GT, LT)
+import data/path as path
+import data/path (from-string, to-string)
+import data/string as string
+import effect/fs as fs
+import effect/fs (IsDirectory, kind, metadata)
+import text/scan (
+  join, string-contains, string-drop, string-ends-with, string-lines,
+  string-split-on, string-starts-with, string-strip
+)
+import text/show (nat-to-string)
+
+export parse-baseline, render-baseline, baseline-covers?, finding-covered?, filter-uncovered-findings
+export ratchet-baseline, entries-from-findings
+export lint-pattern-matches?, effective-severity, parse-package-lint-config
+export discover-lint-rule-files
+
+-- ------------------------------------------------------------ Glob / Pack Matching
+
+-- Match a rule code like `"arch/sibling-cycle"` against a selector like
+-- `"arch/*"`, `"arch"`, `"warnings"`, or `"arch/sibling-cycle"`.
+lint-pattern-matches?: String -> String -> Bool
+lint-pattern-matches? pat code =
+  if pat == "*" || pat == "all" || pat == "warnings" then True
+  else if pat == code then True
+  else if string-ends-with "/*" pat then
+    let pfx = string/slice pat 0 (string/byte-length pat - 1)
+    in string-starts-with pfx code
+  else
+    string-starts-with (pat <> "/") code
+
+effective-severity: LintConfig -> String -> String -> LintSeverity -> Option LintSeverity
+effective-severity cfg pack code base-sev =
+  if cfg.lc-only-packs /= [] && bool/not (list/any (\p -> p == pack || lint-pattern-matches? p code) cfg.lc-only-packs) then
+    None
+  else if list/any (\p -> lint-pattern-matches? p code) cfg.lc-allow then
+    None
+  else if list/any (\p -> lint-pattern-matches? p code) cfg.lc-deny then
+    Some SevError
+  else if list/any (\p -> lint-pattern-matches? p code) cfg.lc-warn then
+    Some SevWarning
+  else
+    Some base-sev
+
+-- ------------------------------------------------------------ Subset-Monotone Baseline
+
+parse-baseline: String -> List BaselineEntry
+parse-baseline raw =
+  list/filter-map parse-baseline-line (string-lines raw)
+
+parse-baseline-line: String -> Option BaselineEntry
+parse-baseline-line line =
+  let t = string-strip line
+  in if t == "" || string-starts-with "#" t then None
+     else case split-first-space t of
+       Some (code, key) | code /= "" && key /= "" -> Some (BaselineEntry code key)
+       _ -> None
+
+split-first-space: String -> Option (String, String)
+split-first-space s = case string-split-on " " s of
+  [] -> None
+  [_] -> None
+  code : rest ->
+    let key = string-strip (join " " rest)
+    in if key == "" then None else Some (code, key)
+
+cmp-baseline: BaselineEntry -> BaselineEntry -> Ordering
+cmp-baseline a b =
+  case string/compare a.be-code b.be-code of
+    LT -> LT
+    GT -> GT
+    EQ -> string/compare a.be-key b.be-key
+
+dedup-baseline: List BaselineEntry -> List BaselineEntry
+dedup-baseline xs = case xs of
+  [] -> []
+  [x] -> [x]
+  a : b : rest ->
+    if a.be-code == b.be-code && a.be-key == b.be-key then dedup-baseline (b : rest)
+    else a : dedup-baseline (b : rest)
+
+render-baseline: List BaselineEntry -> String
+render-baseline entries =
+  let sorted = dedup-baseline (sort-by cmp-baseline entries)
+      hdr = "# .cinch-lint.baseline — subset-monotone architectural & lint debt ratchet\n# Shrinking a cycle or fan-out count passes automatically; run `cinch lint --ratchet` to tighten.\n"
+      body = map (\e -> e.be-code <> " " <> e.be-key) sorted
+  in case body of
+    [] -> hdr
+    _ -> hdr <> join "\n" body <> "\n"
+
+-- Extract `{a,b,c}` set payload from keys formatted as `<tag>:{a,b,c}` so
+-- shrinking `{a,b,c}` -> `{a,b}` is covered monotonically!
+extract-brace-set: String -> Option (String, List String)
+extract-brace-set key =
+  case string-split-on ":{" key of
+    [tag, rest] | string-ends-with "}" rest ->
+      let inner = string/slice rest 0 (string/byte-length rest - 1)
+          elems = list/filter (\x -> x /= "") (map string-strip (string-split-on "," inner))
+      in if elems == [] then None else Some (tag, elems)
+    _ -> None
+
+is-subset?: List String -> List String -> Bool
+is-subset? sub sup = list/all (\x -> list/elem x sup) sub
+
+-- Extract `<prefix><=N` count-ratchet keys so reducing external callers `M <= N` passes!
+extract-le-bound: String -> Option (String, Nat)
+extract-le-bound key =
+  case string-split-on "<=" key of
+    [pfx, num-str] -> case parse-decimal-nat num-str 0 of
+      Some n -> Some (pfx, n)
+      None -> None
+    _ -> None
+
+parse-decimal-nat: String -> Nat -> Option Nat
+parse-decimal-nat s acc =
+  if s == "" then None
+  else parse-dec-loop s 0 (string/byte-length s) 0
+
+#[diverges]
+parse-dec-loop: String -> Nat -> Nat -> Nat -> Option Nat
+parse-dec-loop s idx len acc =
+  if idx >= len then Some acc
+  else case string/char-at s idx of
+    Some c | c >= '0' && c <= '9' ->
+      let d = char-digit c
+      in parse-dec-loop s (idx + 1) len (acc * 10 + d)
+    _ -> None
+
+char-digit: Char -> Nat
+char-digit c =
+  if c == '0' then 0
+  else if c == '1' then 1
+  else if c == '2' then 2
+  else if c == '3' then 3
+  else if c == '4' then 4
+  else if c == '5' then 5
+  else if c == '6' then 6
+  else if c == '7' then 7
+  else if c == '8' then 8
+  else 9
+
+-- Subset-monotone debt coverage:
+-- 1. Exact `(code, key)` match.
+-- 2. Node-set shrinkage: `cycle:{a,b}` is covered by `cycle:{a,b,c}` (`|sub| >= 2` and `sub ⊆ sup`).
+-- 3. Count shrinkage: `Owner.field<=3` is covered by `Owner.field<=5`.
+baseline-covers?: BaselineEntry -> String -> String -> Bool
+baseline-covers? entry code key =
+  if entry.be-code /= code then False
+  else if entry.be-key == key then True
+  else case (extract-brace-set entry.be-key, extract-brace-set key) of
+    (Some (tag-b, sup), Some (tag-f, sub)) ->
+      tag-b == tag-f && is-subset? sub sup
+    _ -> case (extract-le-bound entry.be-key, extract-le-bound key) of
+      (Some (pfx-b, max-n), Some (pfx-f, cur-n)) ->
+        pfx-b == pfx-f && cur-n <= max-n
+      _ -> False
+
+finding-covered?: List BaselineEntry -> LintFinding -> Bool
+finding-covered? entries f =
+  list/any (\b -> baseline-covers? b f.lf-code f.lf-key) entries
+
+filter-uncovered-findings: List BaselineEntry -> List LintFinding -> List LintFinding
+filter-uncovered-findings entries findings =
+  list/filter (\f -> bool/not (finding-covered? entries f)) findings
+
+entries-from-findings: List LintFinding -> List BaselineEntry
+entries-from-findings findings =
+  dedup-baseline (sort-by cmp-baseline (map (\f -> BaselineEntry f.lf-code f.lf-key) findings))
+
+-- Tighten an existing baseline monotonically against current findings:
+-- keeps only active debt, shrinking any superset entry down to the current finding's key.
+ratchet-baseline: List BaselineEntry -> List LintFinding -> List BaselineEntry
+ratchet-baseline existing current =
+  let matched-findings = list/filter (finding-covered? existing) current
+  in entries-from-findings matched-findings
+
+-- ------------------------------------------------------------ `package.toml` `[lints]` Parser
+
+extract-toml-quoted-list: String -> List String
+extract-toml-quoted-list raw = take-odd-quotes (string-split-on "\"" raw) False []
+
+take-odd-quotes: List String -> Bool -> List String -> List String
+take-odd-quotes parts in-q acc = case parts of
+  [] -> reverse acc
+  p : rest ->
+    if in-q then take-odd-quotes rest False (p : acc)
+    else take-odd-quotes rest True acc
+
+first-quoted: String -> Option String
+first-quoted raw = case extract-toml-quoted-list raw of
+  s : _ -> Some s
+  [] -> None
+
+toml-rhs-bool: String -> Option Bool
+toml-rhs-bool line = case string-split-on "=" line of
+  _ : rhs-parts ->
+    let v = string-strip (join "=" rhs-parts)
+    in if v == "true" then Some True
+       else if v == "false" then Some False
+       else None
+  _ -> None
+
+#[diverges]
+parse-lints-toml-lines: List String -> String -> LintConfig -> LintConfig
+parse-lints-toml-lines lines section cfg = case lines of
+  [] -> cfg
+  raw : rest ->
+    let t = string-strip raw
+    in if t == "" || string-starts-with "#" t then
+         parse-lints-toml-lines rest section cfg
+       else if string-starts-with "[" t && string-ends-with "]" t then
+         parse-lints-toml-lines rest t cfg
+       else if section == "[lints]" then
+         let next = apply-lints-kv t cfg
+         in parse-lints-toml-lines rest section next
+       else if section == "[lints.style]" then
+         let next-style = apply-style-kv t cfg.lc-style
+         in parse-lints-toml-lines rest section (LintConfig cfg.lc-forbid-inline-allow cfg.lc-require-allow-reason cfg.lc-warn cfg.lc-deny cfg.lc-allow cfg.lc-only-packs next-style)
+       else
+         parse-lints-toml-lines rest section cfg
+
+apply-lints-kv: String -> LintConfig -> LintConfig
+apply-lints-kv t cfg =
+  if string-starts-with "forbid_inline_allow" t then
+    LintConfig (extract-toml-quoted-list t) cfg.lc-require-allow-reason cfg.lc-warn cfg.lc-deny cfg.lc-allow cfg.lc-only-packs cfg.lc-style
+  else if string-starts-with "require_allow_reason" t then
+    let req = case toml-rhs-bool t of Some b -> b; None -> cfg.lc-require-allow-reason
+    in LintConfig cfg.lc-forbid-inline-allow req cfg.lc-warn cfg.lc-deny cfg.lc-allow cfg.lc-only-packs cfg.lc-style
+  else if string-starts-with "warn" t then
+    LintConfig cfg.lc-forbid-inline-allow cfg.lc-require-allow-reason (cfg.lc-warn <> extract-toml-quoted-list t) cfg.lc-deny cfg.lc-allow cfg.lc-only-packs cfg.lc-style
+  else if string-starts-with "deny" t then
+    LintConfig cfg.lc-forbid-inline-allow cfg.lc-require-allow-reason cfg.lc-warn (cfg.lc-deny <> extract-toml-quoted-list t) cfg.lc-allow cfg.lc-only-packs cfg.lc-style
+  else if string-starts-with "allow" t then
+    LintConfig cfg.lc-forbid-inline-allow cfg.lc-require-allow-reason cfg.lc-warn cfg.lc-deny (cfg.lc-allow <> extract-toml-quoted-list t) cfg.lc-only-packs cfg.lc-style
+  else
+    cfg
+
+apply-style-kv: String -> StyleConfig -> StyleConfig
+apply-style-kv t st =
+  if string-starts-with "application_chains" t then
+    let ac = case first-quoted t of
+          Some "prefer-pipe" -> ChainPreferPipe
+          Some "prefer-dollar" -> ChainPreferDollar
+          _ -> ChainPreserve
+    in StyleConfig ac st.sc-point-free st.sc-prefer-explicit-case st.sc-allow-single-line-do
+  else if string-starts-with "point_free" t then
+    let pf = case first-quoted t of
+          Some "aggressive" -> PfAggressive
+          Some "off" -> PfOff
+          _ -> PfLambdasOnly
+    in StyleConfig st.sc-app-chains pf st.sc-prefer-explicit-case st.sc-allow-single-line-do
+  else if string-starts-with "prefer_explicit_case" t then
+    let ec = case toml-rhs-bool t of Some b -> b; None -> st.sc-prefer-explicit-case
+    in StyleConfig st.sc-app-chains st.sc-point-free ec st.sc-allow-single-line-do
+  else if string-starts-with "allow_single_line_do" t then
+    let sd = case toml-rhs-bool t of Some b -> b; None -> st.sc-allow-single-line-do
+    in StyleConfig st.sc-app-chains st.sc-point-free st.sc-prefer-explicit-case sd
+  else
+    st
+
+parse-package-lint-config: String -> LintConfig
+parse-package-lint-config toml-text =
+  parse-lints-toml-lines (string-lines toml-text) "" default-lint-config
+
+-- ------------------------------------------------------------ `lint-rules/*.cinch` Discovery
+
+discover-lint-rule-files: String -> [IO] List String
+discover-lint-rule-files root =
+  let rules-dir = if root == "." || root == "" then "lint-rules" else to-string (path/join (from-string root) (from-string "lint-rules"))
+  in case metadata (from-string rules-dir) of
+    Err _ -> []
+    Ok m -> case kind m of
+      IsDirectory -> (case fs/list (from-string rules-dir) of
+        Err _ -> []
+        Ok names ->
+          let cinch-names = sort-by string/compare (list/filter (\n -> string-ends-with ".cinch" n) names)
+          in map (\n -> to-string (path/join (from-string rules-dir) (from-string n))) cinch-names)
+      _ -> []

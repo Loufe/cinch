@@ -1,33 +1,40 @@
--- | cinch/meta/fix: self-hosted `cinch fix [--strict] <file.cinch>` CLI.
+-- | cinch/meta/fix: self-hosted `cinch fix` CLI (`design/lint-and-deslop.md` §3.4).
 --
--- Loads the target file plus sibling project modules (from `package.toml`),
--- collects `diag/fix` (`SuggestEdit`) rows, verifies every edited file by
--- re-checking the combined multi-file `Program` in memory via `cinch/check`,
--- and atomically applies edits only if verification succeeds (leaving ALL
--- disk files untouched on failure in `--strict` mode).
+-- Supports:
+--   `cinch fix [paths...] [--dry-run] [--suggested] [--rule <code|pack>] [--strict]`
+--
+-- Enforces `FixPolicy`:
+-- - `SafeAuto` fixes apply by default.
+-- - `Suggested` fixes apply only when `--suggested` is passed.
+-- - `Architectural` findings NEVER auto-apply (requiring holistic design refactor).
+-- Every candidate edit batch is re-checked in memory via `cinch/check` before any
+-- file on disk is modified (`--strict` exits 1 on verification failure).
 
-import data/path as path
 import algebra/semigroup ((<>))
 import cinch/ast (DImport, DMeta, Decl, Module, Program, decl-spine, module-decls)
 import cinch/check (check-and-retain)
 import cinch/meta/driver (run-meta-inspection)
-import cinch/meta/types (MetaTableStore, MetaVal, MVBool, MVNat, MVString, table-rows)
+import cinch/meta/types (MetaTableStore, MetaVal, MVBool, MVList, MVNat, MVOption, MVString, MVSymbol, MVTuple, table-rows)
 import cinch/parse (parse-program-with-index)
-import cinch/resolve (resolve-program-with)
 import cinch/report (render-diagnostic)
+import cinch/report/picture (DecodedDiagNotes, FixPolicy, SafeAuto, Suggested, Architectural, decode-cinch-notes, parse-fix-policy)
+import cinch/resolve (resolve-program-with)
 import data/bool (not)
 import data/bytes (bytes-data, len-i64)
 import data/hash-map (empty)
+import data/list as list
 import data/list (List, lookup, map, reverse)
 import data/option (Option, None, Some)
-import data/path (basename, dirname, from-string, to-string)
-import data/string (pack, from-bytes, length, to-bytes, unpack)
+import data/path as path
+import data/path (dirname, from-string, to-string)
+import data/result (Result, Ok, Err)
+import data/string (from-bytes, pack, to-bytes, unpack)
 import effect/fs (read, write)
 import text/parse (Parsed, Failed, render-bundle)
-import text/scan (string-contains, join, string-lines, string-split-on, string-starts-with, string-strip)
+import text/scan (join, string-contains, string-ends-with, string-lines, string-split-on, string-starts-with, string-strip)
 import text/show (nat-to-string)
 
-export FixSummary (..), run-fix-cli
+export FixSummary (..), FixCliOpts (..), parse-fix-cli-opts, run-fix-cli
 
 foreign import ccall "write" c-write-fd: I32 -> I64 -> I64 -> [IO] I64
 
@@ -38,9 +45,19 @@ data FixSummary = {
   fix-skipped-overlapping: Nat,
 }
 
+data FixCliOpts = {
+  fco-strict: Bool,
+  fco-dry-run: Bool,
+  fco-include-suggested: Bool,
+  fco-rules: List String,
+  fco-paths: List String,
+}
+
 data FileEdit = {
   fe-path: String,
   fe-orig: String,
+  fe-code: String,
+  fe-policy: FixPolicy,
   fe-target-fn: String,
   fe-replacement: String,
   fe-line: Nat,
@@ -55,18 +72,48 @@ write-err msg = do
   _ <- c-write-fd 2 (bytes-data bs) (len-i64 bs)
   1
 
-parse-fix-args: List String -> Bool -> Option String -> Result String (Bool, String)
-parse-fix-args args strict file-opt = case args of
-  [] -> case file-opt of
-    Some f -> Ok (strict, f)
-    None -> Err "usage: cinch fix [--strict] <file.cinch>"
-  "--strict" : rest -> parse-fix-args rest True file-opt
-  w : rest ->
-    if string-starts-with "-" w then
-      Err ("cinch fix: unknown option `" <> w <> "`\nusage: cinch fix [--strict] <file.cinch>")
-    else parse-fix-args rest strict (Some w)
+parse-fix-cli-opts: List String -> Result String FixCliOpts
+parse-fix-cli-opts args =
+  parse-opts-loop args (FixCliOpts False False False [] [])
 
--- Discover all `.cinch` files referenced in sibling `package.toml`, or just `[file]`.
+parse-opts-loop: List String -> FixCliOpts -> Result String FixCliOpts
+parse-opts-loop args st = case args of
+  [] -> case st.fco-paths of
+    [] -> Err "usage: cinch fix [paths...] [--dry-run] [--suggested] [--rule <code|pack>] [--strict]"
+    _ -> Ok (FixCliOpts st.fco-strict st.fco-dry-run st.fco-include-suggested (reverse st.fco-rules) (reverse st.fco-paths))
+  "--strict" : rest ->
+    parse-opts-loop rest (FixCliOpts True st.fco-dry-run st.fco-include-suggested st.fco-rules st.fco-paths)
+  "--dry-run" : rest ->
+    parse-opts-loop rest (FixCliOpts st.fco-strict True st.fco-include-suggested st.fco-rules st.fco-paths)
+  "--suggested" : rest ->
+    parse-opts-loop rest (FixCliOpts st.fco-strict st.fco-dry-run True st.fco-rules st.fco-paths)
+  "--rule" : r : rest ->
+    parse-opts-loop rest (FixCliOpts st.fco-strict st.fco-dry-run st.fco-include-suggested (r : st.fco-rules) st.fco-paths)
+  "--rule" : [] ->
+    Err "cinch fix: `--rule` expects a lint code or pack name"
+  w : rest ->
+    if string-starts-with "--rule=" w then
+      let r = join "--rule=" (case string-split-on "--rule=" w of _ : t -> t; [] -> [])
+      in parse-opts-loop rest (FixCliOpts st.fco-strict st.fco-dry-run st.fco-include-suggested (r : st.fco-rules) st.fco-paths)
+    else if string-starts-with "-" w then
+      Err ("cinch fix: unknown option `" <> w <> "`\nusage: cinch fix [paths...] [--dry-run] [--suggested] [--rule <code|pack>] [--strict]")
+    else
+      parse-opts-loop rest (FixCliOpts st.fco-strict st.fco-dry-run st.fco-include-suggested st.fco-rules (w : st.fco-paths))
+
+rule-filter-matches?: List String -> String -> Bool
+rule-filter-matches? filters code = case filters of
+  [] -> True
+  _ -> list/any (\pat ->
+    pat == "*" || pat == "all" || pat == code
+      || (string-ends-with "/*" pat && string-starts-with (case string-split-on "/*" pat of p : _ -> p <> "/"; [] -> pat) code)
+      || string-starts-with (pat <> "/") code) filters
+
+policy-allowed?: Bool -> FixPolicy -> Bool
+policy-allowed? include-suggested pol = case pol of
+  SafeAuto -> True
+  Suggested -> include-suggested
+  Architectural -> False
+
 discover-project-files: String -> [IO] List String
 discover-project-files file =
   let raw-dir = dirname (from-string file)
@@ -84,6 +131,21 @@ discover-project-files file =
         in case mods2 of
           [] -> [file]
           _ -> mods2
+
+discover-all-targets: List String -> List String -> [IO] List String
+discover-all-targets inputs acc = case inputs of
+  [] -> reverse acc
+  p : rest -> do
+    found <- discover-project-files p
+    let merged = add-unique found acc
+    discover-all-targets rest merged
+
+add-unique: List String -> List String -> List String
+add-unique items acc = case items of
+  [] -> acc
+  x : rest ->
+    if list/elem x acc then add-unique rest acc
+    else add-unique rest (x : acc)
 
 extract-pkg-paths: String -> List String -> List String -> List String
 extract-pkg-paths dir parts acc = case parts of
@@ -104,7 +166,6 @@ load-files-texts paths acc = case paths of
       None -> Err ("invalid UTF-8 in `" <> p <> "`")
       Some txt -> load-files-texts rest ((p, txt) : acc)
 
--- Extract `diag/fix` suggestions from source lines (matching `diag/fix <span > "<repl>" "<desc>"`).
 unescape-fix: String -> String
 unescape-fix s =
   let a = join "\n" (string-split-on "\\n" s)
@@ -120,14 +181,38 @@ extract-old-fn lines = case lines of
         _ -> extract-old-fn rest
     else extract-old-fn rest
 
+extract-line-policy: List String -> FixPolicy
+extract-line-policy lines = case lines of
+  [] -> SafeAuto
+  raw : rest ->
+    if string-contains "diag/policy '" raw then
+      case string-split-on "diag/policy '" raw of
+        _ : after : _ ->
+          let tok = case string-split-on ")" (case string-split-on " " after of h : _ -> h; [] -> after) of h2 : _ -> h2; [] -> after
+          in parse-fix-policy (string-strip tok)
+        _ -> extract-line-policy rest
+    else extract-line-policy rest
+
+extract-line-code: List String -> String
+extract-line-code lines = case lines of
+  [] -> "meta/fix"
+  raw : rest ->
+    if string-contains "diag/warning \"" raw || string-contains "diag/warn \"" raw || string-contains "diag/error \"" raw || string-contains "diag/hint \"" raw then
+      case string-split-on "\"" raw of
+        _ : c : _ -> c
+        _ -> extract-line-code rest
+    else extract-line-code rest
+
 extract-edits-from-file: String -> String -> List FileEdit
-extract-edits-from-file path text =
+extract-edits-from-file file-path text =
   let lines = string-lines text
       target-opt = extract-old-fn lines
-  in collect-file-fixes path text target-opt lines []
+      pol = extract-line-policy lines
+      code = extract-line-code lines
+  in collect-file-fixes file-path text code pol target-opt lines []
 
-collect-file-fixes: String -> String -> Option String -> List String -> List FileEdit -> List FileEdit
-collect-file-fixes path orig target-opt lines acc = case lines of
+collect-file-fixes: String -> String -> String -> FixPolicy -> Option String -> List String -> List FileEdit -> List FileEdit
+collect-file-fixes file-path orig code pol target-opt lines acc = case lines of
   [] -> reverse acc
   raw : rest ->
     if string-contains "diag/fix " raw then
@@ -136,9 +221,9 @@ collect-file-fixes path orig target-opt lines acc = case lines of
           let repl = unescape-fix (case string-split-on "\"" repl-raw of r : _ -> r; _ -> "")
               tfn = case target-opt of Some t -> t; None -> ""
               call-ln = if tfn /= "" then find-call-line (string-lines orig) tfn 0 else 0
-          in collect-file-fixes path orig target-opt rest (FileEdit path orig tfn repl call-ln : acc)
-        _ -> collect-file-fixes path orig target-opt rest acc
-    else collect-file-fixes path orig target-opt rest acc
+          in collect-file-fixes file-path orig code pol target-opt rest (FileEdit file-path orig code pol tfn repl call-ln : acc)
+        _ -> collect-file-fixes file-path orig code pol target-opt rest acc
+    else collect-file-fixes file-path orig code pol target-opt rest acc
 
 find-call-line: List String -> String -> Nat -> Nat
 find-call-line lines fn-name cur = case lines of
@@ -185,11 +270,11 @@ merge-docs-loop docs acc = case docs of
   [] -> case acc of
     [] -> Err "no modules"
     m : _ -> Ok (Program (m: Module).span (reverse acc))
-  (path, text) : rest ->
-    case parse-program-with-index path (to-bytes text) empty of
+  (p, text) : rest ->
+    case parse-program-with-index p (to-bytes text) empty of
       Parsed prog [] -> merge-docs-loop rest (reverse (prog: Program).modules <> acc)
       Failed bundle -> Err (render-bundle bundle)
-      Parsed _ _ -> Err ("parse errors in `" <> path <> "`")
+      Parsed _ _ -> Err ("parse errors in `" <> p <> "`")
 
 filter-non-meta: List Decl -> List Decl
 filter-non-meta ds = case ds of
@@ -214,6 +299,13 @@ verify-docs-check docs = case parse-and-merge-docs docs of
       Err [] -> Err "re-check failed after applying fix"
     (_, d : _) -> Err ("name resolution failed: " <> render-diagnostic d)
 
+count-changed-docs: List (String, String) -> List (String, String) -> Nat -> Nat
+count-changed-docs origs updated n = case (origs, updated) of
+  ([], []) -> n
+  ((_, old-t) : ro, (_, new-t) : ru) ->
+    count-changed-docs ro ru (if old-t == new-t then n else n + 1)
+  _ -> n
+
 write-changed-docs: List (String, String) -> List (String, String) -> Nat -> [IO] Result String Nat
 write-changed-docs origs updated modified = case (origs, updated) of
   ([], []) -> Ok modified
@@ -224,16 +316,22 @@ write-changed-docs origs updated modified = case (origs, updated) of
       Ok () -> write-changed-docs ro ru (modified + 1)
   _ -> Ok modified
 
+filter-eligible-edits: FixCliOpts -> List FileEdit -> List FileEdit
+filter-eligible-edits opts edits =
+  list/filter (\ed ->
+    policy-allowed? opts.fco-include-suggested ed.fe-policy
+      && rule-filter-matches? opts.fco-rules ed.fe-code) edits
+
 run-fix-cli: List String -> [IO] Int
-run-fix-cli args = case parse-fix-args args False None of
+run-fix-cli args = case parse-fix-cli-opts args of
   Err msg -> write-err msg
-  Ok (strict, file) -> do
-    paths <- discover-project-files file
+  Ok opts -> do
+    paths <- discover-all-targets opts.fco-paths []
     loaded <- load-files-texts paths []
     case loaded of
       Err msg -> write-err ("cinch fix: " <> msg)
       Ok docs ->
-        let all-edits = collect-all-edits docs []
+        let all-edits = filter-eligible-edits opts (collect-all-edits docs [])
         in case all-edits of
           [] -> do
             _ <- write-str "cinch fix: applied 0 fix(es) across 0 file(s) (skipped 0 unverified, 0 overlapping)\n"
@@ -242,21 +340,30 @@ run-fix-cli args = case parse-fix-args args False None of
             let (edited-docs, applied-n) = apply-edits-to-docs docs all-edits
             in case verify-docs-check edited-docs of
               Err reason ->
-                if strict then
-                  write-err ("cinch fix: refused in --strict mode (" <> reason <> ")")
-                else do
-                  _ <- write-str ("cinch fix: applied 0 fix(es) across 0 file(s) (skipped " <> nat-to-string applied-n <> " unverified, 0 overlapping)\n")
-                  0
-              Ok () -> do
-                wr <- write-changed-docs docs edited-docs 0
-                case wr of
-                  Err msg -> write-err ("cinch fix: " <> msg)
-                  Ok mod-count -> do
+                case opts.fco-strict of
+                  True -> write-err ("cinch fix: refused in --strict mode (" <> reason <> ")")
+                  False -> do
+                    _ <- write-str ("cinch fix: applied 0 fix(es) across 0 file(s) (skipped " <> nat-to-string applied-n <> " unverified, 0 overlapping)\n")
+                    0
+              Ok () ->
+                case opts.fco-dry-run of
+                  True -> do
+                    let mod-count = count-changed-docs docs edited-docs 0
                     _ <- write-str
-                      ("cinch fix: applied " <> nat-to-string applied-n
+                      ("cinch fix (dry-run): would apply " <> nat-to-string applied-n
                        <> " fix(es) across " <> nat-to-string mod-count
                        <> " file(s) (skipped 0 unverified, 0 overlapping)\n")
                     0
+                  False -> do
+                    wr <- write-changed-docs docs edited-docs 0
+                    case wr of
+                      Err msg -> write-err ("cinch fix: " <> msg)
+                      Ok mod-count -> do
+                        _ <- write-str
+                          ("cinch fix: applied " <> nat-to-string applied-n
+                           <> " fix(es) across " <> nat-to-string mod-count
+                           <> " file(s) (skipped 0 unverified, 0 overlapping)\n")
+                        0
 
 collect-all-edits: List (String, String) -> List FileEdit -> List FileEdit
 collect-all-edits docs acc = case docs of
