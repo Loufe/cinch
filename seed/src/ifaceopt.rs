@@ -1513,8 +1513,11 @@ fn decode_prim_abi_ty(v: &JsonValue) -> Result<crate::core::PrimAbiTy, ParseErro
     Ok(crate::core::PrimAbiTy::Int { bits, signed })
 }
 
+/// A prim that dispatches on the processor at run time stays a call: its
+/// selected body alone is the fallback, which may be a stub that no guarded
+/// caller ever reaches (`prim/wide.aes-enc-round`).
 fn encode_prim_plan(plan: &crate::core::PrimPlan) -> Option<JsonValue> {
-    if plan.required_isa != 0 {
+    if plan.required_isa != 0 || !plan.runtime_variants.is_empty() {
         return None;
     }
     let sel = plan.bodies.get(plan.selected)?;

@@ -1562,6 +1562,8 @@ fn emit_module_cow(
                 || (!emit_modules.is_empty() && !emitted_symbol(&plan.unit, emit_modules));
             if !is_imported
                 || plan.required_isa != 0
+                // The clone holds one body, so it cannot keep a dispatch.
+                || !plan.runtime_variants.is_empty()
                 || !direct_calls.contains(&(plan.unit.clone(), plan.arity))
                 || reg.imported_inline_prims.contains_key(plan.unit.as_str())
             {
@@ -1583,7 +1585,6 @@ fn emit_module_cow(
             let mut inline_plan = plan.clone();
             inline_plan.unit = inline_name.clone();
             inline_plan.family_units = vec![(sel.family.clone(), plan.selected)];
-            inline_plan.runtime_variants.clear();
             reg.imported_inline_prims.insert(plan.unit.clone(), inline_name);
             imported_inline_plans.push(inline_plan);
         }
