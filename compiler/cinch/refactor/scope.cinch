@@ -1,0 +1,199 @@
+-- | cinch/refactor/scope: what each bare name means after a rename.
+--
+-- Applying a rename can make two exports of a facade, or two imports of a
+-- file, share a spelling. This module recomputes every surface and every
+-- file scope under the new names and records which bindings lose their bare
+-- spelling. A facade drops all sides of a collision it re-exports; a file
+-- keeps the binding whose spelling did not change and qualifies the rest.
+
+import algebra/semigroup ((<>))
+import cinch/library
+import cinch/refactor/sites
+import data/bool as bool
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list as list
+
+export Renames (..), Row (..), Surface (..), ImportPlan (..), FileScope (..)
+export fresh-name, fresh-symbol, home-of, in-set?, build-surfaces, surface-of, file-scope, old-layers, scope-layers
+
+data Renames = {
+  rn-symbols: HashMap String String,
+  rn-fields: HashMap String String,
+  rn-owners: HashMap String (String, String),
+  rn-bundles: HashMap String String,
+}
+
+data Row = {
+  row-old: String,
+  row-new: String,
+  row-symbol: String,
+  row-target: String,
+}
+
+data Surface = {
+  sf-names: NameTable,
+  sf-dropped: HashMap String Bool,
+}
+
+data ImportPlan = {
+  ip-view: ImportView,
+  ip-qualifier: String,
+  ip-only: Bool,
+  ip-rows: list/List Row,
+  -- Bindings that no longer arrive under a bare name from this import.
+  ip-lost: list/List Row,
+}
+
+data FileScope = {
+  fs-home: String,
+  fs-declared: NameTable,
+  fs-bare: NameTable,
+  fs-implicit: NameTable,
+  fs-qualified: NameTable,
+  fs-prelude: NameTable,
+  fs-plans: list/List ImportPlan,
+}
+
+in-set?: String -> HashMap String Bool -> Bool
+in-set? key set = case hash-map-lookup key set of Some _ -> True; None -> False
+
+home-of: Renames -> String -> (String, String)
+home-of rn symbol = case hash-map-lookup symbol rn.rn-owners of Some pair -> pair; None -> ("", "")
+
+-- A binding imported or exported under its declared name follows the
+-- rename. One given a local spelling (`a as b`) keeps that spelling.
+fresh-name: Renames -> String -> String -> String
+fresh-name rn name symbol = case hash-map-lookup symbol rn.rn-symbols of
+  None -> name
+  Some next -> (let (home, member) = home-of rn symbol in if member == name then next else name)
+
+-- The symbol after the rename. Scope tables for the edited workspace hold
+-- these, so a type and its constructor may come to share one name.
+fresh-symbol: Renames -> String -> String
+fresh-symbol rn symbol = case hash-map-lookup symbol rn.rn-symbols of
+  None -> symbol
+  Some next -> (let (home, member) = home-of rn symbol in module-symbol home next)
+
+row-of: Renames -> NamedSymbol -> Row
+row-of rn named = Row named.ns-name (fresh-name rn named.ns-name named.ns-symbol) named.ns-symbol (fresh-symbol rn named.ns-symbol)
+
+fresh-rows: Renames -> list/List NamedSymbol -> list/List NamedSymbol
+fresh-rows rn rows = list/map (\n -> NamedSymbol (fresh-name rn (n: NamedSymbol).ns-name n.ns-symbol) (fresh-symbol rn n.ns-symbol)) rows
+
+add-distinct: String -> String -> HashMap String (list/List String) -> HashMap String (list/List String)
+add-distinct key symbol acc = case hash-map-lookup key acc of
+  None -> hash-map-insert key [symbol] acc
+  Some seen -> if list/elem symbol seen then acc else hash-map-insert key (symbol : seen) acc
+
+meanings: list/List Row -> HashMap String (list/List String)
+meanings rows = list/foldl (\acc r -> add-distinct (r: Row).row-new r.row-target acc) hash-map-empty rows
+
+contested?: HashMap String (list/List String) -> Row -> Bool
+contested? table r = case hash-map-lookup r.row-new table of
+  Some (_ : _ : _) -> True
+  _ -> False
+
+-- ---------------------------------------------------------------- surfaces
+
+bundle-of: Renames -> String -> String
+bundle-of rn symbol = case hash-map-lookup symbol rn.rn-bundles of Some owner -> owner; None -> symbol
+
+set-of: list/List String -> HashMap String Bool
+set-of names = list/foldl (\acc n -> hash-map-insert n True acc) hash-map-empty names
+
+surface-of: HashMap String Surface -> String -> Surface
+surface-of surfaces path = case hash-map-lookup path surfaces of
+  Some s -> s
+  None -> Surface hash-map-empty hash-map-empty
+
+module-surface: Renames -> HashMap String Surface -> ModuleIdentity -> Surface
+module-surface rn surfaces m =
+  let items = module-export-items m.mi-parsed
+      named = set-of (list/filter-map (\it -> if (it: ExportItemView).export-is-module then None else Some it.export-name) items)
+      facades = list/filter-map (\it -> if (it: ExportItemView).export-is-module then Some it.export-module else None) items
+      rows = list/map (row-of rn) m.mi-surface
+      local? = \r -> (let (home, member) = home-of rn (r: Row).row-symbol in home == m.mi-name)
+      inherited = \r -> bool/not (in-set? (r: Row).row-old named)
+        && list/any (\path -> in-set? r.row-symbol (surface-of surfaces path).sf-dropped) facades
+      table = meanings rows
+      -- A type and its constructors leave a surface together, because
+      -- `T (..)` exports them together.
+      broken = set-of (list/filter-map (\r ->
+        if bool/not (local? r) && (contested? table r || inherited r) then Some (bundle-of rn (r: Row).row-symbol) else None) rows)
+      gone = \r -> bool/not (local? r) && in-set? (bundle-of rn (r: Row).row-symbol) broken
+      kept = list/filter (\r -> bool/not (gone r)) rows
+  in Surface (name-table (list/map (\r -> NamedSymbol (r: Row).row-new r.row-target) kept))
+       (set-of (list/map (\r -> (r: Row).row-symbol) (list/filter gone rows)))
+
+build-surfaces: Renames -> IdentityIndex -> HashMap String Surface
+build-surfaces rn index = list/foldl (\acc m ->
+  if (m: ModuleIdentity).mi-shared then hash-map-insert m.mi-name (module-surface rn acc m) acc else acc) hash-map-empty index.ii-modules
+
+-- ---------------------------------------------------------------- file scopes
+
+prefixed: String -> list/List NamedSymbol -> list/List NamedSymbol
+prefixed qualifier rows = list/map (\n -> NamedSymbol (qualifier <> "/" <> (n: NamedSymbol).ns-name) n.ns-symbol) rows
+
+-- Pair each resolved import with its source statement. An import whose
+-- module is absent from the workspace resolves to nothing and is skipped.
+#[diverges]
+pair-imports: list/List ImportView -> list/List ImportScope -> list/List (ImportView, ImportScope)
+pair-imports views scopes = case (views, scopes) of
+  (v : more-views, s : more-scopes) ->
+    if v.import-path == s.scope-path then (v, s) : pair-imports more-views more-scopes
+    else pair-imports more-views scopes
+  _ -> []
+
+old-qualified: ImportScope -> list/List NamedSymbol
+old-qualified s = prefixed s.scope-qualifier s.scope-selected <> prefixed s.scope-path s.scope-selected
+
+-- The scope the resolver used, before any rename.
+old-layers: NameTable -> ModuleIdentity -> list/List NameTable
+old-layers prelude m =
+  [ name-table (m.mi-declared <> prefixed m.mi-name m.mi-declared)
+  , name-table (list/concat-map (\s -> if (s: ImportScope).scope-only then [] else s.scope-selected) m.mi-imports)
+  , name-table m.mi-implicit
+  , name-table (list/concat-map old-qualified m.mi-imports)
+  , if m.mi-prelude then prelude else hash-map-empty ]
+
+scope-layers: FileScope -> list/List NameTable
+scope-layers fs = [fs.fs-declared, fs.fs-bare, fs.fs-implicit, fs.fs-qualified, fs.fs-prelude]
+
+differs?: Option String -> String -> Bool
+differs? found symbol = case found of Some other -> other /= symbol; None -> False
+
+plan-import: Renames -> HashMap String Surface -> (Row -> Bool) -> (ImportView, ImportScope) -> ImportPlan
+plan-import rn surfaces clashes (view, scoped) =
+  let rows = list/map (row-of rn) scoped.scope-selected
+      dropped = (surface-of surfaces scoped.scope-path).sf-dropped
+      lost? = \r -> in-set? (r: Row).row-symbol dropped || bool/not scoped.scope-only && clashes r
+      (lost, kept) = list/partition lost? rows
+  in ImportPlan view scoped.scope-qualifier scoped.scope-only kept lost
+
+rows-table: list/List Row -> NameTable
+rows-table rows = name-table (list/map (\r -> NamedSymbol (r: Row).row-new r.row-target) rows)
+
+qualified-rows: ImportPlan -> list/List NamedSymbol
+qualified-rows p =
+  let named = list/map (\r -> NamedSymbol (r: Row).row-new r.row-target) p.ip-rows
+  in prefixed p.ip-qualifier named <> prefixed (p.ip-view).import-path named
+
+file-scope: Renames -> HashMap String Surface -> ModuleIdentity -> FileScope
+file-scope rn surfaces m =
+  let declared-rows = fresh-rows rn m.mi-declared
+      declared = name-table (declared-rows <> prefixed m.mi-name declared-rows)
+      prelude = if m.mi-prelude then (surface-of surfaces "prelude").sf-names else hash-map-empty
+      pairs = pair-imports (module-imports m.mi-parsed) m.mi-imports
+      bare-rows = list/concat-map (\(view, scoped) ->
+        if (scoped: ImportScope).scope-only then [] else list/map (row-of rn) scoped.scope-selected) pairs
+      table = meanings bare-rows
+      -- Only a spelling the rename introduced can lose. Names that were
+      -- already in the file keep their meaning.
+      clashes = \r -> (r: Row).row-new /= r.row-old
+        && (contested? table r || differs? (hash-map-lookup r.row-new declared) r.row-target || differs? (hash-map-lookup r.row-new prelude) r.row-target)
+      plans = list/map (plan-import rn surfaces clashes) pairs
+      bare = rows-table (list/concat-map (\p -> if (p: ImportPlan).ip-only then [] else p.ip-rows) plans)
+      implicit-rows = list/map (row-of rn) m.mi-implicit
+      implicit-table = meanings implicit-rows
+      implicit = rows-table (list/filter (\r -> bool/not (contested? implicit-table r)) implicit-rows)
+  in FileScope m.mi-name declared bare implicit (name-table (list/concat-map qualified-rows plans)) prelude plans

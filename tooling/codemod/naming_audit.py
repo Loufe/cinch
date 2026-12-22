@@ -1255,6 +1255,41 @@ def resolve_group(
         )
 
 
+def separate_shared_namespace(
+    types: List[Member],
+    ctors: List[Member],
+    label: str,
+    unchanged_collisions: List[str],
+) -> None:
+    """Types and constructors of a module are bindings in one scope.
+
+    A constructor may share its spelling only with the type that owns it,
+    as in `data Key | Key: Bytes -> Key`. When the two already share one,
+    the type's rename moves both. Any other shared destination leaves the
+    constructor at its original name.
+    """
+    originals = {t.name for t in types}
+    for c in ctors:
+        if c.name in originals and c.changed:
+            c.candidate, c.changed = c.name, False
+    while True:
+        finals = {t.candidate: t for t in types}
+        clash = next(
+            (c for c in ctors if c.candidate in finals and finals[c.candidate].name not in (c.name, c.owner)),
+            None,
+        )
+        if clash is None:
+            return
+        other = finals[clash.candidate]
+        loser = clash if clash.changed else other
+        if not loser.changed:
+            return
+        unchanged_collisions.append(
+            f"{label} types and constructors: {loser.name} -> {loser.candidate!r} is already a name here"
+        )
+        loser.candidate, loser.changed = loser.name, False
+
+
 def audit_modules(modules: List[Module]) -> AuditResult:
     unresolved: List[str] = []
     unchanged_collisions: List[str] = []
@@ -1373,6 +1408,8 @@ def audit_modules(modules: List[Module]) -> AuditResult:
             unchanged_collisions,
             retry_resolved,
         )
+
+        separate_shared_namespace(type_members, ctor_members, mod_name, unchanged_collisions)
 
         # ---- fields, grouped per owner type ----
         field_members_by_owner: Dict[str, List[Member]] = defaultdict(list)
