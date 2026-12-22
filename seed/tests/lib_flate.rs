@@ -242,12 +242,12 @@ fn flate_encoder_compresses_and_interops_with_go() {
     ];
 
     let levels: Vec<(&str, &str)> = vec![
-        ("l0", "FlateNoCompression"),
-        ("l1", "FlateBestSpeed"),
-        ("l3", "(FlateLevel 3)"),
-        ("l6", "FlateDefaultCompression"),
-        ("l9", "FlateBestCompression"),
-        ("huff", "FlateHuffmanOnly"),
+        ("l0", "NoCompression"),
+        ("l1", "BestSpeed"),
+        ("l3", "(flate/Level 3)"),
+        ("l6", "DefaultCompression"),
+        ("l9", "BestCompression"),
+        ("huff", "HuffmanOnly"),
     ];
 
     struct Job {
@@ -269,9 +269,9 @@ fn flate_encoder_compresses_and_interops_with_go() {
         std::fs::write(&dict_path, dict).unwrap();
 
         let lv_list: Vec<(&str, &str)> = if *in_name == "dict_short_nodict" {
-            vec![("l6", "FlateDefaultCompression")]
+            vec![("l6", "DefaultCompression")]
         } else if *in_name == "prng_70k" {
-            vec![("l0", "FlateNoCompression"), ("l1", "FlateBestSpeed"), ("l6", "FlateDefaultCompression")]
+            vec![("l0", "NoCompression"), ("l1", "BestSpeed"), ("l6", "DefaultCompression")]
         } else {
             levels.clone()
         };

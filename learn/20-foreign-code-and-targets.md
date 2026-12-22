@@ -20,7 +20,7 @@ In the standard library, `effect/clock.cinch` wraps the raw `I64` reading in a r
 foreign import ccall "cinch_clock_monotonic_ns" raw-monotonic-ns: [IO r] InRange 0 9223372036854775807 I64
 
 clock-monotonic-ns: [IO r] Nat
-clock-monotonic-ns = nat-from-i64 raw-monotonic-ns
+clock-monotonic-ns = nat/from-i64 raw-monotonic-ns
 ```
 
 # A foreign declaration you link and run
@@ -168,7 +168,7 @@ Building a WIT component world targets `wasm32` (so native `cinch build` rejects
 
 <details><summary>Answer</summary>
 
-Calling conventions depend on memory representation, not mathematical range. `Int` is an arbitrary-precision managed value, whereas C expects a raw 64-bit register word (`I64`). Keep `I64` in the `foreign import` signature and convert safely into `Int` or `Nat` inside Cinch with `int-from-i64` or `nat-from-i64`.
+Calling conventions depend on memory representation, not mathematical range. `Int` is an arbitrary-precision managed value, whereas C expects a raw 64-bit register word (`I64`). Keep `I64` in the `foreign import` signature and convert safely into `Int` or `Nat` inside Cinch with `int/from-i64` or `nat/from-i64`.
 
 </details>
 

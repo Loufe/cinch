@@ -113,7 +113,7 @@ fn engine_mem_dma_abi_layouts() {
     };
 
     // DmaSlice == 24B POD (4x U32 + 1x I64)
-    let slice_l = layout_of("DmaSlice");
+    let slice_l = layout_of("Slice");
     assert_eq!(slice_l.size, 24, "DmaSlice layout: {slice_l:?}");
     assert_eq!(slice_l.align, 8, "DmaSlice align: {slice_l:?}");
     assert_eq!(slice_l.fields.len(), 5);
@@ -141,7 +141,7 @@ fn engine_mem_dma_linear_handle_drop_and_double_release_are_rejected() {
     let drop_src = common::cinch_corpus::source("engine_mem_dma", "engine_mem_dma_linear_handle_drop_and_double_release_are_rejected");
     let dir_drop = project_with_dma_pool("dma-linear-drop", drop_src);
     let err_drop = common::check_diagnostics(&dir_drop, "Main.cinch")
-        .expect_err("dropping a %1 DmaBufHandle must fail type/multiplicity checking");
+        .expect_err("dropping a %1 dma-pool/BufHandle must fail type/multiplicity checking");
     common::cleanup(&dir_drop);
     assert!(
         err_drop.contains("multiplicity %1") && err_drop.contains("never used"),

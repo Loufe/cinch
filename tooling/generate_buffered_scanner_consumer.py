@@ -65,7 +65,7 @@ def main():
             name = 'tracecase'+str(index)
             functions.append(name)
             assert len(row['expected']) < 998
-            text += f'\n  -- | Complete independent scanner history {index}; terminal-empty panic uses the reviewed named refusal.\n  {name} :: forall r. using (io :: Io r) => Unit ->{{IO r}} Int\n  {name} unit = let calls = Cell.cell-new Nil in\n    let raw = scanner (source (unhex "{row["input"]}") 0 {row["chunk"]} {row["together"]} 0 calls False False) in\n    case scanner-buffer-size raw {row["capacity"]} {literal(row["maximum"])} of\n      Err failure -> {index*1000+998}\n      Ok buffered -> case scanner-split buffered (splitter {KINDS[row["kind"]]}) of\n        Err failure -> {index*1000+999}\n        Ok configured -> scan-checks configured [\n'
+            text += f'\n  -- | Complete independent scanner history {index}; terminal-empty panic uses the reviewed named refusal.\n  {name} :: forall r. using (io :: Io r) => Unit ->{{IO r}} Int\n  {name} unit = let calls = Cell.cell-new Nil in\n    let raw = scanner (source (unhex "{row["input"]}") 0 {row["chunk"]} {row["together"]} 0 calls False False) in\n    case scanner/buffer-size raw {row["capacity"]} {literal(row["maximum"])} of\n      Err failure -> {index*1000+998}\n      Ok buffered -> case scanner/split buffered (splitter {KINDS[row["kind"]]}) of\n        Err failure -> {index*1000+999}\n        Ok configured -> scan-checks configured [\n'
             text += ',\n'.join(f'          (ScanCheck {repetitions} {more} {token} {error} {valid})' for repetitions, (more, token, error, valid) in compressed)
             text += f'\n        ] {index*1000+1}\n'
     else:

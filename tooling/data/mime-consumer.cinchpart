@@ -1,5 +1,7 @@
 -- | Shared independent media, encoded-word, callback and registry fixture consumers.
 module Main where
+  import effect/mime as effect-mime
+  import text/mime as mime
   import data/bytes as bytes2
   import data/nat as nat
   import data/string as string
@@ -32,18 +34,18 @@ module Main where
   -- | Validate normalized base, nil-map distinction, exact parameters and error text.
   media-is :: Bytes -> Bytes -> Bool -> List (Bytes, Bytes) -> String -> Bool
   media-is input base absent pairs message =
-    let result = mime-parse-media-type input in
-    same (string/to-bytes (mime-media-base result)) base &&
-      (case mime-media-error result of None -> message == ""; Some error -> mime-error-message error == message) &&
-      (case mime-media-parameters result of None -> absent; Some params -> not absent && same-pairs (mime-parameter-pairs params) pairs)
+    let result = mime/parse-media-type input in
+    same (string/to-bytes (mime/media-base result)) base &&
+      (case mime/media-error result of None -> message == ""; Some error -> mime/error-message error == message) &&
+      (case mime/media-parameters result of None -> absent; Some params -> not absent && same-pairs (mime/parameter-pairs params) pairs)
 
   -- | Validate deterministic original-key ordering and exact parameter serialization.
   format-is :: Bytes -> List (Bytes, Bytes) -> Bytes -> Bool
-  format-is base pairs expected = same (string/to-bytes (mime-format-media-type base (mime-parameters pairs))) expected
+  format-is base pairs expected = same (string/to-bytes (mime/format-media-type base (mime/parameters pairs))) expected
 
   -- | Validate every raw selector and exact charset spelling through the public encoder.
   encode-is :: U8 -> Bytes -> Bytes -> Bytes -> Bool
-  encode-is selector charset input expected = same (mime-word-encode-bytes (MimeWordEncoder selector) charset input) expected
+  encode-is selector charset input expected = same (mime/word-encode-bytes (mime/WordEncoder selector) charset input) expected
 
   -- | Arbitrary caller error values retain both a numeric identity and an immutable message.
   data FixtureError where
@@ -56,9 +58,9 @@ module Main where
     FixtureError identity message -> if (identity == 47 && message == "fixture charset callback failure") || (identity == 83 && message == "fixture converted-reader failure") then message else "unexpected fixture error identity"
 
   -- | Preserve decode error categories rather than flattening callback values prematurely.
-  decode-message :: MimeDecodeFailure FixtureError -> String
+  decode-message :: effect-mime/DecodeFailure FixtureError -> String
   decode-message error = case error of
-    MimeWordSyntaxFailure failure -> mime-error-message failure
+    MimeWordSyntaxFailure failure -> mime/error-message failure
     MimeCharsetCallbackFailure failure -> fixture-error-message failure
     MimeCharsetReadFailure failure -> fixture-error-message failure
     MimeCharsetInvalidCount requested actual -> "invalid converted count"
@@ -101,11 +103,11 @@ module Main where
     else ()
 
   -- | A pull reader with exact two-byte chunks and independently injected terminal behavior.
-  traced-reader :: forall r. using (io :: Io r) => Bytes -> Nat -> I64 -> String -> Bool -> MimeCharsetReader r FixtureError
-  traced-reader input at identity policy gap = mime-charset-reader (\request ->
+  traced-reader :: forall r. using (io :: Io r) => Bytes -> Nat -> I64 -> String -> Bool -> effect-mime/CharsetReader r FixtureError
+  traced-reader input at identity policy gap = effect-mime/charset-reader (\request ->
     if policy == "empty-more" && not gap then
       let empty = bytes2/new 0 in let recorded = trace-read identity request empty 0 in
-      ((empty, MimeCharsetMore), traced-reader input at identity policy True)
+      ((empty, effect-mime/CharsetMore), traced-reader input at identity policy True)
     else if at < bytes2/len input then
       let remaining = bytes2/len input - at in
       let short = if request < 2 then request else 2 in
@@ -114,12 +116,12 @@ module Main where
       let failed = policy == "prefix-error" && at + count == bytes2/len input in
       let ended = policy == "prefix-eof" && at + count == bytes2/len input in
       let recorded = trace-read identity request out (if failed then 2 else if ended then 1 else 0) in
-      ((out, if failed then MimeCharsetFailure (FixtureError 83 "fixture converted-reader failure") else if ended then MimeCharsetEnd else MimeCharsetMore), traced-reader input (at + count) identity policy True)
+      ((out, if failed then effect-mime/CharsetFailure (FixtureError 83 "fixture converted-reader failure") else if ended then effect-mime/CharsetEnd else effect-mime/CharsetMore), traced-reader input (at + count) identity policy True)
     else
       let empty = bytes2/new 0 in
       let failed = policy == "read-error" in
       let recorded = trace-read identity request empty (if failed then 2 else 1) in
-      ((empty, if failed then MimeCharsetFailure (FixtureError 83 "fixture converted-reader failure") else MimeCharsetEnd), traced-reader input at identity policy True))
+      ((empty, if failed then effect-mime/CharsetFailure (FixtureError 83 "fixture converted-reader failure") else effect-mime/CharsetEnd), traced-reader input at identity policy True))
 
   -- | Optional whole-copy behavior is observed instead of invoking the pull fallback.
   traced-copy :: forall r. using (io :: Io r) => Bytes -> I64 -> String -> Unit ->{IO r} Result FixtureError Bytes
@@ -130,7 +132,7 @@ module Main where
 
   -- | Callback reads its complete fresh input, records exact lowercase labels, and
   -- exposes an ordinary or complete-copy converted-reader capability.
-  charset-callback :: forall r. using (io :: Io r) => String -> String -> ByteReader r ->{IO r} Result FixtureError (MimeCharsetReader r FixtureError)
+  charset-callback :: forall r. using (io :: Io r) => String -> String -> ByteReader r ->{IO r} Result FixtureError (effect-mime/CharsetReader r FixtureError)
   charset-callback policy charset source = case stream-read-all 32768 source of
     (Err error, next) -> Err (FixtureError 99 "unexpected callback input failure")
     (Ok input, next) ->
@@ -140,20 +142,20 @@ module Main where
       else
         let bytes = if policy == "invalid-utf8" then bytes2/from-list (Cons 255 (Cons 254 (Cons 0 Nil))) else input in
         let reader = traced-reader bytes 0 identity policy False in
-        if policy == "copy-fast" || policy == "copy-fast-error" then Ok (mime-charset-reader-with-copy (traced-copy bytes identity policy) reader) else Ok reader
+        if policy == "copy-fast" || policy == "copy-fast-error" then Ok (effect-mime/charset-reader-with-copy (traced-copy bytes identity policy) reader) else Ok reader
 
   -- | Inspect and replace the callback field without invoking it or losing its caller error type.
-  decoder-for :: forall r. using (io :: Io r) => String -> MimeWordDecoder r FixtureError
+  decoder-for :: forall r. using (io :: Io r) => String -> effect-mime/WordDecoder r FixtureError
   decoder-for policy =
-    let initial = mime-word-decoder (if policy == "none" then None else Some (charset-callback policy)) in
-    mime-word-decoder-with-charset-reader (mime-word-decoder-charset-reader initial) (mime-word-decoder None)
+    let initial = effect-mime/word-decoder (if policy == "none" then None else Some (charset-callback policy)) in
+    mime-word-decoder-with-charset-reader (effect-mime/word-decoder-charset-reader initial) (effect-mime/word-decoder None)
 
   -- | Validate complete returned bytes/error plus all callback/read/copy observations.
   decode-is :: forall r. using (io :: Io r) => Bool -> Bytes -> String -> Bytes -> String -> U64 ->{IO r} Bool
   decode-is header input policy expected message trace =
     let reset = raw-reset (-1) in
     let decoder = decoder-for policy in
-    let result = if header then mime-header-decode decoder input else mime-word-decode decoder input in
+    let result = if header then effect-mime/header-decode decoder input else effect-mime/word-decode decoder input in
     (case result of Ok out -> message == "" && same out expected; Err error -> bytes2/len expected == 0 && decode-message error == message) && eq-u64 (raw-digest 0) trace
 
   -- | Compare a fresh list of sorted extension buffers.
@@ -187,26 +189,26 @@ module Main where
   write-is :: forall r. using (io :: Io r) => U8 -> Bytes -> Bytes -> I64 -> Bytes -> String ->{IO r} Bool
   write-is selector charset input budget expected message =
     let reset = raw-reset budget in
-    case mime-word-write (MimeWordEncoder selector) charset input fixture-sink of
+    case effect-mime/word-write (mime/WordEncoder selector) charset input fixture-sink of
       (Ok count, next) -> message == "" && count == bytes2/len expected && sink-is expected
       (Err error, next) -> stream-message error == message && sink-is expected
 
   -- | Registration validates atomically and preserves the caller's original context.
-  registry-add-is :: Bytes -> Bytes -> String -> MimeRegistry -> (Bool, MimeRegistry)
-  registry-add-is extension media message registry = case mime-registry-add extension media registry of
+  registry-add-is :: Bytes -> Bytes -> String -> mime/Registry -> (Bool, mime/Registry)
+  registry-add-is extension media message registry = case mime/registry-add extension media registry of
     Ok next -> (message == "", next)
-    Err error -> (mime-error-message error == message, registry)
+    Err error -> (mime/error-message error == message, registry)
 
   -- | Extension queries retain all parse failures while omitting nonsemantic parameters.
-  registry-extensions-is :: Bytes -> List Bytes -> String -> MimeRegistry -> Bool
-  registry-extensions-is media expected message registry = case mime-registry-extensions media registry of
+  registry-extensions-is :: Bytes -> List Bytes -> String -> mime/Registry -> Bool
+  registry-extensions-is media expected message registry = case mime/registry-extensions media registry of
     Ok values -> message == "" && same-list values expected
-    Err error -> mime-error-message error == message
+    Err error -> mime/error-message error == message
 
   -- | Decode before writing, preserving an untouched sink when charset conversion fails.
   header-write-is :: forall r. using (io :: Io r) => Bytes -> I64 -> Bytes -> String ->{IO r} Bool
   header-write-is input budget expected message =
     let reset = raw-reset budget in
-    case mime-header-write (decoder-for "none") input fixture-sink of
+    case effect-mime/header-write (decoder-for "none") input fixture-sink of
       (Ok count, next) -> message == "" && count == bytes2/len expected && sink-is expected
       (Err error, next) -> decode-message error == message && sink-is expected

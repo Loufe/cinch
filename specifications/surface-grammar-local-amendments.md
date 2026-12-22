@@ -185,14 +185,14 @@ decision record in `compiler/CONFORMANCE.md` where applicable.
 - `[a, b, c]` desugars to `from-list` at the expected type's `FromList
   c e` instance (elements typed by the literal); unconstrained, it
   defaults to the prelude `List`.
-- `{k => v, k2 => v2}` desugars to `from-map` over a `List (k, v)` of
+- `{k => v, k2 => v2}` desugars to `from-map/map` over a `List (k, v)` of
   pairs at the expected type's `FromMap m k v` instance.
 - Instances opt in per container; the slice also introduces the
   prelude `Map k v` (ordered map over `Ord k`).
 - The desugar is a compile-time macro expansion: when the elements are
   compile-time known (stage constants), the construction is evaluated
   at compile time and the result is emitted as a constant value (no
-  runtime `from-list`/`from-map` call); otherwise the expansion is the
+  runtime `from-list`/`from-map/map` call); otherwise the expansion is the
   ordinary runtime class call. The fold boundary (which literals folded
   and which stayed runtime) is a compiler report item.
 

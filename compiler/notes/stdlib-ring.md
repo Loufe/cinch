@@ -27,18 +27,18 @@ that reference implementation.
 
 | Audited operation | Cinch surface | Semantics and adaptation |
 | --- | --- | --- |
-| Zero-value initialization / New | `ring-singleton`, `ring-new`, `ring-new-sized` | Typed explicit initialization replaces lazy object initialization. Natural zero and nonpositive signed sizes return `Ok None`; a singleton is nonempty and self-linked. Values have an explicit typed initializer. |
-| Next / Prev | `ring-next`, `ring-prev` | Return a stable neighboring cursor without mutating links. |
-| Move | `ring-move` | Accept an arbitrary mathematical integer; normalize large distances before narrowing. Small distances walk directly. |
-| Link | `ring-link` | `None` leaves links unchanged. A present cursor joins cycles or splits an existing cycle, preserving all aliases. Return the first cursor's original successor. Linking a node to itself isolates it; linking its current successor leaves the cycle unchanged. |
-| Unlink | `ring-unlink` | Nonpositive counts return `None` unchanged. Positive counts remove the count modulo the cycle length and return its original successor; a positive multiple of the length leaves links unchanged. |
-| Len | `ring-length` | Count the current cycle, or zero for `None`. |
-| Do | `ring-for-each` | Visit through current links at most the original cycle length. Value mutations are observed. Structural callback changes can alter the visit set but cannot create an unbounded traversal. |
-| Value field | `ring-value`, `ring-set-value` | Read or replace the current node's value; cursor identities and value cells remain independent. |
-| Additional construction | `ring-from-list`, `ring-copy` | Preserve source order. Copy only the current cycle into fresh node/value cells while retaining ordinary shared value owners. |
-| Additional observation | `ring-same`, `ring-to-list`, `ring-retained-length` | Compare stable node identity, obtain immutable values, or inspect all nodes retained by a joined arena. |
+| Zero-value initialization / New | `ring/singleton`, `ring/new`, `ring/new-sized` | Typed explicit initialization replaces lazy object initialization. Natural zero and nonpositive signed sizes return `Ok None`; a singleton is nonempty and self-linked. Values have an explicit typed initializer. |
+| Next / Prev | `ring/next`, `ring/prev` | Return a stable neighboring cursor without mutating links. |
+| Move | `ring/move` | Accept an arbitrary mathematical integer; normalize large distances before narrowing. Small distances walk directly. |
+| Link | `ring/link` | `None` leaves links unchanged. A present cursor joins cycles or splits an existing cycle, preserving all aliases. Return the first cursor's original successor. Linking a node to itself isolates it; linking its current successor leaves the cycle unchanged. |
+| Unlink | `ring/unlink` | Nonpositive counts return `None` unchanged. Positive counts remove the count modulo the cycle length and return its original successor; a positive multiple of the length leaves links unchanged. |
+| Len | `ring/length` | Count the current cycle, or zero for `None`. |
+| Do | `ring/for-each` | Visit through current links at most the original cycle length. Value mutations are observed. Structural callback changes can alter the visit set but cannot create an unbounded traversal. |
+| Value field | `ring/value`, `ring/set-value` | Read or replace the current node's value; cursor identities and value cells remain independent. |
+| Additional construction | `ring/from-list`, `ring/copy` | Preserve source order. Copy only the current cycle into fresh node/value cells while retaining ordinary shared value owners. |
+| Additional observation | `ring/same`, `ring/to-list`, `ring/retained-length` | Compare stable node identity, obtain immutable values, or inspect all nodes retained by a joined arena. |
 
-Construction and cross-arena joins report `RingCapacityExceeded` before a
+Construction and cross-arena joins report `ring/CapacityExceeded` before a
 logical size/layout overflow changes any links. The dense slot limit accounts
 for the target's signed allocation range, array metadata, and extended block
 headers. Resource exhaustion for a representable allocation follows the
@@ -65,7 +65,7 @@ the offsets while retaining every visited owner.
 The move includes disconnected cycles in the smaller arena. This preserves
 old aliases even when a previously split component is later joined elsewhere.
 It also means that any surviving cursor retains every node in its joined
-arena, including disconnected components. `ring-retained-length` exposes that
+arena, including disconnected components. `ring/retained-length` exposes that
 cost. Copying the desired cycle and releasing old cursors permits unrelated
 components to be reclaimed. A copied value cell is independent, while a value
 such as a mutable byte buffer can still be ordinarily shared.

@@ -87,13 +87,13 @@ broken = orders/Order {
 report: orders/Order -> [IO r] Bool
 report order = case orders/order-total order of
   Ok total -> do
-    _ <- ioWrite (string-to-bytes (nat-to-string total))
-    _ <- ioWrite (string-to-bytes "\n")
+    _ <- ioWrite (string/to-bytes (nat-to-string total))
+    _ <- ioWrite (string/to-bytes "\n")
     True
   Err (orders/ZeroQuantity price) -> do
-    _ <- ioWrite (string-to-bytes "rejected: a line at price ")
-    _ <- ioWrite (string-to-bytes (nat-to-string price))
-    _ <- ioWrite (string-to-bytes " has quantity zero\n")
+    _ <- ioWrite (string/to-bytes "rejected: a line at price ")
+    _ <- ioWrite (string/to-bytes (nat-to-string price))
+    _ <- ioWrite (string/to-bytes " has quantity zero\n")
     False
 
 main: [IO r] Int
@@ -184,7 +184,7 @@ Leaving `total-of`'s `Nil -> Ok 0` untouched lets the recursion terminate cleanl
 
 <details><summary>Answer</summary>
 
-Import `effect/process` and call `process-args: [IO r] Result ProcessError (List String)` inside `main`. Match `Err ProcessInvalidArgument` at the input boundary, parse each argument string into a `Nat` with a distinct parse error before calling `orders/order-total`, and run with:
+Import `effect/process` and call `process-args: [IO r] Result process/Error (List String)` inside `main`. Match `Err process/InvalidArgument` at the input boundary, parse each argument string into a `Nat` with a distinct parse error before calling `orders/order-total`, and run with:
 
 ```sh
 cinch run main.cinch -- 7 2 8 3

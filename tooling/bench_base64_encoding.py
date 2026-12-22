@@ -18,6 +18,11 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKLOADS = ("encode-bytes", "decode-bytes", "custom-encode", "custom-decode", "legacy-encode", "legacy-decode", "stream-encode64", "stream-decode64")
 SOURCE = r'''-- | Timed public Base64 pipelines; startup and input preparation are outside the measured loop.
 module Main where
+  import data/bytes as bytes
+  import data/nat as nat
+  import data/string as string
+  import effect/base64 as base64
+  import effect/process as process
   import Text.Base64.Encoding as E
   import Text.Base64 as Legacy
   import Effect.Base64
@@ -41,35 +46,35 @@ module Main where
       None -> 0
   -- | Initialize deterministic full-byte input outside the measured interval.
   fill :: Bytes -> Nat -> Unit
-  fill input at = if at < bytes-len input then let written = bytes-set input at (nat-rem (at * 37 + 11) 256) in fill input (at + 1) else ()
+  fill input at = if at < bytes/len input then let written = bytes/set input at (nat/rem (at * 37 + 11) 256) in fill input (at + 1) else ()
   -- | Consume the result length and boundary bytes so every operation remains observable.
   fingerprint :: Bytes -> Nat
-  fingerprint input = if 0 < bytes-len input then bytes-len input + bytes-get input 0 + bytes-get input (bytes-len input - 1) else 0
+  fingerprint input = if 0 < bytes/len input then bytes/len input + bytes/get input 0 + bytes/get input (bytes/len input - 1) else 0
   -- | Snapshot an exact interval used by the immutable streaming API.
   part :: Bytes -> Nat -> Nat -> Bytes
-  part input at n = if at + n <= bytes-len input then let out = bytes-new n in let copied = bytes-copy-range out input 0 at n in out else bytes-new 0
+  part input at n = if at + n <= bytes/len input then let out = bytes/new n in let copied = bytes/copy-range out input 0 at n in out else bytes/new 0
   -- | Select a stable reversed byte alphabet or the standard alphabet before timing begins.
   encoding :: Nat -> E.Base64Encoding
   encoding mode = if mode == 2 || mode == 3 then
-    case E.base64-encoding (string-to-bytes "/+9876543210zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA") of Ok selected -> selected; Err error -> E.base64-standard-encoding
+    case E.base64-encoding (string/to-bytes "/+9876543210zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA") of Ok selected -> selected; Err error -> E.base64-standard-encoding
     else E.base64-standard-encoding
   -- | Recognize pipelines whose prepared input is already encoded.
   decoding :: Nat -> Bool
   decoding mode = mode == 1 || mode == 3 || mode == 5 || mode == 7
   -- | Mutate one valid input byte on every iteration to prevent a constant-result measurement.
   change :: Nat -> Bytes -> Bytes -> Nat -> Unit
-  change mode alphabet input i = if 0 < bytes-len input then
-    if decoding mode then let at = nat-rem i 64 in if at < bytes-len alphabet then bytes-set input 0 (bytes-get alphabet at) else ()
-    else bytes-set input 0 (nat-rem i 256)
+  change mode alphabet input i = if 0 < bytes/len input then
+    if decoding mode then let at = nat/rem i 64 in if at < bytes/len alphabet then bytes/set input 0 (bytes/get alphabet at) else ()
+    else bytes/set input 0 (nat/rem i 256)
     else ()
   -- | Feed bounded immutable chunks and explicitly finish the final partial encoding quantum.
-  write-stream :: forall r. using (io :: Io r) => Bytes -> Nat -> Base64Writer r ->{IO r} Nat
-  write-stream input at writer = if at < bytes-len input then
-    let left = bytes-len input - at in let take = if left < 64 then left else 64 in
-    case base64-write writer (part input at take) of
+  write-stream :: forall r. using (io :: Io r) => Bytes -> Nat -> base64/Writer r ->{IO r} Nat
+  write-stream input at writer = if at < bytes/len input then
+    let left = bytes/len input - at in let take = if left < 64 then left else 64 in
+    case base64/write writer (part input at take) of
       (Ok accepted, next) -> write-stream input (at + take) next
       other -> 1000000000
-    else case base64-finish writer of
+    else case base64/finish writer of
       (Ok done, sink) -> case writer-bytes sink of Some bytes -> fingerprint bytes; None -> 1000000000
       other -> 1000000000
   -- | Execute one public byte, stream or preserved text operation, including owned output buffers.
@@ -77,30 +82,30 @@ module Main where
   operation mode selected input =
     if mode == 0 || mode == 2 then fingerprint (E.base64-encode-bytes selected input)
     else if mode == 1 || mode == 3 then case E.base64-decode-bytes selected input of Ok bytes -> fingerprint bytes; Err error -> 1000000000
-    else if mode == 4 then fingerprint (string-to-bytes (Legacy.base64-encode input))
-    else if mode == 5 then case string-from-bytes input of
+    else if mode == 4 then fingerprint (string/to-bytes (Legacy.base64-encode input))
+    else if mode == 5 then case string/from-bytes input of
       Some text -> case Legacy.base64-decode text of Ok bytes -> fingerprint bytes; Err error -> 1000000000
       None -> 1000000000
-    else if mode == 6 then write-stream input 0 (base64-writer selected writer-buffer)
-    else case stream-read-all 64 (base64-reader selected (reader-from-bytes input)) of (Ok bytes, next) -> fingerprint bytes; other -> 1000000000
+    else if mode == 6 then write-stream input 0 (base64/writer selected writer-buffer)
+    else case stream-read-all 64 (base64/reader selected (reader-from-bytes input)) of (Ok bytes, next) -> fingerprint bytes; other -> 1000000000
   -- | Repeat observable operations without timing argument decoding or input construction.
   repeat :: forall r. using (io :: Io r) => Nat -> E.Base64Encoding -> Bytes -> Bytes -> Nat -> Nat -> Nat ->{IO r} Nat
   repeat mode selected alphabet input iterations i total = if i < iterations then
     let changed = change mode alphabet input i in
-    repeat mode selected alphabet input iterations (i + 1) (nat-rem (total + operation mode selected input) 1000000007)
+    repeat mode selected alphabet input iterations (i + 1) (nat/rem (total + operation mode selected input) 1000000007)
     else total
   -- | Time only the mutable operation loop and print elapsed nanoseconds with its checksum.
   measure :: forall r. using (io :: Io r) => Nat -> Nat -> Nat ->{IO r} Int
   measure mode size iterations =
-    let raw = bytes-new size in let filled = fill raw 0 in let selected = encoding mode in
+    let raw = bytes/new size in let filled = fill raw 0 in let selected = encoding mode in
     let input = if decoding mode then E.base64-encode-bytes selected raw else raw in
     let alphabet = E.base64-encoding-alphabet selected in
     let start = clock-monotonic-ns () in let checksum = repeat mode selected alphabet input iterations 0 0 in
     let end = clock-monotonic-ns () in
-    let printed = ioWrite (string-to-bytes (string-concat (string-from-u64 (saturating-sub-u64 end start)) (string-concat " " (string-concat (nat-to-string checksum) "\n")))) in 0
+    let printed = ioWrite (string/to-bytes (string/concat (string/from-u64 (saturating-sub-u64 end start)) (string/concat " " (string/concat (nat-to-string checksum) "\n")))) in 0
   -- | Resolve validated host arguments outside the measured interval.
   main :: Unit ->{IO r} Int
-  main unit = with (io = newIO ()) in case process-args () of
+  main unit = with (io = newIO ()) in case process/args () of
     Ok (Cons mode (Cons size (Cons iterations Nil))) -> measure (decimal mode) (decimal size) (decimal iterations)
     other -> 2
 '''

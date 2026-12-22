@@ -221,7 +221,7 @@ fn path_rel_main_src() -> &'static str {
 
 #[test]
 fn path_basename_and_dirname_table() {
-    let code = run_main("path-basename", path_basename_main_src());
+    let code = run_main("basename", path_basename_main_src());
     assert_eq!(
         code, 0,
         "path basename/dirname: bitmask {code} (1,2,4 basename; 8,16,32,64 dirname; 128 basename)"
@@ -230,7 +230,7 @@ fn path_basename_and_dirname_table() {
 
 #[test]
 fn path_extname_stem_and_absoluteness_table() {
-    let code = run_main("path-ext", path_ext_main_src());
+    let code = run_main("ext", path_ext_main_src());
     assert_eq!(
         code, 0,
         "path extname/stem/absolute: bitmask {code} (1..8 extname, 16 stem, 32..128 absolute)"
@@ -239,7 +239,7 @@ fn path_extname_stem_and_absoluteness_table() {
 
 #[test]
 fn path_normalize_table() {
-    let code = run_main("path-normalize", path_norm_main_src());
+    let code = run_main("normalize", path_norm_main_src());
     assert_eq!(
         code, 0,
         "path normalize: bitmask {code} (1 /a/b/../c, 2 double pop, 4 leading .. kept, \

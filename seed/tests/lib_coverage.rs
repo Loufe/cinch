@@ -106,7 +106,7 @@ fn merge_identity_associativity_and_keywise_sum() {
     // empty recorder, the operation is associative, equal labels add
     // (b is 1 + 2), and it is commutative.
     expect_exit(
-        "coverage-merge",
+        "merge",
         common::cinch_corpus::source("lib_coverage", "merge_identity_associativity_and_keywise_sum"),
         0,
     );
@@ -119,7 +119,7 @@ fn total_agrees_with_the_sum_of_the_counts() {
     // For the empty recorder, a fresh hit, a repeated hit, and a merge,
     // `coverage-total` equals the sum of the counts the list reports.
     expect_exit(
-        "coverage-total",
+        "total",
         common::cinch_corpus::source("lib_coverage", "total_agrees_with_the_sum_of_the_counts"),
         0,
     );

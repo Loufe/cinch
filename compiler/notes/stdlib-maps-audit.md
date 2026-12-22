@@ -25,17 +25,17 @@ basis. The mapped mutable homes are `HashTable`, `BTree` and `IndexMap`.
 
 | Home | Key identity and representation | Traversal | Duplicate construction | Counts / update cost |
 | --- | --- | --- | --- | --- |
-| `Data.Map` | `Ord k`, equal when neither key is less; unbalanced persistent tree, public `Tip`/`Bin` | Pure right fold and eager lists in ascending key order | `map-from-pairs` inserts the tail first: **first value wins** | Size O(n); lookup/update O(height), worst O(n) |
-| `Data.HashMap` | `Hash k` and `Eq k`; persistent AVL index of digests with linear collision buckets | Pure right fold and eager lists; bucket order is not a contract | `hash-map-from-pairs`: **first value wins** | Size O(n); lookup/update O(log distinct-digests + bucket length) |
-| `Data.Mutable.HashTable` | `Hash k` and `Eq k`; mutable chunked SWAR tag table with overflow counts | Pure full fold; eager list; effectful `for-each` over a captured entry list | `hash-table-from-list`: **last value wins** | O(1) count; expected O(1) lookup/update; full-collision degradation |
-| `Data.Mutable.BTree` | `Ord k`; mutable pooled degree-eight B-tree | Ascending pure full/range folds, eager list; effectful snapshot `for-each` | `btree-from-list`: **last value wins** | O(1) count; O(log n) lookup/update |
-| `Data.Mutable.IndexMap` | `Hash k` and `Eq k`; dense insertion-order storage plus SWAR index | Pure full fold/eager list in current dense order; **no effectful `for-each`** | `index-map-from-list`: **last value wins** | O(1) count; expected O(1) lookup/insert/swap-remove; shift-remove O(n) |
+| `Data.Map` | `Ord k`, equal when neither key is less; unbalanced persistent tree, public `Tip`/`Bin` | Pure right fold and eager lists in ascending key order | `map/from-pairs` inserts the tail first: **first value wins** | Size O(n); lookup/update O(height), worst O(n) |
+| `Data.HashMap` | `Hash k` and `Eq k`; persistent AVL index of digests with linear collision buckets | Pure right fold and eager lists; bucket order is not a contract | `hash-map/from-pairs`: **first value wins** | Size O(n); lookup/update O(log distinct-digests + bucket length) |
+| `Data.Mutable.HashTable` | `Hash k` and `Eq k`; mutable chunked SWAR tag table with overflow counts | Pure full fold; eager list; effectful `for-each` over a captured entry list | `hash-table/from-list`: **last value wins** | O(1) count; expected O(1) lookup/update; full-collision degradation |
+| `Data.Mutable.BTree` | `Ord k`; mutable pooled degree-eight B-tree | Ascending pure full/range folds, eager list; effectful snapshot `for-each` | `btree/from-list`: **last value wins** | O(1) count; O(log n) lookup/update |
+| `Data.Mutable.IndexMap` | `Hash k` and `Eq k`; dense insertion-order storage plus SWAR index | Pure full fold/eager list in current dense order; **no effectful `for-each`** | `index-map/from-list`: **last value wins** | O(1) count; expected O(1) lookup/insert/swap-remove; shift-remove O(n) |
 
 All mutable operations expose `Mut r`. Their pure fold callbacks cannot
 run `Mut r` actions. HashTable's fold walks its selected generation with a
 pure callback; it does not copy the entries into an immutable array first.
 The snapshot claim relevant to callback mutation is implemented by
-`hash-table-for-each` and `btree-for-each`: both call `to-list` before any
+`hash-table/for-each` and `btree/for-each`: both call `to-list` before any
 action. IndexMap shift-remove preserves relative order; swap-remove moves
 the last entry into the hole; an overwrite keeps its position.
 
@@ -71,7 +71,7 @@ and effectful iteration remain necessary on mutable homes.
 | `All` | Every home lists pairs and folds; HashTable/BTree have effectful snapshot actions | A reusable pair sequence/visit interface with immediate stop, explicit invocation timing and mutation policy. Unit-returning `for-each` cannot stop. |
 | `Clone` | Persistent maps can safely share their immutable structure; mutable lists and fresh constructors compose | Named shallow cloning with fresh mutable cells, preserved managed payload owners and defined order/policy behavior. Aliasing a mutable handle is not cloning. |
 | `Collect` | Mutable `from-list` has last-wins semantics; persistent left-folded inserts would too | Pair-sequence consumer into a new map. Existing persistent `from-pairs` has the **opposite** duplicate rule and must retain its current API behavior. |
-| `Copy` | `map-union source destination` / `hash-map-union source destination` return source-preferred persistent results; mutable single inserts exist | Bulk copy into an existing mutable destination, cross-home source adapters, safe self-copy and documented owner replacement. Reversing union arguments reverses overwrite priority. |
+| `Copy` | `map/union source destination` / `hash-map/union source destination` return source-preferred persistent results; mutable single inserts exist | Bulk copy into an existing mutable destination, cross-home source adapters, safe self-copy and documented owner replacement. Reversing union arguments reverses overwrite priority. |
 | `DeleteFunc` | Persistent filter with the negated pure predicate returns a new map | Mutable predicate/delete traversal including effectful callbacks and callback mutation; live semantics cannot be claimed from a stale snapshot. |
 | `Equal` | Size, lookup and traversal exist in all homes | Size-first binding equality with value equality, independent of traversal order; empty adaptation; key-policy compatibility; no pointer-identity shortcut for non-reflexive values. |
 | `EqualFunc` | Same building blocks; values may have unrelated types | Explicit value predicate across different value types, early decision, optional effectful form. The callback changes **value** comparison only. |

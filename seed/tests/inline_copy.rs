@@ -161,7 +161,7 @@ fn benefit_field_projector_copies_at_unknown_sites_and_preserves_ownership() {
     assert_eq!(report.inlined, 2, "both unknown product arguments take the field read");
     assert_eq!(report.benefit.refused_fold, 0);
     let body = &p.fns[2].body;
-    assert!(!format!("{body:?}").contains("path-to-string"), "a projector call survived: {body:?}");
+    assert!(!format!("{body:?}").contains("to-string"), "a projector call survived: {body:?}");
     cinch::rc::insert_closed(p, &TargetProfile::native())
         .expect("both owned field reads retain their live payload and release unused owners");
 }

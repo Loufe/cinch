@@ -3,7 +3,7 @@
 This example implements the target numerical pipeline:
 
 - Input: batch of grayscale images with shape `frames × height × width` (`U8`)
-- Stage 1: multi-step 3×3 2D convolution stencil with explicit `EdgeClamp` boundary policy and 2-buffer ping-pong storage reuse
+- Stage 1: multi-step 3×3 2D convolution stencil with explicit `compute/Clamp` boundary policy and 2-buffer ping-pong storage reuse
 - Stage 2: per-frame 256-bin histogram consuming the device-resident stencil output directly (zero host/device round-trip)
 - Output: `frames × 256` (`U32`) histogram counts downloaded once
 

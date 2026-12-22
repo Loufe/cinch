@@ -278,7 +278,7 @@ Spawning a structured task transfers a `%1` value once into the child task:
 <!-- cinch:run exit=0 -->
 ```cinch
 consume: Bytes %1 -> [IO r] Nat
-consume b = bytes-len b
+consume b = bytes/len b
 
 work: Bytes %1 -> [Async r, IO r, Cancel r] Result LoadError Nat
 work x = withScope (\s -> do
@@ -286,7 +286,7 @@ work x = withScope (\s -> do
   joinAllOrCancel s h)
 
 main: [Async r, IO r, Cancel r] Int
-main = case work (bytes-new 3) of
+main = case work (bytes/new 3) of
   Ok n -> if n == 3 then 0 else 1
   Err _ -> 2
 ```
@@ -296,7 +296,7 @@ Every capture crossing a task boundary must be a `Copy` value, a shared `Ref`, o
 <!-- cinch:reject contains="used 2 time(s)" -->
 ```cinch
 consume: Bytes %1 -> [IO r] Nat
-consume b = bytes-len b
+consume b = bytes/len b
 
 work: Bytes %1 -> [Async r, IO r, Cancel r] Result LoadError (Nat, Nat)
 work x = withScope (\s -> do
@@ -320,7 +320,7 @@ bad m = withScope (\s -> do
 ```cinch
 bad: Bytes -> [Async r, Cancel r] Result LoadError Nat
 bad b = withScope (\s -> do
-  h <- spawn s (Ok (bytes-len b))
+  h <- spawn s (Ok (bytes/len b))
   joinAllOrCancel s h)
 ```
 
@@ -634,7 +634,7 @@ using x <- acquire
 using x <- acquire with close_fn
 ```
 
-If `x` is still `Live` at block exit, Cinch invokes `Dispose.dispose x` or `close_fn x`. Explicitly consuming a `%1` resource earlier transitions it to `Consumed` and statically omits the normal-exit disposal without a runtime drop flag. Symmetric handles (`File`, `SqlStmt`, `SqlRows`, `Socket`, `Pty`) implement `Dispose`; asymmetric commit/rollback handles (`Tx`) omit it and use `with-tx!` over `bracket`:
+If `x` is still `Live` at block exit, Cinch invokes `Dispose.dispose x` or `close_fn x`. Explicitly consuming a `%1` resource earlier transitions it to `Consumed` and statically omits the normal-exit disposal without a runtime drop flag. Symmetric handles (`File`, `sql/Stmt`, `sql/Rows`, `Socket`, `Pty`) implement `Dispose`; asymmetric commit/rollback handles (`Tx`) omit it and use `with-tx!` over `bracket`:
 
 ```cinch
 bracket: Direct clean =>
@@ -709,7 +709,7 @@ Perceus reference counting lets pure value-semantic sequences mutate backing sto
 | `sort` | `O(n log n)` | not applicable | `O(n log n)` in-place / `O(n)` copy | not applicable |
 | `with-mut` | not applicable | not applicable | `O(1)` thaw+freeze / `O(n)` entry | not applicable |
 
-Inside `#[alloc("in-place")]` functions, consuming container updates (`array-set`, `arraylist-set`, `vector-set`) verify statically that their container argument is unaliased so updates cannot fall back to copying.
+Inside `#[alloc("in-place")]` functions, consuming container updates (`array/set`, `arraylist-set`, `vector/set`) verify statically that their container argument is unaliased so updates cannot fall back to copying.
 
 # Allocators and proven allocation bounds
 

@@ -21,7 +21,7 @@ def consumer(expressions:list[str],extra:str)->str:
         number=first//8;name=f'checks{number}'
         source+=f'\n  -- | Observe independent constructor fixture batch {number}.\n  {name} :: Unit -> Bool\n  {name} unit = all [\n'+',\n'.join(f'    ({value})' for value in expressions[first:first+8])+'\n    ]\n'
         dispatch=f'if batch == "{number}" then {name} () else '+dispatch
-    return source+'\n  -- | Execute only the selected bounded poison-quarantine batch.\n  selected :: String -> Bool\n  selected batch = '+dispatch+'\n  -- | Observe one independent process batch.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n'
+    return source+'\n  -- | Execute only the selected bounded poison-quarantine batch.\n  selected :: String -> Bool\n  selected batch = '+dispatch+'\n  -- | Observe one independent process batch.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process/args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n'
 
 def checks(group:str,rows:list[dict])->list[str]:
     """Render exact independent scalar or raw-byte observations into actual public operations."""

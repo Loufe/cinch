@@ -31,7 +31,7 @@ def sample(program: Path, mode: str, size: int, count: int, work: Path) -> tuple
 def functional_smoke(exe: Path, reference: Path, sizes: list[int], count: int, work: Path) -> None:
     """Check independent pipeline checksums and both heap profiles without claiming timing samples."""
     rows = []
-    for mode in ('ascii-encode', 'binary-encode', 'ascii-decode', 'binary-decode'):
+    for mode in ('ascii-encode', 'encode', 'ascii-decode', 'decode'):
         for size in sizes:
             expected = sample(reference, mode, size, count, work)[1:]
             for poison, heap in [('0', '32M'), ('1', '256M')]:
@@ -98,7 +98,7 @@ def main() -> None:
             end = contents.index('\n  -- | Find a maximal raw writer batch', begin)
             contents = contents[:begin] + '''  scan-end kind input at limit =
     if at < limit then
-      if good-byte kind (bytes-get input at) then scan-end kind input (at + 1) limit else at
+      if good-byte kind (bytes/get input at) then scan-end kind input (at + 1) limit else at
     else at
 ''' + contents[end:]
             source.write_text(contents)
@@ -141,7 +141,7 @@ def main() -> None:
         functional_smoke(exe, reference, args.sizes, args.iterations, work)
         return
     report.update(cpu_affinity=[args.cpu], samples=args.samples, iterations=args.iterations, timing_runner_sha256=digest(Path(__file__)), background_context=args.context)
-    for mode in ('ascii-encode', 'binary-encode', 'ascii-decode', 'binary-decode'):
+    for mode in ('ascii-encode', 'encode', 'ascii-decode', 'decode'):
         for size in args.sizes:
             elapsed = {'cinch': [], 'reference': []}
             checksums = set()

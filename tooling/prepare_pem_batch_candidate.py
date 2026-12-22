@@ -16,10 +16,10 @@ def candidate(source: str, size: int) -> str:
     marker='  -- | Encode bounded 48-byte source windows into canonical 64-column output lines.\n'
     helper='''  -- | Copy complete encoded lines through checked bulk writes, retaining only a bounded batch.
   put-lines :: Bytes -> Nat -> Bytes -> Nat -> Nat
-  put-lines encoded at out cursor = if at < bytes-len encoded then
-    let remaining = bytes-len encoded - at in let count = if remaining < 64 then remaining else 64 in
-    if at + count <= bytes-len encoded && cursor + count <= bytes-len out then
-      let copied = bytes-copy-range out encoded cursor at count in
+  put-lines encoded at out cursor = if at < bytes/len encoded then
+    let remaining = bytes/len encoded - at in let count = if remaining < 64 then remaining else 64 in
+    if at + count <= bytes/len encoded && cursor + count <= bytes/len out then
+      let copied = bytes/copy-range out encoded cursor at count in
       let next = byte out (cursor + count) 10 in put-lines encoded (at + count) out next
     else cursor
     else cursor
@@ -36,10 +36,10 @@ def candidate(source: str, size: int) -> str:
 '''
     if old not in source:raise ValueError('memory body changed')
     source=source.replace(old,new,1)
-    old='''    let line = bytes-new (bytes-len encoded + 1) in let cursor = put line 0 encoded in
+    old='''    let line = bytes/new (bytes/len encoded + 1) in let cursor = put line 0 encoded in
     let after = byte line cursor 10 in case send sink line of
 '''
-    new='''    let count = bytes-len encoded in let line = bytes-new (count + nat-div (count + 63) 64) in
+    new='''    let count = bytes/len encoded in let line = bytes/new (count + nat/div (count + 63) 64) in
     let after = put-lines encoded 0 line 0 in case send sink line of
 '''
     if old not in source:raise ValueError('writer body changed')

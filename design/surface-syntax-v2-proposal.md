@@ -48,10 +48,10 @@ module Cinch.Driver where
     Circle :: Nat -> Shape
     Rect :: Nat -> Nat -> Shape
 
-  drain :: forall r. using (io :: Io r, seq :: ResultSequencing ProcessError) => Child -> Stream -> Nat ->{IO r} Result ProcessError Nat
+  drain :: forall r. using (io :: Io r, seq :: ResultSequencing process/Error) => Child -> Stream -> Nat ->{IO r} Result process/Error Nat
   drain c s acc = do
     b <- child-read c s 4096
-    if bytes-len b == 0 then Ok acc else drain c s (acc + bytes-len b)
+    if bytes/len b == 0 then Ok acc else drain c s (acc + bytes/len b)
 
   timeout :: forall r a. using (io :: Io r) => Duration -> (Unit ->{IO r, Cancel r} a) %1 ->{Async r, IO r, Cancel r, Diverge} Timeout a
 
@@ -80,10 +80,10 @@ module defaults
   exit-ok: Int
   exit-ok = 0
 
-drain: Child -> Stream -> Nat -> [IO r] Result ProcessError Nat
+drain: Child -> Stream -> Nat -> [IO r] Result process/Error Nat
 drain c s acc = do
   b <-? child-read c s 4096
-  if bytes-len b == 0 then Ok acc else drain c s (acc + bytes-len b)
+  if bytes/len b == 0 then Ok acc else drain c s (acc + bytes/len b)
 
 timeout: Duration -> [IO r, Cancel r] a %1 -> [Async r, IO r, Cancel r] Timeout a
 
@@ -710,7 +710,7 @@ map: (a -> b) -> List a -> List b
 
 -- Single and multiple effects:
 atomic-load: AtomicI64 -> MemoryOrder -> [MVar] I64
-drain: ResultSequencing ProcessError => Child -> Stream -> Nat -> [IO r] Result ProcessError Nat
+drain: ResultSequencing process/Error => Child -> Stream -> Nat -> [IO r] Result process/Error Nat
 fetch-cancellable: Request -> [IO r, Cancel r] Response
 
 -- Polymorphic and open effect rows (`..e` uses existing `Tok::DotDot`):
@@ -736,7 +736,7 @@ effect Counter
 now: [IO r] Timestamp
 now = ...
 
-fs-getwd: [IO r] Result FsError Path
+fs-getwd: [IO r] Result fs/Error Path
 fs-getwd = ...
 
 -- Higher-order combinators taking deferred computations:
@@ -747,9 +747,9 @@ Cinch's bidirectional type checker handles forcing and suspending automatically 
 
 1. **Value-expecting position (direct style, default):** a `[E] T` computation **forces immediately**:
    - `let t = now` runs `now` and binds `t: Timestamp`.
-   - `case fs-read input of ...` compiles to a direct call (zero closure allocated).
+   - `case fs/read input of ...` compiles to a direct call (zero closure allocated).
    - Inside `do`, `_ <- inc` and `let n = get` require no `()`.
-   - Partial applications (`drain c s : Nat -> [IO r] Result ProcessError Nat`) have function type, not `[E] T`, so they never force prematurely.
+   - Partial applications (`drain c s : Nat -> [IO r] Result process/Error Nat`) have function type, not `[E] T`, so they never force prematurely.
 2. **Computation-expecting position (`[E] T`):** an argument expression is **automatically thunked**:
    - `timeout (seconds 5) (fetch req)` suspends `fetch req` into `\() -> fetch req` without `\() ->` noise.
    - Multi-line `do` blocks work directly:
@@ -929,10 +929,10 @@ In Draft 0.3:
 - **Plain `do` is always direct sequencing** (`ECore::Let`), so inspecting a `Result` or `Option` as data inside `do` is never ambushed by an ambient instance.
 - **Short-circuiting bind `<-?`** works inside any `do` block on `Result` or `Option`, leaking nothing into the function signature and lowering **directly to a flat `case`** (zero closures, zero dictionary dispatch, immediate early return with Perceus RC cleanup—matching Rust's `?` without clashing with Cinch's `empty?` identifier suffix):
   ```cinch
-  drain: Child -> Stream -> Nat -> [IO r] Result ProcessError Nat
+  drain: Child -> Stream -> Nat -> [IO r] Result process/Error Nat
   drain c s acc = do
     b <-? child-read c s 4096   -- lowers directly to: case child-read c s 4096 of Err e -> Err e | Ok b -> ...
-    if bytes-len b == 0 then Ok acc else drain c s (acc + bytes-len b)
+    if bytes/len b == 0 then Ok acc else drain c s (acc + bytes/len b)
   ```
 - **Local provider selection** (`do (Result)`, `do (Option)`, `do (Stm)`) resolves the concrete `Sequencing` instance locally in the body without leaking it into the signature (`do (Result)` and `do (Option)` likewise lower directly to flat `case` chains; generic `Sequencing m =>` stays reserved for functions truly polymorphic over `m`).
 - **Effects vs `Result`:** Use `[Throw E]` for cross-call error propagation (composing multiple error types cleanly, converting via `catch` at boundaries) and `Result` + `<-?` / `do (Result)` for data-level error values.

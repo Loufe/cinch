@@ -116,7 +116,7 @@ fn sha3_checkpoint_errors_match_independent_identifier_size_and_tail_checks() {
 /// Retained branches, mutated caller buffers, sizes and error messages behave exactly.
 #[test]
 fn sha3_state_buffers_and_retained_branches_are_independent() {
-    run("aliases () && sizes () && sha3-state-error-message InvalidSha3StateIdentifier == \"SHA-3 state identifier is invalid\" && sha3-state-error-message (InvalidSha3StateSize 573 5) == \"SHA-3 state requires 573 bytes; received 5\" && sha3-state-error-message (InvalidSha3StateTail 200) == \"SHA-3 state pending length is invalid: 200\"");
+    run("aliases () && sizes () && sha3/state-error-message InvalidSha3StateIdentifier == \"SHA-3 state identifier is invalid\" && sha3/state-error-message (InvalidSha3StateSize 573 5) == \"SHA-3 state requires 573 bytes; received 5\" && sha3/state-error-message (InvalidSha3StateTail 200) == \"SHA-3 state pending length is invalid: 200\"");
 }
 
 /// Explicit, generic and bounded-copy hashing agree; SHAKE readers adapt to the generic reader protocol.

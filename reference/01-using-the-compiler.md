@@ -90,7 +90,7 @@ Projects using compile-time rules, custom lints, or instrumentation record their
 | `--print-link-plan` | `check`, `emit-ir`, `emit-object`, `build`, `run` | Print every native link contribution and its requesting package before linking. |
 | `--allow-raw-link <name>` | same | Consent to one package's raw linker flags (CLI form of `raw_link` in `.cinchpkg`). |
 | `--rebuild` | same | Recompute the package-store entry instead of reusing an existing one. |
-| `--` | `run` | Stop parsing compiler flags; forward remaining words to the program (`process-args`). |
+| `--` | `run` | Stop parsing compiler flags; forward remaining words to the program (`process/args`). |
 
 ## Targets and cross-compilation
 
@@ -208,7 +208,7 @@ main: Int
 main = if fib 10 == 55 then 0 else 1
 ```
 
-Command-line arguments passed after `<file.cinch>` in `cinch run` arrive via `process-args` (`effect/process`). Use `--` to pass arguments that look like compiler flags:
+Command-line arguments passed after `<file.cinch>` in `cinch run` arrive via `process/args` (`effect/process`). Use `--` to pass arguments that look like compiler flags:
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -222,9 +222,9 @@ count xs = case xs of
   Cons x rest -> 1 + count rest
 
 main: [IO r] Int
-main = case process-args of
+main = case process/args of
   Err e -> 99
-  Ok words -> nat-to-int (count words)
+  Ok words -> nat/to-int (count words)
 ```
 
 | Exit code | Meaning |

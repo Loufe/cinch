@@ -300,7 +300,7 @@ fn regex_escape_goes_through_mconcat_behaviour_preserving() {
     // metacharacter gains a leading backslash, plain characters pass
     // through, and the empty input is the empty string.
     let main = common::cinch_corpus::source("lib_algebra", "regex_escape_goes_through_mconcat_behaviour_preserving");
-    expect_regex_exit("regex-escape", main, 0);
+    expect_regex_exit("escape", main, 0);
 }
 
 // ------------------------------------------- the real files as project

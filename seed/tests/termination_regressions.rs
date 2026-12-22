@@ -710,7 +710,7 @@ fn a_division_by_one_step_is_refused() {
         Err(e) => assert!(
             e.contains("recursive argument for measure `n` at `same` call is not a decidable arithmetic expression")
                 || e.contains("could not prove `#[decreases(n)]` decreases on every recursive call in `same`"),
-            "div-by-one: error {e:?} does not refuse the `nat-div n 1` step"
+            "div-by-one: error {e:?} does not refuse the `nat/div n 1` step"
         ),
     }
 }

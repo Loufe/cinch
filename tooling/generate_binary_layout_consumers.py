@@ -29,6 +29,9 @@ KINDS = [
 
 BASE = r'''-- | Concrete independent binary-layout fixture consumers.
 module Main where
+  import data/bytes as bytes
+  import data/nat as nat
+  import text/hex as hex
   import Text.Binary.Layout as B
   import Effect.Binary as E
   import Effect.Stream
@@ -44,10 +47,10 @@ module Main where
   import Data.String
   -- | Parse exact independently recorded bytes.
   input :: String -> Bytes
-  input text = case hex-decode text of Ok bytes -> bytes; Err error -> bytes-new 0
+  input text = case hex/decode text of Ok bytes -> bytes; Err error -> bytes/new 0
   -- | Compare all bytes, including exact lengths.
   same :: Bytes -> Bytes -> Bool
-  same left right = eq-i64 (bytes-compare left right) 0
+  same left right = eq-i64 (bytes/compare left right) 0
   -- | Conjoin every runtime observation.
   all :: List Bool -> Bool
   all values = case values of Nil -> True; Cons first rest -> first && all rest
@@ -59,17 +62,17 @@ module Main where
     }
   -- | Preserve a bounded count as an exact opaque runtime value.
   runtime-count :: Nat -> Nat
-  runtime-count n = if n <= 65536 then u32-to-nat (runtime-size (wrapping-i64-to-u32 (nat-to-i64 n))) else 0
+  runtime-count n = if n <= 65536 then u32-to-nat (runtime-size (wrapping-i64-to-u32 (nat/to-i64 n))) else 0
   -- | Snapshot a checked half-open interval for independent observations.
   part :: Bytes -> Nat -> Nat -> Bytes
-  part bytes start end = if start <= end && end <= bytes-len bytes then
-    let out = bytes-new (end - start) in let copied = bytes-copy-range out bytes 0 start (end - start) in out
-    else bytes-new 0
+  part bytes start end = if start <= end && end <= bytes/len bytes then
+    let out = bytes/new (end - start) in let copied = bytes/copy-range out bytes 0 start (end - start) in out
+    else bytes/new 0
   -- | Join independent expected buffers without retaining aliases.
   joined :: Bytes -> Bytes -> Bytes
-  joined first last = let n = bytes-len first in let out = bytes-new (n + bytes-len last) in
-    if n <= bytes-len out then
-      let a = bytes-copy-range out first 0 0 n in let b = bytes-copy-range out last n 0 (bytes-len last) in out
+  joined first last = let n = bytes/len first in let out = bytes/new (n + bytes/len last) in
+    if n <= bytes/len out then
+      let a = bytes/copy-range out first 0 0 n in let b = bytes/copy-range out last n 0 (bytes/len last) in out
     else out
   -- | Select one of the three concrete public order values.
   order :: U8 -> B.BinaryOrder
@@ -78,13 +81,13 @@ module Main where
   pattern-bits :: U8 -> Nat -> U64
   pattern-bits kind i =
     if eq-u8 kind 9 || eq-u8 kind 11 then
-      let n = nat-rem i 11 in
+      let n = nat/rem i 11 in
       if n == 0 then 0 else if n == 1 then 2147483648 else if n == 2 then 1 else if n == 3 then 2147483649 else if n == 4 then 1065353216 else if n == 5 then 2139095039 else if n == 6 then 2139095040 else if n == 7 then 4286578688 else if n == 8 then 2143289345 else if n == 9 then 4290847557 else 2139095041
     else if eq-u8 kind 10 || eq-u8 kind 12 then
-      let n = nat-rem i 11 in
+      let n = nat/rem i 11 in
       if n == 0 then 0 else if n == 1 then 9223372036854775808 else if n == 2 then 1 else if n == 3 then 9223372036854775809 else if n == 4 then 4607182418800017408 else if n == 5 then 9218868437227405311 else if n == 6 then 9218868437227405312 else if n == 7 then 18442240474082181120 else if n == 8 then 9221120237041090561 else if n == 9 then 18444512289894210236 else 9218868437227405313
     else
-      let n = nat-rem i 15 in
+      let n = nat/rem i 15 in
       if n == 0 then 0 else if n == 1 then 1 else if n == 2 then 127 else if n == 3 then 128 else if n == 4 then 255 else if n == 5 then 256 else if n == 6 then 32767 else if n == 7 then 32768 else if n == 8 then 65535 else if n == 9 then 2147483647 else if n == 10 then 2147483648 else if n == 11 then 4294967295 else if n == 12 then 9223372036854775807 else if n == 13 then 9223372036854775808 else 18446744073709551615
   -- | Normalize input bits to their actual fixed arithmetic carrier.
   carrier-bits :: U8 -> U64 -> U64
@@ -131,7 +134,7 @@ TAIL = r'''
     let n = runtime-count count in let wire-order = order selected in
     case encode-array kind wire-order n of
       Err error -> False
-      Ok encoded -> bytes-len encoded == size && same (sha256-bytes encoded) (input hash)
+      Ok encoded -> bytes/len encoded == size && same (sha256-bytes encoded) (input hash)
         && (if count <= 65 then same encoded (input expected) else True)
         && decode-array kind wire-order n encoded size
 '''
@@ -178,14 +181,14 @@ def generated() -> str:
   -- | Validate exact-size caller-buffer writes, untouched margins, append copies and short-buffer atomicity.
   check-buffer :: forall a. B.BinaryLayout a -> B.BinaryOrder -> a -> Bytes -> Bool
   check-buffer layout wire-order value expected =
-    let size = B.binary-size layout in let prefix = input "aabb" in let destination = bytes-new (size + 4) in
+    let size = B.binary-size layout in let prefix = input "aabb" in let destination = bytes/new (size + 4) in
     (case B.binary-append layout wire-order prefix value of Ok out -> same out (joined prefix expected); Err error -> False)
       && (case B.binary-encode-into layout wire-order destination 2 value of
-        Ok used -> used == size && same (part destination 2 (2 + size)) expected && bytes-get destination 0 == 0 && bytes-get destination (size + 3) == 0
+        Ok used -> used == size && same (part destination 2 (2 + size)) expected && bytes/get destination 0 == 0 && bytes/get destination (size + 3) == 0
         Err error -> False)
-      && (if size > 0 then let short = bytes-new (size - 1) in
+      && (if size > 0 then let short = bytes/new (size - 1) in
         case B.binary-encode-into layout wire-order short 0 value of
-          Err (B.BinaryShortDestination required available) -> required == size && available + 1 == size && same short (bytes-new (size - 1))
+          Err (B.BinaryShortDestination required available) -> required == size && available + 1 == size && same short (bytes/new (size - 1))
           other -> False
         else True)
 '''

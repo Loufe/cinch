@@ -190,7 +190,7 @@ fn sha256_checkpoint_errors_match_independent_variant_and_size_checks() {
 /// Retained nonzero states, mutable inputs, digest outputs and checkpoint sources remain isolated.
 #[test]
 fn sha256_state_buffers_and_retained_branches_are_independent() {
-    run("aliases False && aliases True && sha256-state-error-message InvalidSha256StateIdentifier == \"SHA-2 state identifier is invalid\" && sha256-state-error-message (InvalidSha256StateSize 108 107) == \"SHA-2 state requires 108 bytes; received 107\"");
+    run("aliases False && aliases True && sha256/state-error-message InvalidSha256StateIdentifier == \"SHA-2 state identifier is invalid\" && sha256/state-error-message (InvalidSha256StateSize 108 107) == \"SHA-2 state requires 108 bytes; received 107\"");
 }
 
 /// Explicit and generic writes and bounded copies retain advanced source handles across errors.
@@ -203,7 +203,7 @@ fn sha256_streams_preserve_digests_counts_and_source_continuations() {
 #[test]
 fn sha256_single_byte_stream_copy_is_bounded_and_releases_buffers() {
     for short in [false, true] {
-        run(&format!("case sha256-copy 1 (reader-from-bytes (bytes/new 65536)) (start {}) of (Ok count, (source, state)) -> count == 65536 && same (sha256-state-sum state) (sum {} (bytes/new 65536)); other -> False",if short{"True"}else{"False"},if short{"True"}else{"False"}));
+        run(&format!("case sha256/copy 1 (reader-from-bytes (bytes/new 65536)) (start {}) of (Ok count, (source, state)) -> count == 65536 && same (text-sha256/state-sum state) (sum {} (bytes/new 65536)); other -> False",if short{"True"}else{"False"},if short{"True"}else{"False"}));
     }
 }
 

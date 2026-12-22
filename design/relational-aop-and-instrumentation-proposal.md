@@ -337,11 +337,11 @@ meta rule enforce-admin-auth = do
       |> wrap/meta r.path
   )
 
--- 2. Attach exponential-backoff retry to every `#[idempotent-rpc]` returning `Result RpcError a`
+-- 2. Attach exponential-backoff retry to every `#[idempotent-rpc]` returning `Result rpc/Error a`
 meta rule attach-rpc-retries = do
   a <- package/meta/attrs { name = "idempotent-rpc" }
   f <- package/meta/functions { symbol = a.target }
-  guard (returns-result-of f.scheme 'rpc/RpcError)
+  guard (returns-result-of f.scheme 'rpc/Error)
   guard (has-effect f.effects 'IO && has-effect f.effects 'Cancel)
   insert compiler/WrapFn (
     wrap/around f.symbol 'resilience/retry-with-backoff

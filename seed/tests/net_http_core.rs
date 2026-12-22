@@ -131,7 +131,7 @@ fn net_http_core_abi_layouts_and_no_alloc_assertions() {
     }
 
     // HttpStatus == 2B POD
-    let st_l = layout_of(types_iface, "HttpStatus");
+    let st_l = layout_of(types_iface, "Status");
     assert_eq!(st_l.size, 2, "HttpStatus layout: {st_l:?}");
     assert_eq!(st_l.align, 2, "HttpStatus align: {st_l:?}");
 
@@ -173,12 +173,12 @@ fn net_http_core_abi_layouts_and_no_alloc_assertions() {
     };
 
     for f in [
-        "http-method-to-u8",
-        "http-method-name",
-        "http-version-to-u8",
-        "http-version-name",
+        "method-to-u8",
+        "method-name",
+        "version-to-u8",
+        "version-name",
         "status-ok",
-        "http-status-line",
+        "status-line",
         "known-header-bit",
         "known-header-hpack-index",
         "known-header-qpack-index",
@@ -194,7 +194,7 @@ fn net_http_core_abi_layouts_and_no_alloc_assertions() {
     for f in [
         "stream-priority-default",
         "stream-priority-make-raw",
-        "parse-priority-header-dma",
+        "parse-header-dma",
         "prio-sched-enqueue",
         "prio-sched-remove",
         "prio-sched-reprioritize",

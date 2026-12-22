@@ -158,11 +158,11 @@ Use the CLI to inspect, verify, bundle, and roll back live-patchable modules alo
 
 # Standard library (`effect/evolution`) and runtime (`cinch_evo_*`)
 
-The standard library module `effect/evolution` wraps the runtime's `cinch_evo_*` C ABI behind typed handles such as `EvoModule` and `EvoVersion`:
+The standard library module `effect/evolution` wraps the runtime's `cinch_evo_*` C ABI behind typed handles such as `evolution/Module` and `evolution/Version`:
 
-- **Live bundle loading and manifest watching:** `evo-bundle-load` opens a shared library with `RTLD_NOW | RTLD_LOCAL` so coexisting revisions never collide globally. `evo-watch-poll` checks an atomically updated `.hotpatch.json` manifest and activates new epochs, running migration callbacks when `state_repr` changes.
-- **Frame-guarded dispatch:** `evo-call0` through `evo-call4` and `evo-call-state` enter a tracked frame on the active epoch, invoke the exported slot, and exit cleanly so retired shared libraries unload only once zero live frames remain.
-- **Authorized rollback:** `evo-rollback` restores the previous epoch and runs the authorized rollback callback across state representation changes, returning `Err EvoOldOverNewState` (`-4`) if no reverse transition exists.
+- **Live bundle loading and manifest watching:** `evolution/bundle-load` opens a shared library with `RTLD_NOW | RTLD_LOCAL` so coexisting revisions never collide globally. `evolution/watch-poll` checks an atomically updated `.hotpatch.json` manifest and activates new epochs, running migration callbacks when `state_repr` changes.
+- **Frame-guarded dispatch:** `evolution/call0` through `evolution/call4` and `evolution/call-state` enter a tracked frame on the active epoch, invoke the exported slot, and exit cleanly so retired shared libraries unload only once zero live frames remain.
+- **Authorized rollback:** `evolution/rollback` restores the previous epoch and runs the authorized rollback callback across state representation changes, returning `Err evolution/OldOverNewState` (`-4`) if no reverse transition exists.
 
 You can also call the low-level `cinch_evo_*` C ABI directly via `foreign import ccall` under `[Global, IO r]`:
 
@@ -194,20 +194,20 @@ main =
 
 In this program, `v1` activates cleanly, while `u2` is incomplete: `cinch_evo_activate` returns `-2` and leaves `v1` active. Key runtime error codes across `cinch_evo_*` include:
 
-| Code | `EvoError` | Meaning |
+| Code | `evolution/Error` | Meaning |
 | --- | --- | --- |
-| `-1` | `EvoNoHandle` | Unknown module, version, update, or frame handle. |
-| `-2` | `EvoIncompleteUpdateSet` | Incomplete update set rejected before activation. |
-| `-3` | `EvoTargetUnavailable` | Target instruction or capability requirement failed compatibility check. |
-| `-4` | `EvoOldOverNewState` | Attempt to resume old code or roll back over migrated state without an authorized reverse transition. |
-| `-5` | `EvoInvalidUpdate` | Invalid update set or live `state_repr` mismatch. |
-| `-6` | `EvoRetainedCode` | Cannot drop a code version while live frames still execute it. |
-| `-7` | `EvoUnsafeDeopt` | Deoptimization cannot transfer linear (`%1`) obligations safely. |
-| `-8` | `EvoBundleLoadFailed` | Shared library `dlopen` or symbol `dlsym` lookup failed. |
-| `-9` | `EvoManifestInvalid` | Unreadable or malformed `.hotpatch.json` manifest. |
-| `-10` | `EvoMigrationFailed` | Missing or incompatible live state migration callback. |
-| `-11` | `EvoNoRollback` | No previous revision is available on the rollback stack. |
-| `-12` | `EvoQuiescenceRequired` | `drain` strategy activation refused while live frames remain active. |
+| `-1` | `evolution/NoHandle` | Unknown module, version, update, or frame handle. |
+| `-2` | `evolution/IncompleteUpdateSet` | Incomplete update set rejected before activation. |
+| `-3` | `evolution/TargetUnavailable` | Target instruction or capability requirement failed compatibility check. |
+| `-4` | `evolution/OldOverNewState` | Attempt to resume old code or roll back over migrated state without an authorized reverse transition. |
+| `-5` | `evolution/InvalidUpdate` | Invalid update set or live `state_repr` mismatch. |
+| `-6` | `evolution/RetainedCode` | Cannot drop a code version while live frames still execute it. |
+| `-7` | `evolution/UnsafeDeopt` | Deoptimization cannot transfer linear (`%1`) obligations safely. |
+| `-8` | `evolution/BundleLoadFailed` | Shared library `dlopen` or symbol `dlsym` lookup failed. |
+| `-9` | `evolution/ManifestInvalid` | Unreadable or malformed `.hotpatch.json` manifest. |
+| `-10` | `evolution/MigrationFailed` | Missing or incompatible live state migration callback. |
+| `-11` | `evolution/NoRollback` | No previous revision is available on the rollback stack. |
+| `-12` | `evolution/QuiescenceRequired` | `drain` strategy activation refused while live frames remain active. |
 
 See [`examples/hotpatch/`](../examples/hotpatch/README.md) for four runnable live-migration examples and [`examples/game-playground/`](../examples/game-playground/README.md) for a live-hotpatchable OpenGL arena game.
 

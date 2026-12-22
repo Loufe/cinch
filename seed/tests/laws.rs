@@ -77,7 +77,7 @@ fn checked_class_laws_travel_with_the_defining_interfaces() {
     for (module, class, names) in [
         ("algebra/semigroup", "Semigroup", &["assoc"][..]),
         ("algebra/monoid", "Monoid", &["left-unit", "right-unit"][..]),
-        ("category/functor", "Functor", &["map-identity", "map-compose"][..]),
+        ("category/functor", "Functor", &["map", "map-compose"][..]),
     ] {
         let owner = interfaces.iter().find(|iface| iface.module == module).unwrap();
         let readback = Iface::from_json(&owner.to_json()).unwrap();
@@ -118,7 +118,7 @@ fn class_laws_state_the_equations() {
         combine(var("x"), combine(var("y"), var("z")))]));
     assert_eq!(equation("algebra/monoid", "Monoid", "left-unit"), json!(["LawEquation",
         combine(global("algebra/monoid.Monoid.mempty"), var("x")), var("x")]));
-    assert_eq!(equation("category/functor", "Functor", "map-identity"), json!(["LawEquation",
+    assert_eq!(equation("category/functor", "Functor", "map"), json!(["LawEquation",
         app(app(global("category/functor.Functor.map"), global("function/combinators.identity")), var("x")), var("x")]));
 }
 

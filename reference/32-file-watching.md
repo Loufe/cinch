@@ -11,11 +11,11 @@ Rather than polling modification times or relying on raw OS callbacks that drop 
 | **Zero-polling kernel delivery** | Raw Linux `inotify_init1` + `ppoll` (`x86_64`, `aarch64`, `x86`) and macOS `kqueue` `EVFILT_VNODE` (`O_EVTONLY`), with a portable recrawl fallback on WASI and unsupported targets. |
 | **Monotonic logical clocks** | Each settled batch advances a per-root clock `c:<instance>:<tick>`. Consumers issue `since` queries so edits arriving mid-build are never lost. |
 | **Overflow & restart recovery** | When the kernel queue overflows (`IN_Q_OVERFLOW`) or a clock belongs to a prior process, the watcher runs a full recrawl diff and sets `is_fresh_instance = true`. |
-| **Cookie synchronization barriers** | `watch-sync` (and `--sync-ms`) writes and unlinks a hidden `.cinch-watch-cookie-<pid>-<seq>` file in the root and blocks until the kernel stream delivers it, proving prior writes are indexed. |
+| **Cookie synchronization barriers** | `watch/sync` (and `--sync-ms`) writes and unlinks a hidden `.cinch-watch-cookie-<pid>-<seq>` file in the root and blocks until the kernel stream delivers it, proving prior writes are indexed. |
 | **Settle debouncing** | Rapid multi-step editor saves (`write tmp -> fsync -> rename -> unlink`) and `git checkout` bursts coalesce within `settle_ms` (default 30 ms, capped at `max_settle_ms = 500` ms) into one atomic batch. |
 | **Content-hash deduplication** | Files up to 4 MiB are fingerprinted with FNV-1a so re-saving identical bytes (`:w`, `touch`) skips spurious rebuilds (disable with `--no-content-dedup`). |
 | **Nested directory race immunity** | The watcher registers newly created or renamed directories with the kernel before crawling them so writes immediately inside `mkdir -p a/b/c` are never missed. |
-| **VCS deferral (`state-enter` / `state-leave`)** | Entering a named state (such as `"git.rebase"` or `"cinch.bundle"`) pauses `watch-wait` delivery until the matching `state-leave`, flushing one coalesced batch afterward. |
+| **VCS deferral (`state-enter` / `state-leave`)** | Entering a named state (such as `"git.rebase"` or `"cinch.bundle"`) pauses `watch/wait` delivery until the matching `state-leave`, flushing one coalesced batch afterward. |
 | **Project config & ignores** | Automatically respects `.watchmanconfig` (`ignore_dirs`, `settle`), `.cinchwatchignore` (line-based globs and directories), and built-in VCS/editor ignores (`.git`, `.jj`, `target`, `node_modules`, `*.swp`, `*~`, `.#*`). |
 
 # Compiler reload-on-save (`cinch watch`)
@@ -57,12 +57,12 @@ Application tools, asset pipelines, and live-reload runners can embed the exact 
 import effect/watch
 
 -- Open a kernel watcher, read its initial clock, and wait for settled edits:
-case watch-open "." default-watch-config of
+case watch/open "." watch/default-config of
   Err err -> ...
   Ok root ->
-    case watch-clock root of
+    case watch/clock root of
       Ok c0 ->
-        case watch-wait root c0 (watch-filter-suffix "cinch") 5000 of
+        case watch/wait root c0 (watch/filter-suffix "cinch") 5000 of
           Ok (Some batch) -> ... -- batch clock, is-fresh, JSON events
           Ok None -> ...         -- idle timeout
           Err err -> ...
@@ -73,10 +73,10 @@ Key exports of `effect/watch`:
 
 | Category | Exports |
 | --- | --- |
-| **Lifecycle** | `watch-open`, `watch-open-default`, `watch-close` |
-| **Clocks & barriers** | `watch-clock`, `watch-sync`, `watch-recrawl` |
-| **Queries** | `watch-query-since`, `watch-wait`, `watch-stats-json` |
-| **VCS deferral** | `watch-state-enter`, `watch-state-leave` |
-| **Filter builders** | `watch-filter-all`, `watch-filter-suffix`, `watch-filter-glob`, `watch-filter-dir` (or structured JSON specs such as `{"suffix":["cinch"],"glob":"src/**/*.cinch","files_only":true,"exclude":["**/gen/**"]}`) |
+| **Lifecycle** | `watch/open`, `watch/open-default`, `watch/close` |
+| **Clocks & barriers** | `watch/clock`, `watch/sync`, `watch/recrawl` |
+| **Queries** | `watch/query-since`, `watch/wait`, `watch/stats-json` |
+| **VCS deferral** | `watch/state-enter`, `watch/state-leave` |
+| **Filter builders** | `watch/filter-all`, `watch/filter-suffix`, `watch/filter-glob`, `watch/filter-dir` (or structured JSON specs such as `{"suffix":["cinch"],"glob":"src/**/*.cinch","files_only":true,"exclude":["**/gen/**"]}`) |
 
 See [`examples/watch/WatchDemo.cinch`](../examples/watch/WatchDemo.cinch) for a complete runnable program.

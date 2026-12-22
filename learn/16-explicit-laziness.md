@@ -32,8 +32,8 @@ Effects inside a delayed computation stay visible in its type. A thunk that writ
 ```cinch
 one-byte: InRange 0 255 Nat -> Bytes
 one-byte v =
-  let b = bytes-new 1
-      _ = bytes-set b 0 v
+  let b = bytes/new 1
+      _ = bytes/set b 0 v
   in b
 
 mark: InRange 0 255 Nat -> [IO r] Nat
@@ -100,8 +100,8 @@ Each entry into the block allocates a fresh memo group, so two separate calls ev
 ```cinch
 one-byte: InRange 0 255 Nat -> Bytes
 one-byte v =
-  let b = bytes-new 1
-      _ = bytes-set b 0 v
+  let b = bytes/new 1
+      _ = bytes/set b 0 v
   in b
 
 mark: InRange 0 255 Nat -> [IO r] Nat
@@ -127,8 +127,8 @@ First-class `[E] T` computation types (`[] T` when pure), `delay` thunks, and `~
 ```cinch
 one-byte: InRange 0 255 Nat -> Bytes
 one-byte v =
-  let b = bytes-new 1
-      _ = bytes-set b 0 v
+  let b = bytes/new 1
+      _ = bytes/set b 0 v
   in b
 
 mark: InRange 0 255 Nat -> [IO r] Nat

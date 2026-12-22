@@ -134,7 +134,7 @@ fn byte_view_scalar_observation_has_canonical_documentation() {
     common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     let declaration = declarations
         .iter()
-        .find(|d| d.name == "byte-view-utf8-at")
+        .find(|d| d.name == "utf8-at")
         .unwrap();
     let doc = declaration.doc.as_ref().unwrap();
     assert!(!doc.legacy);

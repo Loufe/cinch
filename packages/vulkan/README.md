@@ -9,7 +9,7 @@ Generated directly from Khronos `vk.xml` by [`cinch-gfx-gen`](../../tools/gfx-ge
 | Auto-populated `sType` | Forgetting `sType` causes silent UB | `signature Zero a` + generated `Zero` instances fill `sType` from `vk.xml` |
 | Checked `pNext` chains | Passing wrong extension struct in `pNext` | `signature Extends base ext` generated from `vk.xml` `structextends` (59 checked pairs) |
 | Type-safe bitmasks | Mixing `VkBufferUsageFlags` with `VkImageUsageFlags` | Phantom-tagged `Flags tag` (`flags/or: Flags tag -> Flags tag -> Flags tag`) |
-| Lifetime-scoped handles | Use-after-destroy of `VkBuffer` / `VkDevice` | `Region`-indexed `#[repr(transparent)]` handles (`Instance r`, `Device r`, `Fence r`) |
+| Lifetime-scoped handles | Use-after-destroy of `handles/Buffer` / `handles/Device` | `Region`-indexed `#[repr(transparent)]` handles (`Instance r`, `Device r`, `Fence r`) |
 | Command buffer typestate | Submitting unrecorded command buffers | `CommandBuffer r CmdInitial` / `CmdRecording` / `CmdExecutable` |
 | Direct C ABI bindings | Manual FFI wrappers | 49 `foreign import ccall` commands generated straight from `vk.xml` |
 

@@ -208,9 +208,9 @@ fn word_division_matches_reference_and_names_invalid_inputs() {
             };
             let condition = if row["failed"].as_bool().unwrap() {
                 if row["divisor"].as_u64().unwrap() == 0 {
-                    "Err WordDivideByZero -> True; other -> False".into()
+                    "Err word/DivideByZero -> True; other -> False".into()
                 } else {
-                    "Err WordQuotientOverflow -> True; other -> False".into()
+                    "Err word/QuotientOverflow -> True; other -> False".into()
                 }
             } else {
                 format!(
@@ -223,7 +223,7 @@ fn word_division_matches_reference_and_names_invalid_inputs() {
                 checks.push(format!("(let h = {h} in let l = {l} in let d = {d} in case decide (d /= 0) of No witness -> False; Yes nonzero -> case decide (h < d) of No witness -> False; Yes fits -> case div-wide-proven-{ty} h l d of (q,r) -> eq-{ty} q {} && eq-{ty} r {})",row["quotient"],row["remainder"]));
             }
             let remainder = if row["divisor"].as_u64().unwrap() == 0 {
-                "Err WordDivideByZero -> True; other -> False".into()
+                "Err word/DivideByZero -> True; other -> False".into()
             } else {
                 format!(
                     "Ok value -> eq-{ty} value {}; Err error -> False",

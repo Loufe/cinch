@@ -50,8 +50,8 @@ def main() -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     bootstrap.write_json(args.output, report)
     for name, body in [
-        ("concrete-string", "if string-byte-length (string-repeat 65536 \"x\") == 65536 then 0 else 1"),
-        ("list-string-O", 'let value = string-repeat 257 "é" in let values = Cons value Nil in '
+        ("concrete-string", "if string/byte-length (string/repeat 65536 \"x\") == 65536 then 0 else 1"),
+        ("list-string-O", 'let value = string/repeat 257 "é" in let values = Cons value Nil in '
          'if is-empty values then 1 else if is-empty ([] :: List String) then '
          'if string-byte-length value == 514 then 0 else 3 else 2'),
     ]:
@@ -129,7 +129,7 @@ def main() -> None:
         imports = json.loads(ir.with_name(ir.name + ".Main.cinchif").read_text())["imports"]
         if not any(row["module"] == "Data.String" and row["iface_hash"] == expected for row in imports):
             raise bootstrap.BootstrapError("consumer does not reference the selected String contract")
-        if (project / "Data.String.cinch").exists() or re.search(r'define[^\n]*@"Data\.String\.(?:string-repeat|string-concat-all|repeat-double|concat-copy|concat-size)', ir.read_text()):
+        if (project / "Data.String.cinch").exists() or re.search(r'define[^\n]*@"Data\.String\.(?:string/repeat|string/concat-all|repeat-double|concat-copy|concat-size)', ir.read_text()):
             raise bootstrap.BootstrapError("consumer contains a String implementation instead of importing its base object")
         link = [os.environ.get("CINCH_CLANG", "clang"), str(ir), str(provider["object"]), str(provider["runtime"]),
                 f"-O{args.opt_level}", "-o", str(executable)]

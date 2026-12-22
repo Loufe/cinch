@@ -94,7 +94,7 @@ def main() -> None:
         "reference_fixture_sha256": digest(reference_path),
         "reference_generator_sha256": digest(ROOT / "tooling/go_json_codec_vectors.go"),
         "foreign_receipt": str(foreign_path.relative_to(ROOT)), "foreign_receipt_sha256": digest(foreign_path),
-        "rounding_review": "Compare exact normalized decimal coefficients against adjacent binary32 rational midpoints. Bound parsed exponent by input length plus 1000. Preserve all significant input digits and signed zero; refuse finite-range overflow through checked/typed APIs.",
+        "rounding_review": "Compare exact normalized decimal coefficients against adjacent binary32 rational midpoints. Bound parsed exponent by input length plus 1000. Preserve all significant input digits and signed zero; refuse finite/range overflow through checked/typed APIs.",
         "shortest_review": "Construct exact coefficient from significand times powers of 2 or 5. At each precision from 1 to 9, test the nearest ties-even coefficient then its neighbor; asymmetric power-of-two intervals require that second candidate. Choose the first exact parseback and apply JSON notation thresholds.",
         "historical_failures": "Rust v1/v2 stopped at new case layouts and v3 at inferred conditional refinement before selected v4 passed. Their durable logs/artifacts are separate epochs; no failure is relabeled as a successful observation.",
         "performance_status": "No JSON speedup claim; paired public pipeline benchmarks remain open.",

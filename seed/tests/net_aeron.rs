@@ -155,39 +155,39 @@ fn net_aeron_manifest_abi_layout_and_no_alloc() {
     let main_i = iface_of("Main");
 
     // Exact wire header ABI sizes required by spec:
-    assert_eq!(layout_of(proto, "AeronDataHeader").size, 32);
-    assert_eq!(layout_of(proto, "AeronStatusHeader").size, 36);
-    assert_eq!(layout_of(proto, "AeronNakHeader").size, 28);
-    assert_eq!(layout_of(proto, "AeronSetupHeader").size, 32);
+    assert_eq!(layout_of(proto, "DataHeader").size, 32);
+    assert_eq!(layout_of(proto, "StatusHeader").size, 36);
+    assert_eq!(layout_of(proto, "NakHeader").size, 28);
+    assert_eq!(layout_of(proto, "SetupHeader").size, 32);
 
     for f in [
-        "aeron-align32",
-        "aeron-partition-index",
-        "aeron-compute-position",
-        "aeron-data-compute-crc",
-        "aeron-data-verify-crc",
-        "aeron-encode-data-frame",
-        "aeron-validate-data-frame",
-        "aeron-encode-sm",
-        "aeron-decode-sm",
-        "aeron-encode-nak",
-        "aeron-decode-nak",
-        "aeron-encode-setup",
-        "aeron-decode-setup",
+        "align32",
+        "partition-index",
+        "compute-position",
+        "data-compute-crc",
+        "data-verify-crc",
+        "encode-data-frame",
+        "validate-data-frame",
+        "encode-sm",
+        "decode-sm",
+        "encode-nak",
+        "decode-nak",
+        "encode-setup",
+        "decode-setup",
     ] {
         assert_no_alloc(proto, f);
     }
 
     for f in [
-        "aeron-pub-try-claim",
-        "aeron-pub-commit",
-        "aeron-pub-offer",
-        "aeron-pub-poll-tx",
-        "aeron-pub-poll-tx-burst",
-        "aeron-pub-on-control",
-        "aeron-sub-on-datagram",
-        "aeron-sub-poll-control",
-        "aeron-sub-poll",
+        "pub-try-claim",
+        "pub-commit",
+        "pub-offer",
+        "pub-poll-tx",
+        "pub-poll-tx-burst",
+        "pub-on-control",
+        "sub-on-datagram",
+        "sub-poll-control",
+        "sub-poll",
     ] {
         assert_no_alloc(trans, f);
     }

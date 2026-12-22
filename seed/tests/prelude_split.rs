@@ -309,9 +309,9 @@ const RESTATED: &[(&str, &str, &str)] = &[
     ),
     ("utf8-cont", "Option Nat", "let b = bytes/new 2 in utf8-cont b 0 2 0"),
     (
-        "utf8-encode-into",
+        "encode-into",
         "Nat",
-        "let b = bytes/new 4 in utf8-encode-into b 0 65",
+        "let b = bytes/new 4 in utf8/encode-into b 0 65",
     ),
 ];
 
@@ -465,7 +465,7 @@ fn facade_export_list_is_the_checked_surface() {
     ] {
         assert!(checked.contains(name), "the pre-split surface should contain {name}");
     }
-    for name in ["invert", "show", "hash", "encode", "decode", "add", "zero", "set-insert"] {
+    for name in ["invert", "show", "hash", "encode", "decode", "add", "zero", "insert"] {
         assert!(
             !checked.contains(name),
             "{name} belongs to a new family and must stay out of the curated facade"

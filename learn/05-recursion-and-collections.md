@@ -150,7 +150,7 @@ main = case map-lookup 2 prices of
   Some price -> if price == 12 then 0 else 2
 ```
 
-Unlike a record's fixed fields, `{1 => 7, 2 => 12}` builds an ordered `Map` whose keys are values checked through `FromMap`. See [data/map](../library/data/map.md) for operations such as `map-insert` (adding or updating a key) and `map-to-list` (converting entries to sorted pairs).
+Unlike a record's fixed fields, `{1 => 7, 2 => 12}` builds an ordered `Map` whose keys are values checked through `FromMap`. See [data/map](../library/data/map.md) for operations such as `map-insert` (adding or updating a key) and `map/to-list` (converting entries to sorted pairs).
 
 # The complete program
 

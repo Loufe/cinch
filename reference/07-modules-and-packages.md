@@ -44,7 +44,7 @@ import tally (step-down) as down
 
 main: [IO r] Int
 main = do
-  ioWrite (string-to-bytes (string-concat (int-to-string (up/bump 1)) (int-to-string (down/bump 1))))
+  ioWrite (string/to-bytes (string/concat (int-to-string (up/bump 1)) (int-to-string (down/bump 1))))
   0
 ```
 
@@ -94,7 +94,7 @@ import greeting (greet)
 
 main: [IO r] Int
 main = do
-  ioWrite (string-to-bytes (greet "world"))
+  ioWrite (string/to-bytes (greet "world"))
   0
 ```
 
@@ -103,7 +103,7 @@ main = do
 export greet
 
 greet: String -> String
-greet name = string-concat "hello, " name
+greet name = string/concat "hello, " name
 ```
 
 <!-- cinch:project group=modules-qualified file=main.cinch exit=0 -->
@@ -119,7 +119,7 @@ main = if g/greet "x" == "hello, x" then 0 else 1
 export greet
 
 greet: String -> String
-greet name = string-concat "hello, " name
+greet name = string/concat "hello, " name
 ```
 
 <!-- cinch:project group=modules-rename file=main.cinch exit=0 -->
@@ -135,7 +135,7 @@ main = if hail "x" == "hello, x" then 0 else 1
 export greet
 
 greet: String -> String
-greet name = string-concat "hello, " name
+greet name = string/concat "hello, " name
 ```
 
 ## Module resolution
@@ -325,7 +325,7 @@ module greeting
   export greet
 
   greet: String -> String
-  greet name = string-concat "hello, " name
+  greet name = string/concat "hello, " name
 
 import greeting (greet, farewell)
 
@@ -431,7 +431,7 @@ import data/nat
 
 main: [IO r] Int
 main = do
-  ioWrite (string-to-bytes (nat-to-string (level (Box 5))))
+  ioWrite (string/to-bytes (nat-to-string (level (Box 5))))
   0
 ```
 

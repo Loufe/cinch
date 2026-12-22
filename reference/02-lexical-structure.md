@@ -227,9 +227,9 @@ triple = """
 main: Int
 main =
   if upper == plain
-    && string-length tabbed == 3
-    && string-length quoted == 8
-    && string-length slashed == 3
+    && string/length tabbed == 3
+    && string/length quoted == 8
+    && string/length slashed == 3
     && heredoc == "hello\n  world\n"
     && raw-doc == "a\\nb\n"
     && triple == "hello\n  world"

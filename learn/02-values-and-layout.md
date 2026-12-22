@@ -56,10 +56,10 @@ These standard functions convert and measure text:
 | `int-to-string` | `Int -> String` |
 | `nat-to-string` | `Nat -> String` |
 | `char-string` | `Char -> String` |
-| `string-length` | `String -> Nat` |
-| `string-concat` | `String -> String -> String` |
+| `string/length` | `String -> Nat` |
+| `string/concat` | `String -> String -> String` |
 
-`int-to-string 42` returns `"42"`, `int-to-string (-42)` returns `"-42"`, and `string-length (int-to-string 1234)` is `4`. Formatting is always explicit, and `==` compares two values of the exact same type.
+`int-to-string 42` returns `"42"`, `int-to-string (-42)` returns `"-42"`, and `string/length (int-to-string 1234)` is `4`. Formatting is always explicit, and `==` compares two values of the exact same type.
 
 # A complete program
 
@@ -75,7 +75,7 @@ main: Int
 main =
   let base = 40
       result = base + 2
-      count = string-length digits
+      count = string/length digits
   in if result == answer && count == 2
      then 0
      else 1
@@ -204,7 +204,7 @@ Comments start with `--` to the end of the line, or wrap nested regions with `{-
 
 <details><summary>Answer</summary>
 
-`main = if string-length (int-to-string 42) == 2 && string-length "a\nb" == 3 then 0 else 1`. `string-length` counts characters, so `\n` counts as one character.
+`main = if string/length (int-to-string 42) == 2 && string/length "a\nb" == 3 then 0 else 1`. `string/length` counts characters, so `\n` counts as one character.
 
 </details>
 

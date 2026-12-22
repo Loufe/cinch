@@ -37,7 +37,7 @@ def consumer(expressions: list[str], extra: str) -> str:
         source += f'\n  -- | Observe one independent fresh-provider assertion {i}.\n  check{i} :: Unit -> Bool\n  check{i} unit = {expressions[i]}\n'
         dispatch = f'if batch == "{i}" then check{i} () else ' + dispatch
     source += '\n  -- | Select exactly one complete observation.\n  selected :: String -> Bool\n  selected batch = ' + dispatch
-    return source + '\n  -- | Observe imported fresh-provider construction without source shadows.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n'
+    return source + '\n  -- | Observe imported fresh-provider construction without source shadows.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process/args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n'
 
 
 def receipts(interfaces: Path, provider: Path) -> dict:

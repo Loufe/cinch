@@ -13,7 +13,7 @@
 
 ## 1. Executive Summary & Guiding Principles
 
-Writing resource-safe, effectful Cinch code previously forced an uncomfortable choice between **static linearity with painful `do`-block plumbing** (as in `packages/stdlib/effect/pty.cinch`, which threads `pty1`, `pty2`, `pty3` and returns `(Pty, Result PtyError a)` on every step) and **ergonomic `do` blocks backed only by runtime handle checks** (as in `packages/stdlib/effect/file.cinch`).
+Writing resource-safe, effectful Cinch code previously forced an uncomfortable choice between **static linearity with painful `do`-block plumbing** (as in `packages/stdlib/effect/pty.cinch`, which threads `pty1`, `pty2`, `pty3` and returns `(Pty, Result pty/Error a)` on every step) and **ergonomic `do` blocks backed only by runtime handle checks** (as in `packages/stdlib/effect/file.cinch`).
 
 This specification unifies **seven interlocking mechanisms** into a cohesive resource, error, typeclass-dispatch, and memory-reclamation model with zero hidden footguns and measurable codegen wins:
 
@@ -27,7 +27,7 @@ This specification unifies **seven interlocking mechanisms** into a cohesive res
    - `using x <- acquire` scopes `x` to the remainder of the `do`/`try` block and runs `Direct` (non-throwing) `dispose x` in LIFO order on **every** unconsumed exit (normal completion, `Throw`, or `Cancel`), while statically eliding normal-exit disposal if `x` is explicitly `%1`-consumed earlier.
 4. **Paired `try ... catch` layout & world-class, wire-serializable exception traces:**
    - `try` opens an implicit `do`-statement block paired with `catch` at any indentation depth (never colliding with column-1 top-level declarations).
-   - Cold `YIELD_ABORT` pads capture static `.rodata` frame spans, lazy user-defined `meta expr` payloads (zero happy-path instructions), `using` cleanup receipts, causal chains across rethrows, and folded period-$1..8$ recursion cycles—carrying format-agnostic `Throwable` / `Serialize` + open user constraint dictionaries so exceptions serialize/deserialize directly into **any** user-chosen serde format (MsgPack, CBOR, Gob, Bincode, JSON, Sentry, custom wire protocols) with zero intermediate `JsonValue` trees.
+   - Cold `YIELD_ABORT` pads capture static `.rodata` frame spans, lazy user-defined `meta expr` payloads (zero happy-path instructions), `using` cleanup receipts, causal chains across rethrows, and folded period-$1..8$ recursion cycles—carrying format-agnostic `Throwable` / `Serialize` + open user constraint dictionaries so exceptions serialize/deserialize directly into **any** user-chosen serde format (MsgPack, CBOR, Gob, Bincode, JSON, Sentry, custom wire protocols) with zero intermediate `value/Value` trees.
 5. **Multiplicity-driven Perceus RC, `Reuse`, and `cinch_mark_mt` elision:**
    - Statically unique (`%1` / `%aff`) values and cross-module `Ref`/`Mut` borrows skip reference-count traffic, runtime `rc == 1` branches, and cross-task `cinch_mark_mt` atomic subgraph walks.
 6. **Coherent prioritized instance resolution (`resolve instance`) & relative `WrapFn` DAGs:**
@@ -87,11 +87,11 @@ Draft 0.3 retired `using (...) =>` on constrained types (`compiler/cinch/parse/r
 process-batch!: BatchId -> Path -> [Fs, Sql, Throw BatchError] Summary
 process-batch! batch-id cache-path = do
   cached <- try
-    using f <- file-open! cache-path
-    Some (file-read-bytes! f)
+    using f <- file/open! cache-path
+    Some (file/read-bytes! f)
   catch
     NotFound   -> None
-    e: FsError -> throw (BatchCacheCorrupt cache-path e)
+    e: fs/Error -> throw (BatchCacheCorrupt cache-path e)
 
   receipt <- with-tx! \tx -> do
     try
@@ -139,9 +139,9 @@ Cinch has **one** borrow type system—`Ref (r: Region) a` and `Mut (r: Region) 
 
 | Written in signature | Elaborated scheme | When to use |
 | --- | --- | --- |
-| `exec-tx!: Mut Tx -> String -> [Sql, Throw SqlError] Unit` | `forall (s: Region). Mut s Tx -> String -> [Sql, Throw SqlError] Unit` | Call-scoped exclusive access (95% of stateful handle operations) |
+| `exec-tx!: Mut Tx -> String -> [Sql, Throw sql/Error] Unit` | `forall (s: Region). Mut s Tx -> String -> [Sql, Throw sql/Error] Unit` | Call-scoped exclusive access (95% of stateful handle operations) |
 | `tx-id: Ref Tx -> TxId` | `forall (s: Region). Ref s Tx -> TxId` | Call-scoped read-only inspection |
-| `query-cursor!: Mut s Tx -> String -> [Sql, Throw SqlError] Rows s` | `forall (s: Region). Mut s Tx -> String -> [Sql, Throw SqlError] Rows s` | Returned view/cursor `Rows s` must keep `tx` borrowed after call returns |
+| `query-cursor!: Mut s Tx -> String -> [Sql, Throw sql/Error] Rows s` | `forall (s: Region). Mut s Tx -> String -> [Sql, Throw sql/Error] Rows s` | Returned view/cursor `Rows s` must keep `tx` borrowed after call returns |
 
 **No implicit output-lifetime guessing:** Omitting the region parameter on `Ref` / `Mut` is valid **only** in input parameter positions. Any `Ref`, `Mut`, or region-indexed type (`Rows s`) appearing in a function's return type **must** name its region variable explicitly so lifetime dependencies between inputs and outputs are never hidden.
 
@@ -209,14 +209,14 @@ owned-into-raw:   Owned a %1 -> a
 ```cinch
 #[direct]
 effect Sql
-  begin-tx!:    [Sql, Throw SqlError] Tx
-  exec-tx!:     Mut Tx -> String -> [Sql, Throw SqlError] Unit
-  query-tx!:    Mut Tx -> String -> [Sql, Throw SqlError] List Row
-  commit-tx!:   Tx %1 -> [Sql, Throw SqlError] Unit
+  begin-tx!:    [Sql, Throw sql/Error] Tx
+  exec-tx!:     Mut Tx -> String -> [Sql, Throw sql/Error] Unit
+  query-tx!:    Mut Tx -> String -> [Sql, Throw sql/Error] List Row
+  commit-tx!:   Tx %1 -> [Sql, Throw sql/Error] Unit
   rollback-tx!: Tx %1 -> [Sql] Unit
 ```
 
-Because `Sql` is `#[direct]` (all operations resume tail-resumptively at most once; abortive failures go through `Throw SqlError`), `[Sql]` satisfies `Direct [Sql]`: `rollback-tx!` is statically guaranteed never to `Throw` during unwind, while remaining interceptable by pure in-memory `handle ... with MockSql` unit tests without `IO r`.
+Because `Sql` is `#[direct]` (all operations resume tail-resumptively at most once; abortive failures go through `Throw sql/Error`), `[Sql]` satisfies `Direct [Sql]`: `rollback-tx!` is statically guaranteed never to `Throw` during unwind, while remaining interceptable by pure in-memory `handle ... with MockSql` unit tests without `IO r`.
 
 ### 6.2 `Dispose` and the Single Rule for `using`
 
@@ -228,8 +228,8 @@ signature Dispose a (e: Row)
 **Single Rule for `using`:** `using x <- acquire` (or `using x <- acquire with close_fn`) binds `x` for the remainder of the enclosing `do` or `try` block. Whenever control exits that block—**either** by normal completion at the bottom **or** by unwinding (`Throw` / `Cancel` / abortive handler)—if `x` is still `Live`, Cinch invokes `dispose x` (or `close_fn x`) in reverse (LIFO) acquisition order.
 
 1. **Unwind-safety discharge:** `check_no_live_linear_across_abort` permits a `%1` binding `x` to remain `Live` across `[Throw ...]` calls iff guarded by `using` or `bracket`.
-2. **Static elision on early `%1` consumption:** Explicitly consuming `x` before block exit (e.g. `file-sync-close! out-f`) transitions `x` to `Consumed` and statically omits normal-exit `dispose x` without runtime drop-flag booleans.
-3. **Symmetric vs. Asymmetric resources:** Symmetric handles (`File`, `SqlStmt`, `SqlRows`, `Socket`, `Pty`) implement `Dispose`; asymmetric commit/rollback handles (`Tx`) **omit** `Dispose` (preventing silent rollback when forgetting `commit-tx!`) and provide `with-tx!` over `bracket`:
+2. **Static elision on early `%1` consumption:** Explicitly consuming `x` before block exit (e.g. `file/sync-close! out-f`) transitions `x` to `Consumed` and statically omits normal-exit `dispose x` without runtime drop-flag booleans.
+3. **Symmetric vs. Asymmetric resources:** Symmetric handles (`File`, `sql/Stmt`, `sql/Rows`, `Socket`, `Pty`) implement `Dispose`; asymmetric commit/rollback handles (`Tx`) **omit** `Dispose` (preventing silent rollback when forgetting `commit-tx!`) and provide `with-tx!` over `bracket`:
 
 ```cinch
 bracket: Direct clean =>
@@ -268,7 +268,7 @@ Grouping `catch` arms by error type `Eₖ`: exhaustive pattern sets for `Eₖ` d
 
 1. **Constrained `throw`:** `throw: Throwable e => e -> [Throw e] a` requires `%many` value data (preventing smuggling open `%1` handles inside thrown errors) plus `Throwable` dictionary evidence (and optional extra trait witnesses `throw @{Retryable, ToGrpcStatus} err`).
 2. **Monomorphic streaming `SerSink` (`data/serde`):**
-   `Serialize` targets a concrete callback record `SerSink (r: Region) err` parameterized only by erased `Region` and uniform `err`, compiling `serialize-into` to **one monomorphic function pointer** per type. Any user format (`MsgPack`, `CBOR`, `Gob`, `Bincode`, `JSON`, `Sentry`, custom binary protocols) streams live Cinch error and `meta` ADTs directly into its output buffer with zero intermediate `JsonValue` trees.
+   `Serialize` targets a concrete callback record `SerSink (r: Region) err` parameterized only by erased `Region` and uniform `err`, compiling `serialize-into` to **one monomorphic function pointer** per type. Any user format (`MsgPack`, `CBOR`, `Gob`, `Bincode`, `JSON`, `Sentry`, custom binary protocols) streams live Cinch error and `meta` ADTs directly into its output buffer with zero intermediate `value/Value` trees.
 3. **Zero-happy-path-cost `meta` & static `.rodata` `CallSiteMeta`:**
    - Each potentially aborting call site emits a static `.rodata` `CallSiteMeta` indexed by `u32` `CallSiteId` (working in stripped release builds and `wasm32`).
    - `meta expr` (and `meta @{C1, C2} expr`) emits **zero instructions** when `yielding == YIELD_NONE`; only the cold `YIELD_ABORT` pad evaluates `expr` and pushes `ErasedAttachment` onto the unwinding frame (queryable in-process via `trace/metas @OrderMeta tr` or `trace/with-witness @MyTrait`, and serializable across any `SerSink`).
@@ -277,7 +277,7 @@ Grouping `catch` arms by error type `Eₖ`: exhaustive pattern sets for `Eₖ` d
    - `EffectState.active_cause` chains inner `(ErasedAttachment, TraceSegment)` automatically whenever a `catch` arm throws a translated error, and resets in $O(1)$ on normal recovery.
    - Online period-$1..8$ cycle compression folds both direct and mutual recursion in $O(1)$ memory (retaining entry + innermost failing frames), and a fiber-local `(tail_site_id, tail_trips)` counter annotates `musttail` loops without growing stack frames.
 5. **Deserialization (`Caught e`, `TypeRegistry`, `ErrorReport repr`):**
-   - `deserialize-caught` uses a `TypeRegistry` (populated via `meta rule` over `Deserialize` instances) to reconstruct live typed inner `cause` and `meta` ADTs across the wire in any `Deserializer` format; `ErrorReport repr` supports schema-free crash collectors over format-native dynamic values (`MsgPackValue`, `CborValue`, `JsonValue`).
+   - `deserialize-caught` uses a `TypeRegistry` (populated via `meta rule` over `Deserialize` instances) to reconstruct live typed inner `cause` and `meta` ADTs across the wire in any `Deserializer` format; `ErrorReport repr` supports schema-free crash collectors over format-native dynamic values (`MsgPackValue`, `CborValue`, `value/Value`).
 
 ---
 

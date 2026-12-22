@@ -15,6 +15,8 @@ from check_compare import digest
 #: The pure source caller exercises both factories and their public color/palette result types.
 MAIN = '''-- | Check both immutable fixed-palette factories through their public result surface.
 module Main where
+  import image/color as color
+  import image/color/palette as palette
   import Image.Color
   import Image.Color.Palette
   import Data.Bool
@@ -27,17 +29,17 @@ module Main where
   opaque-head :: List Color -> Bool
   opaque-head entries = case entries of
     Nil -> False
-    Cons first rest -> case color-rgba8-components first of
+    Cons first rest -> case color/rgba8-components first of
       None -> False
       Some (r, g, b, a) -> eq-u8 a 255
 
   -- | Observe exact table length and representation through the public list surface.
-  shape :: ColorPalette -> Nat -> Bool
-  shape palette expected = list-length (color-palette-colors palette) == expected && opaque-head (color-palette-colors palette)
+  shape :: color/Palette -> Nat -> Bool
+  shape palette expected = list-length (color/palette-colors palette) == expected && opaque-head (color/palette-colors palette)
 
   -- | Typecheck independently retained immutable results from both factories.
   main :: Int
-  main = if shape (color-palette-plan9 ()) 256 && shape (color-palette-web-safe ()) 216 then 0 else 1
+  main = if shape (palette/palette-plan9 ()) 256 && shape (palette/palette-web-safe ()) 216 then 0 else 1
 '''
 
 

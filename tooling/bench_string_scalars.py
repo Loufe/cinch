@@ -13,6 +13,10 @@ from validate_string_construction import digest,run,verify_receipt
 ROOT=Path(__file__).resolve().parents[1]
 SOURCE=r'''-- | Complete immutable scalar counts with runtime inputs and postclock backing observations.
 module Main where
+  import data/nat as nat
+  import data/string as string
+  import effect/process as process
+  import text/hex as hex
   import Data.String
   import Data.Bytes
   import Data.Char
@@ -40,24 +44,24 @@ module Main where
   -- | Consume public counts of alternating complete immutable inputs on every iteration.
   work :: String -> String -> Nat -> Nat -> Nat -> Nat
   work first second left i total = if left == 0 then total else
-    let count = string-length (if nat-rem i 2 == 0 then first else second) in
-    let next-total = nat-rem (total + count) 1000000007 in
+    let count = string/length (if nat/rem i 2 == 0 then first else second) in
+    let next-total = nat/rem (total + count) 1000000007 in
     let remaining = left - 1 in let next = i + 1 in work first second remaining next next-total
   -- | Keep actual backing reads and copied digest observations after the ending clock.
   retained :: String -> String
-  retained text = hex-encode (sha256-bytes (string-to-bytes text))
+  retained text = hex/encode (sha256-bytes (string/to-bytes text))
   -- | Time public counting after materialization and before final owner reads and teardown.
   measure :: forall r. using (io :: Io r) => String -> Nat -> Nat ->{IO r} Int
   measure unit count iterations =
-    let first = string-repeat count unit in let second = string-concat first unit in
-    let original = hex-encode (sha256-bytes (string-to-bytes first)) in
+    let first = string/repeat count unit in let second = string/concat first unit in
+    let original = hex/encode (sha256-bytes (string/to-bytes first)) in
     let start = clock-monotonic-ns () in let checksum = work first second iterations 0 0 in
     let end = clock-monotonic-ns () in let kept = retained second in
-    let output = string-concat-all [string-from-u64 (saturating-sub-u64 end start)," ",nat-to-string checksum," ",original," ",kept,"\n"] in
-    let printed = ioWrite (string-to-bytes output) in 0
+    let output = string/concat-all [string/from-u64 (saturating-sub-u64 end start)," ",nat-to-string checksum," ",original," ",kept,"\n"] in
+    let printed = ioWrite (string/to-bytes output) in 0
   -- | Resolve runtime materialization sizes and patterns before all clock readings.
   main :: Unit ->{IO r} Int
-  main unit = with (io = newIO ()) in case process-args () of
+  main unit = with (io = newIO ()) in case process/args () of
     Ok (Cons name (Cons count (Cons iterations Nil))) -> measure (pattern name) (decimal count) (decimal iterations)
     other -> 2
 '''

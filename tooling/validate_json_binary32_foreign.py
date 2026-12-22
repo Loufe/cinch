@@ -53,7 +53,7 @@ def main() -> None:
     consumer = "-- | Reach both production binary32 bitcasts on foreign targets.\nmodule Main where\n  import Data.Machine\n" + "\n".join(primitives) + '''
   -- | Keep runtime bit representations reachable without a foreign execution claim.
   main :: Int
-  main = let owner = bytes-new 4 in let bits = wrapping-i64-to-u32 (bytes-data owner) in if eq-u32 (binary32-bits (binary32-value bits)) bits then 0 else 1
+  main = let owner = bytes/new 4 in let bits = wrapping-i64-to-u32 (bytes-data owner) in if eq-u32 (binary32-bits (binary32-value bits)) bits then 0 else 1
 '''
     entry = directory / "Main.cinch"
     entry.write_text(consumer)

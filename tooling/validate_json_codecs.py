@@ -51,7 +51,7 @@ def embedded_legacy_dependencies(interfaces: Path, modules: dict[str, Path]) -> 
         ("JObj", ["Data.String.String", "Data.Json.Json", "Data.Json.Json"], 6), ("JArrEnd", [], 7), ("JObjEnd", [], 8),
     ]
     signature = next(row for row in exports["Text.Codec"]["signatures"] if row["identity"] == "Text.Codec.JsonCodec")
-    assert [(row["name"], row["slot"]) for row in signature["methods"]] == [("encode-json", 0), ("decode-json", 1)]
+    assert [(row["name"], row["slot"]) for row in signature["methods"]] == [("encode", 0), ("decode", 1)]
     error = next(row for row in exports["Text.Codec"]["types"] if row["name"] == "JsonDecodeError")
     assert [row["name"] for row in error["ctors"]] == ["TypeMismatch", "OutOfRange"]
     machine_identity, machine_path = rows["Data.Machine"]

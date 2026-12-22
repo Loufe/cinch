@@ -16,7 +16,7 @@ import cinch/infer
 import cinch/core (CoreData, core-data-name, core-data-params)
 import cinch/type (Quant, kind-text)
 import cinch/report (Diagnostic, render-diagnostics)
-import text/parse (ParseOutcome, Parsed, Failed)
+import text/parse (Outcome, Parsed, Failed)
 import data/char as char
 import data/json
 import data/list

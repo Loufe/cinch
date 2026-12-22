@@ -1,4 +1,13 @@
 -- | Independent parsing, query, component, reference and joining observations.
+  import effect/process as process
+  import text/hex as hex
+  import text/url/error as error
+  import text/url/model as model
+  import text/url/parser as parser
+  import text/url/query as query
+  import text/url/resolve as resolve
+  import text/url/scan as scan
+  import text/url/userinfo as userinfo
   import data/bytes as bytes
   import data/nat as nat
   import data/string as string
@@ -36,7 +45,7 @@
 
   -- | Parse hexadecimal expected bytes without using URL decoding.
   input: String -> Bytes
-  input text = case hex-decode text of Ok bytes -> bytes; Err error -> bytes/new 0
+  input text = case hex/decode text of Ok bytes -> bytes; Err error -> bytes/new 0
 
   -- | Compare every byte, including invalid UTF-8 and embedded NULs.
   same: Bytes -> Bytes -> Bool
@@ -62,8 +71,8 @@
   truth value = if value then "1" else "0"
 
   -- | Describe every structured grammar failure without depending on diagnostic wording.
-  failure-code: UrlFailure -> String
-  failure-code error = case url-failure-kind error of
+  failure-code: error/Failure -> String
+  failure-code error = case error/failure-kind error of
     UrlInvalidEscape -> "escape"
     UrlInvalidHost -> "host"
     UrlControlByte -> "control"
@@ -81,19 +90,19 @@
   -- | Observe all stored URL fields and public rendering/accessor capabilities.
   observe: Url -> List String
   observe value =
-    let user = url-userinfo value in
+    let user = model/userinfo value in
     let present = case user of None -> False; Some info -> True in
-    let username = case user of None -> (bytes/new 0: Bytes); Some info -> url-username info in
-    let password = case user of None -> None; Some info -> url-password info in
+    let username = case user of None -> (bytes/new 0: Bytes); Some info -> userinfo/username info in
+    let password = case user of None -> None; Some info -> userinfo/password info in
     let pass-present = case password of None -> False; Some bytes -> True in
     let pass = case password of None -> (bytes/new 0: Bytes); Some bytes -> bytes in
-    [hex-encode (url-scheme value), hex-encode (url-opaque value), hex-encode (url-host value),
-      hex-encode (url-path value), hex-encode (url-fragment value), hex-encode (url-raw-query value),
-      hex-encode (url-raw-path value), hex-encode (url-raw-fragment value), truth (url-force-query value), truth (url-omit-host value),
-      truth present, hex-encode username, truth pass-present, hex-encode pass, hex-encode (url-to-bytes value),
-      hex-encode (url-escaped-path value), hex-encode (url-escaped-fragment value), hex-encode (url-hostname value),
-      hex-encode (url-port value), hex-encode (url-request-uri value), hex-encode (url-redacted value), truth (url-is-absolute value),
-      truth (case url-to-text value of None -> False; Some text -> True)]
+    [hex-encode (model/scheme value), hex-encode (url-opaque value), hex-encode (model/host value),
+      hex-encode (model/path value), hex-encode (model/fragment value), hex-encode (model/raw-query value),
+      hex-encode (model/raw-path value), hex-encode (model/raw-fragment value), truth (model/force-query value), truth (model/omit-host value),
+      truth present, hex-encode username, truth pass-present, hex-encode pass, hex-encode (model/to-bytes value),
+      hex-encode (model/escaped-path value), hex-encode (model/escaped-fragment value), hex-encode (model/hostname value),
+      hex-encode (model/port value), hex-encode (model/request-uri value), hex-encode (model/redacted value), truth (model/is-absolute value),
+      truth (case model/to-text value of None -> False; Some text -> True)]
 
   -- | Compare all expected observation fields and advance past the complete row.
   fields-match: List String -> Bytes -> Nat -> Bool -> (Bool, Nat)
@@ -102,9 +111,9 @@
     Cons actual rest -> case field stream at of (expected, next) -> fields-match rest stream next (valid && actual == expected)
 
   -- | Validate a parsed URL or a typed contextual failure, including exact original context bytes.
-  parsed-match: Result (UrlError UrlFailure) Url -> String -> String -> Bytes -> Nat -> (Bool, Nat)
+  parsed-match: Result (error/Error error/Failure) Url -> String -> String -> Bytes -> Nat -> (Bool, Nat)
   parsed-match result code context stream at = case result of
-    Err error -> (code /= "" && code == failure-code (url-error-cause error) && context == hex-encode (url-error-input error) && not (url-error-temporary error) && not (url-error-timeout error), at)
+    Err error -> (code /= "" && code == failure-code (error/cause error) && context == hex-encode (error/input error) && not (error/temporary error) && not (error/timeout error), at)
     Ok value -> if code == "" then fields-match (observe value) stream at True else (False, at)
 
   -- | Check request and general parsing rows with every public URL observation.
@@ -114,7 +123,7 @@
       (request, b) -> case field stream b of
         (code, c) -> case field stream c of
           (context, d) ->
-            let parsed = if request == "1" then url-parse-request-uri (input raw) else url-parse (input raw) in
+            let parsed = if request == "1" then parser/parse-request-uri (input raw) else parser/parse (input raw) in
             case parsed-match parsed code context stream d of (valid, next) -> if valid then parsing-from stream next else at + 1
 
   -- | Check independently resolved references including opaque and relative bases.
@@ -123,9 +132,9 @@
     (base, a) -> case field stream a of
       (reference, b) -> case field stream b of
         (code, c) -> case field stream c of
-          (context, d) -> case url-parse (input base) of
+          (context, d) -> case parser/parse (input base) of
             Err error -> at + 1
-            Ok value -> case parsed-match (url-parse-reference value (input reference)) code context stream d of
+            Ok value -> case parsed-match (resolve/parse-reference value (input reference)) code context stream d of
               (valid, next) -> if valid then resolution-from stream next else at + 1
 
   -- | Check partial query results, canonical key ordering and error precedence.
@@ -134,9 +143,9 @@
     (raw, a) -> case field stream a of
       (encoded, b) -> case field stream b of
         (code, c) -> case field stream c of
-          (size, next) -> case url-parse-query (input raw) of
+          (size, next) -> case query/parse-query (input raw) of
             (values, error) -> let actual = case error of None -> ""; Some failure -> failure-code failure in
-              if url-values-size values == decimal size && hex-encode (url-values-encode values) == encoded && actual == code then query-from stream next else at + 1
+              if query/values-size values == decimal size && hex-encode (query/values-encode values) == encoded && actual == code then query-from stream next else at + 1
 
   -- | Read a fixed count of ASCII fixture fields into a forward list.
   read-fields: Bytes -> Nat -> Nat -> List String -> (List String, Nat)
@@ -151,8 +160,8 @@
   from-observation: List String -> Url
   from-observation row =
     let username = input (item row 11) in
-    let user = if item row 10 == "0" then None else if item row 12 == "0" then Some (url-user username) else Some (url-user-password username (input (item row 13))) in
-    url-from-components (UrlParts (input (item row 0)) (input (item row 1)) user (input (item row 2)) (input (item row 3))
+    let user = if item row 10 == "0" then None else if item row 12 == "0" then Some (userinfo/user username) else Some (userinfo/user-password username (input (item row 13))) in
+    url-from-components (model/Parts (input (item row 0)) (input (item row 1)) user (input (item row 2)) (input (item row 3))
       (input (item row 4)) (input (item row 5)) (input (item row 6)) (input (item row 7)) (item row 8 == "1") (item row 9 == "1"))
 
   -- | Compare independently recorded string fields without a polymorphic list equality instance.
@@ -173,9 +182,9 @@
 
   -- | Check the top-level join result or its precise malformed-escape category.
   joined-match: Bytes -> List Bytes -> String -> String -> Bool
-  joined-match base elements code encoded = case url-join base elements of
-    Err error -> code == failure-code (url-error-cause error)
-    Ok joined -> code == "" && hex-encode (url-to-bytes joined) == encoded
+  joined-match base elements code encoded = case resolve/join base elements of
+    Err error -> code == failure-code (error/cause error)
+    Ok joined -> code == "" && hex-encode (model/to-bytes joined) == encoded
 
   -- | Check method joining plus checked top-level joining, including malformed percent errors.
   joining-from: Bytes -> Nat -> Nat
@@ -184,73 +193,73 @@
       (count, b) -> case read-elements stream b (decimal count) Nil of
         (elements, c) -> case field stream c of
           (encoded, d) -> case field stream d of
-            (code, e) -> case url-parse (input base) of
+            (code, e) -> case parser/parse (input base) of
               Err error -> at + 1
-              Ok value -> case fields-match (observe (url-join-path value elements)) stream e True of
+              Ok value -> case fields-match (observe (resolve/join-path value elements)) stream e True of
                 (valid, next) -> if valid && joined-match (input base) elements code encoded then joining-from stream next else at + 1
 
   -- | Check persistent query versions and independently copied constructor/getter buffers.
   query-owned: Unit -> Bool
   query-owned unit =
     let key = string/to-bytes "k" in let value = bytes/from-u8s [255] in
-    let first = url-values-add key value url-values-empty in
-    let retained = url-values-clone first in
-    let second = url-values-add key (string/to-bytes "two") first in
-    let removed = url-values-delete key second in
-    let empty = url-values-set-all (string/to-bytes "empty") Nil removed in
+    let first = query/values-add key value query/values-empty in
+    let retained = query/values-clone first in
+    let second = query/values-add key (string/to-bytes "two") first in
+    let removed = query/values-delete key second in
+    let empty = query/values-set-all (string/to-bytes "empty") Nil removed in
     if bytes/len key > 0 && bytes/len value > 0 then
       let changed-key = bytes/set key 0 120 in let changed-value = bytes/set value 0 0 in
-      let observed = url-values-get (string/to-bytes "k") first in
+      let observed = query/values-get (string/to-bytes "k") first in
       if bytes/len observed > 0 then
         let changed-copy = bytes/set observed 0 1 in
-        same (url-values-get (string/to-bytes "k") retained) (bytes/from-u8s [255])
-          && same (url-values-encode second) (string/to-bytes "k=%FF&k=two")
-          && not (url-values-has (string/to-bytes "k") removed)
-          && url-values-has (string/to-bytes "empty") empty && url-values-size empty == 1
-          && bytes/len (url-values-encode empty) == 0
-          && same (url-values-encode (url-values-from-pairs (url-values-pairs second))) (url-values-encode second)
-          && same (url-values-encode (url-values-set (string/to-bytes "k") (string/to-bytes "new") second)) (string/to-bytes "k=new")
-          && same (url-values-encode retained) (string/to-bytes "k=%FF")
+        same (query/values-get (string/to-bytes "k") retained) (bytes/from-u8s [255])
+          && same (query/values-encode second) (string/to-bytes "k=%FF&k=two")
+          && not (query/values-has (string/to-bytes "k") removed)
+          && query/values-has (string/to-bytes "empty") empty && query/values-size empty == 1
+          && bytes/len (query/values-encode empty) == 0
+          && same (query/values-encode (query/values-from-pairs (query/values-pairs second))) (query/values-encode second)
+          && same (query/values-encode (query/values-set (string/to-bytes "k") (string/to-bytes "new") second)) (string/to-bytes "k=new")
+          && same (query/values-encode retained) (string/to-bytes "k=%FF")
       else False
     else False
 
   -- | Check copied credentials and distinguish absent from present empty passwords.
   user-owned: Unit -> Bool
   user-owned unit = let name = bytes/from-u8s [255] in let secret = bytes/from-u8s [0] in
-    let user = url-user-password name secret in
+    let user = userinfo/user-password name secret in
     if bytes/len name > 0 && bytes/len secret > 0 then
       let changed-name = bytes/set name 0 0 in let changed-secret = bytes/set secret 0 1 in
-      let observed = url-username user in
+      let observed = userinfo/username user in
       if bytes/len observed > 0 then
         let changed-copy = bytes/set observed 0 2 in
-        same (url-userinfo-bytes user) (string/to-bytes "%FF:%00")
-          && (case url-password user of None -> False; Some bytes -> same bytes (bytes/from-u8s [0]))
-          && (case url-password (url-user (bytes/new 0)) of None -> True; Some bytes -> False)
-          && (case url-password (url-user-password (bytes/new 0) (bytes/new 0)) of None -> False; Some bytes -> bytes/len bytes == 0)
+        same (userinfo/bytes user) (string/to-bytes "%FF:%00")
+          && (case userinfo/password user of None -> False; Some bytes -> same bytes (bytes/from-u8s [0]))
+          && (case userinfo/password (userinfo/user (bytes/new 0)) of None -> True; Some bytes -> False)
+          && (case userinfo/password (userinfo/user-password (bytes/new 0) (bytes/new 0)) of None -> False; Some bytes -> bytes/len bytes == 0)
       else False
     else False
 
   -- | Extract a mutable path view from an independent component snapshot.
   snapshot-path: Url -> Bytes
-  snapshot-path value = case url-components value of UrlParts a b c d path f g h i j k -> path
+  snapshot-path value = case model/components value of model/Parts a b c d path f g h i j k -> path
 
   -- | Check parse input, component snapshot and binary output ownership independently.
   url-owned: Unit -> Bool
-  url-owned unit = let raw = string/to-bytes "/a%2fb?x=%FF#f" in case url-parse raw of
+  url-owned unit = let raw = string/to-bytes "/a%2fb?x=%FF#f" in case parser/parse raw of
     Err error -> False
     Ok value -> if bytes/len raw > 0 then
       let changed-raw = bytes/set raw 0 120 in
-      let path = url-path value in let snapshot = snapshot-path value in
+      let path = model/path value in let snapshot = snapshot-path value in
       if bytes/len path > 0 && bytes/len snapshot > 0 then
         let changed-path = bytes/set path 0 121 in let changed-snapshot = bytes/set snapshot 0 122 in
-        let binary = url-marshal-binary (url-clone value) in
-        let prefix = string/to-bytes "prefix:" in let appended = url-append-binary prefix value in
+        let binary = model/marshal-binary (model/clone value) in
+        let prefix = string/to-bytes "prefix:" in let appended = model/append-binary prefix value in
         if bytes/len binary > 0 && bytes/len prefix > 0 then
           let changed-binary = bytes/set binary 0 120 in let changed-prefix = bytes/set prefix 0 120 in
-          same (url-to-bytes value) (string/to-bytes "/a%2fb?x=%FF#f")
+          same (model/to-bytes value) (string/to-bytes "/a%2fb?x=%FF#f")
             && same appended (string/to-bytes "prefix:/a%2fb?x=%FF#f")
-            && (case url-unmarshal-binary (url-to-bytes value) of Err error -> False; Ok copy -> same (url-to-bytes copy) (url-to-bytes value))
-            && same (url-values-encode (url-query value)) (string/to-bytes "x=%FF")
+            && (case parser/unmarshal-binary (model/to-bytes value) of Err error -> False; Ok copy -> same (model/to-bytes copy) (model/to-bytes value))
+            && same (query/values-encode (model/query value)) (string/to-bytes "x=%FF")
         else False
       else False
       else False
@@ -258,26 +267,26 @@
   -- | Check explicit inclusive query limits and original-query diagnostic offsets.
   query-limits: Unit -> Bool
   query-limits unit =
-    (case url-parse-query-limit 2 (string/to-bytes "a&b") of (values, error) -> url-values-size values == 2 && (case error of None -> True; Some failure -> False))
-      && (case url-parse-query-limit 2 (string/to-bytes "a&&") of (values, error) -> url-values-size values == 0 && (case error of None -> False; Some failure -> failure-code failure == "limit"))
-      && (case url-parse-query-limit 0 (string/to-bytes "a&&") of (values, error) -> url-values-size values == 1 && (case error of None -> True; Some failure -> False))
-      && (case url-parse-query (string/to-bytes "a=%GG&b=2;c=3") of (values, error) -> case error of None -> False; Some failure -> failure-code failure == "semicolon" && url-failure-offset failure == 9)
-      && (case url-parse-query (string/to-bytes "a=%GG&b=2") of (values, error) -> case error of None -> False; Some failure -> failure-code failure == "escape" && url-failure-offset failure == 2)
+    (case query/parse-query-limit 2 (string/to-bytes "a&b") of (values, error) -> query/values-size values == 2 && (case error of None -> True; Some failure -> False))
+      && (case query/parse-query-limit 2 (string/to-bytes "a&&") of (values, error) -> query/values-size values == 0 && (case error of None -> False; Some failure -> failure-code failure == "limit"))
+      && (case query/parse-query-limit 0 (string/to-bytes "a&&") of (values, error) -> query/values-size values == 1 && (case error of None -> True; Some failure -> False))
+      && (case query/parse-query (string/to-bytes "a=%GG&b=2;c=3") of (values, error) -> case error of None -> False; Some failure -> failure-code failure == "semicolon" && error/failure-offset failure == 9)
+      && (case query/parse-query (string/to-bytes "a=%GG&b=2") of (values, error) -> case error of None -> False; Some failure -> failure-code failure == "escape" && error/failure-offset failure == 2)
 
   -- | Check that decoded invalid UTF-8 survives, while preserved opaque/query bytes refuse a text view.
   byte-policies: Unit -> Bool
   byte-policies unit =
-    (case url-parse (string/to-bytes "/%FF%00") of Err error -> False; Ok value -> same (url-path value) (bytes/from-u8s [47,255,0]) && (case url-to-text value of None -> False; Some text -> text == "/%FF%00"))
-      && (case url-parse (bytes/from-u8s [120,58,255]) of Err error -> False; Ok value -> same (url-opaque value) (bytes/from-u8s [255]) && (case url-to-text value of None -> True; Some text -> False))
-      && (case url-parse (bytes/from-u8s [47,63,255]) of Err error -> False; Ok value -> same (url-raw-query value) (bytes/from-u8s [255]) && (case url-to-text value of None -> True; Some text -> False))
+    (case parser/parse (string/to-bytes "/%FF%00") of Err error -> False; Ok value -> same (model/path value) (bytes/from-u8s [47,255,0]) && (case model/to-text value of None -> False; Some text -> text == "/%FF%00"))
+      && (case parser/parse (bytes/from-u8s [120,58,255]) of Err error -> False; Ok value -> same (url-opaque value) (bytes/from-u8s [255]) && (case model/to-text value of None -> True; Some text -> False))
+      && (case parser/parse (bytes/from-u8s [47,63,255]) of Err error -> False; Ok value -> same (model/raw-query value) (bytes/from-u8s [255]) && (case model/to-text value of None -> True; Some text -> False))
 
   -- | Check exact SIMD/fringe searches for every interval of an independent raw-byte buffer.
   scan-interval: Bytes -> Nat -> Nat -> Nat -> Bool
   scan-interval bytes start end wanted =
     let expected = scalar-find bytes start end wanted in
     let last = scalar-last bytes start end wanted end in
-    url-find-byte bytes start end wanted == expected && url-last-byte bytes start end wanted == last
-      && url-count-byte bytes start end wanted == scalar-count bytes start end wanted 0
+    url-find-byte bytes start end wanted == expected && scan/last-byte bytes start end wanted == last
+      && scan/count-byte bytes start end wanted == scalar-count bytes start end wanted 0
 
   -- | Compute a scalar first-match oracle independently of packed machine scans.
   scalar-find: Bytes -> Nat -> Nat -> Nat -> Nat
@@ -323,13 +332,13 @@
   query-stress-case: Nat -> Nat -> Nat -> U64 -> Nat -> U64 -> Nat -> String -> Bool
   query-stress-case count mode input-size input-hash output-size output-hash keys code = if count <= 10001 then
     let n = u32-to-nat (runtime-size (wrapping-i64-to-u32 (nat/to-i64 count))) in
-    let raw = url-concat (stress-parts n mode 0 Nil) in
-    case url-parse-query raw of
+    let raw = scan/concat (stress-parts n mode 0 Nil) in
+    case query/parse-query raw of
       (values, error) -> let actual = case error of None -> ""; Some failure -> failure-code failure in
-        let output = url-values-encode values in
+        let output = query/values-encode values in
         bytes/len raw == input-size && eq-u64 (fnv64a raw) input-hash
           && bytes/len output == output-size && eq-u64 (fnv64a output) output-hash
-          && url-values-size values == keys && actual == code
+          && query/values-size values == keys && actual == code
     else False
 
 __GROUP_DECLS__
@@ -343,7 +352,7 @@ __GROUP_SELECT__
   -- | Run the selected public capability corpus and print a precise failing metadata offset.
   main: [IO r] Int
   main unit = with (io = newIO ()) in
-    let args = process-args () in
+    let args = process/args () in
     let name = case args of Ok values -> (case values of Nil -> "all"; Cons value rest -> value); Err error -> "invalid" in
     let result = selected name in if result == 0 then 0
     else let written = ioWrite (string/to-bytes (string/concat "URL group " (string/concat name (string/concat " failed at " (string/concat (nat-to-string result) "\n"))))) in 1

@@ -148,7 +148,7 @@ fn adler32_checkpoint_errors_match_independent_identity_and_size_checks() {
 /// Earlier states, copied append prefixes and loaded states remain isolated from mutation.
 #[test]
 fn adler32_state_buffers_and_retained_branches_are_independent() {
-    run("aliases && adler32-state-error-message InvalidAdler32StateIdentifier == \"Adler-32 state identifier is invalid\" && adler32-state-error-message (InvalidAdler32StateSize 8 7) == \"Adler-32 state requires 8 bytes; received 7\"");
+    run("aliases && adler32/state-error-message InvalidAdler32StateIdentifier == \"Adler-32 state identifier is invalid\" && adler32/state-error-message (InvalidAdler32StateSize 8 7) == \"Adler-32 state requires 8 bytes; received 7\"");
 }
 
 /// Explicit writes, generic adapters and copy failures preserve counts and advanced handles.
@@ -160,7 +160,7 @@ fn adler32_streams_preserve_hashes_and_source_continuations() {
 /// One-byte source chunks run within ordinary live-space limits and do not grow the call stack.
 #[test]
 fn adler32_single_byte_stream_copy_is_bounded_and_releases_buffers() {
-    run("case adler32-copy 1 (reader-from-bytes (bytes/new 65536)) adler32-state of (Ok count, (source, state)) -> count == 65536 && eq-u32 (adler32-state-word state) (adler32-sum (bytes/new 65536)); other -> False");
+    run("case adler32/copy 1 (reader-from-bytes (bytes/new 65536)) text-adler32/state of (Ok count, (source, state)) -> count == 65536 && eq-u32 (text-adler32/state-word state) (text-adler32/sum (bytes/new 65536)); other -> False");
 }
 
 /// New public and private declarations have canonical module-owned documentation.

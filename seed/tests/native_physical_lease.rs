@@ -296,8 +296,8 @@ fn actual_server_lifetime_source_and_release_mutant() {
             ("if eq-u64 before (bit-or-u64 server-retired-bit 1) then server-live-destroy live else ()",
              "if eq-u64 before (bit-or-u64 server-retired-bit 2) then server-live-destroy live else ()",
              "NativePhysicalLease.retiredAlias"),
-            ("let result = h1-write-date-header-dma tx-base pos cap live.srv-clock in",
-             "case raw-store-u64 tx-base live.srv-clock.ccc-base of _ -> let result = h1-write-date-header-dma tx-base pos cap live.srv-clock in",
+            ("let result = conn/write-date-header-dma tx-base pos cap live.srv-clock in",
+             "case raw-store-u64 tx-base live.srv-clock.ccc-base of _ -> let result = conn/write-date-header-dma tx-base pos cap live.srv-clock in",
              "NativePhysicalLease.dateHeader"),
         ] {
             let mutant = server.replacen(old, new, 1);
@@ -355,7 +355,7 @@ fn actual_original_null_output_ordinary_native_counterexample() {
         control.push_str(&source[caller..]
             .replacen("  nullOutput =\n", "  nullOutput = do\n    output <- engine-dma-alloc 4096 4096\n", 1)
             .replacen("http-server-serialize-h1-dma owner 0 0 4096",
-                "http-server-serialize-h1-dma owner (wrapping-u64-to-i64 output) 0 4096", 1)
+                "server/serialize-h1-dma owner (wrapping-u64-to-i64 output) 0 4096", 1)
             .replacen("released <- router-destroy router\n        result",
                 "released <- router-destroy router\n        freed <- engine-dma-free output 4096\n        result", 1));
         assert_ne!(source, control, "change the actual public caller buffer, not the method");

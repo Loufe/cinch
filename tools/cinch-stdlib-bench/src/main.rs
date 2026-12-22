@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 use cinch_bootstrap::{json::{self, Json}, sha256, stdlib_closure, sys};
 type Result<T, E = String> = std::result::Result<T, E>;
 const WORKLOADS: &[&str] = &[
-    "hex-encode", "hex-decode", "base32-encode", "base32-decode", "base64-encode", "base64-decode", "adler32", "crc32", "crc32c", "crc64", "fnv32a", "fnv64a", "binary", "varint",
-    "stream-copy-buffer", "stream-copy-discard", "stream-read-all", "ascii85-encode", "ascii85-decode", "ascii85-stream-encode", "ascii85-stream-decode",
+    "encode", "decode", "encode", "decode", "encode", "decode", "adler32", "crc32", "crc32c", "crc64", "fnv32a", "fnv64a", "binary", "varint",
+    "stream-copy-buffer", "stream-copy-discard", "stream-read-all", "encode", "decode", "ascii85-stream-encode", "ascii85-stream-decode",
     "utf16le-encode", "utf16le-decode", "utf16be-encode", "utf16be-decode", "word-add64", "word-mul64", "word-div64", "word-bits64", "word-load", "word-div64-proven", "fnv128", "fnv128a",
-    "hex-append-encode", "hex-append-decode", "hex-into-encode", "hex-into-decode", "hex-dump", "hex-stream-encode", "hex-stream-decode", "hex-stream-dump", "hex-bytes-encode", "hex-prefix-decode",
+    "hex-append-encode", "hex-append-decode", "hex-into-encode", "hex-into-decode", "dump", "hex-stream-encode", "hex-stream-decode", "hex-stream-dump", "hex-bytes-encode", "hex-prefix-decode",
     "ascii85-bytes-encode", "ascii85-into-encode", "ascii85-into-decode", "ascii85-prefix-decode", "ascii85-controls-decode", "ascii85-controls-prefix-decode", "ascii85-offset-decode",
     "fnv-state32", "fnv-state32a", "fnv-state64", "fnv-state64a", "fnv-state128", "fnv-state128a", "fnv-roundtrip32", "fnv-roundtrip32a", "fnv-roundtrip64", "fnv-roundtrip64a", "fnv-roundtrip128", "fnv-roundtrip128a", "fnv-stream32", "fnv-stream32a", "fnv-stream64", "fnv-stream64a", "fnv-stream128", "fnv-stream128a",
-    "adler32-state", "adler32-roundtrip", "adler32-stream", "adler32-stream4096", "crc64-table", "crc64-state", "crc64-roundtrip", "crc64-stream", "crc64-stream4096", "crc64-table-build",
-    "sha256", "sha224", "sha256-state", "sha224-state", "sha256-roundtrip", "sha224-roundtrip", "sha256-stream", "sha224-stream", "sha256-stream4096", "sha224-stream4096", "sha256-runtime",
+    "state", "adler32-roundtrip", "adler32-stream", "adler32-stream4096", "table", "state", "crc64-roundtrip", "crc64-stream", "crc64-stream4096", "crc64-table-build",
+    "sha256", "sha224", "state", "sha224-state", "sha256-roundtrip", "sha224-roundtrip", "sha256-stream", "sha224-stream", "sha256-stream4096", "sha224-stream4096", "sha256-runtime",
 ];
 fn s(v: impl Into<String>) -> Json { Json::Str(v.into()) }
 fn n(v: usize) -> Json { Json::Int(v as i128) }

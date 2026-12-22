@@ -12,12 +12,12 @@ import bootstrap
 import bootstrap_objects
 from bootstrap_interfaces import canonical, interface_hash
 
-HEADER = '-- | Exercise complete refined foreign contracts.\nmodule Main where\n  import Data.Nat (nat-from-i64)\n'
+HEADER = '-- | Exercise complete refined foreign contracts.\nmodule Main where\n  import Data.Nat (nat/from-i64)\n'
 
 
 def consumer(binding: str, imports: str) -> str:
     """Require the result refinement when converting the machine result into a natural number."""
-    return HEADER + imports + '\n  -- | Observe the exact bounded machine result.\n  main :: Int\n  main = let observed = nat-from-i64 (' + binding + ' (-1) 4095) in if observed == 4095 then 0 else 1\n'
+    return HEADER + imports + '\n  -- | Observe the exact bounded machine result.\n  main :: Int\n  main = let observed = nat/from-i64 (' + binding + ' (-1) 4095) in if observed == 4095 then 0 else 1\n'
 
 
 def main() -> None:

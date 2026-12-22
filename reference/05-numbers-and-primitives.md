@@ -29,19 +29,19 @@ Browse the full export lists in the [standard library reference](../library/00-i
 
 | Operation | Signature | Notes |
 | --- | --- | --- |
-| `nat-add`, `nat-mul` | `Nat -> Nat -> Nat` | Total. |
-| `nat-sub` | `(b <= a) => (a: Nat) -> (b: Nat) -> Nat` | Exact difference; caller proves `b <= a`. |
-| `nat-div` | `Nat -> NonZero Nat -> Nat` | Total by construction. |
-| `nat-rem` | `Nat -> (d: NonZero Nat) -> { r: Nat | r < d }` | Result carries `r < d`. |
+| `nat/add`, `nat/mul` | `Nat -> Nat -> Nat` | Total. |
+| `nat/sub` | `(b <= a) => (a: Nat) -> (b: Nat) -> Nat` | Exact difference; caller proves `b <= a`. |
+| `nat/div` | `Nat -> NonZero Nat -> Nat` | Total by construction. |
+| `nat/rem` | `Nat -> (d: NonZero Nat) -> { r: Nat | r < d }` | Result carries `r < d`. |
 | `checked-div`, `checked-rem` | `Nat -> Nat -> Option Nat` | `None` when the divisor is `0`. |
 | `saturating-sub` | `Nat -> Nat -> Nat` | `max(a - b, 0)`. |
 | `checked-sub` | `Nat -> Nat -> Option Nat` | `None` when `b > a`. |
-| `nat-cmp` | `Nat -> Nat -> I64` | Immediate `-1`, `0`, or `1`. |
-| `int-add`, `int-sub`, `int-mul` | `Int -> Int -> Int` | Total. |
-| `int-div`, `int-rem` | `Int -> NonZero Int -> Int` | Total by construction. |
-| `int-neg` | `Int -> Int` | Total. |
-| `int-cmp` | `Int -> Int -> I64` | Immediate `-1`, `0`, or `1`. |
-| `int-mod-nat` | `Int -> NonZero Nat -> Nat` | Floored residue (`0 <= r < d`). |
+| `nat/cmp` | `Nat -> Nat -> I64` | Immediate `-1`, `0`, or `1`. |
+| `int-add`, `int/sub`, `int/mul` | `Int -> Int -> Int` | Total. |
+| `int/div`, `int/rem` | `Int -> NonZero Int -> Int` | Total by construction. |
+| `int/neg` | `Int -> Int` | Total. |
+| `int/cmp` | `Int -> Int -> I64` | Immediate `-1`, `0`, or `1`. |
+| `int/mod-nat` | `Int -> NonZero Nat -> Nat` | Floored residue (`0 <= r < d`). |
 
 `Nat` subtraction requires `b <= a` as a compile-time obligation; an impossible subtraction fails statically:
 
@@ -184,7 +184,7 @@ For runtime divisors, pass a `NonZero` value, use a branch fact (`if d /= 0`), o
 ```cinch
 safeDiv: Nat -> Nat -> Option Nat
 safeDiv n d = case decide (NonZero d) of
-  Yes w -> Some (nat-div n (NonZero d w))
+  Yes w -> Some (nat/div n (NonZero d w))
   No f -> None
 
 main: Int
@@ -255,20 +255,20 @@ Zero-overhead float refinements (such as `Finite` and `InRange`), `InRange`-guar
 
 | Function | Signature |
 | --- | --- |
-| `char-code` | `Char -> InRange 0 1114111 Nat` |
-| `char-to-u32` | `(c: Char) -> { r: U32 | (0 <= r && r <= 1114111) && r == c }` |
-| `char-from-code` | `Nat -> Option Char` |
-| `u32-to-char` | `U32 -> Option Char` |
+| `char/code` | `Char -> InRange 0 1114111 Nat` |
+| `char/to-u32` | `(c: Char) -> { r: U32 | (0 <= r && r <= 1114111) && r == c }` |
+| `char/from-code` | `Nat -> Option Char` |
+| `char/from-u32` | `U32 -> Option Char` |
 | `digit-value`, `hex-digit-value` | `Char -> Option Nat` |
 | `to-upper-ascii`, `to-lower-ascii` | `Char -> Char` |
 
 <!-- cinch:run exit=0 -->
 ```cinch
 main: Int
-main = case char-from-code 55296 of
-  None -> case u32-to-char 55296 of
-    None -> case char-from-code 65 of
-      Some c -> if char-code c == 65 then 0 else 1
+main = case char/from-code 55296 of
+  None -> case char/from-u32 55296 of
+    None -> case char/from-code 65 of
+      Some c -> if char/code c == 65 then 0 else 1
       None -> 2
     Some c -> 3
   Some c -> 4
@@ -289,8 +289,8 @@ main =
   in if string-length s == 5 then
        case string-from-bytes (string-to-bytes s) of
          Some t -> if t == s then
-                     case string-char-at s 1 of
-                       Some c -> if char-code c == 233 then 0 else 1
+                     case string/char-at s 1 of
+                       Some c -> if char/code c == 233 then 0 else 1
                        None -> 2
                    else 3
          None -> 4
@@ -303,25 +303,25 @@ main =
 
 | Function | Signature |
 | --- | --- |
-| `bytes-new` | `(n: Nat) -> { r: Bytes | bytes-len r == n }` |
-| `bytes-len` | `Bytes -> InRange 0 9223372036854775807 Nat` |
-| `bytes-get` | `(i < bytes-len b) => (b: Bytes) -> (i: Nat) -> InRange 0 255 Nat` |
-| `bytes-set` | `(i < bytes-len b) => (b: Bytes) -> (i: Nat) -> InRange 0 255 Nat -> Unit` |
-| `bytes-from-u8s` | `List U8 -> Bytes` |
-| `bytes-from-list` | `List (InRange 0 255 Nat) -> Bytes` |
-| `bytes-copy-range` | `(di + n <= bytes-len dst, si + n <= bytes-len src) => (dst: Bytes) -> (src: Bytes) -> (di: Nat) -> (si: Nat) -> (n: Nat) -> Unit` |
-| `bytes-compare` | `Bytes -> Bytes -> I64` |
+| `bytes/new` | `(n: Nat) -> { r: Bytes | bytes/len r == n }` |
+| `bytes/len` | `Bytes -> InRange 0 9223372036854775807 Nat` |
+| `bytes/get` | `(i < bytes/len b) => (b: Bytes) -> (i: Nat) -> InRange 0 255 Nat` |
+| `bytes/set` | `(i < bytes/len b) => (b: Bytes) -> (i: Nat) -> InRange 0 255 Nat -> Unit` |
+| `bytes/from-u8s` | `List U8 -> Bytes` |
+| `bytes/from-list` | `List (InRange 0 255 Nat) -> Bytes` |
+| `bytes/copy-range` | `(di + n <= bytes/len dst, si + n <= bytes/len src) => (dst: Bytes) -> (src: Bytes) -> (di: Nat) -> (si: Nat) -> (n: Nat) -> Unit` |
+| `bytes/compare` | `Bytes -> Bytes -> I64` |
 | `sha256-bytes` | `Bytes -> Bytes` |
 
-Calling `bytes-get` or `bytes-set` without proving `i < bytes-len b` fails with a diagnostic naming the missing obligation and how to discharge it (`decide`, a branch condition, or a refined argument). Because `bytes-len b == 3` in the `then` branch below implies `1 < bytes-len b`, `bytes-get b 1` needs no separate check:
+Calling `bytes/get` or `bytes/set` without proving `i < bytes/len b` fails with a diagnostic naming the missing obligation and how to discharge it (`decide`, a branch condition, or a refined argument). Because `bytes/len b == 3` in the `then` branch below implies `1 < bytes/len b`, `bytes/get b 1` needs no separate check:
 
 <!-- cinch:run exit=0 -->
 ```cinch
 main: Int
 main =
-  let b = bytes-from-u8s (Cons 65 (Cons 66 (Cons 67 Nil)))
-  in if bytes-len b == 3 then
-       case bytes-get b 1 of
+  let b = bytes/from-u8s (Cons 65 (Cons 66 (Cons 67 Nil)))
+  in if bytes/len b == 3 then
+       case bytes/get b 1 of
          n -> if n == 66 then 0 else 1
      else 2
 ```
@@ -353,5 +353,5 @@ Symbols are opaque identities: their addresses are never exposed, and they suppo
 
 | Type | Construction & access | Arithmetic & rounding |
 | --- | --- | --- |
-| `Rational` | `rational: Int -> Int -> Result RationalError Rational` (rejects `ZeroDenominator`), `from-int`, `numerator`, `denominator` | Total `add`, `sub`, `mul`; `div` rejects `DivideByZero`; `to-f64` explicitly rounds to `F64`. |
+| `Rational` | `rational: Int -> Int -> Result rational/Error Rational` (rejects `ZeroDenominator`), `from-int`, `numerator`, `denominator` | Total `add`, `sub`, `mul`; `div` rejects `DivideByZero`; `to-f64` explicitly rounds to `F64`. |
 | `BigDecimal` | `big-decimal: Int -> Int -> BigDecimal`, `from-string`, `unscaled`, `exponent` | Total `add`, `sub`, `mul`, `abs`, `neg`; `round` and `div` require an explicit `Rounding` mode so quotients never round silently. |

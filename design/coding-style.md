@@ -51,7 +51,7 @@ classify-char c = case c of
 
 Do **not** prefix function names, record fields, or enum constructors with the enclosing type name or an abbreviated type tag (`hm-`, `wr-`, `ts-`, `hash-map-`, etc.). Use qualified module imports to disambiguate instead.
 
-- **Functions:** Name operations by what they do (`empty`, `insert`, `lookup`, `delete`, `render`, `encode`, `decode`), not `hash-map-empty` or `html-render`. Callers import qualified:
+- **Functions:** Name operations by what they do (`empty`, `insert`, `lookup`, `delete`, `render`, `encode`, `decode`), not `hash-map/empty` or `html-render`. Callers import qualified:
   ```cinch
   import Data.HashMap as HashMap
   import Web.Html as Html
@@ -118,7 +118,7 @@ Avoid chains of single-binding `let ... in let ... in let ... in` expressions. G
 
 ```cinch
 -- Avoid
-render-card :: User -> HtmlNode
+render-card :: User -> document/Node
 render-card u =
   let name = escape-html u.name in
   let role = show-role u.role in
@@ -127,7 +127,7 @@ render-card u =
   wrap-card body
 
 -- Prefer: single `let` block
-render-card :: User -> HtmlNode
+render-card :: User -> document/Node
 render-card u =
   let
     name  = escape-html u.name
@@ -137,7 +137,7 @@ render-card u =
   in wrap-card body
 
 -- Or `where` for named helpers & top-down readability
-render-card :: User -> HtmlNode
+render-card :: User -> document/Node
 render-card u = wrap-card $ mk-body name badge
   where
     name  = escape-html u.name

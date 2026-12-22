@@ -97,37 +97,37 @@ fn engine_simd_interface_no_alloc_assertions() {
     };
 
     for fn_name in [
-        "simd-mask-eq-byte",
-        "simd-mask-any-of4",
-        "simd-mask-http-tchar-invalid",
-        "simd-mask-field-value-invalid",
-        "simd-ascii-eq-nocase16",
-        "simd-scan-field-value",
-        "simd-ascii-eq-nocase",
+        "mask-eq-byte",
+        "mask-any-of4",
+        "mask-http-tchar-invalid",
+        "mask-field-value-invalid",
+        "ascii-eq-nocase16",
+        "scan-field-value",
+        "ascii-eq-nocase",
         "dma-find-byte",
         "dma-find-crlf",
-        "dma-scan-http-token",
-        "dma-scan-field-value",
+        "dma-http-token",
+        "dma-field-value",
         "dma-ascii-eq-nocase",
     ] {
         assert_no_alloc("Engine.Simd.Scan", fn_name);
     }
     for fn_name in [
-        "crc32c-init",
-        "crc32c-finish",
-        "crc32c-update-bytes",
-        "crc32c-bytes",
-        "crc32c-update-dma",
-        "crc32c-combine",
+        "init",
+        "finish",
+        "update-bytes",
+        "bytes",
+        "update-dma",
+        "combine",
     ] {
         assert_no_alloc("Engine.Simd.Crc32c", fn_name);
     }
     for fn_name in [
-        "ws-mask-rotate",
-        "ws-mask-bytes-in-place",
-        "ws-mask-bytes-in-place-at-phase",
-        "ws-mask-dma-in-place",
-        "ws-mask-dma-in-place-at-phase",
+        "ws-rotate",
+        "ws-bytes-in-place",
+        "ws-bytes-in-place-at-phase",
+        "ws-dma-in-place",
+        "ws-dma-in-place-at-phase",
     ] {
         assert_no_alloc("Engine.Simd.Mask", fn_name);
     }

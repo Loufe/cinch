@@ -129,8 +129,8 @@ def build_fixture(work: Path, clang: str, compiler: Path | None = None) -> dict:
         "  -- | Keep pure-Cinch equal-sixteen-mask reachable in emitted LLVM IR.\n"
         "  main :: Int\n"
         "  main =\n"
-        "    let b = bytes-new 16 in\n"
-        "    int-from-i64 (u32-to-i64 (probe-equal (bytes-load-u128-at b 0) (bytes-get-u8-at b 0) 0))\n"
+        "    let b = bytes/new 16 in\n"
+        "    int/from-i64 (u32-to-i64 (probe-equal (bytes/load-u128-at b 0) (bytes/get-u8-at b 0) 0))\n"
     )
     raw_ir = probe / "probe.ll"
     run([str(cinch), "emit-ir", str(probe / "Main.cinch"), "-o", str(raw_ir)], probe, env={**os.environ, "RUST_MIN_STACK": "67108864", "CINCH_STACK_SIZE": "64M"})

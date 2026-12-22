@@ -39,9 +39,9 @@ main = case nth 1 prices of
 | `maybe` | `b -> (a -> b) -> Option a -> b` | default, or apply a function |
 | `from-option` | `a -> Option a -> a` | default, or the present value |
 | `is-some`, `is-none` | `Option a -> Bool` | tag test |
-| `map-option` | `(a -> b) -> Option a -> Option b` | transform the present value |
+| `option/map` | `(a -> b) -> Option a -> Option b` | transform the present value |
 | `or-else` | `Option a -> Option a -> Option a` | first present value |
-| `list-to-option` | `List a -> Option a` | first element, if any |
+| `option/from-list` | `List a -> Option a` | first element, if any |
 
 Neither `Option a` nor `Result e a` implements `Eq`, so `found == Some 1` is rejected: matching forces you to handle the absent or failing branch explicitly.
 
@@ -82,12 +82,12 @@ total-of price count = case validate-count count of
 | --- | --- | --- |
 | `either` | `(e -> b) -> (a -> b) -> Result e a -> b` | collapse both branches |
 | `is-ok`, `is-err` | `Result e a -> Bool` | tag test |
-| `map-result`, `map-err` | transform one branch | value or error mapped |
-| `from-result` | `a -> Result e a -> a` | default, discarding the error |
+| `result/map`, `map-err` | transform one branch | value or error mapped |
+| `result/from` | `a -> Result e a -> a` | default, discarding the error |
 | `results`, `errors` | `List (Result e a) -> List _` | extract one side |
 | `partition-results` | `List (Result e a) -> (List e, List a)` | split errors and values |
-| `result-to-option` | `Result e a -> Option a` | drop error |
-| `option-to-result` | `e -> Option a -> Result e a` | supply an error for `None` |
+| `result/to-option` | `Result e a -> Option a` | drop error |
+| `result/from-option` | `e -> Option a -> Result e a` | supply an error for `None` |
 
 # Propagate a failure instead of guessing
 
@@ -104,10 +104,10 @@ Refinement types attach a logical predicate directly to a type (`{ x: T | P }`),
 | Name | Module | Signature |
 | --- | --- | --- |
 | `non-zero` | `data/non-zero` | `Int -> Option (NonZero Int)` |
-| `non-zero-nat` | `data/non-zero` | `Nat -> Option (NonZero Nat)` |
+| `non-zero/nat` | `data/non-zero` | `Nat -> Option (NonZero Nat)` |
 | `non-empty` | `data/non-empty` | `List a -> Option (NonEmpty a)` |
 
-Both modules require explicit `import`s because `prelude` does not re-export them. `nat-div` requires a `NonZero Nat` divisor, while literals like `nat-div 8 2` check at compile time. `NonEmpty a` is a `List a` whose non-emptiness proof is erased at runtime, adding zero memory overhead.
+Both modules require explicit `import`s because `prelude` does not re-export them. `nat/div` requires a `NonZero Nat` divisor, while literals like `nat/div 8 2` check at compile time. `NonEmpty a` is a `List a` whose non-emptiness proof is erased at runtime, adding zero memory overhead.
 
 # A validation error is not a type error
 
@@ -160,9 +160,9 @@ broken: List Line
 broken = [Line { price = 7, quantity = 0 }]
 
 per-line: Nat -> Nat -> Option Nat
-per-line amount lines = case non-zero-nat lines of
+per-line amount lines = case non-zero/nat lines of
   None -> None
-  Some divisor -> Some (nat-div amount divisor)
+  Some divisor -> Some (nat/div amount divisor)
 
 at-least-one: List Line -> Option (NonEmpty Line)
 at-least-one lines = non-empty lines
@@ -182,15 +182,15 @@ main =
             Some group -> if each == 19 then 0 else 6
 ```
 
-`line-total` and `lines-total` use `<-?` inside `do` to short-circuit on the first `Err` while keeping plain signatures. `per-line` validates the divisor with `non-zero-nat` before calling `nat-div`, `at-least-one` checks `non-empty`, and `main` exits 0 when every check passes.
+`line-total` and `lines-total` use `<-?` inside `do` to short-circuit on the first `Err` while keeping plain signatures. `per-line` validates the divisor with `non-zero/nat` before calling `nat/div`, `at-least-one` checks `non-empty`, and `main` exits 0 when every check passes.
 
 # What the compiler enforces
 
 - **Exhaustive handling of `Option` and `Result`.** Omitting `None` or `Err` fails exhaustiveness checking.
 - **Error types are checked statically.** Every `Err` branch in a function must match its declared `e` type.
 - **No `Eq` or `Ord` on `Option` or `Result`.** Comparisons must use `case` so absent or failed cases cannot be skipped.
-- **Refined values require proof.** Only `non-zero`, `non-zero-nat`, `non-empty`, or a compile-time check on a literal produces a refined value.
-- **Plain `Nat` divisors are rejected by `nat-div`.** Supply a refined value or `decide` witness.
+- **Refined values require proof.** Only `non-zero`, `non-zero/nat`, `non-empty`, or a compile-time check on a literal produces a refined value.
+- **Plain `Nat` divisors are rejected by `nat/div`.** Supply a refined value or `decide` witness.
 
 # Diagnostics you will meet
 
@@ -239,12 +239,12 @@ split amount parts =
   if amount == 0 then Err NoAmount
   else if parts == 0 then Err NoParts
   else if 1000 < parts then Err (TooManyParts parts)
-  else case non-zero-nat parts of
+  else case non-zero/nat parts of
     None -> Err NoParts
-    Some divisor -> Ok (nat-div amount divisor)
+    Some divisor -> Ok (nat/div amount divisor)
 ```
 
-Testing `parts == 0` lets `split` return a distinct `NoParts` reason while `non-zero-nat` provides the `NonZero Nat` evidence for `nat-div`.
+Testing `parts == 0` lets `split` return a distinct `NoParts` reason while `non-zero/nat` provides the `NonZero Nat` evidence for `nat/div`.
 
 </details>
 

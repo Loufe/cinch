@@ -69,10 +69,11 @@ fn a_loop_in_a_do_block_is_total() {
     // The guard and the recursive call are the last statement of a `do` block.
     accepts(
         "do-loop",
-        "import effect/concurrent/atomic\n\
+        "import effect/concurrent/atomic as atomic
+import effect/concurrent/atomic\n\
          walk: Atomic U64 -> U32 -> U32 -> [MVar] U64\n\
          walk cell n i = do\n\
-         \x20 v <- atomic-load cell Acquire\n\
+         \x20 v <- atomic/load cell Acquire\n\
          \x20 if ge-u32 i n then v else walk cell n (wrapping-add-u32 i 1)\n\
          \n\
          main: Int\n\
@@ -85,10 +86,11 @@ fn a_stuck_loop_in_a_do_block_is_refused() {
     // A `do` loop whose counter stands still.
     rejects(
         "do-stuck",
-        "import effect/concurrent/atomic\n\
+        "import effect/concurrent/atomic as atomic
+import effect/concurrent/atomic\n\
          spin: Atomic U64 -> U32 -> U32 -> [MVar] U64\n\
          spin cell n i = do\n\
-         \x20 v <- atomic-load cell Acquire\n\
+         \x20 v <- atomic/load cell Acquire\n\
          \x20 if ge-u32 i n then v else spin cell n i\n\
          \n\
          main: Int\n\

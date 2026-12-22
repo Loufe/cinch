@@ -73,7 +73,7 @@ needs the checker to consume export tables instead of sources.
 | --- | --- |
 | Rust runtime crate (`cinchruntime` staticlib + rlib) linked into artifacts; fault policy (`BlackHole` 70, panic 71, div-zero 72) | done (60 tests; `seed/runtime/`; all `cinch_*` externs `#[unsafe(no_mangle)]`) |
 | Mathematical `Nat`/`Int` (bignum) | done (language types on the bignum runtime, unbounded digit-string literals, `Eq`/`Ord`/`Add`/`Sub`/`Mul`, `Neg` for `Int`, truncating `Nat` subtraction, `main :: Int` exit adapter) |
-| `Bytes`, string foundations | done (`new`/`len`/`get`/`set`, bounds faults at 71; the `Boxed<Bytes>` payload is `repr(C) { len; data }` with read-only `KIND_BYTES_STATIC` buffers faulting `ReadOnly` at 71 (D300)); strings are IMMUTABLE values (D297: `string-to-bytes`/`string-from-bytes` copy, mutation lives only on plain `Bytes`; the `StrBuf` constructor is module-private, D298) with `"..."` literals as shared read-only data-section constants (D299: zero construction, zero allocation; `#[no-alloc]`/`jpl` accept literals); `pack`/`unpack` at `Data.String` (D301) |
+| `Bytes`, string foundations | done (`new`/`len`/`get`/`set`, bounds faults at 71; the `Boxed<Bytes>` payload is `repr(C) { len; data }` with read-only `KIND_BYTES_STATIC` buffers faulting `ReadOnly` at 71 (D300)); strings are IMMUTABLE values (D297: `string/to-bytes`/`string/from-bytes` copy, mutation lives only on plain `Bytes`; the `StrBuf` constructor is module-private, D298) with `"..."` literals as shared read-only data-section constants (D299: zero construction, zero allocation; `#[no-alloc]`/`jpl` accept literals); `pack`/`unpack` at `Data.String` (D301) |
 
 ### Ownership, multiplicities, regions (P5) — core spec sections 7 and 3
 
@@ -145,7 +145,7 @@ needs the checker to consume export tables instead of sources.
 | Structured scopes, `spawn`, join/cancel | done (`withScope`/`spawn`/`joinAllOrCancel` with rigid per-call scope regions (D74), n-ary join with first-failure-cancels and full acknowledgment awaiting (D78), cancellation observed at defined points (D80); `tests/concurrency.rs`) |
 | Task captures with ownership | done (handles are `%1` with no silent detach (D76); captures follow the P5 share-or-transfer discipline (D77): `%1`/`%aff` transfer exactly once including cancellation early-returns, `Ref`/`Copy` share, `Mut`/untransferred `Bytes`/`Lazy` refused) |
 | `Io r` runtime wired to real operations | done (`ioWrite`/`ioRead`/`ioSleep`/`pollCancel` over Rust runtime threads (D81); `Blocking` foreigns run on the task's OS thread, cancellation-blind until return, accounted in the body row and folded into the scope row (D79); one OS thread per task with fork-join happens-before and sequentially consistent cancellation (D80)) |
-| Software transactional memory (section 7) | done (`Effect.Stm`: `TVar`, `STM`, `atomically`, `retry`, `or-else`, the `StmSequencing` `do` provider, and `TMVar`/`TQueue`/`TBQueue`/`TSem`; TL2 in library source over inline target IR with the cell, clock, publication and wait in the runtime (D424-D427); serializable and opaque, no fairness claim; `tests/stm.rs` under leak checking in plain and `rc_debug` builds, `tests/targets.rs` for the per-architecture bodies) |
+| Software transactional memory (section 7) | done (`Effect.Stm`: `TVar`, `STM`, `atomically`, `retry`, `or-else`, the `stm/Sequencing` `do` provider, and `TMVar`/`TQueue`/`TBQueue`/`TSem`; TL2 in library source over inline target IR with the cell, clock, publication and wait in the runtime (D424-D427); serializable and opaque, no fairness claim; `tests/stm.rs` under leak checking in plain and `rc_debug` builds, `tests/targets.rs` for the per-architecture bodies) |
 
 ### Runtime evolution (P13) — runtime evolution specification
 
@@ -391,7 +391,7 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   under aliasing).
 - **D142 (P19 map-literal default)**: map literals in infer position
   default to `Map k v`, symmetric with the list default (currently
-  they reject naming the unlanded `from-map` class until the wiring
+  they reject naming the unlanded `from-map/map` class until the wiring
   lands).
 - **D143 (P19 export surface)**: with `export` declarations a
   module's surface is exactly the named set (own names must be listed);
@@ -494,7 +494,7 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   `Prelude.cinch` types are parked in the class modules with the
   deviation stated in each header (they move to `Data.*` homes at the
   prelude split); `((->) r)` instances are structural and permanent;
-  `Data.Compose` ships as type plus `get-compose` only.
+  `Data.Compose` ships as type plus `compose/get` only.
 - **D160 (A7 method-constraint conversion)**: a class method's own
   `using` constraint converts against the class parameters plus the
   method's accumulated binders (previously class parameters only,
@@ -531,10 +531,10 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   report (implementation helpers).
 - **D175 (P25 facade trim, approved pending execution)**: the 22
   implementation helpers on the proposed trim list (`utf8-*` internals,
-  `list-byte-count`/`bytes-fill`/`bytes-from-list`,
+  `list-byte-count`/`bytes-fill`/`bytes/from-list`,
   `nat-digits-into`/`int-digits-into`/`pow10`,
-  `copy-bytes-into`/`compare-bytes-from`/`string-length-from`/
-  `string-char-at-from`/`string-byte-index-from`, `prod-fold-go`/
+  `copy-bytes-into`/`compare-bytes-from`/`string/length-from`/
+  `string/char-at-from`/`string/byte-index-from`, `prod-fold-go`/
   `prod-take-step`) leave the curated facade: every one is behind a
   public wrapper, no `.cinch` source anywhere references them, and
   family-internal cross-module users import the homes directly. The
@@ -819,7 +819,7 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   computation"). `atomically` carries `Diverge` because no fairness or
   bound on attempts is claimed.
 - **D426 (STM: `do` and rollback-safe ownership)**: `do` for
-  transactions is the compiler-known provider `StmSequencing`,
+  transactions is the compiler-known provider `stm/Sequencing`,
   declared in `Effect.Stm` and keyed by its defining module. Its
   continuation kind is `ContKind::Many`: the function right of `<-`
   may run once per attempt, so its captures count as a lambda's and a
@@ -1146,7 +1146,7 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   simple value bindings sequencing under CPS elaboration (D24's
   message for parameterized/`~`, `cps_let`'s for destructuring);
   `Data.Enum` + range syntax `[e1..e2]`/`[e1, e2 .. e3]` desugaring to
-  `from-list (enum-from-to ...)` at the expected `FromList` instance
+  `from-list (enum/from-to ...)` at the expected `FromList` instance
   with `LitFold` kind `"range"` folding stage-known ranges (inclusive
   endpoints; step `e2 - e1` in code space; zero or runaway step is
   EMPTY, terminating where Haskell diverges; `Enum` codes are
@@ -1258,7 +1258,7 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   data, per-use construction - the exact form `string_const` and the
   `import data` converters bind); **the literal allocates** because a
   static shared buffer is unsound (the D89 buffer is mutable in
-  place and `string-to-bytes` shares it), so the JPL no-allocation
+  place and `string/to-bytes` shares it), so the JPL no-allocation
   fact ("a string literal is constructed here") fires, pinned
   both ways plus a mutation-freshness probe (two evaluations never
   share a buffer); escapes bind to the lexer's decoding exactly
@@ -1280,8 +1280,8 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   (the user: "shouldn't constant strings live in the data section and
   be immutable? I'm a little concerned about string mutation in place
   being a thing"). `Data.String` states the contract: no API exposes
-  the backing mutably (`string-to-bytes` copies out,
-  `string-from-bytes` copies in; a unique-consume fast path is future
+  the backing mutably (`string/to-bytes` copies out,
+  `string/from-bytes` copies in; a unique-consume fast path is future
   work), mutation exists only on plain `Bytes` (D297). The
   representation constructor is renamed `StrBuf` and is
   module-private - the ctor and its pattern were the last
@@ -1298,7 +1298,7 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   `repr(C) { len; data }` payload replacing the Rust `Vec<u8>`
   header (the old comments admitted it was a stdlib implementation
   detail), new block kind `KIND_BYTES_STATIC` (5) for read-only
-  buffers, and `bytes-set` on one takes a new defined `ReadOnly`
+  buffers, and `bytes/set` on one takes a new defined `ReadOnly`
   fault (71) instead of writing constant data; the reified quotation
   format gains opcode 19 `CONST_BYTES` (eight bytes per word, little
   endian), literals in quote bodies encoding as `CTOR` over it with
@@ -1318,10 +1318,10 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   (named refusals: attributes, `prim` fragments, tick name forms),
   and `Text.Parse` is the megaparsec-shaped combinator suite
   (consumed/empty distinction, `attempt-p`, `label-p`, spans via
-  `spanned-p`, typed `Parse` effect with aborting `parse-fail` and
+  `parse/spanned`, typed `Parse` effect with aborting `parse-fail` and
   resumable `parse-note`, recovery handlers as ordinary functions on
   the typed error per the D23 boundary (D304), and
-  `ParseErrorBundle`/`render-bundle` with source gutter and caret
+  `parse/ErrorBundle`/`render-bundle` with source gutter and caret
   (D303)). The bootstrap grammar test parses the declarative surface
   and expressions of real examples end to end over the toolkit, with
   the unproductions as named refusals (foreign/rewrite/upgrade/
@@ -1372,7 +1372,7 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   StrBuf rename as cross-module surface - it is construction and
   follows the constructor's privacy (pinned), and the two
   `tests/refinements.rs` fixtures that used it moved to
-  `string-from-bytes`.
+  `string/from-bytes`.
 - **D309-D314 (P31 JSON and canonical serialization, reported)**:
   `Text.Json` parses and prints RFC 8259 JSON over the P30
   combinator toolkit (toolkit error bundles render JSON errors with
@@ -1413,7 +1413,7 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   pair in `Data.Machine`) and the `JsonCodec` instances live with
   their types (`Data.Machine`, `Data.Bool`). The move forced one
   judgment call: the `JsonCodec` class and its error vocabulary
-  (`JsonDecodeError`/`TypeMismatch`/`OutOfRange`/`json-error-message`)
+  (`JsonDecodeError`/`TypeMismatch`/`OutOfRange`/`value/error-message`)
   moved from `Text.Json` to `Text.Codec`, because the type homes
   cannot import `Text.Json` (import cycle: `Text.Json` needs
   `Data.Machine`) and `Text.Codec` is the scheme's codec-class home
@@ -1424,7 +1424,7 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
 - **D316-D321 (P32 observability, reported)**: `Log r` (the `log` +
   `metric` point signals, `LogLevel`, `MetricKind`, structured `Json`
   record shapes and field builders) and `Trace r` (`span`/`end-span`,
-  `TraceContext r` indexed by the runtime identity) are effect
+  `trace/Context r` indexed by the runtime identity) are effect
   families in the `Io r` mold (D316); spans are lexical scopes as
   bracket pairs plus tail scopes needing no close, the close riding
   the one-shot resumption chain as a marker split by `span-scope`
@@ -1433,7 +1433,7 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   call-dispatched handling; collecting handlers cons records onto
   the resumption chain with stacked handlers merging through their
   prompts, the record shapes being the export contract (D318);
-  `TraceContext r` rides `forall r.` signatures beside `Io r`
+  `trace/Context r` rides `forall r.` signatures beside `Io r`
   (D319); the OTLP/JSON envelope groups resources/scope for logs,
   metrics and spans, stamps trace id/flags from the context, parents
   roots at the ingressed span id, and deliberately carries **no
@@ -1504,7 +1504,7 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   declares were a clang redefinition error) (D333); the D45
   determinism pin is that no staging path exists for the clock -
   a foreign import cannot run at compile time (D334); and the Fs
-  semantics are recorded (`fs-list` sorts ascending; `fs-write` is
+  semantics are recorded (`fs/list` sorts ascending; `fs/write` is
   non-atomic with rename as the atomic op; word buffers cross the
   scalar-only FFI one byte at a time) (D335-D336). The P32 fold-in
   measurement lands with D337.
@@ -1637,7 +1637,7 @@ so the embedding sweep stays its own decision.
   exact (bignum); `div` is the only partial operation and refuses a
   zero divisor as the named `DivideByZero`, a zero denominator at
   construction as `ZeroDenominator`. `Relation.Ord` carries no `cmp`
-  method, so the comparison is the named `rational-cmp` with the
+  method, so the comparison is the named `rational/cmp` with the
   `Ord` instance projected from it. `to-f64` is documented as within
   two ULP for `I64`-fitting parts and faults outside them.
 - **D342 (BigDecimal, reported)**: `Data.BigDecimal` is
@@ -1647,7 +1647,7 @@ so the embedding sweep stays its own decision.
   `0.1 + 0.2 == 0.3` holds exactly. Only `div` and `round` round, and
   each takes its precision (`Nat`, fractional digits) and an explicit
   `Rounding` mode (seven modes; the decision is taken on the
-  magnitude with the sign re-applied, so `RoundHalfEven` ties to
+  magnitude with the sign re-applied, so `big-decimal/HalfEven` ties to
   even on the magnitude). Refused: `NaN` and Infinity (a zero divisor
   is the runtime's exit-72 division fault, since precision is never
   inferred), implicit `F64` coercion, ambient precision and mode
@@ -1655,7 +1655,7 @@ so the embedding sweep stays its own decision.
   `from-string` implements `[+-]? (digits ("." digits)? | "." digits)`
   and everything else is `MalformedLiteral`, never a silent zero.
   `to-f64` converts through the exact decimal text rather than
-  `int-to-i64`, which would truncate a bignum to 64 bits.
+  `int/to-i64`, which would truncate a bignum to 64 bits.
 - **D343 (Complex, reported)**: `Data.Complex` is a pair of `F64`
   with the arithmetic-operation classes instanced over the pair (the
   method is over `Complex`, so `Add` composes `add-f64` on the parts).
@@ -1680,7 +1680,7 @@ so the embedding sweep stays its own decision.
   `Option` (an invalid date has no representation) and parsing
   carrying its own two-variant named error. All day arithmetic runs
   on the epoch-day line with floored quotient and remainder (because
-  `int-div` truncates toward zero), so month lengths and the leap
+  `int/div` truncates toward zero), so month lengths and the leap
   rule cannot drift out of the stepping path. `Data.Time` is a date
   plus nanoseconds under one day, with UTC-explicit epoch-nanosecond
   conversions (the quantity `Effect.Clock.clock-wall-ns` reads),
@@ -1703,7 +1703,7 @@ so the embedding sweep stays its own decision.
   unrepresentable); `truncate` only shrinks and clamps the cursor, so
   `0 <= pos <= length` holds for every handle the module produces.
   Refused: Ruby's `IO` inheritance, encoding handling, `each_line`
-  with a custom separator. `eof?` is spelled `string-io-eof`
+  with a custom separator. `eof?` is spelled `string-io/eof`
   (identifiers carry no `?`), and the representation constructor is
   `IoBuf` rather than the type's name, because an `export` item
   naming a data type also exports a same-named constructor (the
@@ -1717,7 +1717,7 @@ so the embedding sweep stays its own decision.
   before every IPv6. Refused: name resolution, IPv4-embedded IPv6,
   `%zone` scope ids, CIDR prefixes, RFC 3986-violating IPv4
   spellings. `Text.Uri` is one type over the seven components with
-  absent distinguished from empty, `uri-parse` returning a named
+  absent distinguished from empty, `uri/parse` returning a named
   error; percent coding is defined over the unreserved set with
   malformed escapes and non-UTF-8 output refused; normalization is
   lower-case scheme and host, upper-case escapes and default-port
@@ -1733,7 +1733,7 @@ so the embedding sweep stays its own decision.
   columns count scalars. Refused with names: a custom separator,
   converters (typing is `Text.Codec`'s step), encoding handling, a
   lone CR, a stray quote, text after a closing quote, an unterminated
-  quote, and ragged header keying (the named `CsvRowArity` rather
+  quote, and ragged header keying (the named `csv/RowArity` rather
   than Ruby's nil padding). Printing is LF-terminated with minimal
   quoting, which is what makes the printed form canonical.
 - **D349 (TOML, reported)**: `Text.Toml` parses and prints onto the
@@ -1751,12 +1751,12 @@ so the embedding sweep stays its own decision.
   table, and a mixed array printed inline.
 - **D350 (YAML safe subset, reported)**: the port is a redesign, not
   a translation, because YAML loading is the classic
-  arbitrary-object-deserialization surface. `yaml-parse` produces the
+  arbitrary-object-deserialization surface. `yaml/parse` produces the
   finite `Json` tree: scalars typed only as int, float, bool, null or
   string, no node referring to another, so parsing cannot construct an
   object, call anything or build a shared or cyclic structure. An
   alias expands a spine copy of its anchored node and an alias
-  reaching its own anchor is the refused `YamlAliasCycle`; every tag
+  reaching its own anchor is the refused `yaml/AliasCycle`; every tag
   is refused before its node is read, with the object-constructing
   families (`!ruby/*`, `!!python/object/apply:*`) getting their own
   error kind, since closing that CVE is the point of the slice. Also
@@ -1769,7 +1769,7 @@ so the embedding sweep stays its own decision.
   standard and URL-safe alphabets over `Bytes` and `String`, mapping
   Ruby's four methods (strict encode, strict decode, urlsafe encode,
   urlsafe decode, plus `decode64`'s leniency as
-  `base64-decode-lenient`, which ignores non-alphabet scalars). Every
+  `base64/decode-lenient`, which ignores non-alphabet scalars). Every
   failure is one of three named errors (invalid character, invalid
   length, invalid padding), never a fault. Refused: line-wrapped and
   MIME output, separate `-bytes` spellings (the signatures already
@@ -1781,7 +1781,7 @@ so the embedding sweep stays its own decision.
   literal, the POSIX double-quote escape set, an unquoted backslash
   escaping the next scalar, a quoted empty word preserved), with
   unterminated single and double quotes as two named errors.
-  `shellwords-escape`/`shellwords-join` use single-quote escaping,
+  `shellwords/escape`/`shellwords/join` use single-quote escaping,
   a deliberate divergence from Ruby's backslash form, because a
   backslash cannot spell LF (it is a shell line continuation); the
   safe set is stated in the header. NUL is escaped like any other
@@ -1837,17 +1837,17 @@ so the embedding sweep stays its own decision.
   authentication pair, because a digest is content identity and a
   keyed MAC authenticates; SHA-1 and MD5 are legacy identity only,
   and the refusal of `hmac-sha1`/`hmac-md5` is by omission.
-  `digest-hex` is the single canonical rendering (lower-case, full
+  `digest/hex` is the single canonical rendering (lower-case, full
   width).
 - **D357 (entropy and signals, reported)**: the runtime gains
   `cinch.runtime.randomBytes` (OS entropy) and
   `cinch.runtime.signalSend` (POSIX `kill`, raw result). The delivery
-  vocabulary is deliberately lossy in the open (`SignalNotDelivered`
-  from `kill`'s -1, `SignalInvalidNumber` from the runtime's range
+  vocabulary is deliberately lossy in the open (`signal/NotDelivered`
+  from `kill`'s -1, `signal/InvalidNumber` from the runtime's range
   check): `cinch_signal_send` does not carry `errno`, so ESRCH and
   EPERM cannot be separated and the module ships only variants the
   boundary can produce, with the follow-up named (the extern would
-  have to carry `errno`). `signal-number` is the host's POSIX table,
+  have to carry `errno`). `signal/number` is the host's POSIX table,
   not a portable mapping, so `SigUsr1`/`SigUsr2` are refused (30/31 on
   Darwin, 10/12 on Linux, measured) pending an intrinsic that reports
   the host's numbers. Signals are sent, never received: trap and
@@ -1861,14 +1861,14 @@ so the embedding sweep stays its own decision.
   `rm-r`, `cp`, `mv`, `touch`, `temp-file`, `temp-dir`) over the new
   `cinch.runtime.fsMkdir`/`fsRemove`/`fsTempDir` externs and
   `Effect.Fs`, with its own named error vocabulary rather than
-  exposing `FsError`. `mv` is `fs-rename`, chosen for atomicity, and
+  exposing `fs/Error`. `mv` is `fs/rename`, chosen for atomicity, and
   a cross-filesystem move surfaces the OS's refusal. `rm` never
   follows a symlink to its target, and `rm-r` walks without following
   links (the runtime resolves through `symlink_metadata`). Temp names
   carry 128 bits of OS entropy and are checked before creation, since
   no exclusive-create primitive exists: a collision is the named
-  `FileUtilsAlreadyExists`, never a silent truncation. The pure
-  Pathname half stays in `Data.Path` (`path-basename`, `dirname`,
+  `file-utils/AlreadyExists`, never a silent truncation. The pure
+  Pathname half stays in `Data.Path` (`path/basename`, `dirname`,
   `extname`, `stem`, `normalize`, `is-absolute`, `relative-to`),
   where normalization is lexical and never a disk call, a leading
   `..` is preserved in a relative path and dropped in an absolute
@@ -1878,11 +1878,11 @@ so the embedding sweep stays its own decision.
   permission and ownership operations, symlink creation, metadata
   preservation, exclusive create.
 - **D359 (Find, reported)**: `Effect.Find` walks the tree pre-order
-  (root first, each directory's entries in `fs-list`'s ascending
+  (root first, each directory's entries in `fs/list`'s ascending
   order, depth-first), reporting each path once, with a visitor that
   continues, prunes a subtree (keeping the entry, skipping its
   contents, a no-op on a non-directory) or stops (yielding the
-  reported prefix). The first named `FsError` aborts the walk and
+  reported prefix). The first named `fs/Error` aborts the walk and
   `Err` carries nothing collected, because a truncated list is
   indistinguishable from a complete one; there is no `ignore_error`
   counterpart to Ruby's default. The visitor is a plain value, so the
@@ -1917,7 +1917,7 @@ so the embedding sweep stays its own decision.
   duration, so they do not depend on machine speed. `Effect.Coverage`
   is the recorder half only (a hit multiset keyed by site label, in
   an ascending-label order by construction, with keywise merge,
-  `coverage-new` as identity and the report format pinned): no
+  `coverage/new` as identity and the report format pinned): no
   source-level instrumentation exists in this compiler, so the header
   fixes the call shape the eventual pass must supply and the module
   emits nothing. Un-hit sites, label syntax and persistence are
@@ -1951,9 +1951,9 @@ so the embedding sweep stays its own decision.
   the tags `crate::task`'s outcome ABI already documents, and the two
   families derive unit arity from `sig()`, so arity and signature
   cannot disagree. `Effect.Net` is the capability home (`NetError`,
-  `net-connect`/`-read`/`-write`/`-close`/`-resolve`, end of stream as
+  `net/connect`/`-read`/`-write`/`-close`/`-resolve`, end of stream as
   an empty buffer and not an error), and the piped surface joins
-  `Effect.Process` as `Child`, `Stream`, `process-spawn` and the
+  `Effect.Process` as `Child`, `Stream`, `process/spawn` and the
   `child-*` operations, lifting the earlier "streaming a live child"
   refusal. Refused: TLS, UDP, listen and accept, socket timeouts and
   cancellation-aware calls, non-UTF-8 host text, pseudo-terminals, an
@@ -1989,12 +1989,12 @@ so the embedding sweep stays its own decision.
   function called directly from a `with` body, and a `using` body that
   IS just the intrinsic. Minimal repro: module `M` declaring
   `foreign import ccall "cinch.runtime.randomBytes" rb :: Nat -> Bytes`
-  with `two b = bytes-len b` and
+  with `two b = bytes/len b` and
   `outer2 :: forall r. using (io :: Io r) => Unit ->{IO r} Nat`,
   `outer2 u = two (rb 16)`, called from a second `using` wrapper in
   `Main` whose `main` runs `with (io = newIO ()) in ...`. The repro
   faults (verified twice, once from each of two slices) and it makes
-  `Effect.Random`'s `random-hex` unusable through a further capability
+  `Effect.Random`'s `random/hex` unusable through a further capability
   wrapper, which is why `Effect.FileUtils` declares the entropy
   intrinsic itself and combines it through a pure helper. Unclaimed by
   any fence, tracked as a bug fix; the intrinsic's declared type is
@@ -2036,9 +2036,9 @@ so the embedding sweep stays its own decision.
   answers `List (IpAddr, Nat)` in the resolver's own order, and the
   same name resolves the way the platform resolves it (the hosts file
   and search domains are the platform's policy, neither reimplemented
-  nor bypassed). Refusals are values: `ResolvNotFound`,
-  `ResolvPermissionDenied`, `ResolvInvalidArgument`, `ResolvIoError`,
-  `ResolvMalformedAnswer`. Address records only (no MX/TXT/NS, which
+  nor bypassed). Refusals are values: `resolv/NotFound`,
+  `resolv/PermissionDenied`, `resolv/InvalidArgument`, `resolv/IoError`,
+  `resolv/MalformedAnswer`. Address records only (no MX/TXT/NS, which
   would be a hand-rolled UDP client and its own slice), no caching or
   TTL, forward lookups only, no ordering guarantee.
 - **D371 (resolver answers are parsed, not passed through,
@@ -2048,14 +2048,14 @@ so the embedding sweep stays its own decision.
   the round trip `ip-parse (ip-to-string a) == Some a` is
   `Data.IpAddr`'s, D347).
 - **D372 (the resolution refusal vocabulary is the platform's,
-  reported)**: the five `ResolvError` constructors above are exactly
+  reported)**: the five `resolv/Error` constructors above are exactly
   the distinguishable failures `cinch_net_resolve` reports; nothing
   finer is claimed, because the boundary carries no `errno`
-  (the same honesty rule D363 applied to `SignalError`).
+  (the same honesty rule D363 applied to `signal/Error`).
 - **D373 (Effect.Http, reported)**: an HTTP/1.1 client is an
   `Effect.*` capability home over `Effect.Net`'s plain TCP sockets,
   with no runtime externs and no compiler edit. One connection per
-  request: the request is rendered to bytes, written with `net-write`,
+  request: the request is rendered to bytes, written with `net/write`,
   the client sends `Connection: close`, and the reply is read to end
   of stream and only then parsed as bytes (one code path for every
   framing). The URL parser is `Text.Uri`'s, reused rather than
@@ -2065,18 +2065,18 @@ so the embedding sweep stays its own decision.
   requires (hex size line, chunk, CRLF, a terminating zero chunk whose
   trailer is not parsed); otherwise a decimal `Content-Length` reads
   exactly that many bytes; otherwise the body is everything that
-  arrived, bounded by the request's maximum (`HttpBodyTooLarge` past
+  arrived, bounded by the request's maximum (`http/BodyTooLarge` past
   it). A `Content-Length` or chunk longer than what arrived is
-  `HttpTruncatedBody`, and a malformed framing line is
-  `HttpBadHeaderLine` (the framing grammar shares the head section's
+  `http/TruncatedBody`, and a malformed framing line is
+  `http/BadHeaderLine` (the framing grammar shares the head section's
   error).
 - **D375 (the HTTP error vocabulary wraps the socket layer,
   reported)**: nine named constructors, and the socket layer's own
-  vocabulary survives as `HttpNetworkError`'s payload rather than
+  vocabulary survives as `http/NetworkError`'s payload rather than
   being flattened into a string. A 4xx or 5xx is a RESPONSE, never an
   `Err`: the status is data and the caller decides what it means.
 - **D376 (the HTTP refusals, named, reported)**: `https` is refused by
-  name (`HttpNoTls`), because the runtime has no TLS and a plaintext
+  name (`http/NoTls`), because the runtime has no TLS and a plaintext
   fallback would be a security bug, never attempted; also refused by
   name: redirect following (3xx stays data), keep-alive and pooling,
   cookies, proxies, HTTP/2, and automatic gzip (`Text.Zlib`'s
@@ -2084,8 +2084,8 @@ so the embedding sweep stays its own decision.
   `Content-Length` is not consulted (the client computes it), and no
   chunked request body is sent.
 - **D377 (Effect.Pty landed, lifts D367, reported)**: the
-  pseudo-terminal child exists as its own home. `pty-open` allocates
-  the pair, `pty-spawn` starts an ordinary child with the slave as its
+  pseudo-terminal child exists as its own home. `pty/open` allocates
+  the pair, `pty/spawn` starts an ordinary child with the slave as its
   stdin, stdout and stderr, and the master is read, written, resized
   (`TIOCSWINSZ`) and closed; a handle owns the master, the slave until
   the child has it, and the child. The law is substring presence and
@@ -2115,11 +2115,11 @@ so the embedding sweep stays its own decision.
   dozen of each. `Data.List` now carries `reverse`, `take`, `drop`,
   `nth` (`Option`-returning), `replicate`, `list-length` (`Nat`,
   beside the `Int` `length` the surface has always had) and
-  `is-empty`; `Data.Char` carries `char-code`, `char-from-code`,
+  `is-empty`; `Data.Char` carries `char/code`, `char/from-code`,
   `is-ascii-digit`, `digit-value`, `hex-digit-value` and
-  `is-ascii-hex-digit`; `Data.String` carries `string-concat-all` and
-  `string-repeat`; `Text.Scan` keeps the String-level toolkit
-  (`string-join`, the padding family). The additions are surface
+  `is-ascii-hex-digit`; `Data.String` carries `string/concat-all` and
+  `string/repeat`; `Text.Scan` keeps the String-level toolkit
+  (`string/join`, the padding family). The additions are surface
   additions, not breaking changes: a local definition still shadows a
   prelude name (verified: a program that declares its own `length` or
   `reverse` checks unchanged), and the facade re-exports the new names
@@ -2140,7 +2140,7 @@ so the embedding sweep stays its own decision.
   would be an import cycle) and `Text.Regex`'s `code-of-char` (its
   fallback is self-referential). New `import Text.Scan` in
   `Text.Parse`, `Text.Toml`, `Text.OptionParser` and
-  `Text.Shellwords` for `string-join`, which required
+  `Text.Shellwords` for `string/join`, which required
   `Text.Scan.cinch` in the source lists of the harnesses that ship
   those modules (`json`, `parsers`, `lib_csv`, `lib_toml`,
   `lib_option_parser`, `lib_shellwords`, `observability`).
@@ -2696,7 +2696,7 @@ so the embedding sweep stays its own decision.
   (n :: a) with NonZero n` is one refinement for every carrier (declared in
   `Algebra.Arithmetic`, public home `Data.NonZero`); a refinement's
   container may be a type parameter, with the predicate's fit checked at
-  use. `nat-div`, `nat-rem`, `int-div`, `int-rem`, `/` and `%` take a
+  use. `nat/div`, `nat/rem`, `int/div`, `int/rem`, `/` and `%` take a
   `NonZero` divisor (`(/) :: a -> NonZero a -> a`, the single-parameter
   shape that keeps `n / 10` unchanged); a numeral checked against a
   refinement decides it at compile time, so literal divisors need no
@@ -2772,14 +2772,14 @@ so the embedding sweep stays its own decision.
   are the explicit forms. Fixed three soundness holes in signature
   obligations: a qualified callee skipped them, a function passed inside a
   callee expression escaped the must-apply-directly rule, and argument
-  positions skipped unnamed arrows. `Enum`'s `pred` and `to-enum` return
+  positions skipped unnamed arrows. `Enum`'s `pred` and `enum/to` return
   `Option`. An open reified `Nat` index difference is a compile error.
   Migrated: about 110 sites with no code change, 30 with a guard restated
   for the checker, 10 own-obligation recursions, 25 rewritten to the same
   value, 6 `saturating-sub` (durations; reversed byte ranges now empty;
   1-based columns), 14 `checked-sub` or unreachable-branch guards. The
   runtime's negative-subtraction check is a compiler-bug trap. Open:
-  `nat-from-i64` (28 sites, mostly values non-negative by construction,
+  `nat/from-i64` (28 sites, mostly values non-negative by construction,
   needing range facts for conversion results); the bootstrap parser does
   not model predicate `using` (two unmodeled nodes in `Data.Nat`).
   `tests/safe_subtraction.rs`.
@@ -2798,18 +2798,18 @@ so the embedding sweep stays its own decision.
   a foreign result may be refined only for the runtime's own `cinch_*`
   symbols. Refined signatures: the 34 widening conversions and four
   full-range ones, the 16 integer bounds, `mask-i64`, `u8/u16/u32-to-nat`,
-  `char-to-u32`/`char-code`, the raw clock readings (the runtime clamps
-  them), `nat-from-i64 :: using (0 <= x)`, `nat-to-i64`/`int-to-i64` with
-  range obligations and `checked-*` forms, `nat-to-int`/`nat-from-int`
+  `char/to-u32`/`char/code`, the raw clock readings (the runtime clamps
+  them), `nat/from-i64 :: using (0 <= x)`, `nat/to-i64`/`int/to-i64` with
+  range obligations and `checked-*` forms, `nat/to-int`/`nat/from-int`
   (new total intrinsics `cinch_int_from_nat`/`cinch_int_to_nat`).
   `Hash_Int` hashes the magnitude without converting through `I64`. OS
   handles stay `I64`. The runtime's negative-input and out-of-range checks
   are compiler-bug traps. `tests/range_facts.rs`.
 - **D419 (no faults NF5: `Bytes` operations are total; Fourier-Motzkin)**:
-  `bytes-get`/`bytes-set` take `using (i < bytes-len b)` and a byte is an
-  `InRange 0 255 Nat` both ways; `bytes-copy-range` takes `using (di + n <=
+  `bytes/get`/`bytes/set` take `using (i < bytes/len b)` and a byte is an
+  `InRange 0 255 Nat` both ways; `bytes/copy-range` takes `using (di + n <=
   bytes-len dst, si + n <= bytes-len src)`; `bytes-new`'s result has
-  `bytes-len` equal to its argument; `FromList Bytes` takes `U8` elements;
+  `bytes/len` equal to its argument; `FromList Bytes` takes `U8` elements;
   `raw-arg` takes `using (i < arg-count)`. A buffer's length never changes
   (private in the runtime). Read-only literal buffers stay unreachable by
   type: only `Data.String` holds a static buffer, and every conversion out
@@ -2826,7 +2826,7 @@ so the embedding sweep stays its own decision.
   `cinch_nat_to_len` turns an oversized count into the heap-exhausted exit;
   `cinch_io_read` grows its buffer as input arrives. Sites resting on an
   invariant the checker cannot see (Regex program counters, Yaml offsets,
-  some `nat-rem` masks, Zlib distance 0, three bootstrap guards) are listed
+  some `nat/rem` masks, Zlib distance 0, three bootstrap guards) are listed
   in `design/next-steps.md`. The bootstrap parser does not model `using`
   predicates, `refined` results or `InRange` parameters; its coverage table
   records them as unmodeled. `tests/safe_bytes.rs`.
@@ -3449,7 +3449,7 @@ wording flags for future decisions).
   that cannot be tail-marked falls back and the report says so.
 - **D105 (P19 collection literals)**: `[a, b, c]` desugars to
   `from-list` at the expected `FromList c e` instance (default `List`);
-  `{k => v}` desugars to `from-map` over pairs at the `FromMap m k v`
+  `{k => v}` desugars to `from-map/map` over pairs at the `FromMap m k v`
   instance; the prelude gains `Map k v` (ordered map over `Ord k`).
 - **D106 (P19 prelude naming)**: prelude function names use dash
   style; this supersedes the D6/D64 spelling notes for the prelude's own
@@ -3468,7 +3468,7 @@ wording flags for future decisions).
   file content hash (the contract covers the conversion); converter
   failures name the file and converter.
 - **D110 (P19 compile-time literals)**: collection literals expand
-  through the hygienic macro system to `from-list`/`from-map`; when the
+  through the hygienic macro system to `from-list`/`from-map/map`; when the
   elements are stage-known the construction is evaluated at compile
   time and emitted as a constant (reusing the D92 evaluator and the P14
   constant emission), otherwise the runtime class call stands; the fold

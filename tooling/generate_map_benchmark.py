@@ -15,34 +15,34 @@ def source(variant: str) -> str:
         adapter = """  -- | Name the tested façade without changing its captured key policy.
   data Store r where
     -- | Retain the complete public map owner.
-    StoreValue :: MutableMap r Nat Nat -> Store r
+    StoreValue :: map/Map r Nat Nat -> Store r
 
   -- | Construct an empty public map with the normal natural-key policy.
   store-new :: forall r. Unit ->{Mut r} Store r
-  store-new unit = StoreValue (mutable-map-new ())
+  store-new unit = StoreValue (map/new ())
 
   -- | Preserve checked insertion refusal in the workload result.
   store-set :: forall r. Store r -> Nat -> Nat ->{Mut r} Bool
-  store-set map key value = case map of StoreValue actual -> case mutable-map-set actual key value of Ok unit -> True; Err error -> False
+  store-set map key value = case map of StoreValue actual -> case map/set actual key value of Ok unit -> True; Err error -> False
 
   -- | Delete an existing binding through the checked public operation.
   store-delete :: forall r. Store r -> Nat ->{Mut r} Bool
   store-delete map key = case map of
-    StoreValue actual -> case mutable-map-delete actual key of
+    StoreValue actual -> case map/delete actual key of
       Ok value -> case value of Some previous -> True; None -> False
       Err error -> False
 
   -- | Read one binding without materializing a snapshot.
   store-lookup :: forall r. Store r -> Nat ->{Mut r} Option Nat
-  store-lookup map key = case map of StoreValue actual -> mutable-map-lookup actual key
+  store-lookup map key = case map of StoreValue actual -> map/lookup actual key
 
   -- | Observe the current binding count.
   store-size :: forall r. Store r ->{Mut r} Nat
-  store-size map = case map of StoreValue actual -> let s = saturating-u64-to-i64 (mutable-map-size actual) in if 0 <= s then nat-from-i64 s else 0
+  store-size map = case map of StoreValue actual -> let s = saturating-u64-to-i64 (map/size actual) in if 0 <= s then nat/from-i64 s else 0
 
   -- | Traverse public stable identities with the callback's termination result.
   store-all :: forall r. Store r -> (Nat -> Nat ->{Mut r} Bool) ->{Mut r} Bool
-  store-all map yield = case map of StoreValue actual -> mutable-map-all actual yield"""
+  store-all map yield = case map of StoreValue actual -> map/all actual yield"""
     elif variant == "hash-table":
         module = "Data.Mutable.HashTable"
         adapter = """  -- | Retain the existing public hash table as a baseline owner.
@@ -52,23 +52,23 @@ def source(variant: str) -> str:
 
   -- | Construct the baseline through its public empty constructor.
   store-new :: forall r. Unit ->{Mut r} Store r
-  store-new unit = StoreValue (hash-table-new ())
+  store-new unit = StoreValue (hash-table/new ())
 
   -- | Insert bounded inputs through the baseline's public update operation.
   store-set :: forall r. Store r -> Nat -> Nat ->{Mut r} Bool
-  store-set map key value = case map of StoreValue actual -> let saved = hash-table-insert actual key value in True
+  store-set map key value = case map of StoreValue actual -> let saved = hash-table/insert actual key value in True
 
   -- | Require the deleted existing binding to be returned.
   store-delete :: forall r. Store r -> Nat ->{Mut r} Bool
-  store-delete map key = case map of StoreValue actual -> case hash-table-delete actual key of Some previous -> True; None -> False
+  store-delete map key = case map of StoreValue actual -> case hash-table/delete actual key of Some previous -> True; None -> False
 
   -- | Read one baseline binding through public lookup.
   store-lookup :: forall r. Store r -> Nat ->{Mut r} Option Nat
-  store-lookup map key = case map of StoreValue actual -> hash-table-lookup actual key
+  store-lookup map key = case map of StoreValue actual -> hash-table/lookup actual key
 
   -- | Read the baseline's public count.
   store-size :: forall r. Store r ->{Mut r} Nat
-  store-size map = case map of StoreValue actual -> let s = saturating-u64-to-i64 (hash-table-size actual) in if 0 <= s then nat-from-i64 s else 0
+  store-size map = case map of StoreValue actual -> let s = saturating-u64-to-i64 (hash-table/size actual) in if 0 <= s then nat/from-i64 s else 0
 
   -- | Stop at the first False without observing a container's private storage.
   visit :: forall r. List (Nat, Nat) -> (Nat -> Nat ->{Mut r} Bool) ->{Mut r} Bool
@@ -76,7 +76,7 @@ def source(variant: str) -> str:
 
   -- | Include the public value-snapshot cost required for a stopping baseline traversal.
   store-all :: forall r. Store r -> (Nat -> Nat ->{Mut r} Bool) ->{Mut r} Bool
-  store-all map yield = case map of StoreValue actual -> visit (hash-table-to-list actual) yield"""
+  store-all map yield = case map of StoreValue actual -> visit (hash-table/to-list actual) yield"""
     else:
         raise ValueError(variant)
     return (ROOT / "tooling/map-benchmark.cinch.in").read_text().replace("@IMPORT@", "import " + module).replace("@ADAPTER@", adapter)

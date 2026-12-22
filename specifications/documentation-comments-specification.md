@@ -259,7 +259,7 @@ Example:
 -- @see Data.Option.Option
 -- @param f the transformation
 -- @returns the mapped option
-map-option :: forall a b. (f :: a -> b) -> (o :: Option a) -> Option b
+option/map :: forall a b. (f :: a -> b) -> (o :: Option a) -> Option b
 ```
 
 # 6 Canonical `.cinchdoc`

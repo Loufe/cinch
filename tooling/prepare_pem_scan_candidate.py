@@ -24,11 +24,11 @@ def candidate(source: str, end_prefilter: str='newline') -> str:
 
   -- | Locate the first END while holding its immutable owner through every read-only scan.
   find-end :: Bytes -> Nat -> Option Nat
-  find-end source at = let end = bytes-len source in
+  find-end source at = let end = bytes/len source in
     if at <= end then
-      let base = bytes-data source in let position = wrapping-i64-to-u64 (nat-to-i64 at) in
+      let base = bytes-data source in let position = wrapping-i64-to-u64 (nat/to-i64 at) in
       let start = if before 0 position then minus position 1 else 0 in
-      let limit = wrapping-i64-to-u64 (nat-to-i64 end) in
+      let limit = wrapping-i64-to-u64 (nat/to-i64 end) in
       let found = hold source (find-end-machine base start limit) in
       if before found limit then Some (natural found) else None
     else None
@@ -45,10 +45,10 @@ def candidate(source: str, end_prefilter: str='newline') -> str:
 
   -- | Preserve the final raw BEGIN, including an unanchored candidate, inside checked owner bounds.
   last-begin :: Bytes -> Nat -> Nat -> Option Nat -> Option Nat
-  last-begin source at end best = if at <= end && end <= bytes-len source then
-    let base = bytes-data source in let start = wrapping-i64-to-u64 (nat-to-i64 at) in
-    let limit = wrapping-i64-to-u64 (nat-to-i64 end) in
-    let prior = case best of None -> limit; Some position -> if position <= end then wrapping-i64-to-u64 (nat-to-i64 position) else limit in
+  last-begin source at end best = if at <= end && end <= bytes/len source then
+    let base = bytes-data source in let start = wrapping-i64-to-u64 (nat/to-i64 at) in
+    let limit = wrapping-i64-to-u64 (nat/to-i64 end) in
+    let prior = case best of None -> limit; Some position -> if position <= end then wrapping-i64-to-u64 (nat/to-i64 position) else limit in
     let found = hold source (last-begin-machine base start limit prior) in
     if before found limit then Some (natural found) else best
     else best
@@ -79,10 +79,10 @@ def candidate(source: str, end_prefilter: str='newline') -> str:
 def priority_candidate(source: str) -> str:
     """Replace repeated temporary comparison buffers with an exact bounded read-only token test."""
     old='''  -- | Recognize the exact case-sensitive header that must precede other encoded metadata.
-  proc-type :: PemHeader -> Bool
+  proc-type :: pem/Header -> Bool
   proc-type header = case header of
-    OwnedHeader key value -> let expected = string-to-bytes "Proc-Type" in
-      let ordering = bytes-compare key expected in eq-i64 ordering 0
+    OwnedHeader key value -> let expected = string/to-bytes "Proc-Type" in
+      let ordering = bytes/compare key expected in eq-i64 ordering 0
 '''
     new='''  -- | Match the nine-byte priority key without constructing a temporary comparison owner.
   prim proc-token :: I64 -> Bool where
@@ -101,9 +101,9 @@ def priority_candidate(source: str) -> str:
     }
 
   -- | Recognize the exact case-sensitive priority header with a checked nine-byte owner bound.
-  proc-type :: PemHeader -> Bool
+  proc-type :: pem/Header -> Bool
   proc-type header = case header of
-    OwnedHeader key value -> if bytes-len key == 9 then
+    OwnedHeader key value -> if bytes/len key == 9 then
       let pointer = bytes-data key in hold key (proc-token pointer)
       else False
 '''

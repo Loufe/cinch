@@ -316,7 +316,7 @@ fn ascii_run_has_canonical_owned_documentation() {
         "ascii-space-byte",
         "ascii-space-tail",
         "ascii-space-blocks",
-        "byte-view-ascii-space-run-end",
+        "ascii-space-run-end",
     ] {
         let item = declarations.iter().find(|item| item.name == name).unwrap();
         let doc = item.doc.as_ref().unwrap();

@@ -51,7 +51,7 @@ def prepare(work: Path, effect_source: Path | None = None, text_source: Path | N
     experiment = ROOT / 'experiments/multipart-both-effects-v1/sources'
     source = (ROOT / 'tooling/data/multipart-consumer.cinchpart').read_text().replace(
         '  import Data.Bytes\n', '  import Data.Bytes\n  import Data.Mutable.Var\n', 1)
-    for name in ('multipart-storage', 'multipart-managed-storage', 'multipart-live-effects'):
+    for name in ('storage', 'multipart-managed-storage', 'multipart-live-effects'):
         source += (ROOT / 'tooling/data' / (name + '.cinchpart')).read_text()
     oracle = expected_sink()
     source += f'''

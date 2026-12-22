@@ -68,7 +68,7 @@ def window_main(initial: int, count: int, steps: str) -> str:
         '  window-number chars value = case chars of Nil -> value; Cons first rest -> case digit-value first of None -> 0; Some digit -> window-number rest (value * 10 + digit)\n'
         '\n  -- | Replay the complete prefix and observe only the requested half-open action window.\n'
         '  main :: Unit ->{IO r, Mut r} Int\n'
-        '  main unit = with (io = newIO ()) in case process-args () of\n'
+        '  main unit = with (io = newIO ()) in case process/args () of\n'
         '    Ok (Cons first (Cons last Nil)) ->\n'
         '      let start = window-number (unpack first) 0 in\n'
         '      let end = window-number (unpack last) 0 in\n'

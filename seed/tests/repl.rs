@@ -450,13 +450,13 @@ fn runtime_backed_probe_uses_session_imports_and_the_project_directory() {
     out(repl.eval(common::cinch_corpus::source("repl", "runtime_backed_probe_uses_session_imports_and_the_project_directory")));
     out(repl.eval(common::cinch_corpus::source("repl", "runtime_backed_probe_uses_session_imports_and_the_project_directory_2")));
     let output = out(repl.eval(
-        "fs-write (path-from-string \"probe-out.txt\") (string/to-bytes \"ok\")",
+        "fs/write (path/from-string \"probe-out.txt\") (string/to-bytes \"ok\")",
     ));
     let trimmed = output.trim();
     assert!(
         trimmed.starts_with("<value>:")
             && trimmed.contains("Result")
-            && trimmed.contains("FsError")
+            && trimmed.contains("Error")
             && trimmed.contains("Unit"),
         "{trimmed}"
     );

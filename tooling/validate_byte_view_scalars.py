@@ -61,7 +61,7 @@ def consumer(checks: list[str], width: int) -> str:
         text += f'\n  -- | Observe independent relative scalar group {i}.\n  group{i} :: Unit -> Bool\n  group{i} unit = all [\n'
         text += ',\n'.join(f'    ({value})' for value in checks[first:first + width]) + '\n    ]\n'
         dispatch = f'if index == "{i}" then group{i} () else ' + dispatch
-    return text + '\n  -- | Select one bounded complete scalar group.\n  selected :: String -> Bool\n  selected index = ' + dispatch + '\n  -- | Observe the selected independent output and owner group.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons index Nil) -> if selected index then 0 else 1\n    other -> 2\n'
+    return text + '\n  -- | Select one bounded complete scalar group.\n  selected :: String -> Bool\n  selected index = ' + dispatch + '\n  -- | Observe the selected independent output and owner group.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process/args () of\n    Ok (Cons index Nil) -> if selected index then 0 else 1\n    other -> 2\n'
 
 
 def main() -> None:

@@ -226,7 +226,7 @@ main = 0
 
 ### Extensible domains with `data/finite`
 
-When an action takes a payload-carrying algebraic data type or a user record (such as protocol messages), implement `Finite` from `data/finite` (`enumerate: Unit -> List a`) using `finite-map`, `finite-product`, and `finite-sum`:
+When an action takes a payload-carrying algebraic data type or a user record (such as protocol messages), implement `Finite` from `data/finite` (`enumerate: Unit -> List a`) using `finite/map`, `finite/product`, and `finite/sum`:
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -243,9 +243,9 @@ instance Finite Client
 
 instance Finite Msg
   enumerate _ =
-    finite-sum [
-      finite-product (\c -> \w -> Req c w) (enumerate ()) [1, 2],
-      finite-map Ack (enumerate ())
+    finite/sum [
+      finite/product (\c -> \w -> Req c w) (enumerate ()) [1, 2],
+      finite/map Ack (enumerate ())
     ]
 
 data Broker = {

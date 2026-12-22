@@ -1,5 +1,7 @@
 -- | Shared fixture consumers for public quoted-printable value and stream APIs.
 module Main where
+  import effect/quoted-printable as effect-quoted-printable
+  import text/quoted-printable as quoted-printable
   import data/bytes as bytes
   import data/nat as nat
   import Text.QuotedPrintable
@@ -19,19 +21,19 @@ module Main where
   same a b = eq-i64 (bytes/compare a b) 0
 
   -- | Preserve decoded prefix bytes and normalize only the named physical-line-capacity error.
-  codec-message :: Option QuotedPrintableError -> String
+  codec-message :: Option quoted-printable/Error -> String
   codec-message error = case error of
     None -> ""
     Some failure -> case failure of
       QuotedPrintableLineTooLong offset -> "bufio: buffer full"
-      _ -> quoted-printable-error-message failure
+      _ -> quoted-printable/error-message failure
 
   -- | Check both newline policies and the independent partial decoder result.
   value-is :: Bytes -> Bytes -> Bytes -> Bytes -> String -> Bool
   value-is input text binary decoded message =
-    same (quoted-printable-encode-bytes QuotedPrintableText input) text &&
-    same (quoted-printable-encode-bytes QuotedPrintableBinary input) binary &&
-    (case quoted-printable-decode-prefix input of
+    same (quoted-printable/encode-bytes quoted-printable/Text input) text &&
+    same (quoted-printable/encode-bytes quoted-printable/Binary input) binary &&
+    (case quoted-printable/decode-prefix input of
       (out, error) -> same out decoded && codec-message error == message)
 
   -- | Copy a checked fixture interval into independent source or expected storage.
@@ -75,35 +77,35 @@ module Main where
     _ -> "unexpected stream failure"
 
   -- | Preserve a simultaneous read prefix and its ready/EOF/failure diagnostic.
-  status-message :: QuotedPrintableReadStatus -> String
+  status-message :: effect-quoted-printable/ReadStatus -> String
   status-message status = case status of
     QuotedPrintableReady -> ""
     QuotedPrintableEof -> "EOF"
     QuotedPrintableReadFailure error -> stream-message error
 
   -- | Inspect the exact source read-ahead through its advanced tee mirror.
-  source-count :: forall r. QuotedPrintableReader r -> Nat
-  source-count reader = case reader-tee-writer (quoted-printable-reader-source reader) of
+  source-count :: forall r. effect-quoted-printable/Reader r -> Nat
+  source-count reader = case reader-tee-writer (effect-quoted-printable/reader-source reader) of
     None -> 999999999
     Some sink -> case writer-bytes sink of
       None -> 999999999
       Some bytes -> bytes/len bytes
 
   -- | Validate every independent read result, including zero requests and repeated failures.
-  read-steps :: forall r. using (io :: Io r) => QuotedPrintableReader r -> List (Nat, (Bytes, (String, Nat))) ->{IO r} Bool
+  read-steps :: forall r. using (io :: Io r) => effect-quoted-printable/Reader r -> List (Nat, (Bytes, (String, Nat))) ->{IO r} Bool
   read-steps reader steps = case steps of
     Nil -> True
     Cons step rest -> case step of
       (request, expectedPair) -> case expectedPair of
         (expected, statusPair) -> case statusPair of
-          (message, consumed) -> case quoted-printable-read reader request of
+          (message, consumed) -> case effect-quoted-printable/read reader request of
             (pair, next) -> case pair of
               (out, status) -> if same out expected && status-message status == message && source-count next == consumed then read-steps next rest else False
 
   -- | Start one independently chunked source and retain exact source consumption observations.
   reader-is :: forall r. using (io :: Io r) => Bytes -> Nat -> I64 -> List (Nat, (Bytes, (String, Nat))) ->{IO r} Bool
   reader-is input chunk failure steps =
-    read-steps (quoted-printable-reader (reader-tee (chunk-source input chunk failure) writer-buffer)) steps
+    read-steps (effect-quoted-printable/reader (reader-tee (chunk-source input chunk failure) writer-buffer)) steps
 
   -- | Reset one serialized external sink fixture; a negative budget accepts all output.
   foreign import ccall "qp_fixture_reset" raw-reset :: forall r. I64 ->{IO r} I64
@@ -144,17 +146,17 @@ module Main where
     Err pair -> case pair of (count, error) -> count == expected && stream-message error == message
 
   -- | Finish only an independently successful trace, leaving failed traces at their accepted prefix.
-  finish-write :: forall r. using (io :: Io r) => QuotedPrintableWriter r -> Bool -> String -> Bytes ->{IO r} Bool
+  finish-write :: forall r. using (io :: Io r) => effect-quoted-printable/Writer r -> Bool -> String -> Bytes ->{IO r} Bool
   finish-write writer finish closeMessage expectedFinal =
     if finish then
-      case quoted-printable-finish writer of
+      case effect-quoted-printable/finish writer of
         (result, sink) ->
           let message = case result of Ok unit -> ""; Err error -> stream-message error in
           message == closeMessage && sink-is expectedFinal
     else sink-is expectedFinal
 
   -- | Validate each write's mode update, accepted input count, failure and observable output prefix.
-  write-steps :: forall r. using (io :: Io r) => QuotedPrintableWriter r -> List (Bytes, (Bool, (Nat, (String, Bytes)))) -> Bool -> String -> Bytes ->{IO r} Bool
+  write-steps :: forall r. using (io :: Io r) => effect-quoted-printable/Writer r -> List (Bytes, (Bool, (Nat, (String, Bytes)))) -> Bool -> String -> Bytes ->{IO r} Bool
   write-steps writer steps finish closeMessage expectedFinal = case steps of
     Nil -> finish-write writer finish closeMessage expectedFinal
     Cons step rest -> case step of
@@ -162,8 +164,8 @@ module Main where
         (binary, countPair) -> case countPair of
           (accepted, messagePair) -> case messagePair of
             (message, expected) ->
-              let mode = if binary then QuotedPrintableBinary else QuotedPrintableText in
-              case quoted-printable-write (quoted-printable-writer-mode mode writer) input of
+              let mode = if binary then quoted-printable/Binary else quoted-printable/Text in
+              case effect-quoted-printable/write (effect-quoted-printable/writer-mode mode writer) input of
                 (result, next) ->
                   if write-result-is result accepted message && sink-is expected then write-steps next rest finish closeMessage expectedFinal else False
 
@@ -171,4 +173,4 @@ module Main where
   writer-is :: forall r. using (io :: Io r) => I64 -> List (Bytes, (Bool, (Nat, (String, Bytes)))) -> Bool -> String -> Bytes ->{IO r} Bool
   writer-is limit steps finish closeMessage expected =
     let reset = raw-reset limit in
-    write-steps (quoted-printable-writer QuotedPrintableText fixture-sink) steps finish closeMessage expected
+    write-steps (effect-quoted-printable/writer quoted-printable/Text fixture-sink) steps finish closeMessage expected

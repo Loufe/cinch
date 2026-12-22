@@ -35,15 +35,15 @@ fn s(v: &Value, k: &str) -> String {
 
 fn hash_ctor(name: &str) -> &'static str {
     match name {
-        "none" => "RsaNoHash",
-        "md5" => "RsaMd5",
-        "sha1" => "RsaSha1",
-        "sha224" => "RsaSha224",
-        "sha256" => "RsaSha256",
-        "sha384" => "RsaSha384",
-        "sha512" => "RsaSha512",
-        "sha512_224" => "RsaSha512t224",
-        "sha512_256" => "RsaSha512t256",
+        "none" => "NoHash",
+        "md5" => "Md5",
+        "sha1" => "Sha1",
+        "sha224" => "Sha224",
+        "sha256" => "Sha256",
+        "sha384" => "Sha384",
+        "sha512" => "Sha512",
+        "sha512_224" => "Sha512t224",
+        "sha512_256" => "Sha512t256",
         other => panic!("unexpected hash name: {other}"),
     }
 }
@@ -113,9 +113,9 @@ fn rsa_pss_signatures_match_go() {
     for v in f["pss_signs"].as_array().unwrap() {
         let (_, priv_der) = key_der(&f, v["key"].as_str().unwrap());
         let policy = match v["salt_policy"].as_str().unwrap() {
-            "auto" => "PssSaltAuto".to_string(),
-            "equals_hash" => "PssSaltEqualsHash".to_string(),
-            "exact" => format!("(PssSaltExact {})", v["salt_len"].as_u64().unwrap()),
+            "auto" => "SaltAuto".to_string(),
+            "equals_hash" => "SaltEqualsHash".to_string(),
+            "exact" => format!("(rsa/SaltExact {})", v["salt_len"].as_u64().unwrap()),
             other => panic!("unknown policy: {other}"),
         };
         rows.push(format!(

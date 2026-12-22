@@ -95,7 +95,7 @@ fn checked_machine_comparisons_export_but_machine_arithmetic_stays_opaque() {
     // addition is checked independently by the consumer and execution below.
     assert!(a.exports.values.iter().find(|v| v.name == "mathematical-machine-predicate").unwrap().resolved.is_some());
     assert!(a.exports.values.iter().find(|v| v.name == "mathematical-character-predicate").unwrap().resolved.is_some());
-    for (module, name) in [("data/nat", "nat-to-i64"), ("data/nat", "nat-from-i64"), ("data/int", "int-to-i64")] {
+    for (module, name) in [("data/nat", "to-i64"), ("data/nat", "from-i64"), ("data/int", "to-i64")] {
         let iface = read(module);
         let value = iface.exports.values.iter().find(|v| v.name == name).unwrap().resolved.as_ref().expect(name);
         assert!(value.scheme.contains(" => ") && value.scheme.contains("cinch-result ==") && value.scheme.contains("I64"), "{module}.{name}: {}", value.scheme);

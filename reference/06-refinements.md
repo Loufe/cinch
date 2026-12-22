@@ -269,7 +269,7 @@ Specifically, the checker extracts facts from:
 - **List patterns:** `Cons` branches add `NotNull x`; `Nil` branches add `not (NotNull x)`.
 - **Guards:** the guarded body assumes the guard holds; subsequent rows with matching bindings assume the guard failed.
 - **Short-circuit connectives:** `p && q` checks `q` assuming `p` and asserts both when true; `p || q` checks `q` assuming `not p` and refutes both when false. Opaque `Bool` expressions contribute no facts.
-- **Aborting guards:** in `let _ = if cond then abort else () in rest`, when one branch cannot return (for example, calling `effect/throw/throw` or `effect/arena/arena-abort`), the surviving branch's condition fact (`not cond` or `cond`) flows into `rest` and is verified identically in the independent proof kernel.
+- **Aborting guards:** in `let _ = if cond then abort else () in rest`, when one branch cannot return (for example, calling `effect/throw/throw` or `effect/arena/abort`), the surviving branch's condition fact (`not cond` or `cond`) flows into `rest` and is verified identically in the independent proof kernel.
 
 In-scope facts combine via difference logic, so `i < n` automatically entails `i + 1 <= n`:
 
@@ -326,12 +326,12 @@ byte-at-or-zero b i = case decide (i < bytes-len b) of
   No _ -> 0
 
 main: Int
-main = if byte-at-or-zero (bytes-from-list (Cons 65 Nil)) 0 == 65 then 0 else 1
+main = if byte-at-or-zero (bytes/from-list (Cons 65 Nil)) 0 == 65 then 0 else 1
 ```
 
 Calling `bytes-get` without bounds evidence fails with a diagnostic naming the unsatisfied obligation and how to discharge it:
 
-<!-- cinch:reject contains="the obligation `0 < (data/bytes/bytes-len b)` needs `Dec` evidence or a branch fact at this use" -->
+<!-- cinch:reject contains="the obligation `0 < (data/bytes/len b)` needs `Dec` evidence or a branch fact at this use" -->
 ```cinch
 import data/bytes
 
@@ -368,7 +368,7 @@ main = case magnitude 42 of
   None -> 2
 ```
 
-Multiple obligations on one function are checked independently: `bytes-set` requires both `i < bytes-len b` and `InRange 0 255 Nat` for the byte value, reporting each missing fact separately.
+Multiple obligations on one function are checked independently: `bytes/set` requires both `i < bytes-len b` and `InRange 0 255 Nat` for the byte value, reporting each missing fact separately.
 
 # Narrowing and forgetting
 

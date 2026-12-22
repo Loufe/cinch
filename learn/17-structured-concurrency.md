@@ -85,8 +85,8 @@ import effect/concurrent
 
 one-byte: InRange 0 255 Nat -> Bytes
 one-byte v =
-  let b = bytes-new 1
-      _ = bytes-set b 0 v
+  let b = bytes/new 1
+      _ = bytes/set b 0 v
   in b
 
 put-byte: InRange 0 255 Nat -> [IO r] Unit
@@ -150,7 +150,7 @@ import effect/concurrent
 
 bad: Bytes -> [Async r, Cancel r] Result LoadError Nat
 bad b = withScope (\s -> do
-  h <- spawn s (Ok (bytes-len b))
+  h <- spawn s (Ok (bytes/len b))
   joinAllOrCancel s h)
 
 main: Int
@@ -162,7 +162,7 @@ main = 0
 import effect/concurrent
 
 bad: [Async r, Cancel r] Result LoadError Nat
-bad = let ~y = bytes-len (bytes-new 2) in withScope (\s -> do
+bad = let ~y = bytes/len (bytes/new 2) in withScope (\s -> do
   h <- spawn s (Ok (copyOut (demand y)))
   joinAllOrCancel s h)
 
@@ -190,14 +190,14 @@ Foreign C calls that block an OS thread without checking cancellation carry `[Bl
 
 # Bounded channels, `select`, and `race`
 
-Tasks communicate through `effect/channel`. `channel-new n` creates a bounded FIFO buffer of `n` slots (`0` for synchronous rendezvous), and `channel-pair n` splits it into `(Sender a, Receiver a)`.
+Tasks communicate through `effect/channel`. `channel/new n` creates a bounded FIFO buffer of `n` slots (`0` for synchronous rendezvous), and `channel/pair n` splits it into `(Sender a, Receiver a)`.
 
 | Operation | Type | Effect row |
 | --- | --- | --- |
-| `channel-pair` | `Nat -> [Channel] (Sender a, Receiver a)` | `Channel` |
-| `channel-send` | `Channel a -> a %1 -> [Channel] Result (SendError a) Unit` | `Channel` |
-| `channel-recv` | `Channel a -> [Channel] Result RecvError a` | `Channel` |
-| `channel-close` | `Channel a -> [Channel] Unit` | `Channel` |
+| `channel/pair` | `Nat -> [Channel] (Sender a, Receiver a)` | `Channel` |
+| `channel/send` | `Channel a -> a %1 -> [Channel] Result (SendError a) Unit` | `Channel` |
+| `channel/recv` | `Channel a -> [Channel] Result RecvError a` | `Channel` |
+| `channel/close` | `Channel a -> [Channel] Unit` | `Channel` |
 | `select-recv2` | `Channel a -> Channel b -> [Channel] Select2 (Result RecvError a) (Result RecvError b)` | `Channel` |
 | `race` | `([..e] a) %1 -> ([..e] b) %1 -> [Async r, Cancel r, ..e] Select2 a b` | `Async r`, `Cancel r`, `e` |
 | `race-timeout` | `Nat -> ([..e] a) %1 -> [Async r, IO r, Cancel r, ..e] Option a` | `Async r`, `IO r`, `Cancel r`, `e` |
@@ -231,7 +231,7 @@ work tx rx = withScope (\s -> do
 
 main: [Async r, Cancel r, Channel] Int
 main = do
-  (tx, rx) <- channel-pair 2
+  (tx, rx) <- channel/pair 2
   res <- work tx rx
   case res of
     Ok (0, 15) -> 0
@@ -247,7 +247,7 @@ import effect/channel
 bad-send: Channel Nat -> Nat %1 -> [Channel, Cancel r] Bool
 bad-send ch msg = case poll-cancel of
   True -> False
-  False -> case channel-send-or-cancel ch msg of
+  False -> case channel/send-or-cancel ch msg of
     Ok () -> True
     Err _ -> False
 
@@ -267,7 +267,7 @@ import effect/channel
 slow-with-cleanup: Channel Nat -> [IO r, Cancel r, Channel] Nat
 slow-with-cleanup done = case poll-cancel of
   True -> do
-    _ <- channel-send done 99
+    _ <- channel/send done 99
     0
   False -> do
     sleep-or-cancel 5
@@ -275,9 +275,9 @@ slow-with-cleanup done = case poll-cancel of
 
 main: [Async r, IO r, Cancel r, Channel] Int
 main = do
-  done <- channel-new (1: Nat)
+  done <- channel/new (1: Nat)
   winner <- race (42: Nat) (slow-with-cleanup done)
-  acked <- channel-try-recv done
+  acked <- channel/try-recv done
   case (winner, acked) of
     (SelectFirst 42, Ok 99) -> 0
     _ -> 1
@@ -328,11 +328,11 @@ Runtime faults that terminate the process immediately use dedicated exit statuse
 
 </details>
 
-**Exercise 2.** `bad b = withScope (\s -> do { h <- spawn s (Ok (bytes-len b)); joinAllOrCancel s h })` is rejected for sharing `Bytes`. Give two accepted rewrites and explain what each trades off.
+**Exercise 2.** `bad b = withScope (\s -> do { h <- spawn s (Ok (bytes/len b)); joinAllOrCancel s h })` is rejected for sharing `Bytes`. Give two accepted rewrites and explain what each trades off.
 
 <details><summary>Answer</summary>
 
-1. Pass `bytes-len b` as a `Nat` (`Copy`), giving each task its own copy while giving up buffer access inside the task.
+1. Pass `bytes/len b` as a `Nat` (`Copy`), giving each task its own copy while giving up buffer access inside the task.
 2. Annotate the parameter as `Bytes %1`, transferring ownership into the task once while giving up parent access to the buffer after `spawn`.
 
 To share mutable state safely across tasks, use synchronized primitives from `effect/channel`, `effect/concurrent/mvar`, or `effect/stm`.

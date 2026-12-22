@@ -266,9 +266,9 @@ fn spsc_ring_header_passes_cache_line_isolation_audit() {
     let hdr = spsc
         .layouts
         .iter()
-        .find(|l| l.name == "SpscRingHeader")
+        .find(|l| l.name == "RingHeader")
         .expect("SpscRingHeader layout present");
-    assert_eq!(hdr.size, 384, "SpscRingHeader size must be 384 (3 x 128B)");
+    assert_eq!(hdr.size, 384, "spsc/RingHeader size must be 384 (3 x 128B)");
     assert_eq!(hdr.align, 128, "SpscRingHeader align must be 128");
     let head_f = hdr.fields.iter().find(|f| f.name == "head").expect("head field");
     let tail_f = hdr.fields.iter().find(|f| f.name == "tail").expect("tail field");

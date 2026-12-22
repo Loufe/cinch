@@ -228,7 +228,7 @@ D-numbers) that amend or interpret this chapter's normative text.
   the surface grammar, as ONE shared read-only data-section constant
   per site - zero construction, zero allocation. Strings are
   immutable values: no API exposes the backing mutably
-  (`string-to-bytes` copies out, `string-from-bytes` copies in), the
+  (`string/to-bytes` copies out, `string/from-bytes` copies in), the
   constructor is module-private (`StrBuf`), and mutation exists only
   on plain `Bytes`; the `Bytes` payload is `repr(C) { len; data }`
   with read-only `KIND_BYTES_STATIC` buffers faulting `ReadOnly` (71)

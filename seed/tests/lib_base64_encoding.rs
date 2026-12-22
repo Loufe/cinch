@@ -34,11 +34,11 @@ fn hex_encode_bytes(bytes: &[u8]) -> String {
 
 fn b64_configuration(fixture: &Value) -> String {
     let mut entries = vec![
-        "base64-standard-encoding".to_owned(),
-        "(base64-strict base64-standard-encoding)".to_owned(),
-        "base64-url-encoding".to_owned(),
-        "base64-raw-standard-encoding".to_owned(),
-        "(base64-strict base64-raw-url-encoding)".to_owned(),
+        "standard-encoding".to_owned(),
+        "(encoding/strict encoding/standard-encoding)".to_owned(),
+        "url-encoding".to_owned(),
+        "raw-standard-encoding".to_owned(),
+        "(encoding/strict encoding/raw-url-encoding)".to_owned(),
     ];
     for scheme in &fixture["schemes"].as_array().unwrap()[5..] {
         let padding_num = scheme["padding"].as_i64().unwrap();
@@ -114,13 +114,13 @@ fn case_source(name: &str) -> String {
     } else if name == "strict" {
         for row in fixture["strict"].as_array().unwrap() {
             let encoding = if row["raw"].as_bool().unwrap() {
-                "base64-raw-standard-encoding"
+                "raw-standard-encoding"
             } else {
-                "base64-standard-encoding"
+                "standard-encoding"
             };
             let input_hex = hex_encode_bytes(row["input"].as_str().unwrap().as_bytes());
             checks.push(format!(
-                "malformed (base64-strict {encoding}) {} {} {}",
+                "malformed (encoding/strict {encoding}) {} {} {}",
                 b64_quoted(&input_hex),
                 b64_quoted(row["decoded"].as_str().unwrap()),
                 b64_flag(row["error"].as_bool().unwrap()),
@@ -150,7 +150,7 @@ fn case_source(name: &str) -> String {
                 format!("Base64AlphabetDuplicate {offset}")
             };
             checks.push(format!(
-                "(case base64-encoding (hex {}) of Err ({pattern}) -> True; other -> False)",
+                "(case encoding/encoding (hex {}) of Err ({pattern}) -> True; other -> False)",
                 b64_quoted(input_str)
             ));
         }

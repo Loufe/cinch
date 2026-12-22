@@ -19,11 +19,14 @@ from pack_interfaces import BODY_ROOT, PackedInterfaces, pack, publish
 from bootstrap_interfaces import canonical, interface_hash
 
 HELLO = """module Main where
+  import data/path as path
+  import data/string as string
+  import effect/fs as fs
   import Data.Path (path-from-string)
   import Effect.Fs (fs-write)
   main :: Unit ->{IO r} Int
   main unit = with (io = newIO ()) in
-    case fs-write (path-from-string "/dev/stdout") (string-to-bytes "Hello, world!\\n") of
+    case fs/write (path/from-string "/dev/stdout") (string/to-bytes "Hello, world!\\n") of
       Ok _ -> 0
       Err error -> 1
 """
@@ -442,7 +445,7 @@ def native_object_session(stage, work, source, expected_ir, repeats):
         "  import Effect.Fs (fs-write)\n  import Data.String (string-concat as join-message)",
     ).replace(
         'string-to-bytes "Hello, world!\\n"',
-        'string-to-bytes (join-message "Hello, " "library!\\n")',
+        'string/to-bytes (join-message "Hello, " "library!\\n")',
     )
     shadow = """module Data.String where
   marker :: Int

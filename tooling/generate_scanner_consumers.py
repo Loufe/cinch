@@ -39,7 +39,7 @@ HEADER+=helper('  -- | Preserve actual source request widths','  -- | Normalize 
 HEADER+='''
   -- | Normalize every failure to exit1 after printing its full independent observation index.
   report-failure :: forall r. using (io :: Io r) => Int ->{IO r} Int
-  report-failure index = let printed = ioWrite (string-to-bytes (string-concat (int-to-string index) "\\n")) in 1
+  report-failure index = let printed = ioWrite (string/to-bytes (string/concat (int-to-string index) "\\n")) in 1
 '''
 HEADER+='''
   -- | Keep byte reconstruction opaque to compile-time evaluation so public splitter calls execute at runtime.
@@ -53,13 +53,13 @@ HEADER+='''
   error-code :: Option ScanError -> Nat
   error-code error = case error of
     None -> 0
-    Some ScanTooLong -> 1
-    Some (ScanNegativeAdvance count) -> 2
-    Some (ScanAdvanceTooFar count available) -> 3
-    Some (ScanBadReadCount wanted actual supplied) -> 4
-    Some ScanNoProgress -> 5
-    Some (ScanEmptyTokens count) -> 6
-    Some (ScanEmptyTokensAfter count prior) -> 6
+    Some split/TooLong -> 1
+    Some (split/NegativeAdvance count) -> 2
+    Some (split/AdvanceTooFar count available) -> 3
+    Some (split/BadReadCount wanted actual supplied) -> 4
+    Some split/NoProgress -> 5
+    Some (split/EmptyTokens count) -> 6
+    Some (split/EmptyTokensAfter count prior) -> 6
     other -> 99
 
   -- | Compare optional tokens, preserving Some empty independently of None.
@@ -75,12 +75,12 @@ HEADER+='''
     else if kind == 2 then scan-split scan-runes
     else if kind == 3 then scan-split scan-words
     else if kind == 4 then scan-split (\\input terminal -> ScanStep (-1) None None)
-    else if kind == 5 then scan-split (\\input terminal -> ScanStep (nat-to-int (bytes-len input + 1)) None None)
-    else if kind == 6 then scan-split (\\input terminal -> ScanStep 0 None (Some ScanFinalToken))
-    else if kind == 7 then scan-split (\\input terminal -> ScanStep 0 (Some (bytes-new 0)) (Some ScanFinalToken))
-    else scan-split (\\input terminal -> ScanStep 0 (Some (bytes-new 0)) None)
+    else if kind == 5 then scan-split (\\input terminal -> ScanStep (nat/to-int (bytes/len input + 1)) None None)
+    else if kind == 6 then scan-split (\\input terminal -> ScanStep 0 None (Some split/FinalToken))
+    else if kind == 7 then scan-split (\\input terminal -> ScanStep 0 (Some (bytes/new 0)) (Some split/FinalToken))
+    else scan-split (\\input terminal -> ScanStep 0 (Some (bytes/new 0)) None)
 '''
-HEADER=HEADER.replace('bytes-new (string-byte-length text / 2)', 'bytes-new (u32-to-nat (runtime-size (wrapping-i64-to-u32 (nat-to-i64 (bytes-len input)))) / 2)')
+HEADER=HEADER.replace('bytes/new (string/byte-length text / 2)', 'bytes/new (u32-to-nat (runtime-size (wrapping-i64-to-u32 (nat/to-i64 (bytes/len input)))) / 2)')
 DIRECT='''
   -- | An independently observed direct split, including optional token identity and exact signed advance.
   data SplitCheck where
@@ -96,7 +96,7 @@ DIRECT='''
         case scan-apply (splitter kind) input terminal of
           ScanStep actual payload status ->
             if actual == advance && same-token payload token && error-code status == error then direct-checks rest (index + 1)
-            else nat-to-int index
+            else nat/to-int index
 '''
 SCANNER='''
   -- | One scanner observation may repeat, keeping a long nonprogress sequence shallow in the source AST.
@@ -110,12 +110,12 @@ SCANNER='''
     Nil -> 0
     Cons row rest -> case row of
       ScanCheck repeated more token error valid-text -> if repeated > 0 then
-        case scanner-next current of
-          (actual, next) -> let text-valid = case scanner-text next of None -> False; Some text -> True in
-            if actual == more && same-token (scanner-token next) token && error-code (scanner-error next) == error && text-valid == valid-text then
+        case scanner/next current of
+          (actual, next) -> let text-valid = case scanner/text next of None -> False; Some text -> True in
+            if actual == more && same-token (scanner/token next) token && error-code (scanner/error next) == error && text-valid == valid-text then
               if repeated > 1 then scan-checks next (Cons (ScanCheck (repeated - 1) more token error valid-text) rest) (index + 1)
               else scan-checks next rest (index + 1)
-            else nat-to-int index
+            else nat/to-int index
         else scan-checks current rest index
 '''
 
@@ -162,7 +162,7 @@ def main() -> None:
                 if entries and entries[-1][1]==value:entries[-1]=(entries[-1][0]+1,value)
                 else:entries.append((1,value))
             rendered=[f'ScanCheck {n} {v[0]} {token_literal(v[1],v[2])} {v[3]} {v[4]}' for n,v in entries]
-            text+=f'\n  -- | Independent full scanner trace {position} with explicit terminal-empty-token refusal adaptation.\n  batchcase{number} :: forall r. using (io :: Io r) => Unit ->{{IO r}} Int\n  batchcase{number} unit = let calls = Cell.cell-new Nil in\n    let raw = scanner (source (unhex "{row["input"]}") 0 {row["chunk"]} {row["together"]} 0 calls False False) in\n    case scanner-buffer-size raw {row["capacity"]} {literal(row["maximum"])} of\n      Err failure -> {position*1000+998}\n      Ok buffered -> case scanner-split buffered (splitter {KINDS[row["kind"]]}) of\n        Err failure -> {position*1000+999}\n        Ok configured -> scan-checks configured [\n'+',\n'.join('          ('+e+')' for e in rendered)+f'\n        ] {position*1000+1}\n'
+            text+=f'\n  -- | Independent full scanner trace {position} with explicit terminal-empty-token refusal adaptation.\n  batchcase{number} :: forall r. using (io :: Io r) => Unit ->{{IO r}} Int\n  batchcase{number} unit = let calls = Cell.cell-new Nil in\n    let raw = scanner (source (unhex "{row["input"]}") 0 {row["chunk"]} {row["together"]} 0 calls False False) in\n    case scanner/buffer-size raw {row["capacity"]} {literal(row["maximum"])} of\n      Err failure -> {position*1000+998}\n      Ok buffered -> case scanner/split buffered (splitter {KINDS[row["kind"]]}) of\n        Err failure -> {position*1000+999}\n        Ok configured -> scan-checks configured [\n'+',\n'.join('          ('+e+')' for e in rendered)+f'\n        ] {position*1000+1}\n'
     text+=runner(functions);a.output.parent.mkdir(parents=True,exist_ok=True);a.output.write_text(text)
     print(f'Generated {a.mode}: {len(functions)} shallow groups')
 

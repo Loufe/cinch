@@ -81,7 +81,7 @@ fn resolution_program(base: &str, pairs: &[(&str, &str)]) -> String {
     s.push_str(&format!("    {}\n", sum.join(" + ")));
     s.push_str(common::cinch_corpus::source("lib_uri_ipaddr", "resolution_program_2"));
     s.push_str(&format!(
-        "  main = case uri-parse {base:?} of\n    Err _ -> 255\n    Ok b -> checks b\n"
+        "  main = case uri/parse {base:?} of\n    Err _ -> 255\n    Ok b -> checks b\n"
     ));
     s
 }
@@ -240,7 +240,7 @@ fn uri_host_classification() {
         s2("host-ip-is", "http://0.0.0.0/x", "0.0.0.0"),
     ];
     let body = checks_program(&exprs);
-    expect_ok("uri-host-ip", &body);
+    expect_ok("host-ip", &body);
 }
 
 #[test]
@@ -272,7 +272,7 @@ fn uri_normalization() {
         s2("normalize-eq", "http://[2001:DB8::1]/x", "http://[2001:db8::1]/x"),
     ];
     let body = checks_program(&exprs);
-    expect_ok("uri-normalize", &body);
+    expect_ok("normalize", &body);
 }
 
 #[test]

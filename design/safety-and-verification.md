@@ -16,7 +16,7 @@ Cinch distinguishes three outcomes:
 
 ### Turning partial operations total
 Partial operations are replaced (not merely supplemented) by total forms in priority order:
-1. **Type-level evidence (zero runtime cost):** `NonZero` divisors, `Fin n` or refinement-bounded indices (`i < bytes-len b`), and `Nat` subtraction requiring `using (y <= x)` on `Sub_Nat`.
+1. **Type-level evidence (zero runtime cost):** `NonZero` divisors, `Fin n` or refinement-bounded indices (`i < bytes/len b`), and `Nat` subtraction requiring `using (y <= x)` on `Sub_Nat`.
 2. **Typed failure (`Option`/`Result`):** parsing, checked conversions, checked subtraction (`checked-sub`), and fallible lookups.
 3. **Explicitly named total arithmetic:** `saturating-sub`, wrapping/saturating machine arithmetic families.
 

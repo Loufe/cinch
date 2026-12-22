@@ -250,7 +250,7 @@ import greet (greeting)
 
 main: [IO r] Int
 main = do
-  written <- ioWrite (string-to-bytes (greeting "world"))
+  written <- ioWrite (string/to-bytes (greeting "world"))
   0
 ```
 
@@ -259,7 +259,7 @@ main = do
 export greeting
 
 greeting: String -> String
-greeting name = string-concat "hello, " name
+greeting name = string/concat "hello, " name
 ```
 
 Running `cinch pkg install` inside `app/` vendors the package, compiles its interfaces and native object, emits SLSA L1 provenance, and updates `.cinchlock`:
