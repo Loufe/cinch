@@ -339,7 +339,7 @@ fn all_futhark_equivalent_targets_emit_kernels_and_diagnose_gpu_blockers() {
             Some(&bad_dir.join("bad.ll")),
             &opts,
         )
-        .expect_err(&format!("{req_target} should reject array-foldl-f32"));
+        .expect_err(&format!("{req_target} should reject compute/foldl-f32"));
         let msg = format!("{err}");
         assert!(
             msg.contains("rejected unsupported kernel operations") && msg.contains("ordered sequential fold"),
@@ -536,7 +536,7 @@ if (dispatches[3][0] !== "hist_u8_many_small_frames") throw new Error("unexpecte
     }
     common::cleanup(&f64_dir);
 
-    // 4. `webgpu-required` MUST also reject sequential `array-foldl-f32`
+    // 4. `webgpu-required` MUST also reject sequential `compute/foldl-f32`
     let fold_src = common::cinch_corpus::source("data_parallel_arrays", "dot_f32_relaxed_2");
     let mut fold_sources = SOURCES.to_vec();
     fold_sources.push(("Main.cinch", fold_src));
@@ -549,7 +549,7 @@ if (dispatches[3][0] !== "hist_u8_many_small_frames") throw new Error("unexpecte
         Some(&fold_dir.join("bad_fold.ll")),
         &fopts,
     )
-    .expect_err("webgpu-required should reject array-foldl-f32");
+    .expect_err("webgpu-required should reject compute/foldl-f32");
     let msg = format!("{err}");
     assert!(
         msg.contains("WebGPU WGSL") && msg.contains("ordered sequential fold"),

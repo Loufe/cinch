@@ -91,7 +91,7 @@ fn run(checks: Vec<String>) {
 fn word_bit_operations_match_reference_widths_and_rotations() {
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/go-stdlib-vectors.json")).unwrap();
-    let mut checks = vec![format!("eq-u32 word-bits {}", usize::BITS)];
+    let mut checks = vec![format!("eq-u32 word/bits {}", usize::BITS)];
     for row in fixture["word_ops"]["scalars"].as_array().unwrap() {
         let w = row["width"].as_u64().unwrap();
         let value = input(&row["value"], w);

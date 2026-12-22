@@ -33,20 +33,20 @@ fn reject(signature: &str, parameters: &str, body: &str) {
 #[test]
 fn a_missing_second_mutation_effect_is_rejected() {
     reject("forall r s. Var r Nat -> Var s Nat -> [Mut r] Nat", "first second",
-        "do { one <- var-read first; two <- var-read second; one + two }");
+        "do { one <- var/read first; two <- var/read second; one + two }");
 }
 
 /// Preserving flexible identities must not let mutation escape into a pure row.
 #[test]
 fn mutation_cannot_be_hidden_in_a_pure_function() {
     reject("forall r s. Var r Nat -> Var s Nat -> Nat", "first second",
-        "do { one <- var-read first; two <- var-read second; one + two }");
+        "do { one <- var/read first; two <- var/read second; one + two }");
 }
 
 /// Distinct rigid region identities remain non-interchangeable.
 #[test]
 fn a_mutation_cannot_be_relabelled_as_another_region() {
-    reject("forall r s. Var r Nat -> [Mut s] Nat", "value", "var-read value");
+    reject("forall r s. Var r Nat -> [Mut s] Nat", "value", "var/read value");
 }
 
 /// Mutable storage identity remains part of the result type independently of effect labels.

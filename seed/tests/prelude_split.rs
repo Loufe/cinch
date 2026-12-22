@@ -233,19 +233,19 @@ fn ref_of(name: &str) -> String {
 /// a full application whose obligation (`3 <= 5`) decides at compile time.
 const RESTATED: &[(&str, &str, &str)] = &[
     (
-        "detect-u32",
+        "detect-vec-u32",
         "Unit -> Option (VecU32Target AVX2_256 EightLanes)",
-        "detect-u32",
+        "detect-vec-u32",
     ),
     (
-        "prod-take",
+        "prod-take-step",
         "forall s a. Nat -> Producer s a -> Producer (TakeSt s) a",
-        "prod-take",
+        "prod-take-step",
     ),
     (
-        "prod-take",
+        "prod-take-step",
         "forall s a. (s -> Step s a) -> TakeSt s -> Step (TakeSt s) a",
-        "prod-take",
+        "prod-take-step",
     ),
     (
         "scalar-sum-wrap32",
@@ -253,9 +253,9 @@ const RESTATED: &[(&str, &str, &str)] = &[
         "scalar-sum-wrap32",
     ),
     (
-        "simd-wrap32",
+        "simd-sum-wrap32",
         "forall t w n region. (vectors :: VecU32Target t w) -> Ref region (Vec n U32) -> U32",
-        "simd-wrap32",
+        "simd-sum-wrap32",
     ),
     (
         "vec-stream",
@@ -264,7 +264,7 @@ const RESTATED: &[(&str, &str, &str)] = &[
     ),
     (
         "scalar-to-simd",
-        "forall t w n region. (dict: SumProofs) => (vectors: VecU32Target t w) -> (xs: Ref region (Vec n U32)) -> Eq (scalar-sum-wrap32 xs) (target/simd-wrap32 vectors xs)",
+        "forall t w n region. (dict: SumProofs) => (vectors: VecU32Target t w) -> (xs: Ref region (Vec n U32)) -> Eq (scalar-sum-wrap32 xs) (simd-sum-wrap32 vectors xs)",
         "scalar-to-simd",
     ),
     ("sub", "Nat", "nat/sub 5 3"),

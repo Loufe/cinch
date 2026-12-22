@@ -34,7 +34,7 @@ use std::sync::LazyLock;
 
 /// The real base package, set as `CINCH_BASE` before `driver::loaded_base()`
 /// initializes in this test process. The rules use the base's reflection
-/// builders and views (`reflect/path`, `reflect/text`, `sym-name`) and the
+/// builders and views (`module-path`, `type-expr-text`, `sym-name`) and the
 /// `data/reflect` types their sink rows carry.
 static BASE: LazyLock<PathBuf> = LazyLock::new(|| {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
@@ -1634,9 +1634,9 @@ fn m1_3c_fact_cannot_spell_type_expr_as_text() {
     .unwrap();
     let out = cinch_cmd(&dir).args(["check", "Main.cinch"]).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "a string in a `reflect/Expr` column must be refused");
+    assert!(!out.status.success(), "a string in a `TypeExpr` column must be refused");
     assert!(
-        err.contains("2:29: column `types` of") && err.contains("holds a `reflect/Expr`, which a string cannot spell"),
+        err.contains("2:29: column `types` of") && err.contains("holds a `TypeExpr`, which a string cannot spell"),
         "expected the refusal at the column, got:\n{err}"
     );
     let _ = std::fs::remove_dir_all(&dir);

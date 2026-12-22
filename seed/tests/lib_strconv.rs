@@ -368,11 +368,11 @@ fn strconv_complex_vectors() {
 fn strconv_append_and_error_contracts() {
     let rows: Vec<String> = vec![
         "int-size == 64".into(),
-        "strconv-error-message StrconvSyntax == \"invalid syntax\"".into(),
-        "strconv-error-message StrconvRange == \"value out of range\"".into(),
-        "strconv-error-message StrconvBadBase == \"invalid base\"".into(),
-        "strconv-error-message StrconvBadBitSize == \"invalid bit size\"".into(),
-        "strconv-error-message StrconvBadFormat == \"invalid format\"".into(),
+        "strconv/error-message StrconvSyntax == \"invalid syntax\"".into(),
+        "strconv/error-message StrconvRange == \"value out of range\"".into(),
+        "strconv/error-message StrconvBadBase == \"invalid base\"".into(),
+        "strconv/error-message StrconvBadBitSize == \"invalid bit size\"".into(),
+        "strconv/error-message StrconvBadFormat == \"invalid format\"".into(),
         "append-bool (string/to-bytes \"v=\") True == string/to-bytes \"v=true\"".into(),
         "append-bool (string/to-bytes \"v=\") False == string/to-bytes \"v=false\"".into(),
         "(case append-int (string/to-bytes \"x=\") (wrapping-neg-i64 42) 16 of Ok b -> b == string/to-bytes \"x=-2a\"; Err _ -> False)".into(),

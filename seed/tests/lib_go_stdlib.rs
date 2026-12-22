@@ -370,10 +370,10 @@ fn fixed_width_binary_matches_go_and_validates_writes() {
         }
     }
     checks.extend([
-        "case binary-read-u64 BigEndian (bytes/new 7) 0 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
-        "case binary-read-u16 LittleEndian (bytes/new 2) 3 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
-        "case binary-put-u16 LittleEndian (bytes/new 2) 3 1 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
-        "case binary-put-u64 LittleEndian (bytes/new 8) 0 0xFFFFFFFFFFFFFFFF of\n    Err _ -> False\n    Ok _ -> True".into(),
+        "case binary/read-u64 BigEndian (bytes/new 7) 0 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
+        "case binary/read-u16 LittleEndian (bytes/new 2) 3 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
+        "case binary/put-u16 LittleEndian (bytes/new 2) 3 1 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
+        "case binary/put-u64 LittleEndian (bytes/new 8) 0 0xFFFFFFFFFFFFFFFF of\n    Err _ -> False\n    Ok _ -> True".into(),
     ]);
     run("fixed-width", checks);
 }
@@ -431,12 +431,12 @@ fn hexadecimal_matches_go_and_names_invalid_bytes() {
     let mut checks = Vec::new();
     for v in data["buffers"].as_array().unwrap() {
         let h = field(v, "hex");
-        checks.push(format!("hex-encode {} == {h:?}", bytes(h)));
+        checks.push(format!("hex/encode {} == {h:?}", bytes(h)));
         checks.push(format!("hex-is {h:?} {}", bytes(h)));
         checks.push(format!("hex-is {:?} {}", h.to_uppercase(), bytes(h)));
     }
     checks.extend([
-        "hex-encoded-length 3 == 6 && hex-decoded-length 7 == 3".into(),
+        "hex/encoded-length 3 == 6 && hex/decoded-length 7 == 3".into(),
         "case hex/decode \"0\" of\n    Err OddHexLength -> True\n    _ -> False".into(),
         "case hex/decode \"00x\" of\n    Err (InvalidHexByte i v) -> i == 2 && v == 120\n    _ -> False".into(),
         "case hex/decode \"00é\" of\n    Err (InvalidHexByte i v) -> i == 2 && v == 195\n    _ -> False".into(),
@@ -460,9 +460,9 @@ fn base32_matches_go_rfc4648_both_alphabets_and_raw_forms() {
         for (key, alphabet) in [("base32", "Standard"), ("base32_hex", "Hex")] {
             let encoded = field(v, key);
             let raw = encoded.trim_end_matches('=');
-            checks.push(format!("base32-encode {alphabet} {b} == {encoded:?}"));
+            checks.push(format!("base32/encode {alphabet} {b} == {encoded:?}"));
             checks.push(format!("base32-is {alphabet} {encoded:?} {b}"));
-            checks.push(format!("base32-raw-encode {alphabet} {b} == {raw:?}"));
+            checks.push(format!("base32/raw-encode {alphabet} {b} == {raw:?}"));
             checks.push(format!("raw-is {alphabet} {raw:?} {b}"));
         }
     }

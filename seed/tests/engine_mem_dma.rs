@@ -170,16 +170,16 @@ fn engine_mem_dma_linear_handle_drop_and_double_release_are_rejected() {
         "expected linear double-use diagnostic, got: {err_double}"
     );
 
-    // 4. Inspecting via `dma-buf-as-slice` and dropping the returned handle via a
+    // 4. Inspecting via `dma-pool/buf-as-slice` and dropping the returned handle via a
     //    linear continuation must be rejected; releasing it must succeed.
     let inspect_leak_src = common::cinch_corpus::source("engine_mem_dma", "engine_mem_dma_linear_handle_drop_and_double_release_are_rejected_4");
     let dir_inspect = project_with_dma_pool("dma-linear-inspect-drop", inspect_leak_src);
     let err_inspect = common::check_diagnostics(&dir_inspect, "Main.cinch")
-        .expect_err("dropping linear DmaBufHandle returned by dma-buf-as-slice must be rejected");
+        .expect_err("dropping linear DmaBufHandle returned by dma-pool/buf-as-slice must be rejected");
     common::cleanup(&dir_inspect);
     assert!(
         err_inspect.contains("multiplicity %1"),
-        "expected linear diagnostic after dma-buf-as-slice, got: {err_inspect}"
+        "expected linear diagnostic after dma-pool/buf-as-slice, got: {err_inspect}"
     );
 }
 

@@ -79,7 +79,7 @@ fn utf16_matches_scalar_and_surrogate_reference_vectors() {
             length.max(0)
         ));
         checks.push(format!(
-            "utf16-is-surrogate {value} == {}",
+            "utf16/is-surrogate {value} == {}",
             if row["surrogate"].as_bool().unwrap() {
                 "True"
             } else {

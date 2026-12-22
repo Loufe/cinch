@@ -33,8 +33,8 @@ const ROWS: &[(&str, &str)] = &[
     ("rect", "rect-row"),
     ("is_nan", "pred-row is-nan"),
     ("is_inf", "pred-row is-inf"),
-    ("complex_inf", "const-row complex-inf"),
-    ("complex_nan", "const-row complex-nan"),
+    ("complex_inf", "const-row complex/inf"),
+    ("complex_nan", "const-row complex/nan"),
     ("pow", "binary-c pow"),
     ("div", "binary-c div"),
 ];

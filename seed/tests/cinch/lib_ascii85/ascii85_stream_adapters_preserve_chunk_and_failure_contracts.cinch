@@ -1,7 +1,10 @@
 
   -- | Force single-byte input chunks without changing the source's zero-read contract.
-import data/bytes as bytes
-import data/bool as bool
+  import effect/ascii85 as ascii85
+  import effect/stream as stream
+  import text/hex as hex
+  import data/bytes as bytes
+  import data/bool as bool
   one-at-a-time: ByteReader -> ByteReader
   one-at-a-time source = stream-reader (\n -> case stream-read source 1 of
     (result, next) -> (result, one-at-a-time next))
@@ -15,13 +18,13 @@ import data/bool as bool
   writer-splits: forall r. Bytes -> String -> Nat -> [IO r] Bool
   writer-splits input expected split =
     if split > bytes/len input then True else
-    case ascii85-write (ascii85-writer (short-once writer-buffer)) (part input 0 split) of
+    case ascii85/write (ascii85/writer (short-once writer-buffer)) (part input 0 split) of
       (Err _, _) -> False
       (Ok first, next) ->
         if first /= split then False else
-        case ascii85-write next (part input split (bytes/len input)) of
+        case ascii85/write next (part input split (bytes/len input)) of
           (Err _, _) -> False
-          (Ok last, final) -> case ascii85-finish final of
+          (Ok last, final) -> case ascii85/finish final of
             (Err _, _) -> False
             (Ok _, sink) -> case writer-bytes sink of
               None -> False
@@ -31,11 +34,11 @@ import data/bool as bool
   sticky-write: forall r. [IO r] Bool
   sticky-write unit =
     let stop = stream-writer (\input -> (Ok 0, writer-buffer)) in
-    case ascii85-write (ascii85-writer stop) (to-bytes "abcd") of
-      (Err (StreamShortWrite expected got), failed) ->
+    case ascii85/write (ascii85/writer stop) (to-bytes "abcd") of
+      (Err (stream/ShortWrite expected got), failed) ->
         if expected /= 5 || got /= 0 then False else
-        case ascii85-write failed (to-bytes "more") of
-          (Err _, same) -> case ascii85-finish same of
+        case ascii85/write failed (to-bytes "more") of
+          (Err _, same) -> case ascii85/finish same of
             (Err _, sink) -> case writer-bytes sink of
               Some out -> bytes/len out == 0
               None -> False
@@ -47,11 +50,11 @@ import data/bool as bool
   pending-input-snapshot: forall r. [IO r] Bool
   pending-input-snapshot unit =
     let input = to-bytes "abc" in
-    case ascii85-write (ascii85-writer writer-buffer) input of
+    case ascii85/write (ascii85/writer writer-buffer) input of
       (Err _, _) -> False
       (Ok count, writer) ->
         let changed = if bytes/len input > 0 then bytes/set input 0 88 else () in
-        case ascii85-finish writer of
+        case ascii85/finish writer of
           (Ok _, sink) -> case writer-bytes sink of
             Some encoded -> equal encoded (to-bytes "@:E^")
             None -> False
@@ -60,14 +63,14 @@ import data/bool as bool
   -- | A returned decoded chunk cannot mutate retained surplus, even with one-byte source reads.
   pending-output-snapshot: forall r. [IO r] Bool
   pending-output-snapshot unit =
-    let source = ascii85-reader (one-at-a-time (reader-from-string " \t z\r\nBOu!rDZ\n")) in
+    let source = ascii85/reader (one-at-a-time (reader-from-string " \t z\r\nBOu!rDZ\n")) in
     case stream-read source 0 of
       (Ok empty, same) -> if bytes/len empty /= 0 then False else
         case stream-read same 1 of
           (Ok first, next) -> if bytes/len first /= 1 then False else
             let changed = if bytes/len first > 0 then bytes/set first 0 99 else () in
             case stream-read-all 2 next of
-              (Ok rest, _) -> case hex-decode "00000068656c6c6f" of
+              (Ok rest, _) -> case hex/decode "00000068656c6c6f" of
                 Ok expected -> equal rest expected
                 Err _ -> False
               _ -> False
@@ -77,15 +80,15 @@ import data/bool as bool
   -- | Errors retain original input offsets and remain sticky after zero-length requests.
   sticky-read: forall r. [IO r] Bool
   sticky-read unit =
-    let source = ascii85-reader (one-at-a-time (reader-from-string "!!!!!v")) in
+    let source = ascii85/reader (one-at-a-time (reader-from-string "!!!!!v")) in
     case stream-read source 4 of
       (Ok first, next) -> if bytes/len first /= 4 then False else
         case stream-read next 1 of
-          (Err (StreamEncodingError format offset message), failed) ->
+          (Err (stream/EncodingError format offset message), failed) ->
             if format /= "ascii85" || offset /= 5 || message /= "invalid ASCII85 byte 118 at byte 5" then False else
             case stream-read failed 0 of
               (Ok empty, same) -> case stream-read same 9 of
-                (Err (StreamEncodingError name position detail), _) -> name == format && position == offset && detail == message
+                (Err (stream/EncodingError name position detail), _) -> name == format && position == offset && detail == message
                 _ -> False
               _ -> False
           _ -> False
@@ -93,10 +96,10 @@ import data/bool as bool
 
   -- | Whitespace-only input ends normally; an unfinished symbol fails only at genuine EOF.
   decoder-endings: forall r. [IO r] Bool
-  decoder-endings unit = case stream-read-all 4 (ascii85-reader (reader-from-string " \t\n\r")) of
+  decoder-endings unit = case stream-read-all 4 (ascii85/reader (reader-from-string " \t\n\r")) of
     (Ok empty, _) -> if bytes/len empty /= 0 then False else
-      case stream-read-all 4 (ascii85-reader (reader-from-string "!")) of
-        (Err (StreamEncodingError format offset message), _) -> format == "ascii85" && offset == 1 && message == "incomplete ASCII85 quantum at byte 1"
+      case stream-read-all 4 (ascii85/reader (reader-from-string "!")) of
+        (Err (stream/EncodingError format offset message), _) -> format == "ascii85" && offset == 1 && message == "incomplete ASCII85 quantum at byte 1"
         _ -> False
     _ -> False
 

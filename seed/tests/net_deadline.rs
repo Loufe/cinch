@@ -85,7 +85,7 @@ fn structured_cancel_returns_named_error_then_allows_bounded_cleanup() {
 #[test]
 fn cancellable_network_calls_require_the_cancel_effect() {
     for call in [
-        "net-connect-until \"127.0.0.1\" 80 0",
+        "net/connect-until \"127.0.0.1\" 80 0",
         "net/read-until (Socket 0) 1 0",
         "net/write-until (Socket 0) (string/to-bytes \"x\") 0",
     ] {
@@ -100,10 +100,10 @@ fn cancellable_network_calls_require_the_cancel_effect() {
 fn bounded_network_calls_refuse_freestanding_wasm() {
     let profile = cinch::core::TargetProfile::wasm32(cinch::core::ArtifactProfile::CoreWasm);
     for call in [
-        "net-connect-until \"127.0.0.1\" 80 0",
+        "net/connect-until \"127.0.0.1\" 80 0",
         "net/read-until (Socket 0) 1 0",
         "net/write-until (Socket 0) (string/to-bytes \"x\") 0",
-        "net-connect-deadline \"127.0.0.1\" 80 0",
+        "net/connect-deadline \"127.0.0.1\" 80 0",
         "net/read-deadline (Socket 0) 1 0",
         "net/write-deadline (Socket 0) (string/to-bytes \"x\") 0",
     ] {

@@ -191,9 +191,9 @@ fn cross_module_json_deriving_round_trips() {
 #[test]
 fn custom_deriver_reifies_a_types_shape_into_running_instances() {
     let main = r#"
-import meta/compiler (decl, package, reflect/has)
+import meta/compiler (decl, package, has-attr)
 import meta/derive (fields-of, ctors-of, derived-constraints, DerivedConstraint)
-import data/string (string/concat, string/join)
+import data/string as string
 import text/show (int-to-string)
 
 signature Describe a
@@ -222,9 +222,9 @@ kind-of is-record transparent = if transparent then "newtype" else if is-record 
 field-texts: List MetaFields -> List String
 field-texts fs = case fs of
   Nil -> Nil
-  Cons f rest -> Cons (string/join [f.name, reflect/text f.field_type] ":") (field-texts rest)
+  Cons f rest -> Cons (string/join [f.name, type-expr-text f.field_type] ":") (field-texts rest)
 
-meta describe-inst: reflect/Expr -> List DerivedConstraint -> String -> InstanceDeclAst
+meta describe-inst: TypeExpr -> List DerivedConstraint -> String -> InstanceDeclAst
 meta describe-inst head ctx text = quote-instance
   instance $(#constraints ctx) => Describe $(head)
     describe _ = $(quoteString text)
@@ -240,8 +240,8 @@ meta rule derive-describe = do
   ctx <- derived-constraints req.signature ty.symbol
   let is-record = any? (do c <- ctors-of package ty.symbol; guard c.is_record_ctor; pure c)
   let text = string/join [
-    kind-of is-record (reflect/has ty.symbol "repr"),
-    string/join [reflect/name ty.module, ty.name] ".",
+    kind-of is-record (has-attr ty.symbol "repr"),
+    string/join [module-path-name ty.module, ty.name] ".",
     int-to-string (length ctors),
     string/join (field-texts fields) ","] ":"
   insert compiler/InstanceDecl (decl/here (describe-inst ty.applied_type ctx text))

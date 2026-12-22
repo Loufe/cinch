@@ -134,7 +134,7 @@ fn vector_check_expr(v: &Value) -> String {
                         .iter()
                         .map(|x| format!("GobInt {}", i64_expr(x.as_str().unwrap())))
                         .collect();
-                    format!("gob-slice [{}]", inner.join(", "))
+                    format!("gob/slice [{}]", inner.join(", "))
                 })
                 .collect();
             format!("check-one {hex_wire} (gob/slice [{}])", outer.join(", "))

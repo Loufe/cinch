@@ -160,7 +160,7 @@ fn hexadecimal_dumps_match_reference_columns_and_offset_wrap() {
             bytes(&expected)
         ));
         checks.push(format!(
-            "hex-dump {input} == {}",
+            "hex/dump {input} == {}",
             serde_json::to_string(dump).unwrap()
         ));
     }
@@ -191,7 +191,7 @@ fn hexadecimal_dumps_match_reference_columns_and_offset_wrap() {
 #[test]
 fn hexadecimal_errors_render_actionable_diagnostics() {
     run(vec![
-        "hex-error-message OddHexLength == \"unpaired final hexadecimal digit\"".into(),
+        "hex/error-message OddHexLength == \"unpaired final hexadecimal digit\"".into(),
         "hex/error-message (InvalidHexByte 17 255) == \"invalid hexadecimal byte 255 at byte 17\"".into(),
         "hex/error-message (hex/ShortDestination 8 3) == \"hexadecimal output requires 8 bytes; available 3\"".into(),
     ]);

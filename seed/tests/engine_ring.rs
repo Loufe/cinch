@@ -340,10 +340,10 @@ fn disruptor_linear_claim_token_forbids_drop_and_double_publish() {
         "expected %1 linearity diagnostic, got:\n{msg_drop}"
     );
 
-    // Case B: Dropping a `%1` ClaimToken inside `disruptor-with-claim` callback MUST fail to compile.
+    // Case B: Dropping a `%1` ClaimToken inside `disruptor/with-claim` callback MUST fail to compile.
     let drop_callback = common::cinch_corpus::source("engine_ring", "disruptor_linear_claim_token_forbids_drop_and_double_publish_2");
     let msg_cb = check_project_src("linear-drop-callback", drop_callback)
-        .expect_err("dropping ClaimToken %1 inside disruptor-with-claim MUST be rejected");
+        .expect_err("dropping ClaimToken %1 inside disruptor/with-claim MUST be rejected");
     assert!(
         msg_cb.contains("multiplicity %1") || msg_cb.contains("unused"),
         "expected %1 linearity diagnostic in callback, got:\n{msg_cb}"

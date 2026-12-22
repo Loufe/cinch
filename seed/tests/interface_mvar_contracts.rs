@@ -692,8 +692,8 @@ fn source_absent_mvar_handles_do_not_invent_payload_sharing() {
         ("MVarCell", "read", "Nat", 0),
         ("MVarCell", "read", "Bytes", 4),
         // Genuine private-field facts must prove the public wrapper without revealing its constructor.
-        ("Cells.MVar", "Cells.mvar-read", "Nat", 0),
-        ("Cells.MVar", "Cells.mvar-read", "Bytes", 4),
+        ("Cells.MVar", "Cells.read", "Nat", 0),
+        ("Cells.MVar", "Cells.read", "Bytes", 4),
     ] {
         let observe = if payload == "Bytes" {
             format!("bytes/len ({read} cell)")
@@ -718,13 +718,13 @@ fn source_absent_mvar_handles_do_not_invent_payload_sharing() {
         (
             "public Bytes",
             "Cells.MVar Bytes",
-            "Cells.mvar-is-empty cell",
+            "Cells.is-empty cell",
             4,
         ),
         (
             "public Nat",
             "Cells.MVar Nat",
-            "Cells.mvar-is-empty cell",
+            "Cells.is-empty cell",
             0,
         ),
         ("owned Bytes", "Bytes", "bytes/len cell == 0", 0),
@@ -968,7 +968,7 @@ fn source_known_mvar_sharing_uses_real_private_fields() {
         let observe = if payload == "Bytes" {
             "bytes/len (mvar/read cell)"
         } else {
-            "mvar-read cell"
+            "mvar/read cell"
         };
         let source = common::cinch_corpus::fill(&common::cinch_corpus::source("interface_mvar_contracts", "source_known_mvar_sharing_uses_real_private_fields"), &[("_n_payload", &(payload).to_string()), ("_n_observe", &(observe).to_string())]);
         let evidence = attempt(&directory, payload);

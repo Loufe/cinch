@@ -804,7 +804,7 @@ fn gzip_compresses_and_supports_levels_and_stored() {
     let g_stored = std::fs::read(dir.join("stored.gz")).unwrap();
     assert!(g_def.len() < words.len() / 2, "expected real gzip compression: {}/{}", g_def.len(), words.len());
     assert!(g_best.len() < words.len() / 2);
-    assert_eq!(g_stored[10] & 6, 0, "gzip-encode-stored must emit stored blocks");
+    assert_eq!(g_stored[10] & 6, 0, "gzip/encode-stored must emit stored blocks");
 
     for name in ["def.gz", "best.gz", "fast.gz", "nocomp.gz", "stored.gz"] {
         let raw = std::fs::read(dir.join(name)).unwrap();

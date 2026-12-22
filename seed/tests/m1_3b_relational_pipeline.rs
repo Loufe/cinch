@@ -17,7 +17,7 @@ use std::sync::LazyLock;
 
 /// The real base package, set as `CINCH_BASE` before `driver::loaded_base()`
 /// initializes in this test process. Rules use the base's reflection
-/// builders (`reflect/path`), `string/to-bytes` for an artifact's `Bytes`
+/// builders (`module-path`), `string/to-bytes` for an artifact's `Bytes`
 /// content, and list literals.
 static BASE: LazyLock<PathBuf> = LazyLock::new(|| {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
@@ -630,8 +630,8 @@ fn m1_3b_hidesymbol_spread_by_rule_and_param_needs_unconstrained_source_instance
 import dep
 meta rule hide-secret = do
   m <- meta/modules
-  guard (m.path == reflect/path \"app\")
-  insert (compiler/HideSymbol {{ in_module = reflect/path \"app\", symbol = 'dep/secret-fn, reason = \"forbidden secret\", span = m.span }})
+  guard (m.path == module-path \"app\")
+  insert (compiler/HideSymbol {{ in_module = module-path \"app\", symbol = 'dep/secret-fn, reason = \"forbidden secret\", span = m.span }})
 {spread_rule}main: Int
 main = wrapper-fn 1
 "

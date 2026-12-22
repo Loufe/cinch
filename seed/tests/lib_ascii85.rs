@@ -110,7 +110,7 @@ fn ascii85_matches_independent_vectors_and_all_chunk_splits() {
         "vector \"00000000\" \"z\"".into(),
         "vector \"0000000000\" \"z!!\"".into(),
         "vector \"0000000000000000\" \"zz\"".into(),
-        "ascii85-max-encoded-length 0 == 0 && ascii85-max-encoded-length 1 == 5 && ascii85-max-encoded-length 5 == 10".into(),
+        "ascii85/max-encoded-length 0 == 0 && ascii85/max-encoded-length 1 == 5 && ascii85/max-encoded-length 5 == 10".into(),
     ]);
     run("ascii85-vectors-and-splits", checks);
 }
