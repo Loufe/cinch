@@ -3315,7 +3315,7 @@ impl Registry {
         // and must not collide with the runtime helpers.
         let mut globals: HashSet<String> = HashSet::new();
         for unit in reg.arity.keys() {
-            for suffix in ["", ".app", ".tapp", ".clo", ".blk", ".clo#h", ".blk#h", "#tail", "#cc"] {
+            for suffix in ["", ".app", ".tapp", ".clo", ".blk", ".clo#h", ".blk#h", "#tail", "#cc", "#borrow"] {
                 let full = format!("{unit}{suffix}");
                 for reserved in ["main", "__apply", "malloc", "memcpy"] {
                     if full == reserved {
@@ -3390,6 +3390,8 @@ impl Registry {
         // calls the C wrapper, which boxes it.
         if self.tailcc.contains(unit) && !self.cpr.contains_key(unit) && !self.csr.contains_key(unit) {
             (tailcc_body(unit), "tailcc ")
+        } else if self.partial_module && self.lent.contains_key(unit) {
+            (format!("{unit}#borrow"), "")
         } else {
             (sym, "")
         }
@@ -4956,7 +4958,11 @@ fn callee_symbol(line: &str) -> Option<String> {
         let end = rest.find('(')?;
         &rest[..end]
     };
-    Some(sym.strip_suffix("#cc").unwrap_or(sym).to_string())
+    let base = sym
+        .strip_suffix("#cc")
+        .or_else(|| sym.strip_suffix("#borrow"))
+        .unwrap_or(sym);
+    Some(base.to_string())
 }
 
 /// Every symbol `text` references: each `@name` or `@"name"` token, in
@@ -5429,6 +5435,7 @@ fn assemble_unit(
     // The function attribute group precedes metadata attachments on the
     // `define` line (`define ... #4 !immarg !0 {`).
     let header = match linkage {
+        _ if u.header.starts_with("define private ") => Cow::Borrowed(u.header.as_str()),
         Some(linkage) => Cow::Owned(u.header.replacen("define ", &format!("define {linkage} "), 1)),
         None => Cow::Borrowed(u.header.as_str()),
     };
@@ -6833,6 +6840,7 @@ fn build_unit(
         }
     }
     let fn_body = matches!(body, UnitBody::Fn(_));
+    let prim_borrow = reg.partial_module && matches!(body, UnitBody::Prim(_)) && reg.lent.contains_key(name);
     let tailcc = fn_body && reg.tailcc.contains(name);
     let cpr = if fn_body { reg.cpr.get(name) } else { None };
     let val_sig = reg.val_sigs.get(name);
@@ -6844,6 +6852,9 @@ fn build_unit(
     let cc = if tailcc { "tailcc " } else { "" };
     let header = if let Some(vsig) = val_sig {
         fn_header_val(name, arity, &noundef_params, narrow, vsig)
+    } else if prim_borrow {
+        fn_header(&format!("{name}#borrow"), arity, ret_range, &noundef_params, narrow)
+            .replacen("define ", "define private ", 1)
     } else {
         match (cpr, csr) {
             // A product result's body returns the constructor's fields: the
@@ -6863,7 +6874,28 @@ fn build_unit(
     // positions included: the object ABI, a foreign consumer and the JIT
     // call `@X` and never learn that the body moved.
     let cross = |i: usize| narrow.map_or(Cross::WORD, |s| s.param(i));
-    let wrapper = if let Some(cpr) = cpr {
+    let wrapper = if prim_borrow {
+        let ret = narrow.map_or(Cross::WORD, |s| s.ret).ty();
+        let args: Vec<String> = (0..arity).map(|i| format!("{} %p{i}", cross(i).ty())).collect();
+        let mut wb = Builder::new();
+        wb.pointer_bytes = reg.pointer_bytes;
+        wb.rc_debug = reg.rc_debug;
+        wb.reclaim = reg.reclaim;
+        wb.line(&format!("%r = call {ret} @{}({})", quote(&format!("{name}#borrow")), args.join(", ")));
+        if let Some(modes) = reg.lent.get(name) {
+            let classes = reg.unit_params.get(name);
+            for i in 0..arity {
+                if modes.get(i).copied().unwrap_or(false) {
+                    let class = classes.and_then(|cs| cs.get(i)).copied().unwrap_or(Class::Raw);
+                    if counted_class(class) {
+                        rc_op(&mut wb, reg.rc_debug, true, &format!("%p{i}"), class);
+                    }
+                }
+            }
+        }
+        wb.line(&format!("ret {ret} %r"));
+        format!("{} {{\nentry:\n{}{}}}\n\n", fn_header(name, arity, ret_range, &noundef_params, narrow), wb.allocas, wb.code)
+    } else if let Some(cpr) = cpr {
         // The C wrapper of a product result boxes it: it calls the body and
         // hands the fields to the constructor's own unit, which allocates
         // the block every C-side caller, closure and object consumer expects.
@@ -6955,8 +6987,9 @@ fn build_unit(
         },
         wrapper,
         // The body's attributes describe the body. A boxing wrapper
-        // allocates where its body does not, so it carries none of them.
-        wrapper_group: cpr.is_none() && csr.is_none(),
+        // allocates where its body does not, and an owned wrapper over a
+        // `#borrow` primitive decrements reference counts and may free.
+        wrapper_group: cpr.is_none() && csr.is_none() && !prim_borrow,
         scan,
         lang_facts: lang,
         spill_offset: None,
@@ -17737,6 +17770,47 @@ impl CoreEmitter<'_, '_> {
         }
     }
 
+    fn match_scalar_eq_lit(&self, cond: &Core) -> Option<(LocalId, i64)> {
+        let Core::App(head, args) = cond else { return None };
+        let Core::Prim(PrimOp::Cmp { ty, op: CmpOp::Eq }) = &**head else { return None };
+        if !ty.is_int_like() || ty.width() > 64 || args.len() != 2 {
+            return None;
+        }
+        let (v, k) = match (&args[0], &args[1]) {
+            (Core::Var(v), Core::Int(k)) | (Core::Int(k), Core::Var(v)) => (*v, *k),
+            _ => return None,
+        };
+        if self.wide.contains(&v) || self.val_slots.contains_key(&v) || self.ptr_slots.contains_key(&v) {
+            return None;
+        }
+        Some((v, k))
+    }
+
+    fn collect_scalar_switch<'a>(&self, e: &'a Core) -> Option<(LocalId, Vec<(i64, &'a Core)>, &'a Core)> {
+        let Core::If(c0, t0, f0) = e else { return None };
+        if t0.weight.is_some() || f0.weight.is_some() {
+            return None;
+        }
+        let (scrut, k0) = self.match_scalar_eq_lit(c0)?;
+        let mut arms: Vec<(i64, &'a Core)> = vec![(k0, &t0.body)];
+        let mut seen: HashSet<i64> = HashSet::from([k0]);
+        let mut cur: &'a Core = &f0.body;
+        while let Core::If(ci, ti, fi) = cur {
+            if ti.weight.is_some() || fi.weight.is_some() {
+                break;
+            }
+            let Some((v, ki)) = self.match_scalar_eq_lit(ci) else { break };
+            if v != scrut {
+                break;
+            }
+            if seen.insert(ki) {
+                arms.push((ki, &ti.body));
+            }
+            cur = &fi.body;
+        }
+        (arms.len() >= 4).then_some((scrut, arms, cur))
+    }
+
     /// Emit `e` as a value: a destination slot the structured forms store
     /// into, then the load. Decisions, joins and the count and `let` chains
     /// in front of them deliver through [`CoreEmitter::emit_to`], so a
@@ -18034,6 +18108,28 @@ impl CoreEmitter<'_, '_> {
                         dest.settle(self.b, &sel, self.ret);
                         return Ok(());
                     }
+                }
+                if let Some((scrut, arms, default_body)) = self.collect_scalar_switch(e) {
+                    let sv = self.emit_expr(&Core::Var(scrut))?;
+                    let ldefault = self.b.label();
+                    let mut sw = format!("switch i64 {sv}, label %{ldefault} [");
+                    let mut arm_labels = Vec::with_capacity(arms.len());
+                    for (k, _) in &arms {
+                        let l = self.b.label();
+                        sw.push_str(&format!("\n  i64 {k}, label %{l}"));
+                        arm_labels.push(l);
+                    }
+                    sw.push_str("\n]");
+                    self.b.line(&sw);
+                    let depth = self.pending.len();
+                    for ((_, body), l) in arms.into_iter().zip(arm_labels) {
+                        self.pending.truncate(depth);
+                        self.b.start(&l);
+                        self.emit_to(body, dest)?;
+                    }
+                    self.pending.truncate(depth);
+                    self.b.start(&ldefault);
+                    return self.emit_to(default_body, dest);
                 }
                 let cv = self.emit_expr(c)?;
                 let cmp = self.b.reg();
@@ -18397,6 +18493,7 @@ impl CoreEmitter<'_, '_> {
                             vals.push(self.emit_expr(a)?);
                         }
                         let (sym, width) = self.reg.tail_sig(&unit, arity);
+                        let (sym, _) = self.reg.direct(&unit, sym);
                         let args = match self.reg.call_sig(&unit) {
                             None => padded_args(&vals, width),
                             Some(sig) => {
@@ -24057,7 +24154,8 @@ mod counted_primitive_occurrence_tests {
         ).unwrap();
         assert_eq!(status, 0);
         let ir = std::fs::read_to_string(&ll).unwrap();
-        let start = ir.find("define i64 @\"Main.bump-left\"")
+        let start = ir.find("define i64 @\"Main.bump-left#tail\"")
+            .or_else(|| ir.find("define i64 @\"Main.bump-left\""))
             .or_else(|| ir.find("define i64 @\"Main.bump-left$lss"))
             .or_else(|| ir.find("Main$2ebump$2dleft"))
             .expect("bump-left definition in emitted IR");
