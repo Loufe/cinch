@@ -105,7 +105,7 @@ main: Int
 main = if 1 == 1 == True then 0 else 1
 ```
 
-Write `1 == 1 && True` when you want two tests. Infix `&&` and `||` short-circuit (`False && x` and `True || x` skip `x`). If `spin` never returns, `if True || (spin 1 == 0) then 7 else 8` evaluates to `7`. By contrast, the prefix functions `(&&)` and `(||)` from `data/bool` are strict and evaluate both arguments.
+Write `1 == 1 && True` when you want two tests. `&&` and `||` short-circuit. If `spin` never returns, `if True || (spin 1 == 0) then 7 else 8` evaluates to `7`.
 
 Cinch also applies a tight punctuation rule to `-`, `/`, `:`, and `.`:
 - `read-config` and `x-y` (tight `-`) are single kebab-case identifiers; put spaces around subtraction (`x - y`).
